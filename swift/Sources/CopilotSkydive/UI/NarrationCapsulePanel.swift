@@ -479,11 +479,13 @@ public final class NarrationCapsulePanelController {
             }
         )
         Self.attach(hostingView: NSHostingView(rootView: closeView), to: closePanel)
+        SkydiveOwnWindowRegistry.shared.setWindowNumbers([closePanel.windowNumber], for: ObjectIdentifier(self))
 
         bindState()
     }
 
     deinit {
+        SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
         scheduleTask?.cancel()
         hoverLeaveGraceTask?.cancel()
         if let monitor = globalMouseMonitor {
@@ -535,6 +537,7 @@ public final class NarrationCapsulePanelController {
         isHostShown = true
         applyOverlaySharingType(to: panel)
         applyOverlaySharingType(to: closeButtonPanel)
+        SkydiveOwnWindowRegistry.shared.setWindowNumbers([closeButtonPanel.windowNumber], for: ObjectIdentifier(self))
         syncFromAppState()
     }
 
@@ -761,6 +764,14 @@ public final class NarrationCapsulePanelController {
         }
     }
 
+    private func syncOwnAuxiliaryWindow() {
+        let rectCG: CGRect? = closeButtonPanel.isVisible ? appKitRectToCG(closeButtonPanel.frame) : nil
+        SkydiveOwnWindowRegistry.shared.setWindows(
+            [.init(windowNumber: closeButtonPanel.windowNumber, screenRectCG: rectCG)],
+            for: ObjectIdentifier(self)
+        )
+    }
+
     private func showCloseButtonPanel(at frame: CGRect) {
         if closeButtonPanel.frame != frame {
             closeButtonPanel.setFrame(frame, display: true)
@@ -776,6 +787,7 @@ public final class NarrationCapsulePanelController {
         } else if closeButtonPanel.alphaValue < 0.99 {
             closeButtonPanel.alphaValue = 1.0
         }
+        syncOwnAuxiliaryWindow()
     }
 
     private func repositionCloseButtonPanel() {
@@ -792,6 +804,7 @@ public final class NarrationCapsulePanelController {
         if closeButtonPanel.frame != closeFrame {
             closeButtonPanel.setFrame(closeFrame, display: true)
         }
+        syncOwnAuxiliaryWindow()
     }
 
     private func scheduleHoverLeaveGrace() {
@@ -839,6 +852,7 @@ public final class NarrationCapsulePanelController {
             closeButtonPanel.orderOut(nil)
             closeButtonPanel.alphaValue = 1.0
         }
+        syncOwnAuxiliaryWindow()
     }
 
     private func handleManualClose() {

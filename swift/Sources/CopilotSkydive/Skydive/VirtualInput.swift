@@ -172,9 +172,15 @@ public final class SystemCursorVisibilityGuard: @unchecked Sendable {
 /// Low-level virtual input event posting layer (`CGEvent`, `CGWarpMouseCursorPosition`, `CoreDockSendNotification`)
 /// aligned with original Skydive (`VirtualInput`), supporting headless unit-test injection.
 public enum VirtualInput {
-    /// Marker stamped onto `.eventSourceUserData` for synthetic mouse events posted by `VirtualInput`
-    /// so `PhysicalInputMonitor` never mistakes agent pointer activity for physical user input.
+    /// Marker stamped onto `.eventSourceUserData` for all agent-synthesized CGEvents (mouse, scroll,
+    /// keyboard, and unicode) so `PhysicalInputMonitor` and hotkey taps never mistake agent input
+    /// for physical user input.
     public static let syntheticEventUserData: Int64 = 0x534B_5944_5649
+
+    @inline(__always)
+    internal static func tagSyntheticEvent(_ event: CGEvent) {
+        event.setIntegerValueField(.eventSourceUserData, value: syntheticEventUserData)
+    }
 
     private static let inputQueue = DispatchQueue(
         label: "com.copilot.skydive.virtual-input",
@@ -241,15 +247,36 @@ public enum VirtualInput {
         flags: CGEventFlags = [],
         postEvents: Bool = true,
         physicalMonitor: PhysicalInputMonitor = .shared
-    ) {
-        guard postEvents else { return }
+    ) throws {
+        var interrupted = false
+        if !postEvents {
+            try ExecutionPermit.post(commit: false) {
+                if physicalMonitor.isInterrupted() {
+                    interrupted = true
+                }
+            }
+            if interrupted {
+                throw DesktopControlError.userInputConflict("Pointer move interrupted.")
+            }
+            return
+        }
         disableLocalEventsSuppressionIfLive()
-        physicalMonitor.recordProgrammaticWarp(to: point)
-        CGWarpMouseCursorPosition(point)
-        if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
-            move.setIntegerValueField(.eventSourceUserData, value: syntheticEventUserData)
+        let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)
+        if let move {
+            tagSyntheticEvent(move)
             if !flags.isEmpty { move.flags = flags }
-            move.post(tap: .cghidEventTap)
+        }
+        try ExecutionPermit.post(commit: false) {
+            if physicalMonitor.isInterrupted() {
+                interrupted = true
+                return
+            }
+            physicalMonitor.recordProgrammaticWarp(to: point)
+            CGWarpMouseCursorPosition(point)
+            move?.post(tap: .cghidEventTap)
+        }
+        if interrupted {
+            throw DesktopControlError.userInputConflict("Pointer move interrupted.")
         }
     }
 
@@ -259,8 +286,19 @@ public enum VirtualInput {
         flags: CGEventFlags = [],
         postEvents: Bool = true,
         physicalMonitor: PhysicalInputMonitor = .shared
-    ) {
-        guard postEvents else { return }
+    ) throws {
+        var interrupted = false
+        if !postEvents {
+            try ExecutionPermit.post(commit: false) {
+                if physicalMonitor.isInterrupted() {
+                    interrupted = true
+                }
+            }
+            if interrupted {
+                throw DesktopControlError.userInputConflict("Pointer drag interrupted.")
+            }
+            return
+        }
         let (dragType, cgBtn): (CGEventType, CGMouseButton) = {
             switch button {
             case .left: return (.leftMouseDragged, .left)
@@ -269,12 +307,22 @@ public enum VirtualInput {
             }
         }()
         disableLocalEventsSuppressionIfLive()
-        physicalMonitor.recordProgrammaticWarp(to: point)
-        CGWarpMouseCursorPosition(point)
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: dragType, mouseCursorPosition: point, mouseButton: cgBtn) {
-            ev.setIntegerValueField(.eventSourceUserData, value: syntheticEventUserData)
+        let ev = CGEvent(mouseEventSource: nil, mouseType: dragType, mouseCursorPosition: point, mouseButton: cgBtn)
+        if let ev {
+            tagSyntheticEvent(ev)
             if !flags.isEmpty { ev.flags = flags }
-            ev.post(tap: .cghidEventTap)
+        }
+        try ExecutionPermit.post(commit: false) {
+            if physicalMonitor.isInterrupted() {
+                interrupted = true
+                return
+            }
+            physicalMonitor.recordProgrammaticWarp(to: point)
+            CGWarpMouseCursorPosition(point)
+            ev?.post(tap: .cghidEventTap)
+        }
+        if interrupted {
+            throw DesktopControlError.userInputConflict("Pointer drag interrupted.")
         }
     }
 
@@ -304,18 +352,33 @@ public enum VirtualInput {
         guard let ev = CGEvent(mouseEventSource: nil, mouseType: eventType, mouseCursorPosition: point, mouseButton: cgBtn) else {
             throw DesktopControlError.cannotCreateMouseEvent
         }
-        ev.setIntegerValueField(.eventSourceUserData, value: syntheticEventUserData)
+        tagSyntheticEvent(ev)
         ev.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
         if !flags.isEmpty { ev.flags = flags }
         if down { try ExecutionPermit.post(commit: requiresCommit) { ev.post(tap: .cghidEventTap) } }
         else { ev.post(tap: .cghidEventTap) }
     }
 
-    public static func postScroll(dy: Int, dx: Int, postEvents: Bool = true) {
-        guard postEvents else { return }
+    internal static func makeScrollEvent(dy: Int, dx: Int) -> CGEvent? {
         let wheelY = Int32(-dy)
         let wheelX = Int32(-dx)
-        if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: wheelY, wheel2: wheelX, wheel3: 0) {
+        guard let ev = CGEvent(
+            scrollWheelEvent2Source: nil,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: wheelY,
+            wheel2: wheelX,
+            wheel3: 0
+        ) else {
+            return nil
+        }
+        tagSyntheticEvent(ev)
+        return ev
+    }
+
+    public static func postScroll(dy: Int, dx: Int, postEvents: Bool = true) {
+        guard postEvents else { return }
+        if let ev = makeScrollEvent(dy: dy, dx: dx) {
             ev.post(tap: .cghidEventTap)
         }
     }
@@ -336,7 +399,7 @@ public enum VirtualInput {
         guard let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: down) else {
             throw DesktopControlError.cannotCreateKeyboardEvent
         }
-        ev.setIntegerValueField(.eventSourceUserData, value: syntheticEventUserData)
+        tagSyntheticEvent(ev)
         if isModifierFlagsChanged {
             ev.type = .flagsChanged
         }
@@ -350,20 +413,30 @@ public enum VirtualInput {
         }
     }
 
+    internal static func makeUnicodeChunkEvents(_ units: [UniChar]) -> (down: CGEvent, up: CGEvent)? {
+        guard !units.isEmpty,
+              let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
+            return nil
+        }
+        tagSyntheticEvent(down)
+        tagSyntheticEvent(up)
+        down.flags = []
+        up.flags = []
+        down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+        up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+        return (down, up)
+    }
+
     public static func postUnicodeChunk(_ units: [UniChar], interChunkDelayUs: UInt32, postEvents: Bool = true) throws {
         guard !units.isEmpty else { return }
         if !postEvents {
             try ExecutionPermit.post(commit: false) {}
             return
         }
-        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-              let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
+        guard let (down, up) = makeUnicodeChunkEvents(units) else {
             throw DesktopControlError.cannotCreateKeyboardEvent
         }
-        down.flags = []
-        up.flags = []
-        down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-        up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
         try ExecutionPermit.post(commit: false) { down.post(tap: .cghidEventTap) }
         usleep(4_000)
         up.post(tap: .cghidEventTap)

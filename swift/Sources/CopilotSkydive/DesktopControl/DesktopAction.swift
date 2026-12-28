@@ -233,7 +233,7 @@ public final class PointerController: @unchecked Sendable {
         isDragging: Bool = false,
         sleepEnabled: Bool = true,
         shouldCancel: () -> Bool = { false },
-        emitStep: (CGPoint) -> Void
+        emitStep: (CGPoint) throws -> Void
     ) throws -> (waypointsCount: Int, durationSeconds: Double, cancelled: Bool) {
         let plan = try profile.planWaypoints(
             from: start,
@@ -247,7 +247,7 @@ public final class PointerController: @unchecked Sendable {
             if shouldCancel() {
                 return (idx, plan.durationSeconds, true)
             }
-            emitStep(pt)
+            try emitStep(pt)
             if sleepEnabled && delayUs > 0 && idx < plan.waypoints.count - 1 {
                 usleep(delayUs)
             }

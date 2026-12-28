@@ -56,6 +56,161 @@ public final class DoubleEscapeDetector: @unchecked Sendable {
     }
 }
 
+/// Thread-safe registry of Copilot Skydive's own interactive auxiliary window numbers and visible
+/// screen bounds (`ComposerPanel`, `InkCloseHoverController`, `NarrationCapsulePanel`, floating
+/// canvases, glass platters, auxiliary windows, and future `ConfirmReviewHUD`).
+///
+/// Checked by `PhysicalInputMonitor` and `AgentCursorPanelController` so clicking or hovering
+/// over our own auxiliary UI (including global `.mouseMoved` events delivered with `windowNumber == 0`
+/// while another app is frontmost) never triggers a false physical takeover.
+public final class SkydiveOwnWindowRegistry: @unchecked Sendable {
+    public struct RegisteredWindowEntry: Equatable, Sendable {
+        public let windowNumber: Int
+        public let screenRectCG: CGRect?
+
+        public init(windowNumber: Int, screenRectCG: CGRect? = nil) {
+            self.windowNumber = windowNumber
+            self.screenRectCG = screenRectCG
+        }
+    }
+
+    public static let shared = SkydiveOwnWindowRegistry()
+
+    private let lock = NSLock()
+    private var standaloneEntries: [Int: CGRect?] = [:]
+    private var entriesByOwner: [ObjectIdentifier: [Int: CGRect?]] = [:]
+    private var cachedWindowNumbers: Set<Int> = []
+    private var cachedVisibleRectsCG: [CGRect] = []
+
+    public init() {}
+
+    public func register(windowNumber: Int, screenRectCG: CGRect? = nil) {
+        guard windowNumber > 0 else { return }
+        let normalizedRect = Self.validRect(screenRectCG)
+        lock.withLock {
+            if let existing = standaloneEntries[windowNumber], existing == normalizedRect {
+                return
+            }
+            standaloneEntries[windowNumber] = normalizedRect
+            rebuildCacheLocked()
+        }
+    }
+
+    public func unregister(windowNumber: Int) {
+        guard windowNumber > 0 else { return }
+        lock.withLock {
+            var changed = standaloneEntries.removeValue(forKey: windowNumber) != nil
+            for key in Array(entriesByOwner.keys) {
+                if entriesByOwner[key]?.removeValue(forKey: windowNumber) != nil {
+                    changed = true
+                    if entriesByOwner[key]?.isEmpty == true {
+                        entriesByOwner.removeValue(forKey: key)
+                    }
+                }
+            }
+            if changed {
+                rebuildCacheLocked()
+            }
+        }
+    }
+
+    /// Atomically replaces the registered window entries (window numbers + optional visible CG rects)
+    /// for `owner`. Passing an empty array unregisters all windows previously owned by `owner`.
+    public func setWindows(_ entries: [RegisteredWindowEntry], for owner: ObjectIdentifier) {
+        var map: [Int: CGRect?] = [:]
+        for entry in entries where entry.windowNumber > 0 {
+            map[entry.windowNumber] = Self.validRect(entry.screenRectCG)
+        }
+        lock.withLock {
+            let previous = entriesByOwner[owner] ?? [:]
+            guard previous != map else { return }
+            if map.isEmpty {
+                entriesByOwner.removeValue(forKey: owner)
+            } else {
+                entriesByOwner[owner] = map
+            }
+            rebuildCacheLocked()
+        }
+    }
+
+    /// Atomically replaces the registered window numbers for `owner` without screen rects.
+    /// Passing an empty set unregisters all window numbers previously owned by `owner`.
+    public func setWindowNumbers(_ numbers: Set<Int>, for owner: ObjectIdentifier) {
+        setWindows(numbers.map { RegisteredWindowEntry(windowNumber: $0) }, for: owner)
+    }
+
+    public func unregisterAll(for owner: ObjectIdentifier) {
+        setWindows([], for: owner)
+    }
+
+    public func contains(windowNumber: Int) -> Bool {
+        guard windowNumber > 0 else { return false }
+        return lock.withLock { cachedWindowNumbers.contains(windowNumber) }
+    }
+
+    /// Returns `true` when `cgPoint` falls inside any registered visible own-app interactive panel rect.
+    public func contains(cgPoint: CGPoint) -> Bool {
+        lock.withLock {
+            cachedVisibleRectsCG.contains { $0.contains(cgPoint) }
+        }
+    }
+
+    /// Returns `true` when an event targets a registered own-app interactive window either by
+    /// positive `windowNumber` match or (when `windowNumber` is `nil` or `<= 0`, as on macOS global
+    /// mouse-moved monitors while another app is frontmost) by visible CG screen rect hit-test.
+    public func isOwnWindowEvent(windowNumber: Int?, at cgPoint: CGPoint) -> Bool {
+        lock.withLock {
+            if let num = windowNumber, num > 0 {
+                return cachedWindowNumbers.contains(num)
+            }
+            return cachedVisibleRectsCG.contains { $0.contains(cgPoint) }
+        }
+    }
+
+    public var registeredWindowNumbers: Set<Int> {
+        lock.withLock { cachedWindowNumbers }
+    }
+
+    public var visibleWindowRectsCG: [CGRect] {
+        lock.withLock { cachedVisibleRectsCG }
+    }
+
+    public func reset() {
+        lock.withLock {
+            standaloneEntries.removeAll()
+            entriesByOwner.removeAll()
+            cachedWindowNumbers.removeAll()
+            cachedVisibleRectsCG.removeAll()
+        }
+    }
+
+    private static func validRect(_ rect: CGRect?) -> CGRect? {
+        guard let rect, !rect.isNull, !rect.isEmpty,
+              rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.size.width.isFinite, rect.size.height.isFinite else {
+            return nil
+        }
+        return rect
+    }
+
+    private func rebuildCacheLocked() {
+        var numbers = Set<Int>()
+        var rects: [CGRect] = []
+        for (num, rect) in standaloneEntries {
+            numbers.insert(num)
+            if let rect { rects.append(rect) }
+        }
+        for map in entriesByOwner.values {
+            for (num, rect) in map {
+                numbers.insert(num)
+                if let rect { rects.append(rect) }
+            }
+        }
+        cachedWindowNumbers = numbers
+        cachedVisibleRectsCG = rects
+    }
+}
+
 /// Monitors physical user input interrupts (double-Escape emergency brake, physical mouse takeover,
 /// and programmatic warp filtering so agent/restore warps are never mistaken for user input).
 public final class PhysicalInputMonitor: @unchecked Sendable {
@@ -81,6 +236,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     }
 
     public let escapeDetector: DoubleEscapeDetector
+    public let ownWindowRegistry: SkydiveOwnWindowRegistry
     private let programmaticWarpWindowSeconds: CFAbsoluteTime
     private let programmaticWarpTolerancePoints: CGFloat
     private let physicalMoveDeadbandPoints: CGFloat
@@ -96,11 +252,13 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
 
     public init(
         escapeDetector: DoubleEscapeDetector = DoubleEscapeDetector(),
+        ownWindowRegistry: SkydiveOwnWindowRegistry = .shared,
         programmaticWarpWindowSeconds: CFAbsoluteTime = PhysicalInputMonitor.defaultProgrammaticWarpWindowSeconds,
         programmaticWarpTolerancePoints: CGFloat = PhysicalInputMonitor.defaultProgrammaticWarpTolerancePoints,
         physicalMoveDeadbandPoints: CGFloat = PhysicalInputMonitor.defaultPhysicalMoveDeadbandPoints
     ) {
         self.escapeDetector = escapeDetector
+        self.ownWindowRegistry = ownWindowRegistry
         self.programmaticWarpWindowSeconds = max(0.01, programmaticWarpWindowSeconds)
         self.programmaticWarpTolerancePoints = max(0.0, programmaticWarpTolerancePoints)
         self.physicalMoveDeadbandPoints = max(0.0, physicalMoveDeadbandPoints)
@@ -185,7 +343,8 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     ///   `physicalMoveDeadbandPoints`.
     /// - Zero-delta coordinate events suppress OS warp echoes via `recentProgrammaticWarps` and
     ///   evaluate displacement against `baselineCursorPoint`.
-    /// - Synthetic `VirtualInput` events (`isSyntheticEvent == true`) are always ignored.
+    /// - Synthetic `VirtualInput` events (`isSyntheticEvent == true`) and events targeting a registered
+    ///   own-app auxiliary window (`ownWindowRegistry.contains(windowNumber:)`) are always ignored.
     @discardableResult
     public func recordObservedMouseEvent(
         at point: CGPoint,
@@ -193,9 +352,13 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(),
         isSyntheticEvent: Bool = false,
         deltaX: CGFloat = 0.0,
-        deltaY: CGFloat = 0.0
+        deltaY: CGFloat = 0.0,
+        targetWindowNumber: Int? = nil
     ) -> Bool {
         if isSyntheticEvent { return false }
+        if ownWindowRegistry.isOwnWindowEvent(windowNumber: targetWindowNumber, at: point) {
+            return false
+        }
         var callback: (@Sendable () -> Void)?
         lock.lock()
         if !isMouseButtonDown {

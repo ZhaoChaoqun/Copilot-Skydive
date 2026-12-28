@@ -180,6 +180,7 @@ public final class DesktopCanvasPanelController {
 
     deinit {
         CaptureVisibleOverlayWindowRegistry.shared.setWindowNumbers([], for: ObjectIdentifier(self))
+        SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
         if let token = workspaceActivationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(token)
         }
@@ -221,6 +222,7 @@ public final class DesktopCanvasPanelController {
     public func hide() {
         isShown = false
         CaptureVisibleOverlayWindowRegistry.shared.setWindowNumbers([], for: ObjectIdentifier(self))
+        SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
         narrationCapsuleController.hide()
         inkCloseController.hide()
         inkOverlayPanel.orderOut(nil)
@@ -517,6 +519,7 @@ public final class DesktopCanvasPanelController {
                         let newCG = self.appKitRectToCG(movedPanel.frame)
                         let desktopCG = self.appKitRectToCG(self.geometry.panelFrame)
                         self.state.moveGlassPlatter(id: platterID, toScreenOrigin: newCG.origin, desktopBounds: desktopCG)
+                        self.syncOwnAuxiliaryWindows()
                     }
                 }
                 applyOverlaySharingType(to: panel)
@@ -525,7 +528,25 @@ public final class DesktopCanvasPanelController {
         }
     }
 
+    private func syncOwnAuxiliaryWindows() {
+        guard isShown else {
+            SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
+            return
+        }
+        var entries: [SkydiveOwnWindowRegistry.RegisteredWindowEntry] = []
+        for panel in platterPanels.values where panel.windowNumber > 0 {
+            let rectCG: CGRect? = panel.isVisible ? appKitRectToCG(panel.frame) : nil
+            entries.append(.init(windowNumber: panel.windowNumber, screenRectCG: rectCG))
+        }
+        for entry in canvasPanels.values where entry.panel.windowNumber > 0 {
+            let rectCG: CGRect? = entry.panel.isVisible ? appKitRectToCG(entry.panel.frame) : nil
+            entries.append(.init(windowNumber: entry.panel.windowNumber, screenRectCG: rectCG))
+        }
+        SkydiveOwnWindowRegistry.shared.setWindows(entries, for: ObjectIdentifier(self))
+    }
+
     private func syncCaptureWindows() {
+        syncOwnAuxiliaryWindows()
         guard isShown else { return }
         // Boards and glass backings have their own surfaces. Their desktop labels and
         // drawings share the ink window; highlights and click feedback never do.
@@ -618,6 +639,7 @@ public final class DesktopCanvasPanelController {
                         let ph = NSScreen.screens.first?.frame.height ?? (NSScreen.main?.frame.height ?? 900)
                         entry.geometry.update(panelFrame: entry.panel.frame, primaryScreenHeight: ph)
                         self.state.moveFloatingCanvas(id: boardID, toScreenRect: self.appKitRectToCG(entry.panel.frame))
+                        self.syncOwnAuxiliaryWindows()
                     }
                 }
                 applyOverlaySharingType(to: panel)

@@ -253,6 +253,20 @@ private struct AgentCursorContentView: View {
 
 // MARK: - Public AgentCursorPanelController
 
+private final class AtomicBoolBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value: Bool
+
+    init(_ initialValue: Bool) {
+        self._value = initialValue
+    }
+
+    var value: Bool {
+        get { lock.withLock { _value } }
+        set { lock.withLock { _value = newValue } }
+    }
+}
+
 /// Manages the floating, click-through agent cursor overlay with 0ms instant hotspot snap,
 /// same-frame click press-scale bounce feedback, balanced macOS hardware cursor hiding,
 /// and a static `UserCursorAnchorPanel` pinned at the user's pre-takeover cursor location.
@@ -270,6 +284,9 @@ public final class AgentCursorPanelController {
     private let anchorPanel: UserCursorAnchorPanel
     private let visibilityGuard: SystemCursorVisibilityGuard
     private let physicalMonitor: PhysicalInputMonitor
+    private let ownWindowRegistry: SkydiveOwnWindowRegistry
+    private let isTextComposingBox: AtomicBoolBox
+    private let windowNumberAtPointProvider: @MainActor (CGPoint) -> Int
     private let cursorLocationProvider: @MainActor () -> CGPoint
     private let warpHardwareCursor: @MainActor (CGPoint) -> Void
     private let onPhysicalTakeover: (@MainActor () -> Void)?
@@ -302,6 +319,8 @@ public final class AgentCursorPanelController {
         state: AppState,
         visibilityGuard: SystemCursorVisibilityGuard = .shared,
         physicalMonitor: PhysicalInputMonitor = .shared,
+        ownWindowRegistry: SkydiveOwnWindowRegistry? = nil,
+        windowNumberAtPointProvider: (@MainActor (CGPoint) -> Int)? = nil,
         cursorLocationProvider: @escaping @MainActor () -> CGPoint = { VirtualInput.currentCursor() },
         warpHardwareCursor: (@MainActor (CGPoint) -> Void)? = nil,
         onPhysicalTakeover: (@MainActor () -> Void)? = nil
@@ -309,6 +328,13 @@ public final class AgentCursorPanelController {
         self.state = state
         self.visibilityGuard = visibilityGuard
         self.physicalMonitor = physicalMonitor
+        self.ownWindowRegistry = ownWindowRegistry ?? physicalMonitor.ownWindowRegistry
+        self.isTextComposingBox = AtomicBoolBox(state.isTextComposing)
+        self.windowNumberAtPointProvider = windowNumberAtPointProvider ?? { cgPoint in
+            guard !SystemCursorVisibilityGuard.isXCTestEnvironment else { return 0 }
+            let appKitPoint = cgPointToAppKit(cgPoint)
+            return NSWindow.windowNumber(at: appKitPoint, belowWindowWithWindowNumber: 0)
+        }
         self.cursorLocationProvider = cursorLocationProvider
         self.warpHardwareCursor = warpHardwareCursor ?? { point in
             VirtualInput.warpHardwareCursorPositionWithoutEvent(to: point)
@@ -528,6 +554,83 @@ public final class AgentCursorPanelController {
         anchorPanel.orderOut(nil)
     }
 
+    /// Returns `true` when an observed mouse event targets one of Copilot Skydive's own interactive
+    /// auxiliary windows (by positive `resolvedWindowNumber` or visible CG screen rect) or occurs
+    /// while inline text composing is active.
+    @MainActor
+    internal func shouldIgnoreMouseEventForTakeover(
+        resolvedWindowNumber: Int,
+        at cgPoint: CGPoint
+    ) -> Bool {
+        if isTextComposingBox.value || state.isTextComposing { return true }
+        return ownWindowRegistry.isOwnWindowEvent(
+            windowNumber: resolvedWindowNumber > 0 ? resolvedWindowNumber : nil,
+            at: cgPoint
+        )
+    }
+
+    @MainActor
+    @discardableResult
+    internal func handleObservedLocalMouseEvent(
+        at cgPoint: CGPoint,
+        isMouseButtonDown: Bool,
+        isSyntheticEvent: Bool,
+        deltaX: CGFloat = 0.0,
+        deltaY: CGFloat = 0.0,
+        windowNumber: Int,
+        timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    ) -> Bool {
+        if isTextComposingBox.value || state.isTextComposing { return false }
+        let resolvedWindowNumber = windowNumber > 0 ? windowNumber : windowNumberAtPointProvider(cgPoint)
+        guard !shouldIgnoreMouseEventForTakeover(resolvedWindowNumber: resolvedWindowNumber, at: cgPoint) else {
+            return false
+        }
+        if physicalMonitor.recordObservedMouseEvent(
+            at: cgPoint,
+            isMouseButtonDown: isMouseButtonDown,
+            timestamp: timestamp,
+            isSyntheticEvent: isSyntheticEvent,
+            deltaX: deltaX,
+            deltaY: deltaY,
+            targetWindowNumber: resolvedWindowNumber > 0 ? resolvedWindowNumber : nil
+        ) {
+            handlePhysicalTakeover()
+            return true
+        }
+        return false
+    }
+
+    @MainActor
+    @discardableResult
+    internal func handleObservedGlobalMouseEvent(
+        at cgPoint: CGPoint,
+        isMouseButtonDown: Bool,
+        isSyntheticEvent: Bool,
+        deltaX: CGFloat = 0.0,
+        deltaY: CGFloat = 0.0,
+        windowNumber: Int = 0,
+        timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    ) -> Bool {
+        if isTextComposingBox.value || state.isTextComposing { return false }
+        let effectiveWindowNumber = windowNumber > 0 ? windowNumber : windowNumberAtPointProvider(cgPoint)
+        guard !shouldIgnoreMouseEventForTakeover(resolvedWindowNumber: effectiveWindowNumber, at: cgPoint) else {
+            return false
+        }
+        if physicalMonitor.recordObservedMouseEvent(
+            at: cgPoint,
+            isMouseButtonDown: isMouseButtonDown,
+            timestamp: timestamp,
+            isSyntheticEvent: isSyntheticEvent,
+            deltaX: deltaX,
+            deltaY: deltaY,
+            targetWindowNumber: effectiveWindowNumber > 0 ? effectiveWindowNumber : nil
+        ) {
+            handlePhysicalTakeover()
+            return true
+        }
+        return false
+    }
+
     @MainActor
     private func installPhysicalMouseMonitorsIfLive() {
         guard !SystemCursorVisibilityGuard.isXCTestEnvironment else { return }
@@ -540,8 +643,17 @@ public final class AgentCursorPanelController {
             .rightMouseDragged
         ]
         let monitor = physicalMonitor
+        let registry = ownWindowRegistry
+        let composingBox = isTextComposingBox
 
-        let handleEvent: (NSEvent) -> Void = { [weak self] event in
+        let extractMouseInfo: (NSEvent) -> (
+            cgPoint: CGPoint,
+            isButtonDown: Bool,
+            isSynthetic: Bool,
+            deltaX: CGFloat,
+            deltaY: CGFloat,
+            windowNumber: Int
+        ) = { event in
             let cgEvent = event.cgEvent
             let isSynthetic = cgEvent?.getIntegerValueField(.eventSourceUserData) == VirtualInput.syntheticEventUserData
             let isButtonDown = (event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown)
@@ -552,22 +664,60 @@ public final class AgentCursorPanelController {
             let deltaY: CGFloat = event.deltaY != 0
                 ? event.deltaY
                 : CGFloat(cgEvent?.getDoubleValueField(.mouseEventDeltaY) ?? 0)
+            let resolvedWindowNumber: Int = {
+                if let winNum = event.window?.windowNumber, winNum > 0 { return winNum }
+                return event.windowNumber
+            }()
+            return (cgPoint, isButtonDown, isSynthetic, deltaX, deltaY, resolvedWindowNumber)
+        }
+
+        let globalToken = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+            let info = extractMouseInfo(event)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    _ = self?.handleObservedGlobalMouseEvent(
+                        at: info.cgPoint,
+                        isMouseButtonDown: info.isButtonDown,
+                        isSyntheticEvent: info.isSynthetic,
+                        deltaX: info.deltaX,
+                        deltaY: info.deltaY,
+                        windowNumber: info.windowNumber
+                    )
+                }
+                return
+            }
+            if composingBox.value || registry.isOwnWindowEvent(
+                windowNumber: info.windowNumber > 0 ? info.windowNumber : nil,
+                at: info.cgPoint
+            ) {
+                return
+            }
             if monitor.recordObservedMouseEvent(
-                at: cgPoint,
-                isMouseButtonDown: isButtonDown,
-                isSyntheticEvent: isSynthetic,
-                deltaX: deltaX,
-                deltaY: deltaY
+                at: info.cgPoint,
+                isMouseButtonDown: info.isButtonDown,
+                isSyntheticEvent: info.isSynthetic,
+                deltaX: info.deltaX,
+                deltaY: info.deltaY,
+                targetWindowNumber: info.windowNumber > 0 ? info.windowNumber : nil
             ) {
                 Task { @MainActor [weak self] in
                     self?.handlePhysicalTakeover()
                 }
             }
         }
-
-        let globalToken = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: handleEvent)
-        let localToken = NSEvent.addLocalMonitorForEvents(matching: mask) { event in
-            handleEvent(event)
+        let localToken = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            guard let self else { return event }
+            let info = extractMouseInfo(event)
+            MainActor.assumeIsolated {
+                _ = self.handleObservedLocalMouseEvent(
+                    at: info.cgPoint,
+                    isMouseButtonDown: info.isButtonDown,
+                    isSyntheticEvent: info.isSynthetic,
+                    deltaX: info.deltaX,
+                    deltaY: info.deltaY,
+                    windowNumber: info.windowNumber
+                )
+            }
             return event
         }
 
@@ -648,6 +798,13 @@ public final class AgentCursorPanelController {
                 self?.handleScreenParametersDidChange()
             }
             .store(in: &cancellables)
+        state.$isTextComposing
+            .removeDuplicates()
+            .sink { [weak self] composing in
+                self?.isTextComposingBox.value = composing
+            }
+            .store(in: &cancellables)
+
         state.$agentCursorTarget
             .sink { [weak self] cgTarget in
                 guard let self else { return }

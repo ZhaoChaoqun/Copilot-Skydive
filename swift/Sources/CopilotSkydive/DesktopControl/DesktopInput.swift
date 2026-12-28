@@ -470,16 +470,20 @@ public final class CommandExecutor: @unchecked Sendable {
 
         let execResult = await VirtualInput.performOffMain { [self] () -> Result<(Int, Double, Bool), DesktopControlError> in
             do {
+                try ExecutionPermit.checkDispatch(commit: false)
                 let res = try self.pointerController.executeMove(
                     from: startPt,
                     to: targetScreenPt,
                     requestedSpeed: command.moveSpeed,
                     isDragging: heldButton != nil,
                     sleepEnabled: postEvents,
-                    shouldCancel: { self.physicalMonitor.isInterrupted() || ExecutionPermit.current?.isRevoked == true },
+                    shouldCancel: {
+                        self.physicalMonitor.isInterrupted()
+                            || ExecutionPermit.current?.blocksAllInteractiveDispatches == true
+                    },
                     emitStep: { waypoint in
                         if let btn = heldButton {
-                            VirtualInput.postMouseDrag(
+                            try VirtualInput.postMouseDrag(
                                 to: waypoint,
                                 button: btn,
                                 flags: heldFlags,
@@ -487,7 +491,7 @@ public final class CommandExecutor: @unchecked Sendable {
                                 physicalMonitor: self.physicalMonitor
                             )
                         } else {
-                            VirtualInput.warpAndMoveCursor(
+                            try VirtualInput.warpAndMoveCursor(
                                 to: waypoint,
                                 flags: heldFlags,
                                 postEvents: postEvents,
@@ -513,6 +517,9 @@ public final class CommandExecutor: @unchecked Sendable {
             }
         }
 
+        if case .failure(.userInputConflict) = execResult {
+            _ = releaseAllHeldInputs()
+        }
         let (steps, duration, cancelled) = try execResult.get()
         if cancelled {
             _ = releaseAllHeldInputs()
@@ -577,7 +584,7 @@ public final class CommandExecutor: @unchecked Sendable {
             do {
                 try ExecutionPermit.checkDispatch(commit: requiresBarrier)
                 if postEvents {
-                    VirtualInput.warpAndMoveCursor(
+                    try VirtualInput.warpAndMoveCursor(
                         to: screenPoint,
                         flags: flags,
                         postEvents: true,
@@ -659,8 +666,15 @@ public final class CommandExecutor: @unchecked Sendable {
         let postEvents = lock.withLock { settings.postEvents }
         let res = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
             do {
-                try ExecutionPermit.post(commit: false) {
-                    VirtualInput.postScroll(dy: dy, dx: dx, postEvents: postEvents)
+                if postEvents {
+                    guard let ev = VirtualInput.makeScrollEvent(dy: dy, dx: dx) else {
+                        throw DesktopControlError.cannotCreateMouseEvent
+                    }
+                    try ExecutionPermit.post(commit: false) {
+                        ev.post(tap: .cghidEventTap)
+                    }
+                } else {
+                    try ExecutionPermit.post(commit: false) {}
                 }
                 return .success(())
             } catch let err as DesktopControlError {
@@ -1000,13 +1014,18 @@ public final class CommandExecutor: @unchecked Sendable {
                 try ExecutionPermit.checkDispatch(commit: false)
                 return DesktopInput.CompletedCommand(command: command, summary: "Simulated hotkey show_desktop.")
             }
-            let detail = await VirtualInput.performOffMain { () -> Result<String, DesktopControlError> in
+            // Never invoke `triggerShowDesktop()` (which runs on the main thread) while holding
+            // `ExecutionPermit`'s lock; otherwise main-thread `revoke()` deadlocks on lock inversion.
+            try ExecutionPermit.checkDispatch(commit: false)
+            let permit = ExecutionPermit.current
+            let detail = await MainActor.run { () -> Result<String, DesktopControlError> in
                 do {
-                    var result = ""
-                    try ExecutionPermit.post(commit: false) {
-                        result = VirtualInput.triggerShowDesktop()
+                    if let permit {
+                        try ExecutionPermit.$current.withValue(permit) {
+                            try ExecutionPermit.checkDispatch(commit: false)
+                        }
                     }
-                    return .success(result)
+                    return .success(VirtualInput.triggerShowDesktop())
                 } catch let err as DesktopControlError {
                     return .failure(err)
                 } catch {

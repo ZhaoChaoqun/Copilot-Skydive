@@ -1078,9 +1078,11 @@ public final class ComposerPanelController {
 
         bindState()
         centerAtTop()
+        syncOwnAuxiliaryWindows()
     }
 
     deinit {
+        SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
         reconcileTask?.cancel()
         transitionEnvelopeTask?.cancel()
         let mainPanelRef = panel
@@ -1095,6 +1097,24 @@ public final class ComposerPanelController {
         }
     }
 
+    private func syncOwnAuxiliaryWindows() {
+        let primaryHeight = NSScreen.screens.first?.frame.height
+            ?? CGDisplayBounds(CGMainDisplayID()).height
+        let mainRectCG: CGRect? = panel.isVisible
+            ? Self.visibleContentRectCG(panelFrame: panel.frame, primaryScreenHeight: primaryHeight)
+            : nil
+        let controlsRectCG: CGRect? = statusControlsPanel.isVisible
+            ? appKitRectToCG(statusControlsPanel.frame)
+            : nil
+        SkydiveOwnWindowRegistry.shared.setWindows(
+            [
+                .init(windowNumber: panel.windowNumber, screenRectCG: mainRectCG),
+                .init(windowNumber: statusControlsPanel.windowNumber, screenRectCG: controlsRectCG),
+            ],
+            for: ObjectIdentifier(self)
+        )
+    }
+
     public func show() {
         let wasHidden = !panel.isVisible && !isAwaitingRevealFlight
         let wasFlyingToDock = (flightController.activeDirection == .toDock)
@@ -1102,6 +1122,7 @@ public final class ComposerPanelController {
 
         repositionToActiveScreenIfNeeded(animated: false)
         applyOverlaySharingType(to: panel)
+        syncOwnAuxiliaryWindows()
 
         let shouldAnimateReveal = !reduceMotion
             && !state.isTextComposing
@@ -1810,6 +1831,7 @@ public final class ComposerPanelController {
             if statusPillPanel.isVisible {
                 statusPillPanel.orderOut(nil)
             }
+            syncOwnAuxiliaryWindows()
             return
         }
 
@@ -1870,6 +1892,7 @@ public final class ComposerPanelController {
         if statusPillPanel.windowNumber > 0 {
             statusControlsPanel.order(.above, relativeTo: statusPillPanel.windowNumber)
         }
+        syncOwnAuxiliaryWindows()
     }
 
     private func syncComposerScreenRect(

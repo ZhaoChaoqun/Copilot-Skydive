@@ -620,9 +620,11 @@ internal final class InkCloseHoverController {
             )
         )
         DesktopCanvasPanelController.attach(hostingView: closeHost, to: panel)
+        SkydiveOwnWindowRegistry.shared.setWindowNumbers([panel.windowNumber], for: ObjectIdentifier(self))
     }
 
     deinit {
+        SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
         hideTask?.cancel()
         if let monitor = globalMouseMonitor {
             NSEvent.removeMonitor(monitor)
@@ -641,6 +643,7 @@ internal final class InkCloseHoverController {
     internal func show() {
         isShown = true
         applyOverlaySharingType(to: panel)
+        SkydiveOwnWindowRegistry.shared.setWindowNumbers([panel.windowNumber], for: ObjectIdentifier(self))
         syncMonitor()
     }
 
@@ -664,6 +667,14 @@ internal final class InkCloseHoverController {
         }
     }
 
+    private func syncOwnAuxiliaryWindow() {
+        let rectCG: CGRect? = panel.isVisible ? appKitRectToCG(panel.frame) : nil
+        SkydiveOwnWindowRegistry.shared.setWindows(
+            [.init(windowNumber: panel.windowNumber, screenRectCG: rectCG)],
+            for: ObjectIdentifier(self)
+        )
+    }
+
     internal func hideImmediately() {
         hideTask?.cancel()
         hideTask = nil
@@ -673,6 +684,7 @@ internal final class InkCloseHoverController {
             panel.orderOut(nil)
             panel.alphaValue = 1.0
         }
+        syncOwnAuxiliaryWindow()
     }
 
     internal func dismiss(_ target: InkCloseTarget) {
@@ -805,6 +817,7 @@ internal final class InkCloseHoverController {
             } else if panel.alphaValue < 0.99 {
                 panel.alphaValue = 1.0
             }
+            syncOwnAuxiliaryWindow()
         } else if panel.isVisible && hideTask == nil {
             scheduleHide()
         }
@@ -834,6 +847,7 @@ internal final class InkCloseHoverController {
                     self.panel.orderOut(nil)
                     self.panel.alphaValue = 1.0
                     self.model.target = nil
+                    self.syncOwnAuxiliaryWindow()
                 }
             })
         }

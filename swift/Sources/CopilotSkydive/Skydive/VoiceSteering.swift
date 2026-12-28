@@ -256,56 +256,119 @@ struct EffectLedger: Sendable, Equatable {
     }
 }
 
+/// Orthogonal reasons that temporarily block dispatches on an `ExecutionPermit`.
+/// Setting or clearing one blocker never clears any other active blocker.
+enum ExecutionBlocker: Hashable, Sendable, CaseIterable {
+    /// Spoken correction / active voice commit barrier: blocks `commit == true` while allowing
+    /// non-commit safe reads, draws, and navigation.
+    case voiceCorrection
+    /// Physical user input yield: blocks all interactive external dispatches regardless of `commit`.
+    case physicalYield
+    /// Local hard confirmation gate pending explicit user approval: blocks all interactive external
+    /// dispatches regardless of `commit`.
+    case pendingApproval
+}
+
 /// One permit per execution plan. The runner suspends asynchronously on MainActor via
 /// `waitForCommit()`. An atomic mutex around `(permit check + CGEvent.post)` on the serial
 /// input queue guarantees `revoke()` and HID posting are mutually exclusive, while never
-/// blocking `VirtualInput.inputQueue` in a condition wait: a late `.held` throws
-/// `DesktopControlError.withheldBeforeDispatch` immediately back to MainActor so the runner
-/// awaits asynchronously and revalidates `(pid, windowID, displayID)` focus before retrying.
+/// blocking `VirtualInput.inputQueue` in a condition wait and never jumping synchronously to
+/// the main thread under the lock: a blocked dispatch throws `DesktopControlError.withheldBeforeDispatch`
+/// immediately back to MainActor so the runner awaits asynchronously and revalidates
+/// `(pid, windowID, displayID)` focus before retrying.
 /// Never gate key-up or mouse-up: cancellation must always be able to release a down event.
 final class ExecutionPermit: @unchecked Sendable {
     @TaskLocal static var current: ExecutionPermit?
 
-    private enum Phase { case open, held, yielding, revoked }
+    private enum Lifecycle { case active, yielding, revoked }
     private let lock = NSLock()
-    private var phase = Phase.open
+    private var lifecycle = Lifecycle.active
+    private var blockers: Set<ExecutionBlocker> = []
     private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 
-    var isRevoked: Bool { lock.withLock { phase == .revoked } }
-    var isHeld: Bool { lock.withLock { phase == .held } }
-    var isYielding: Bool { lock.withLock { phase == .yielding } }
-
-    func hold() {
+    var isRevoked: Bool { lock.withLock { lifecycle == .revoked } }
+    var isHeld: Bool { lock.withLock { lifecycle == .active && !blockers.isEmpty } }
+    var isYielding: Bool { lock.withLock { lifecycle == .yielding } }
+    var activeBlockers: Set<ExecutionBlocker> {
+        lock.withLock { lifecycle == .revoked ? [] : blockers }
+    }
+    var isBlocked: Bool {
+        lock.withLock { lifecycle != .revoked && !blockers.isEmpty }
+    }
+    var blocksAllInteractiveDispatches: Bool {
         lock.withLock {
-            if phase == .open { phase = .held }
+            lifecycle == .revoked
+                || blockers.contains(.physicalYield)
+                || blockers.contains(.pendingApproval)
         }
     }
 
-    func release() { transition(to: .open) }
-    func yieldPlan() { transition(to: .yielding) }
-    func revoke() { transition(to: .revoked) }
+    func hasBlocker(_ blocker: ExecutionBlocker) -> Bool {
+        lock.withLock { lifecycle != .revoked && blockers.contains(blocker) }
+    }
 
-    private func transition(to next: Phase) {
+    func blocksDispatch(commit: Bool) -> Bool {
+        lock.withLock { blocksDispatchLocked(commit: commit) }
+    }
+
+    func addBlocker(_ blocker: ExecutionBlocker) {
+        lock.withLock {
+            guard lifecycle != .revoked else { return }
+            blockers.insert(blocker)
+        }
+    }
+
+    func removeBlocker(_ blocker: ExecutionBlocker) {
         let suspended = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
-            guard phase != .revoked, next != .open || phase == .held else { return [] }
-            phase = next
+            guard blockers.remove(blocker) != nil else { return [] }
+            guard lifecycle == .active else { return [] }
             defer { waiters.removeAll() }
             return Array(waiters.values)
         }
         for waiter in suspended { waiter.resume() }
     }
 
-    /// Suspends asynchronously on MainActor without blocking any worker queue.
-    /// Responds immediately to task cancellation and rechecks after wakeup in case
-    /// another speech onset won the race.
+    func hold() { addBlocker(.voiceCorrection) }
+    func releaseHold() { removeBlocker(.voiceCorrection) }
+    func release() { releaseHold() }
+
+    func yieldPlan() {
+        let suspended = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            guard lifecycle == .active else { return [] }
+            lifecycle = .yielding
+            defer { waiters.removeAll() }
+            return Array(waiters.values)
+        }
+        for waiter in suspended { waiter.resume() }
+    }
+
+    func revoke() {
+        let suspended = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            guard lifecycle != .revoked else { return [] }
+            lifecycle = .revoked
+            blockers.removeAll()
+            defer { waiters.removeAll() }
+            return Array(waiters.values)
+        }
+        for waiter in suspended { waiter.resume() }
+    }
+
+    /// Suspends asynchronously on MainActor without blocking any worker queue until
+    /// dispatches with `commit` are no longer blocked, or the permit yields/revokes/cancels.
     @MainActor
-    func waitForCommit() async -> Bool {
-        while isHeld && !Task.isCancelled {
+    func waitForDispatch(commit: Bool) async -> Bool {
+        while !Task.isCancelled {
+            let shouldPark = lock.withLock {
+                lifecycle == .active && blocksDispatchLocked(commit: commit)
+            }
+            guard shouldPark else { break }
             let waiterID = UUID()
             await withTaskCancellationHandler {
                 await withCheckedContinuation { continuation in
                     let parked = lock.withLock {
-                        guard phase == .held, !Task.isCancelled else { return false }
+                        guard lifecycle == .active,
+                              blocksDispatchLocked(commit: commit),
+                              !Task.isCancelled else { return false }
                         waiters[waiterID] = continuation
                         return true
                     }
@@ -316,7 +379,15 @@ final class ExecutionPermit: @unchecked Sendable {
                 cancelled?.resume()
             }
         }
-        return !Task.isCancelled && lock.withLock { phase == .open }
+        return !Task.isCancelled && lock.withLock {
+            lifecycle == .active && !blocksDispatchLocked(commit: commit)
+        }
+    }
+
+    /// Convenience forwarder awaiting commit-barrier clearance (`commit: true`).
+    @MainActor
+    func waitForCommit() async -> Bool {
+        await waitForDispatch(commit: true)
     }
 
     /// Pre-flight non-blocking check before multi-step setup or cursor warp.
@@ -324,24 +395,36 @@ final class ExecutionPermit: @unchecked Sendable {
         try post(commit: commit) {}
     }
 
-    /// Only the final, synchronous `CGEvent.post` belongs under the lock, never pacing sleeps
-    /// and never condition waits. If a commit-risk action observes `.held` or `.yielding` on the
-    /// worker queue, throws `.withheldBeforeDispatch` immediately so MainActor awaits cleanly
+    /// Only the final, strictly non-blocking `CGEvent.post` belongs under the lock — never pacing
+    /// sleeps, never condition waits, and never synchronous main-thread jumps (`DispatchQueue.main.sync`).
+    /// A blocked dispatch throws `.withheldBeforeDispatch` immediately so MainActor awaits cleanly
     /// and revalidates focus before any retry.
     static func post(commit: Bool, _ body: () -> Void) throws {
         guard let permit = current else { body(); return }
         try permit.lock.withLock {
-            switch permit.phase {
-            case .open:
-                body()
-            case .held, .yielding:
-                if commit {
-                    throw DesktopControlError.withheldBeforeDispatch
-                }
-                body()
-            case .revoked:
+            if permit.lifecycle == .revoked {
                 throw DesktopControlError.userInputConflict("Voice input superseded this operation.")
             }
+            if permit.blocksDispatchLocked(commit: commit) {
+                throw DesktopControlError.withheldBeforeDispatch
+            }
+            body()
+        }
+    }
+
+    private func blocksDispatchLocked(commit: Bool) -> Bool {
+        switch lifecycle {
+        case .revoked:
+            return true
+        case .yielding:
+            return commit
+                || blockers.contains(.physicalYield)
+                || blockers.contains(.pendingApproval)
+        case .active:
+            if blockers.contains(.physicalYield) || blockers.contains(.pendingApproval) {
+                return true
+            }
+            return commit && blockers.contains(.voiceCorrection)
         }
     }
 }
