@@ -334,7 +334,7 @@ ink text1 white 12 400,200:这是新的答案
 
 ### 4.4 单消费者 FIFO、Fail-Fast 与 `RapidPressBurstWatchdog`
 
-- **单消费者串行队列**（`DesktopSession.swift:3364–3465`）：`enqueueParsedCommand` 追加 `(rawLine, command, streamingInkTextID)` 到 `pendingCommands`，由唯一 `commandRunnerTask` 按序消费；受 `defaultMaxCommandsPerBatch = 100`（`:111`）和 `defaultMaxContinuationTurns = 60`（`:110`，`0` 不限）保护；每次外部 OS 键盘命令执行前释放 Composer 焦点，Spotlight 热键后执行 `com.apple.campo` 窗口居中校验。
+- **单消费者串行队列**（`DesktopSession.swift:3364–3465`）：`enqueueParsedCommand` 追加 `(rawLine, command, streamingInkTextID)` 到 `pendingCommands`，由唯一 `commandRunnerTask` 按序消费；受 `defaultMaxCommandsPerBatch = 100`（`:111`）和 `defaultMaxContinuationTurns = 150`（`:110`，`0` 不限）保护；每次外部 OS 键盘命令执行前释放 Composer 焦点，Spotlight 热键后执行 `com.apple.campo` 窗口居中校验。
 - **Fail-Fast 与错误分类**（`DesktopSession.swift:3261–3274, 3671–3681`）：
   - **执行错误**：任一命令抛出错误即置 `abortedBatchOnError = true`，立即丢弃队列剩余命令、取消流式 `ink text1` 预览，并将诊断写入 `errorDiagnostics`（防止在未知 UI 状态上盲目连点；但**不会**回滚已独立并发启动的 VFS Patch）。
   - **解析错误**：单行语法错误记入 `.error` 与 `errorDiagnostics`，驱动下一轮 Tier-3 纠偏，但不必然中止同批中已合法入队的前序命令。

@@ -425,7 +425,7 @@ final class ArchitectureContractTests: XCTestCase {
             "Tetris", "Snake", "Wordle", "Outlook", "Messages", "WhatsApp",
             "Firefox", "Finder", "VSCode", "Terminal.app", "iTerm"
         ]
-        let forbiddenMagicBatchQuotas = ["1–4", "1-4", "6–10", "6-10"]
+        let forbiddenMagicBatchQuotas = ["1–4", "1-4", "3–6", "3-6", "6–10", "6-10"]
         let forbiddenTTSPhrases = [
             "speak aloud", "text-to-speech", "audio output", "play audio", "voice reply"
         ]
@@ -473,6 +473,14 @@ final class ArchitectureContractTests: XCTestCase {
                     && prompt.contains("app/dialog/modal/irreversible boundary")
                     && prompt.contains("high outcome uncertainty"),
                 "Prompt (\(format.rawValue)) must encode the boundary continuation principle"
+            )
+            XCTAssertTrue(
+                prompt.contains("ONLY when transitions are predictable and deterministic")
+                    && prompt.contains("random, newly spawned, or state-dependent changes")
+                    && prompt.contains("NEVER emit long blind bursts")
+                    && prompt.contains("keep lookahead short and adaptive")
+                    && prompt.contains("do not protect dynamic/changing states"),
+                "Prompt (\(format.rawValue)) must scope aggressive batching to deterministic transitions and enforce short adaptive lookahead on stochastic/state-dependent changes"
             )
 
             // 3. Zero TTS instructions.
