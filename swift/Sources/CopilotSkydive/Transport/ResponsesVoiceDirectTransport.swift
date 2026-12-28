@@ -971,41 +971,89 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             emitEvent(.speechDiscarded(reason: reason), telemetryUtteranceID: telemetryUtteranceID)
 
         case .intermediateHypothesis(let text, let itemID, let metrics):
+            let (rawSanitizedText, fffdCount) = AzureTranscriptionClient.sanitizeTranscriptReplacementChars(text)
+            let sanitizedText: String
+            if fffdCount > 0 {
+                logTransportFFFDSanitized(
+                    count: fffdCount,
+                    stage: "transport_intermediate",
+                    utteranceID: telemetryUtteranceID,
+                    itemID: itemID ?? activePartialItemID
+                )
+                sanitizedText = rawSanitizedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? ""
+                    : rawSanitizedText
+            } else {
+                sanitizedText = rawSanitizedText
+            }
             if let itemID, !itemID.isEmpty {
                 if let active = activePartialItemID, active != itemID {
                     partialTranscriptBuffer.reset()
                 }
                 activePartialItemID = itemID
             }
-            let combined = partialTranscriptBuffer.applyIntermediate(text)
+            let combined = partialTranscriptBuffer.applyIntermediate(sanitizedText)
             emitEvent(
                 .userTranscript(combined, isFinal: false, utteranceMetrics: metrics, itemID: itemID ?? activePartialItemID),
                 telemetryUtteranceID: telemetryUtteranceID
             )
 
         case .delta(let text, let itemID, let metrics):
+            let (sanitizedText, fffdCount) = AzureTranscriptionClient.sanitizeTranscriptReplacementChars(text)
+            if fffdCount > 0 {
+                logTransportFFFDSanitized(
+                    count: fffdCount,
+                    stage: "transport_delta",
+                    utteranceID: telemetryUtteranceID,
+                    itemID: itemID ?? activePartialItemID
+                )
+            }
+            guard !sanitizedText.isEmpty else { return }
             if let itemID, !itemID.isEmpty {
                 if let active = activePartialItemID, active != itemID {
                     partialTranscriptBuffer.reset()
                 }
                 activePartialItemID = itemID
             }
-            let combined = partialTranscriptBuffer.applyDelta(text)
+            let combined = partialTranscriptBuffer.applyDelta(sanitizedText)
             emitEvent(
                 .userTranscript(combined, isFinal: false, utteranceMetrics: metrics, itemID: itemID ?? activePartialItemID),
                 telemetryUtteranceID: telemetryUtteranceID
             )
 
         case .stablePartial(let text, let itemID, let metrics):
+            let (sanitizedText, fffdCount) = AzureTranscriptionClient.sanitizeTranscriptReplacementChars(text)
+            if fffdCount > 0 {
+                logTransportFFFDSanitized(
+                    count: fffdCount,
+                    stage: "transport_stable_partial",
+                    utteranceID: telemetryUtteranceID,
+                    itemID: itemID ?? activePartialItemID
+                )
+            }
+            let trimmedStable = sanitizedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedStable.isEmpty else { return }
             if let itemID, !itemID.isEmpty {
                 activePartialItemID = itemID
             }
             emitEvent(
-                .stablePartialTranscript(text, utteranceMetrics: metrics, itemID: itemID ?? activePartialItemID),
+                .stablePartialTranscript(trimmedStable, utteranceMetrics: metrics, itemID: itemID ?? activePartialItemID),
                 telemetryUtteranceID: telemetryUtteranceID
             )
 
         case .completed(let itemID, let transcript, let metrics):
+            let (sanitizedTranscript, fffdCount) = AzureTranscriptionClient.sanitizeTranscriptReplacementChars(transcript)
+            if fffdCount > 0 {
+                logTransportFFFDSanitized(
+                    count: fffdCount,
+                    stage: "transport_completed",
+                    utteranceID: telemetryUtteranceID,
+                    itemID: itemID.isEmpty ? nil : itemID
+                )
+            }
+            let finalTranscript = fffdCount > 0
+                ? sanitizedTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+                : sanitizedTranscript
             if shouldResetPartialBuffer(forFinishedItemID: itemID) {
                 resetPartialTranscriptState()
             }
@@ -1019,7 +1067,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             let resolvedUtteranceID = transcriptionClient.resolveUtteranceID(forCompletedItemID: itemID)
             emitEvent(
                 .userTranscript(
-                    transcript,
+                    finalTranscript,
                     isFinal: true,
                     utteranceMetrics: resolvedMetrics,
                     itemID: resolvedUtteranceID
@@ -1065,6 +1113,27 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
                 telemetryUtteranceID: telemetryUtteranceID
             )
         }
+    }
+
+    private func logTransportFFFDSanitized(
+        count: Int,
+        stage: String,
+        utteranceID: String?,
+        itemID: String?
+    ) {
+        guard count > 0 else { return }
+        var fields: [String: Any] = [
+            "count": count,
+            "replacement_char_count": count,
+            "stage": stage
+        ]
+        if let utteranceID, !utteranceID.isEmpty {
+            fields["utterance_id"] = utteranceID
+        }
+        if let itemID, !itemID.isEmpty {
+            fields["item_id"] = itemID
+        }
+        telemetry.logEvent("voice.asr_fffd_sanitized", fields: fields)
     }
 
     private func handleResponsesEvent(_ event: RealtimeEvent, responseGeneration: UInt64?) {

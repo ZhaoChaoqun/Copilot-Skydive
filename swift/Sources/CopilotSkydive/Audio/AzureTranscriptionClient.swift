@@ -955,6 +955,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         var phase: Phase
         var segments: [SegmentResolution]
         var latestTentativeCommittedAt: TimeInterval?
+        /// Monotonic timestamp of the latest tentative segment's last valid voiced frame,
+        /// preserved across discarded `< minSpeechMs` / far-field continuation noise bursts.
+        var originalSpeechEndAt: TimeInterval?
         var latestTentativePreCommitSnapshot: PartialASRShadowSnapshot?
         var latestTentativeUtteranceID: String?
         var latestTentativeMetrics: SpeechUtteranceMetrics?
@@ -1225,6 +1228,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private var consecutiveCommitTimeouts = 0
     private var lastStallRecoveryAt: TimeInterval?
     private var pendingActions: [PendingAction] = []
+    /// Exact PCM16 byte count transmitted via `input_audio_buffer.append` on the current WebSocket
+    /// generation since the last `input_audio_buffer.commit` or `input_audio_buffer.clear`.
+    private var outboundAudioBytesSinceLastReset: Int = 0
+    /// Monotonic epoch incremented synchronously whenever the server audio buffer resets
+    /// (new connection, `commit`, or `clear`) so suspended `sendAudioAppend` calls cannot
+    /// misattribute pre-reset bytes across actor reentrancy boundaries.
+    private var outboundAudioBufferResetEpoch: UInt64 = 0
     private var committedItemIDs: [String] = []
     private var recentlyFinishedItemIDs: [String] = []
     private var pendingCommitSlots: [PendingCommitSlot] = []
@@ -1778,10 +1788,16 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         try await openWebSocketConnection()
     }
 
+    private func resetOutboundAudioByteCounter() {
+        outboundAudioBytesSinceLastReset = 0
+        outboundAudioBufferResetEpoch &+= 1
+    }
+
     @discardableResult
     private func allocateConnectionGeneration() -> UInt64 {
         connectionGeneration &+= 1
         activeConnectionGeneration = connectionGeneration
+        resetOutboundAudioByteCounter()
         return connectionGeneration
     }
 
@@ -2474,25 +2490,43 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             break
 
         case "conversation.item.input_audio_transcription.intermediate":
+            let rawItemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let itemID = (rawItemID?.isEmpty == false) ? rawItemID : nil
             let parsedIntermediate: String?
             if let explicitIntermediate = json["intermediate"] as? String {
+                let (sanitized, fffdCount) = Self.sanitizeTranscriptReplacementChars(explicitIntermediate)
+                if fffdCount > 0 {
+                    logTranscriptReplacementCharsSanitized(
+                        count: fffdCount,
+                        stage: "intermediate",
+                        utteranceID: activeTelemetryUtteranceID,
+                        itemID: itemID
+                    )
+                }
                 // Voice Live v1 wire field (`intermediate`): preserve non-empty text verbatim
                 // (including leading spaces such as " safari" after delta "open"), and preserve
                 // explicit "" (or whitespace-only) as "" so it clears the provisional suffix
                 // while retaining `confirmedPrefix`.
-                let isWhitespaceOnly = explicitIntermediate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                parsedIntermediate = isWhitespaceOnly ? "" : explicitIntermediate
+                let isWhitespaceOnly = sanitized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                parsedIntermediate = isWhitespaceOnly ? "" : sanitized
             } else if let fallback = (json["transcript"] as? String)
                 ?? (json["delta"] as? String)
                 ?? (json["text"] as? String) {
-                let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+                let (sanitized, fffdCount) = Self.sanitizeTranscriptReplacementChars(fallback)
+                if fffdCount > 0 {
+                    logTranscriptReplacementCharsSanitized(
+                        count: fffdCount,
+                        stage: "intermediate",
+                        utteranceID: activeTelemetryUtteranceID,
+                        itemID: itemID
+                    )
+                }
+                let trimmed = sanitized.trimmingCharacters(in: .whitespacesAndNewlines)
                 parsedIntermediate = trimmed.isEmpty ? nil : trimmed
             } else {
                 parsedIntermediate = nil
             }
             if let intermediateText = parsedIntermediate {
-                let rawItemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let itemID = (rawItemID?.isEmpty == false) ? rawItemID : nil
                 if !shouldDropStalePartialEvent(itemID: itemID) {
                     var newlyStabilizedPartial: String? = nil
                     if isShadowTrackingActive && !isStaleCommittedItemID(itemID) {
@@ -2516,12 +2550,21 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             }
 
         case "conversation.item.input_audio_transcription.delta":
-            let deltaText = (json["delta"] as? String)
+            let rawDeltaText = (json["delta"] as? String)
                 ?? (json["transcript"] as? String)
-            if let deltaText, !deltaText.isEmpty {
+            if let rawDeltaText, !rawDeltaText.isEmpty {
                 let rawItemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let itemID = (rawItemID?.isEmpty == false) ? rawItemID : nil
-                if !shouldDropStalePartialEvent(itemID: itemID) {
+                let (deltaText, fffdCount) = Self.sanitizeTranscriptReplacementChars(rawDeltaText)
+                if fffdCount > 0 {
+                    logTranscriptReplacementCharsSanitized(
+                        count: fffdCount,
+                        stage: "delta",
+                        utteranceID: activeTelemetryUtteranceID,
+                        itemID: itemID
+                    )
+                }
+                if !deltaText.isEmpty, !shouldDropStalePartialEvent(itemID: itemID) {
                     var newlyStabilizedPartial: String? = nil
                     if isShadowTrackingActive && !isStaleCommittedItemID(itemID) {
                         let now = nowProvider()
@@ -2598,7 +2641,16 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 activeShadow.reset()
             }
             let completedUID = turnContext?.telemetryUtteranceID
-            let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+            let (sanitizedTranscript, fffdCount) = Self.sanitizeTranscriptReplacementChars(rawTranscript)
+            if fffdCount > 0 {
+                logTranscriptReplacementCharsSanitized(
+                    count: fffdCount,
+                    stage: "completed",
+                    utteranceID: completedUID ?? (itemID.isEmpty ? nil : itemID),
+                    itemID: itemID.isEmpty ? nil : itemID
+                )
+            }
+            let trimmed = sanitizedTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty, let snapshot = turnContext?.shadowSnapshot {
                 let shadowEval = PartialASRShadowEvaluator.evaluate(
                     snapshot: snapshot,
@@ -2734,6 +2786,62 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         default:
             break
         }
+    }
+
+    /// Removes stray `U+FFFD` Unicode replacement characters from incoming ASR transcripts
+    /// and collapses any doubled horizontal spaces created at the removal site, while preserving
+    /// legitimate CJK/Latin text, streaming leading spaces, and intentional line breaks.
+    public static func sanitizeTranscriptReplacementChars(
+        _ text: String
+    ) -> (sanitized: String, replacementCount: Int) {
+        let replacement: Unicode.Scalar = "\u{FFFD}"
+        guard text.unicodeScalars.contains(replacement) else {
+            return (text, 0)
+        }
+
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(text.unicodeScalars.count)
+        var count = 0
+        var removedSinceLastKept = false
+
+        for scalar in text.unicodeScalars {
+            if scalar == replacement {
+                count += 1
+                removedSinceLastKept = true
+                continue
+            }
+            if removedSinceLastKept,
+               (scalar == " " || scalar == "\t"),
+               let previous = out.last,
+               (previous == " " || previous == "\t") {
+                continue
+            }
+            removedSinceLastKept = false
+            out.append(scalar)
+        }
+
+        return (String(out), count)
+    }
+
+    private func logTranscriptReplacementCharsSanitized(
+        count: Int,
+        stage: String,
+        utteranceID: String?,
+        itemID: String?
+    ) {
+        guard count > 0 else { return }
+        var fields: [String: Any] = [
+            "count": count,
+            "replacement_char_count": count,
+            "stage": stage
+        ]
+        if let utteranceID, !utteranceID.isEmpty {
+            fields["utterance_id"] = utteranceID
+        }
+        if let itemID, !itemID.isEmpty {
+            fields["item_id"] = itemID
+        }
+        telemetry.logEvent("voice.asr_fffd_sanitized", fields: fields)
     }
 
     /// Simulates a WebSocket receive-loop EOF/close for deterministic unit testing
@@ -2995,6 +3103,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 promoteChain(
                     at: activeIdx,
                     endpointLatencyMs: decision.endpointLatencyMs,
+                    preservedEndpointLatencyMs: decision.preservedTentativeEndpointLatencyMs,
                     fallbackMetrics: nil,
                     smartTurnProbe: nil,
                     promotionReason: "continuation_noise_cleared",
@@ -3154,6 +3263,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
     private func closeWebSocketOnly() {
         activeConnectionGeneration = nil
+        resetOutboundAudioByteCounter()
         resetTurnOperationGateForNewGeneration()
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
@@ -3164,6 +3274,12 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     }
 
     // MARK: - Private Pipeline Helpers
+
+    /// Minimum PCM16 audio bytes required by Azure Voice Live Realtime for a valid non-empty
+    /// `input_audio_buffer.commit` (`100 ms` at `configuration.sampleRate`, mono 16-bit PCM).
+    private var minCommitAudioBytes: Int {
+        max(1, (configuration.sampleRate * 2 * 100) / 1000)
+    }
 
     private func shouldBufferBeforeReady() -> Bool {
         if isFlushingPending { return true }
@@ -3192,7 +3308,99 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private func trimPendingAudioIfNeeded() {
         var audioCount = bufferedChunkCount()
         while audioCount > configuration.maxBufferedChunks {
-            if let oldestAudioIndex = pendingActions.firstIndex(where: {
+            if let boundaryIdx = pendingActions.firstIndex(where: {
+                switch $0 {
+                case .clear, .commit: return true
+                case .audio, .rawAudio: return false
+                }
+            }) {
+                switch pendingActions[boundaryIdx] {
+                case .clear:
+                    var droppedChunks = 0
+                    for idx in 0..<boundaryIdx {
+                        switch pendingActions[idx] {
+                        case .audio, .rawAudio: droppedChunks += 1
+                        case .commit, .clear: break
+                        }
+                    }
+                    pendingActions.removeSubrange(0...boundaryIdx)
+                    audioCount -= droppedChunks
+
+                case .commit(_, _, let uid, let commitReason, let preallocatedToken, _, _):
+                    var evictEndIndex = boundaryIdx
+                    var evictedUID: String? = uid
+                    var partialChainSegment = false
+
+                    if let token = preallocatedToken,
+                       let chainIdx = continuationChains.firstIndex(where: { $0.contains(slotToken: token) }) {
+                        if continuationChains[chainIdx].isActiveCapture {
+                            // Utterance is still actively capturing a continuation segment; drop only
+                            // this evicted tentative segment so the active utterance can still commit
+                            // its remaining audio without double-emitting a terminal event.
+                            continuationChains[chainIdx].segments.removeAll { $0.slotToken == token }
+                            if continuationChains[chainIdx].segments.isEmpty {
+                                continuationChains.remove(at: chainIdx)
+                            }
+                            evictedUID = nil
+                            partialChainSegment = true
+                        } else {
+                            let removed = continuationChains.remove(at: chainIdx)
+                            let chainTokens = Set(removed.pendingSlotTokens)
+                            if !chainTokens.isEmpty,
+                               let lastChainCommitIdx = pendingActions.lastIndex(where: { action in
+                                   if case .commit(_, _, _, _, let pendingToken, _, _) = action,
+                                      let pendingToken {
+                                       return chainTokens.contains(pendingToken)
+                                   }
+                                   return false
+                               }),
+                               lastChainCommitIdx > evictEndIndex {
+                                evictEndIndex = lastChainCommitIdx
+                            }
+                            for priorToken in removed.pendingSlotTokens {
+                                quarantinePendingCommitSlot(token: priorToken)
+                            }
+                            evictedUID = removed.telemetryUtteranceID ?? uid
+                        }
+                    }
+
+                    var droppedChunks = 0
+                    var droppedBytes = 0
+                    for idx in 0...evictEndIndex {
+                        switch pendingActions[idx] {
+                        case .audio(let chunk), .rawAudio(let chunk):
+                            droppedChunks += 1
+                            droppedBytes += chunk.count
+                        case .commit, .clear:
+                            break
+                        }
+                    }
+                    pendingActions.removeSubrange(0...evictEndIndex)
+                    audioCount -= droppedChunks
+
+                    var evictFields: [String: Any] = [
+                        "dropped_chunks": droppedChunks,
+                        "dropped_bytes": droppedBytes,
+                        "remaining_chunks": audioCount,
+                        "max_buffered_chunks": configuration.maxBufferedChunks,
+                        "partial_chain_segment": partialChainSegment
+                    ]
+                    if let resolvedUID = evictedUID ?? uid, !resolvedUID.isEmpty {
+                        evictFields["utterance_id"] = resolvedUID
+                    }
+                    if let commitReason, !commitReason.isEmpty {
+                        evictFields["commit_reason"] = commitReason
+                    }
+                    telemetry.logEvent("voice.asr_pending_utterance_evicted", fields: evictFields)
+
+                    if let evictedUID {
+                        notifySpeechDiscarded(evictedUID, reason: .disconnected)
+                    }
+
+                case .audio, .rawAudio:
+                    break
+                }
+            } else if let oldestAudioIndex = pendingActions.firstIndex(where: {
                 switch $0 {
                 case .audio, .rawAudio: return true
                 case .commit, .clear: return false
@@ -3204,6 +3412,32 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 break
             }
         }
+    }
+
+    private func cleanupDroppedEmptyPendingCommit(
+        preallocatedToken: UUID?,
+        telemetryUtteranceID: String?
+    ) {
+        if let token = preallocatedToken,
+           let chainIdx = continuationChains.firstIndex(where: { $0.contains(slotToken: token) }) {
+            if continuationChains[chainIdx].isActiveCapture || continuationChains[chainIdx].segments.count > 1 {
+                continuationChains[chainIdx].segments.removeAll { $0.slotToken == token }
+                if continuationChains[chainIdx].segments.isEmpty {
+                    let removed = continuationChains.remove(at: chainIdx)
+                    if !removed.isActiveCapture {
+                        notifySpeechDiscarded(removed.telemetryUtteranceID ?? telemetryUtteranceID, reason: .disconnected)
+                    }
+                }
+            } else {
+                let removed = continuationChains.remove(at: chainIdx)
+                for priorToken in removed.pendingSlotTokens {
+                    quarantinePendingCommitSlot(token: priorToken)
+                }
+                notifySpeechDiscarded(removed.telemetryUtteranceID ?? telemetryUtteranceID, reason: .disconnected)
+            }
+            return
+        }
+        notifySpeechDiscarded(telemetryUtteranceID, reason: .disconnected)
     }
 
     private func flushPendingActions() async {
@@ -3233,6 +3467,35 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 let resolvedCommitUID = queuedTelemetryUID ?? activeTelemetryUtteranceID
                 if queuedTelemetryUID == nil {
                     activeTelemetryUtteranceID = nil
+                }
+                let requiredMinBytes = (configuration.turnDetectionMode == .clientEnergyVAD && queuedCommitReason != "manual")
+                    ? minCommitAudioBytes
+                    : 1
+                if outboundAudioBytesSinceLastReset < requiredMinBytes {
+                    let bufferedBytes = outboundAudioBytesSinceLastReset
+                    var dropFields: [String: Any] = [
+                        "buffered_bytes": bufferedBytes,
+                        "min_commit_bytes": requiredMinBytes
+                    ]
+                    if let resolvedCommitUID, !resolvedCommitUID.isEmpty {
+                        dropFields["utterance_id"] = resolvedCommitUID
+                    }
+                    if let queuedCommitReason, !queuedCommitReason.isEmpty {
+                        dropFields["commit_reason"] = queuedCommitReason
+                    }
+                    telemetry.logEvent("voice.asr_pending_commit_dropped_empty", fields: dropFields)
+                    if queuedMetrics == nil && !isTentative && configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
+                        vad.reset()
+                        activeShadow.reset()
+                    }
+                    cleanupDroppedEmptyPendingCommit(
+                        preallocatedToken: preallocatedToken,
+                        telemetryUtteranceID: resolvedCommitUID
+                    )
+                    if bufferedBytes > 0 {
+                        try? await sendJSON(["type": "input_audio_buffer.clear"])
+                    }
+                    continue
                 }
                 var metricsToSend = queuedMetrics
                 var snapshotToSend = queuedSnapshot
@@ -4121,12 +4384,18 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             utteranceID: utteranceID,
             metrics: metrics
         )
+        let fallbackSilenceMs = decision.smartTurnProbe?.trailingSilenceMs
+            ?? decision.endpointLatencyMs
+            ?? Double(vad.configuration.smartTurnTentativeCommitMs)
+        let resolvedSpeechEndAt = preCommitSnapshot?.lastVoicedFrameAt
+            ?? (committedAt - (fallbackSilenceMs / 1000.0))
         let segmentIndex: Int
         let chainID: UUID
         if let activeIdx = activeContinuationChainIndex() {
             continuationChains[activeIdx].phase = .tentativeGuarded
             continuationChains[activeIdx].segments.append(newSegment)
             continuationChains[activeIdx].latestTentativeCommittedAt = committedAt
+            continuationChains[activeIdx].originalSpeechEndAt = resolvedSpeechEndAt
             continuationChains[activeIdx].latestTentativePreCommitSnapshot = preCommitSnapshot
             continuationChains[activeIdx].latestTentativeUtteranceID = utteranceID
             continuationChains[activeIdx].latestTentativeMetrics = metrics
@@ -4142,6 +4411,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     phase: .tentativeGuarded,
                     segments: [newSegment],
                     latestTentativeCommittedAt: committedAt,
+                    originalSpeechEndAt: resolvedSpeechEndAt,
                     latestTentativePreCommitSnapshot: preCommitSnapshot,
                     latestTentativeUtteranceID: utteranceID,
                     latestTentativeMetrics: metrics
@@ -4274,6 +4544,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         promoteChain(
             at: idx,
             endpointLatencyMs: decision.endpointLatencyMs,
+            preservedEndpointLatencyMs: decision.preservedTentativeEndpointLatencyMs,
             fallbackMetrics: nil,
             smartTurnProbe: nil,
             promotionReason: "continuation_noise_cleared",
@@ -4284,6 +4555,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private func promoteChain(
         at idx: Int,
         endpointLatencyMs: Double?,
+        preservedEndpointLatencyMs: Double? = nil,
         fallbackMetrics: SpeechUtteranceMetrics?,
         smartTurnProbe: HybridVoiceActivityDetector.SmartTurnProbeResult?,
         promotionReason: String,
@@ -4301,6 +4573,24 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         let allResolved = chain.allSegmentsResolved
         let savedWaitMs = chain.latestTentativeCommittedAt.map { max(0.0, (now - $0) * 1000.0) } ?? 0.0
 
+        let rawNoiseWaitMs: Double?
+        let resolvedEndpointLatencyMs: Double?
+        if promotionReason == "continuation_noise_cleared" {
+            rawNoiseWaitMs = endpointLatencyMs
+            let monotonicElapsedMs = chain.originalSpeechEndAt.map { max(0.0, (now - $0) * 1000.0) }
+            if let monotonicElapsedMs,
+               (endpointLatencyMs == nil || monotonicElapsedMs >= endpointLatencyMs!) {
+                resolvedEndpointLatencyMs = monotonicElapsedMs
+            } else if let preservedEndpointLatencyMs {
+                resolvedEndpointLatencyMs = preservedEndpointLatencyMs
+            } else {
+                resolvedEndpointLatencyMs = monotonicElapsedMs ?? endpointLatencyMs
+            }
+        } else {
+            rawNoiseWaitMs = nil
+            resolvedEndpointLatencyMs = endpointLatencyMs
+        }
+
         var promoFields: [String: Any] = [
             "utterance_id": chain.telemetryUtteranceID ?? resolvedStopUtteranceID ?? "",
             "promotion_reason": promotionReason,
@@ -4311,11 +4601,14 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         if let commitID = resolvedStopUtteranceID, !commitID.isEmpty {
             promoFields["commit_utterance_id"] = commitID
         }
-        if let endpointLatencyMs {
-            promoFields["endpoint_latency_ms"] = (endpointLatencyMs * 10.0).rounded() / 10.0
+        if let resolvedEndpointLatencyMs {
+            promoFields["endpoint_latency_ms"] = (resolvedEndpointLatencyMs * 10.0).rounded() / 10.0
         }
-        if let trailingMs = smartTurnProbe?.trailingSilenceMs ?? endpointLatencyMs {
+        if let trailingMs = smartTurnProbe?.trailingSilenceMs ?? resolvedEndpointLatencyMs {
             promoFields["trailing_silence_ms"] = (trailingMs * 10.0).rounded() / 10.0
+        }
+        if let rawNoiseWaitMs {
+            promoFields["continuation_noise_wait_ms"] = (rawNoiseWaitMs * 10.0).rounded() / 10.0
         }
         if let prob = smartTurnProbe?.probability {
             promoFields["smart_turn_prob"] = (prob * 10000.0).rounded() / 10000.0
@@ -4329,7 +4622,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             : composeStoppedPartial(for: chain, trailingPartial: chain.latestTentativePreCommitSnapshot?.stoppedLatestPartial)
 
         notifySpeechStopped(
-            endpointLatencyMs: endpointLatencyMs,
+            endpointLatencyMs: resolvedEndpointLatencyMs,
             metrics: mergedMetrics,
             smartTurnProbe: smartTurnProbe,
             utteranceID: resolvedStopUtteranceID,
@@ -4921,10 +5214,22 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
     private func sendAudioAppend(_ pcmData: Data) async {
         guard handshakeState == .ready, !pcmData.isEmpty else { return }
-        try? await sendJSON([
-            "type": "input_audio_buffer.append",
-            "audio": pcmData.base64EncodedString()
-        ])
+        let sendGen = connectionGeneration
+        let sendClearEpoch = audioBufferClearEpoch
+        let sendResetEpoch = outboundAudioBufferResetEpoch
+        do {
+            try await sendJSON([
+                "type": "input_audio_buffer.append",
+                "audio": pcmData.base64EncodedString()
+            ])
+            if connectionGeneration == sendGen
+                && audioBufferClearEpoch == sendClearEpoch
+                && outboundAudioBufferResetEpoch == sendResetEpoch {
+                outboundAudioBytesSinceLastReset += pcmData.count
+            }
+        } catch {
+            // Send errors are handled by transport lifecycle; do not count unsent bytes.
+        }
     }
 
     private func sendSessionUpdate() async throws {
@@ -4935,6 +5240,15 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private func sendJSON(_ object: [String: Any]) async throws {
         let data = try JSONSerialization.data(withJSONObject: object, options: [])
         guard let text = String(data: data, encoding: .utf8) else { return }
+        let resetsServerAudioBuffer: Bool
+        if let type = object["type"] as? String {
+            resetsServerAudioBuffer = (type == "input_audio_buffer.commit" || type == "input_audio_buffer.clear")
+        } else {
+            resetsServerAudioBuffer = false
+        }
+        if resetsServerAudioBuffer {
+            resetOutboundAudioByteCounter()
+        }
         if let override = outboundSenderOverride {
             try await override(text)
             return
