@@ -46,6 +46,35 @@ public enum JevMode: String, CaseIterable, Sendable, Equatable {
     }
 }
 
+/// Runtime mode for the Azure `Microsoft-Decision-1.1` ~2.5 Hz cloud pre-dispatch sidecar (`SKYDIVE_CLOUD_DECISION_MODE`).
+/// - `off`: disabled completely (default when `SKYDIVE_DECISION_DEPLOYMENT` is unconfigured).
+/// - `shadow`: evaluates partials and emits `voice.cloud_decision_tick` without launching early planner turns
+///   (default when `SKYDIVE_DECISION_DEPLOYMENT` is configured).
+/// - `active`: dispatches early `gpt-6.1-terra` planner turns when `can_start_now >= threshold` and
+///   `is_cancel_or_correction <= 0.15`.
+public enum CloudDecisionMode: String, CaseIterable, Sendable, Equatable {
+    case off = "off"
+    case shadow = "shadow"
+    case active = "active"
+
+    public static func parse(_ raw: String?, deploymentConfigured: Bool) -> CloudDecisionMode {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return deploymentConfigured ? .shadow : .off
+        }
+        switch raw {
+        case "off", "0", "false", "no", "disabled", "none":
+            return .off
+        case "shadow", "observe", "dry_run", "dryrun":
+            return .shadow
+        case "active", "1", "true", "yes", "on", "enabled":
+            return .active
+        default:
+            return deploymentConfigured ? .shadow : .off
+        }
+    }
+}
+
 /// Parsed macOS Carbon global hotkey specification (default `ctrl+opt+space` -> `⌃⌥Space`).
 public struct VoiceHotkeySpec: Equatable, Sendable {
     public static let defaultRaw = "ctrl+opt+space"
@@ -771,21 +800,91 @@ public struct EnvConfig: Sendable {
         }
     }
 
-    /// Opt-in on-device Apple `FoundationModels` `<80ms` SLM disambiguation for ambiguous Jev decisions
-    /// (`SKYDIVE_JEV_SLM_ENABLED`, default `false` so cold SLM warmup adds zero surprise latency unless opted in).
-    public var jevSLMEnabled: Bool {
-        guard let raw = self["SKYDIVE_JEV_SLM_ENABLED"]?
+    // MARK: - Cloud Microsoft-Decision-1.1 Pre-Dispatch Sidecar (RT8 v2.0)
+
+    public static let defaultDecisionDeployment: String = "ms-decision-1-1"
+    public static let defaultDecisionMinElapsedMs: Double = 1200.0
+    public static let defaultDecisionCadenceMs: Double = 400.0
+    public static let defaultDecisionThreshold: Double = 0.85
+    public static let defaultDecisionTimeoutMs: Double = 850.0
+
+    /// Runtime mode for the Azure `Microsoft-Decision-1.1` cloud sidecar (`SKYDIVE_CLOUD_DECISION_MODE`:
+    /// `off` | `shadow` | `active`). Defaults to `.shadow` when `SKYDIVE_DECISION_DEPLOYMENT` is explicitly
+    /// configured, or `.off` when unconfigured.
+    public var cloudDecisionMode: CloudDecisionMode {
+        let deploymentConfigured = (self["SKYDIVE_DECISION_DEPLOYMENT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-              !raw.isEmpty else {
-            return false
+            .isEmpty == false)
+        return CloudDecisionMode.parse(
+            self["SKYDIVE_CLOUD_DECISION_MODE"],
+            deploymentConfigured: deploymentConfigured
+        )
+    }
+
+    /// Optional explicit Foundry endpoint override (`SKYDIVE_DECISION_ENDPOINT`). When unset, derived from
+    /// `SKYDIVE_RESPONSES_ENDPOINT` / `AZURE_OPENAI_ENDPOINT` normalized to `*.services.ai.azure.com`.
+    public var decisionEndpoint: String? {
+        let raw = self["SKYDIVE_DECISION_ENDPOINT"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw : nil
+    }
+
+    /// Deployment name for `Microsoft-Decision-1.1` (`SKYDIVE_DECISION_DEPLOYMENT`, default `"ms-decision-1-1"`).
+    public var decisionDeployment: String {
+        let raw = self["SKYDIVE_DECISION_DEPLOYMENT"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw! : Self.defaultDecisionDeployment
+    }
+
+    /// Optional explicit API key for `Microsoft-Decision-1.1` (`SKYDIVE_DECISION_API_KEY`).
+    public var decisionApiKey: String? {
+        let raw = self["SKYDIVE_DECISION_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw : nil
+    }
+
+    /// Minimum voice chain elapsed duration (ms) before polling cloud Decision (`SKYDIVE_DECISION_MIN_ELAPSED_MS`, default `1200`).
+    public var decisionMinElapsedMs: Double {
+        guard let raw = self["SKYDIVE_DECISION_MIN_ELAPSED_MS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Double(raw),
+              parsed.isFinite,
+              parsed >= 0.0 else {
+            return Self.defaultDecisionMinElapsedMs
         }
-        switch raw {
-        case "1", "true", "yes", "on", "enabled":
-            return true
-        default:
-            return false
+        return parsed
+    }
+
+    /// Minimum interval (ms) between cloud Decision requests (`SKYDIVE_DECISION_CADENCE_MS`, default `400`).
+    public var decisionCadenceMs: Double {
+        guard let raw = self["SKYDIVE_DECISION_CADENCE_MS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Double(raw),
+              parsed.isFinite,
+              parsed >= 50.0 else {
+            return Self.defaultDecisionCadenceMs
         }
+        return parsed
+    }
+
+    /// Calibrated `can_start_now` probability threshold in `[0, 1]` (`SKYDIVE_DECISION_THRESHOLD`, default `0.85`).
+    public var decisionThreshold: Double {
+        guard let raw = self["SKYDIVE_DECISION_THRESHOLD"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Double(raw),
+              parsed.isFinite else {
+            return Self.defaultDecisionThreshold
+        }
+        return min(1.0, max(0.0, parsed))
+    }
+
+    /// Logical timeout (ms) before abstaining while leaving the HTTP/2 request shielded (`SKYDIVE_DECISION_TIMEOUT_MS`, default `850`).
+    public var decisionTimeoutMs: Double {
+        guard let raw = self["SKYDIVE_DECISION_TIMEOUT_MS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Double(raw),
+              parsed.isFinite,
+              parsed >= 10.0 else {
+            return Self.defaultDecisionTimeoutMs
+        }
+        return parsed
     }
 
     /// Consistent per-session screenshot capture width (`SKYDIVE_CAPTURE_MAX_WIDTH`, default `1056`,

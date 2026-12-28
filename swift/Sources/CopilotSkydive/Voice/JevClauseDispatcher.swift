@@ -1,7 +1,4 @@
 import Foundation
-#if canImport(FoundationModels)
-import FoundationModels
-#endif
 
 // MARK: - Local App Entity Models & Catalog
 
@@ -526,7 +523,7 @@ public final class LocalInstalledAppCatalog: @unchecked Sendable {
     }
 }
 
-// MARK: - Jev Decision & Optional On-Device SLM Contract
+// MARK: - Jev Decision Contract
 
 /// Distinguishes pure cancellation (`BRAKE_ONLY`) from compound cancellation + replacement goal
 /// (`BRAKE_AND_STEER`, e.g. `"别发，改成明天下午再发"`).
@@ -536,7 +533,7 @@ public enum JevBrakeIntent: Sendable, Equatable {
     case brakeAndSteer(reason: String, correctionText: String)
 }
 
-/// Decision emitted by the async sidecar `JevClauseDispatcher`.
+/// Decision emitted by the deterministic Layer-0 `JevClauseDispatcher`.
 public enum JevDecision: Sendable, Equatable {
     case hold(reason: String)
     case dispatchPrep(appTarget: LocalPrepAppTarget, clauseText: String, confidence: Double)
@@ -566,103 +563,33 @@ public struct JevPartialInput: Sendable, Equatable {
     public let timestampMonotonic: TimeInterval
     public let utteranceStartedAtMonotonic: TimeInterval?
     public let isActiveTurn: Bool
+    /// Character length of an ASR-finalized leading deferred VAD segment (`u024`) when a follow-up
+    /// segment (`u025`) is continuing within the same speech chain. `0` for single-segment partials.
+    public let deferredPrefixLength: Int
 
     public init(
         utteranceID: String,
         text: String,
         timestampMonotonic: TimeInterval,
         utteranceStartedAtMonotonic: TimeInterval? = nil,
-        isActiveTurn: Bool = false
+        isActiveTurn: Bool = false,
+        deferredPrefixLength: Int = 0
     ) {
         self.utteranceID = utteranceID
         self.text = text
         self.timestampMonotonic = timestampMonotonic
         self.utteranceStartedAtMonotonic = utteranceStartedAtMonotonic
         self.isActiveTurn = isActiveTurn
+        self.deferredPrefixLength = max(0, deferredPrefixLength)
     }
 }
-
-/// Ambiguous evaluation context passed to an optional on-device `<80ms` SLM scorer.
-public struct JevSLMContext: Sendable, Equatable {
-    public let partialText: String
-    public let isActiveTurn: Bool
-    public let utteranceElapsedMs: Double
-    public let deterministicDecision: JevDecision
-    public let candidateClause: String?
-
-    public init(
-        partialText: String,
-        isActiveTurn: Bool,
-        utteranceElapsedMs: Double,
-        deterministicDecision: JevDecision,
-        candidateClause: String? = nil
-    ) {
-        self.partialText = partialText
-        self.isActiveTurn = isActiveTurn
-        self.utteranceElapsedMs = utteranceElapsedMs
-        self.deterministicDecision = deterministicDecision
-        self.candidateClause = candidateClause
-    }
-}
-
-/// Optional on-device SLM disambiguator protocol (`<80ms` budget, zero network calls).
-public protocol JevSemanticScorer: Sendable {
-    func disambiguate(_ context: JevSLMContext) async -> JevDecision?
-}
-
-#if canImport(FoundationModels)
-/// Opt-in Apple `FoundationModels` on-device `<80ms` semantic disambiguator (macOS 26.0+).
-/// Disabled by default (`SKYDIVE_JEV_SLM_ENABLED=false`) so cold SLM warmup never adds latency.
-@available(macOS 26.0, *)
-public struct AppleFoundationModelsJevScorer: JevSemanticScorer {
-    public init() {}
-
-    public func disambiguate(_ context: JevSLMContext) async -> JevDecision? {
-        guard SystemLanguageModel.default.isAvailable else { return nil }
-        let instructions = """
-        Classify a live speech fragment into one token: HOLD, FLUSH, BRAKE, or IGNORE.
-        HOLD: speaker is mid-clause or trailing on a connector.
-        FLUSH: complete instruction ready to dispatch.
-        BRAKE: user cancels, negates, or aborts.
-        IGNORE: ambient filler.
-        Output one uppercase word only.
-        """
-        let session = LanguageModelSession(model: .default, instructions: instructions)
-        let options = GenerationOptions(temperature: 0.0, maximumResponseTokens: 8)
-        let prompt = "active_turn=\(context.isActiveTurn) text=\(context.partialText)"
-        guard let response = try? await session.respond(to: prompt, options: options) else {
-            return nil
-        }
-        let token = response.content
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .uppercased()
-        switch token {
-        case "BRAKE":
-            return .brake(reason: "slm_negation")
-        case "IGNORE":
-            return .ignore(reason: "slm_filler")
-        case "FLUSH":
-            if context.isActiveTurn {
-                return .steerCoalesce(bufferedText: context.partialText, shouldFlush: true)
-            }
-            return .dispatchFull
-        case "HOLD":
-            if context.isActiveTurn {
-                return .steerCoalesce(bufferedText: context.partialText, shouldFlush: false)
-            }
-            return .hold(reason: "slm_hold")
-        default:
-            return nil
-        }
-    }
-}
-#endif
 
 // MARK: - JevClauseDispatcher
 
-/// Async sidecar partial-ASR semantic dispatcher enforcing the 4 Roundtable #3 safety guardrails:
+/// Deterministic Layer-0 partial-ASR dispatcher enforcing the 4 safety guardrails:
 /// 1. 2-Frame Stability (`>= 2` consecutive partial frames spanning `>= 250ms`) + Connector Boundary
-///    (explicit connector OR `>= 2` trailing tokens beyond the verified app name).
+///    (explicit connector, `>= 2` trailing tokens beyond the verified app name, or an ASR-finalized
+///    deferred VAD segment boundary when continuing across segments).
 /// 2. Strict Local Entity Match against real installed macOS `.app` bundles.
 /// 3. Strict Zero-Side-Effect Whitelist (idempotent app open/focus ONLY; never commit/send/delete/type/click).
 /// 4. Negation / Self-Correction Guard (`算了 / 别开 / 不要 / cancel / never mind / don't open` -> `.brake`).
@@ -672,7 +599,6 @@ public struct AppleFoundationModelsJevScorer: JevSemanticScorer {
 public final class JevClauseDispatcher: @unchecked Sendable {
     public static let defaultMinStableFrames: Int = 2
     public static let defaultMinStabilitySpanMs: Double = 250.0
-    public static let defaultSLMTimeoutMs: Double = 80.0
     public static let defaultSteerCoalesceWindowMs: Double = 650.0
 
     private struct UtteranceStabilityState {
@@ -701,65 +627,11 @@ public final class JevClauseDispatcher: @unchecked Sendable {
         }
     }
 
-    private final class SLMConcurrencyGate: @unchecked Sendable {
-        private let lock = NSLock()
-        private let maxConcurrent: Int
-        private var inFlight: Int = 0
-        private var maxObserved: Int = 0
-
-        init(maxConcurrent: Int = 1) {
-            self.maxConcurrent = max(1, maxConcurrent)
-        }
-
-        func tryAcquire() -> Bool {
-            lock.withLock {
-                guard inFlight < maxConcurrent else { return false }
-                inFlight += 1
-                if inFlight > maxObserved { maxObserved = inFlight }
-                return true
-            }
-        }
-
-        func release() {
-            lock.withLock {
-                inFlight = max(0, inFlight - 1)
-            }
-        }
-
-        var currentInFlight: Int { lock.withLock { inFlight } }
-        var peakObserved: Int { lock.withLock { maxObserved } }
-    }
-
-    private final class OnceContinuationBox<T: Sendable>: @unchecked Sendable {
-        private let lock = NSLock()
-        private var continuation: CheckedContinuation<T?, Never>?
-
-        init(_ continuation: CheckedContinuation<T?, Never>) {
-            self.continuation = continuation
-        }
-
-        func resumeOnce(with value: T?) {
-            let cont: CheckedContinuation<T?, Never>? = lock.withLock {
-                let c = continuation
-                continuation = nil
-                return c
-            }
-            cont?.resume(returning: value)
-        }
-    }
-
     private let lock = NSLock()
     public let catalog: LocalInstalledAppCatalog
     public let minStableFrames: Int
     public let minStabilitySpanMs: Double
-    public let slmEnabled: Bool
-    public let slmTimeoutMs: Double
     public let steerCoalesceWindowMs: Double
-    private let semanticScorer: (any JevSemanticScorer)?
-    private let slmGate = SLMConcurrencyGate(maxConcurrent: 1)
-
-    internal var activeSLMInFlightCountForTesting: Int { slmGate.currentInFlight }
-    internal var peakSLMConcurrencyForTesting: Int { slmGate.peakObserved }
 
     private var utteranceStates: [String: UtteranceStabilityState] = [:]
     private var utteranceOrder: [String] = []
@@ -769,33 +641,13 @@ public final class JevClauseDispatcher: @unchecked Sendable {
         catalog: LocalInstalledAppCatalog = .live,
         minStableFrames: Int = JevClauseDispatcher.defaultMinStableFrames,
         minStabilitySpanMs: Double = JevClauseDispatcher.defaultMinStabilitySpanMs,
-        slmEnabled: Bool = false,
-        slmTimeoutMs: Double = JevClauseDispatcher.defaultSLMTimeoutMs,
-        steerCoalesceWindowMs: Double = JevClauseDispatcher.defaultSteerCoalesceWindowMs,
-        semanticScorer: (any JevSemanticScorer)? = nil
+        steerCoalesceWindowMs: Double = JevClauseDispatcher.defaultSteerCoalesceWindowMs
     ) {
         self.catalog = catalog
         // Hard non-weakening Guardrail #1 floors: >= 2 consecutive frames spanning >= 250ms.
         self.minStableFrames = max(Self.defaultMinStableFrames, minStableFrames)
         self.minStabilitySpanMs = max(Self.defaultMinStabilitySpanMs, minStabilitySpanMs)
-        self.slmEnabled = slmEnabled
-        self.slmTimeoutMs = max(1.0, slmTimeoutMs)
         self.steerCoalesceWindowMs = max(10.0, steerCoalesceWindowMs)
-        if let semanticScorer {
-            self.semanticScorer = semanticScorer
-        } else if slmEnabled {
-            #if canImport(FoundationModels)
-            if #available(macOS 26.0, *) {
-                self.semanticScorer = AppleFoundationModelsJevScorer()
-            } else {
-                self.semanticScorer = nil
-            }
-            #else
-            self.semanticScorer = nil
-            #endif
-        } else {
-            self.semanticScorer = nil
-        }
     }
 
     // MARK: - Utterance Lifecycle
@@ -944,11 +796,13 @@ public final class JevClauseDispatcher: @unchecked Sendable {
             }
         }
 
-        // Guardrail #1: Connector Boundary OR >= 2 trailing tokens beyond the app name.
-        // Single-clause turns ("打开 Chrome", "打开 Teams", "Open Chrome please") MUST pass through
-        // directly to normal Smart-Turn without triggering sidecar Prep!
+        // Guardrail #1: Connector Boundary OR >= 2 trailing tokens beyond the app name,
+        // OR an ASR-finalized deferred VAD segment (`u024`) while a follow-up segment (`u025`) continues.
+        let finalizedDeferredClause = input.deferredPrefixLength > 0
+            && clauseText.count <= input.deferredPrefixLength
+            && !appMatch.trailingRemainder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let boundary = Self.inspectTrailingBoundary(appMatch.trailingRemainder)
-        guard boundary.hasBoundary else {
+        guard boundary.hasBoundary || finalizedDeferredClause else {
             return .dispatchFull
         }
 
@@ -956,12 +810,15 @@ public final class JevClauseDispatcher: @unchecked Sendable {
             return .dispatchFull
         }
 
-        // Guardrail #1: Require >= 2 consecutive partial frames spanning >= 250ms.
-        guard stabilitySnapshot.frames >= minStableFrames else {
-            return .hold(reason: "awaiting_clause_stability")
-        }
-        guard stabilitySnapshot.elapsedMs + 1e-6 >= minStabilitySpanMs else {
-            return .hold(reason: "awaiting_clause_stability_window")
+        // Guardrail #1: Require >= 2 consecutive partial frames spanning >= 250ms
+        // (already satisfied when the leading clause came from an ASR-finalized deferred VAD segment).
+        if !finalizedDeferredClause {
+            guard stabilitySnapshot.frames >= minStableFrames else {
+                return .hold(reason: "awaiting_clause_stability")
+            }
+            guard stabilitySnapshot.elapsedMs + 1e-6 >= minStabilitySpanMs else {
+                return .hold(reason: "awaiting_clause_stability_window")
+            }
         }
 
         lock.withLock {
@@ -970,7 +827,7 @@ public final class JevClauseDispatcher: @unchecked Sendable {
             storeUtteranceStateLocked(state, for: input.utteranceID)
         }
 
-        let confidence: Double = boundary.hasExplicitConnector ? 0.96 : 0.90
+        let confidence: Double = (boundary.hasExplicitConnector || finalizedDeferredClause) ? 0.96 : 0.90
         return .dispatchPrep(
             appTarget: appMatch.target,
             clauseText: clauseText,
@@ -986,84 +843,6 @@ public final class JevClauseDispatcher: @unchecked Sendable {
             state.firstSeenAt = nil
             state.consecutiveFrames = 0
             storeUtteranceStateLocked(state, for: utteranceID)
-        }
-    }
-
-    /// Async sidecar evaluation supporting optional on-device `<80ms` SLM disambiguation when
-    /// `slmEnabled == true` and deterministic evaluation lands on an ambiguous `.hold` or `.steerCoalesce`.
-    /// Never overrides `.brake`, never invents `.dispatchPrep` for unverified apps, caps concurrent SLM
-    /// execution to `maxConcurrent = 1`, and returns `nil` strictly at timeout without blocking on slow tasks.
-    public func evaluatePartialAsync(_ input: JevPartialInput) async -> JevDecision {
-        let deterministic = evaluatePartial(input)
-        guard slmEnabled, let scorer = semanticScorer else {
-            return deterministic
-        }
-
-        let isAmbiguous: Bool
-        switch deterministic {
-        case .hold(let reason):
-            // Never let SLM bypass Guardrail #2 (`unresolved_app_entity`) or Guardrail #1 stability.
-            isAmbiguous = (reason != "unresolved_app_entity"
-                && reason != "awaiting_clause_stability"
-                && reason != "awaiting_clause_stability_window")
-        case .steerCoalesce(_, shouldFlush: false):
-            isAmbiguous = true
-        default:
-            isAmbiguous = false
-        }
-        guard isAmbiguous else {
-            return deterministic
-        }
-
-        let elapsedMs: Double = input.utteranceStartedAtMonotonic.map {
-            max(0.0, (input.timestampMonotonic - $0) * 1000.0)
-        } ?? 0.0
-        let context = JevSLMContext(
-            partialText: input.text,
-            isActiveTurn: input.isActiveTurn,
-            utteranceElapsedMs: elapsedMs,
-            deterministicDecision: deterministic,
-            candidateClause: Self.extractActionableClausePrefix(from: input.text, catalog: catalog)
-        )
-
-        let timeoutNs = UInt64(max(1.0, slmTimeoutMs) * 1_000_000.0)
-        let slmDecision = await runSLMWithNonBlockingTimeout(timeoutNanoseconds: timeoutNs) {
-            await scorer.disambiguate(context)
-        }
-        guard let candidate = slmDecision else {
-            return deterministic
-        }
-
-        // Safety post-check: SLM may NEVER invent `.dispatchPrep` outside deterministic Guardrails #1-#4.
-        if case .dispatchPrep = candidate {
-            return deterministic
-        }
-        return candidate
-    }
-
-    /// True non-blocking timeout with `maxConcurrent = 1`: returns `nil` strictly when `timeoutNanoseconds`
-    /// elapses even if the underlying SLM call is uncooperative and does not observe cancellation, while
-    /// keeping `slmGate` held until the detached worker actually exits so slow calls never pile up.
-    private func runSLMWithNonBlockingTimeout<T: Sendable>(
-        timeoutNanoseconds: UInt64,
-        operation: @escaping @Sendable () async -> T?
-    ) async -> T? {
-        guard slmGate.tryAcquire() else {
-            return nil
-        }
-        let gate = slmGate
-        return await withCheckedContinuation { continuation in
-            let box = OnceContinuationBox<T>(continuation)
-            let worker = Task.detached(priority: .utility) {
-                defer { gate.release() }
-                let value = await operation()
-                box.resumeOnce(with: value)
-            }
-            let deadline = DispatchTime.now() + .nanoseconds(Int(min(timeoutNanoseconds, UInt64(Int.max))))
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: deadline) {
-                worker.cancel()
-                box.resumeOnce(with: nil)
-            }
         }
     }
 

@@ -94,16 +94,6 @@ private actor JevResponsesStreamRecorder {
     }
 }
 
-private struct JevSlowMockScorer: JevSemanticScorer {
-    let delayMs: UInt64
-    let result: JevDecision?
-
-    func disambiguate(_ context: JevSLMContext) async -> JevDecision? {
-        try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
-        return result
-    }
-}
-
 private final class JevStubSpeechDetector: SpeechActivityDetector, @unchecked Sendable {
     let name = "jev_stub_silero"
     private let lock = NSLock()
@@ -279,7 +269,6 @@ final class JevClauseDispatcherTests: XCTestCase {
             "SKYDIVE_TELEMETRY_SCREENSHOTS": "0",
             "SKYDIVE_JEV_MODE": "active",
             "SKYDIVE_JEV_PREP_ENABLED": "1",
-            "SKYDIVE_JEV_SLM_ENABLED": "0",
         ]
         for (k, v) in extra { values[k] = v }
         return EnvConfig(values: values)
@@ -291,13 +280,11 @@ final class JevClauseDispatcherTests: XCTestCase {
         let defaults = EnvConfig(values: [:])
         XCTAssertEqual(defaults.jevMode, .active, "SKYDIVE_JEV_MODE must default to active")
         XCTAssertTrue(defaults.jevPrepEnabled, "SKYDIVE_JEV_PREP_ENABLED must default to true")
-        XCTAssertFalse(defaults.jevSLMEnabled, "SKYDIVE_JEV_SLM_ENABLED must default to false to avoid cold SLM latency")
 
         XCTAssertEqual(EnvConfig(values: ["SKYDIVE_JEV_MODE": "off"]).jevMode, .off)
         XCTAssertEqual(EnvConfig(values: ["SKYDIVE_JEV_MODE": "shadow"]).jevMode, .shadow)
         XCTAssertEqual(EnvConfig(values: ["SKYDIVE_JEV_MODE": "active"]).jevMode, .active)
         XCTAssertFalse(EnvConfig(values: ["SKYDIVE_JEV_PREP_ENABLED": "0"]).jevPrepEnabled)
-        XCTAssertTrue(EnvConfig(values: ["SKYDIVE_JEV_SLM_ENABLED": "1"]).jevSLMEnabled)
     }
 
     // MARK: - 2. Short Single-Clause Passthrough (Never Triggers Prep)
@@ -1219,52 +1206,6 @@ final class JevClauseDispatcherTests: XCTestCase {
         XCTAssertFalse(candidate.contains("Teams"))
     }
 
-    // MARK: - 11. Optional On-Device SLM Timeout & Safety Guardrails
-
-    func testOptionalSLMScorerRespectsTimeoutBudgetAndCannotInventUnverifiedPrep() async {
-        // Slow SLM (> 40ms budget) falls back immediately to deterministic hold without hanging.
-        let slowScorer = JevSlowMockScorer(delayMs: 250, result: .dispatchFull)
-        let slowDispatcher = JevClauseDispatcher(
-            catalog: Self.makeInstalledCatalog(),
-            slmEnabled: true,
-            slmTimeoutMs: 35.0,
-            semanticScorer: slowScorer
-        )
-        let start = CFAbsoluteTimeGetCurrent()
-        let decision = await slowDispatcher.evaluatePartialAsync(.init(
-            utteranceID: "u_slm_timeout",
-            text: "打开",
-            timestampMonotonic: 100.0
-        ))
-        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
-        XCTAssertEqual(decision, .hold(reason: "awaiting_app_name"))
-        XCTAssertLessThan(elapsedMs, 150.0, "SLM timeout must fall back promptly without waiting for slow scorer")
-
-        // Rogue SLM attempting to invent `.dispatchPrep` on ambiguous hold is blocked by safety post-check.
-        let fakeTarget = LocalPrepAppTarget(
-            canonicalName: "FakeApp",
-            bundleID: "com.fake.app",
-            appURL: URL(fileURLWithPath: "/Applications/FakeApp.app"),
-            matchedAlias: "fake"
-        )
-        let rogueScorer = JevSlowMockScorer(
-            delayMs: 1,
-            result: .dispatchPrep(appTarget: fakeTarget, clauseText: "打开", confidence: 0.99)
-        )
-        let guardedDispatcher = JevClauseDispatcher(
-            catalog: Self.makeInstalledCatalog(),
-            slmEnabled: true,
-            slmTimeoutMs: 80.0,
-            semanticScorer: rogueScorer
-        )
-        let guarded = await guardedDispatcher.evaluatePartialAsync(.init(
-            utteranceID: "u_slm_rogue",
-            text: "打开",
-            timestampMonotonic: 100.0
-        ))
-        XCTAssertEqual(guarded, .hold(reason: "awaiting_app_name"), "SLM must never bypass deterministic Prep guardrails")
-    }
-
     // MARK: - 12. Round-1 Adversarial Review Negative Controls (Fixes 1–7)
 
     @MainActor
@@ -1526,69 +1467,6 @@ final class JevClauseDispatcherTests: XCTestCase {
         } else {
             XCTFail("Expected .dispatchPrep(Mail) for explicit 'Apple Mail', got \(explicitMail2)")
         }
-    }
-
-    func testFix5UncooperativeSlowSLMReturnsWithin110msAndEnforcesMaxConcurrentOne() async {
-        final class UncooperativeSlowSLMScorer: JevSemanticScorer, @unchecked Sendable {
-            private let lock = NSLock()
-            private var inFlight = 0
-            private(set) var peakInFlight = 0
-            private(set) var totalInvocations = 0
-
-            func disambiguate(_ context: JevSLMContext) async -> JevDecision? {
-                lock.withLock {
-                    inFlight += 1
-                    totalInvocations += 1
-                    if inFlight > peakInFlight { peakInFlight = inFlight }
-                }
-                // Deliberately uncooperative 300ms delay (ignores Swift Task cancellation completely!).
-                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.30) {
-                        cont.resume()
-                    }
-                }
-                lock.withLock { inFlight -= 1 }
-                return .dispatchFull
-            }
-        }
-
-        let scorer = UncooperativeSlowSLMScorer()
-        let dispatcher = JevClauseDispatcher(
-            catalog: Self.makeInstalledCatalog(),
-            slmEnabled: true,
-            slmTimeoutMs: 80.0,
-            semanticScorer: scorer
-        )
-
-        // Single call must return deterministic fallback in < 110ms despite 300ms uncooperative SLM!
-        let start = CFAbsoluteTimeGetCurrent()
-        let decision = await dispatcher.evaluatePartialAsync(.init(
-            utteranceID: "u_uncoop_1",
-            text: "打开",
-            timestampMonotonic: 100.0
-        ))
-        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
-        XCTAssertEqual(decision, .hold(reason: "awaiting_app_name"))
-        XCTAssertLessThan(elapsedMs, 115.0, "Non-blocking 80ms timeout must NOT wait 300ms for uncooperative SLM (got \(elapsedMs)ms)")
-
-        // While the first detached 300ms task is still running, 4 rapid follow-up calls must NOT pile up concurrency!
-        await withTaskGroup(of: JevDecision.self) { group in
-            for idx in 0..<4 {
-                group.addTask {
-                    await dispatcher.evaluatePartialAsync(.init(
-                        utteranceID: "u_uncoop_burst_\(idx)",
-                        text: "打开",
-                        timestampMonotonic: 100.1 + Double(idx) * 0.01
-                    ))
-                }
-            }
-            for await d in group {
-                XCTAssertEqual(d, .hold(reason: "awaiting_app_name"))
-            }
-        }
-        XCTAssertEqual(scorer.peakInFlight, 1, "SLMConcurrencyGate must strictly enforce maxConcurrent == 1")
-        XCTAssertEqual(dispatcher.peakSLMConcurrencyForTesting, 1)
-        XCTAssertEqual(scorer.totalInvocations, 1, "Busy SLM gate must skip piling up new background SLM tasks")
     }
 
     @MainActor
