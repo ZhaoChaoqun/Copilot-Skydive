@@ -1051,11 +1051,14 @@ internal final class InkCloseHoverController {
             return labels.contains(where: { $0.id == id })
         case .platter(let id, _):
             return platters.contains(where: { $0.id == id })
-        case .inkCluster(let key, _, _, _):
-            return InkCloseHitTester.inkClusters(
+        case .inkCluster(let key, let ids, _, _):
+            guard let live = InkCloseHitTester.inkClusters(
                 from: shapes,
                 faceTrackingOffsets: state.faceTrackingOffsets
-            ).contains(where: { $0.key == key })
+            ).first(where: { $0.key == key }) else {
+                return false
+            }
+            return Set(live.shapeIDs) == Set(ids)
         case .shapeGroup(let key, let ids, _):
             let idSet = Set(ids)
             return shapes.contains(where: { idSet.contains($0.id) || InkCloseHitTester.clusterKey(for: $0) == key })

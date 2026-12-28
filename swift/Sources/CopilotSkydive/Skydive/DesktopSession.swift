@@ -283,23 +283,23 @@ public final class DesktopSession {
     /// Tracks a Spotlight window eagerly bound by `hotkey spotlight` within the current turn so
     /// subsequent rounds in the SAME turn (e.g. `press cmd+a` + `text ...` to refine/retry)
     /// preserve `.spotlightHotkey` intent instead of failing with `sensitive_overlay_active`,
-    /// while carrying the pre-retype Gate-3 hot-reuse baseline across `.responseCreated` resets.
+    /// while flagging that the next Round-2+ `text` must capture a fresh pre-retype Gate-3 baseline.
     internal struct TurnOpenedSpotlightState: Equatable, Sendable {
         let turnEpoch: UInt64
         let verifiedFocus: SpotlightWindowSnapshot.QueryFocus
         let underlyingAppPID: pid_t?
-        var continuationHotReuseBaseline: SpotlightHotReuseState?
+        var requiresHotReuseRefreshOnNextText: Bool
 
         init(
             turnEpoch: UInt64,
             verifiedFocus: SpotlightWindowSnapshot.QueryFocus,
             underlyingAppPID: pid_t?,
-            continuationHotReuseBaseline: SpotlightHotReuseState? = nil
+            requiresHotReuseRefreshOnNextText: Bool = false
         ) {
             self.turnEpoch = turnEpoch
             self.verifiedFocus = verifiedFocus
             self.underlyingAppPID = underlyingAppPID
-            self.continuationHotReuseBaseline = continuationHotReuseBaseline
+            self.requiresHotReuseRefreshOnNextText = requiresHotReuseRefreshOnNextText
         }
     }
 
@@ -9864,26 +9864,12 @@ public final class DesktopSession {
         replyState.reset(preserveSpotlightVerification: pendingLaunch)
         if keepSpotlightTarget {
             expectedKeyboardTarget = .spotlight(intent: .spotlightHotkey)
-        } else if refreshAgentOpenedSpotlightIfStillActive(epoch: epoch),
-                  let opened = spotlightOpenedByCurrentTurn {
+        } else if refreshAgentOpenedSpotlightIfStillActive(epoch: epoch) {
             expectedKeyboardTarget = .spotlight(intent: .spotlightHotkey)
-            // Seed pre-retype hot-reuse baseline so Round 2 (`cmd+a` -> `text` -> `press enter`)
-            // still requires positive result-region refresh evidence at Gate 3 before sending Return.
-            let preSnap: SpotlightWindowSnapshot? = shouldVerifySpotlightFocus()
-                ? spotlightPreflight(includeResultDigest: true)
-                : nil
-            let preVisualDigest = preSnap?.visualDigest
-                ?? currentWatchdogThumbnailReading().flatMap {
-                    SpotlightInputPolicy.spotlightResultRegionDigest(thumbnail: $0.thumbnail)
-                }
-            spotlightQueryRevisionCounter &+= 1
-            spotlightOpenedByCurrentTurn?.continuationHotReuseBaseline = SpotlightHotReuseState(
-                revision: spotlightQueryRevisionCounter,
-                queryFocus: opened.verifiedFocus,
-                preReuseQueryText: preSnap?.queryText,
-                preReuseResultDigest: preSnap?.resultDigest,
-                preReuseVisualDigest: preVisualDigest
-            )
+            // Mark that the next Round-2+ `text` must capture a fresh pre-retype Gate-3 hot-reuse
+            // baseline immediately before typing (never prematurely at Round-1 end, so delayed
+            // Round-1 results arriving between rounds cannot falsely satisfy Round-2 Gate 3).
+            spotlightOpenedByCurrentTurn?.requiresHotReuseRefreshOnNextText = true
         } else {
             expectedKeyboardTarget = nil
             establishExpectedKeyboardTarget(intent: .turnContext)

@@ -1340,14 +1340,30 @@ extension DesktopSession {
                 return KeyboardPreflightResult(allowed: false, guardInstance: nil, baselineGeneration: observed.focusGeneration, expected: expectedKeyboardTarget)
             }
 
-            // Round-2+ continuation inside our still-open Spotlight window: activate the pre-retype
-            // hot-reuse `QueryRevision` baseline so Gate 3 still requires positive result-region refresh
-            // evidence before sending `Return` (0ms added delay on Round-1 cold opens).
+            // Round-2+ continuation inside our still-open Spotlight window: capture the fresh
+            // pre-retype hot-reuse `QueryRevision` baseline immediately before Round-2 `text` executes
+            // (never prematurely at Round-1 end!) so delayed Round-1 results arriving between rounds
+            // cannot falsely satisfy Round-2 Gate 3 freshness verification.
             if expectedKeyboardTarget?.isSpotlight == true,
                replyState.spotlightHotReuseState == nil,
-               let continuationBaseline = spotlightOpenedByCurrentTurn?.continuationHotReuseBaseline {
-                replyState.spotlightHotReuseState = continuationBaseline
-                spotlightOpenedByCurrentTurn?.continuationHotReuseBaseline = nil
+               let opened = spotlightOpenedByCurrentTurn,
+               opened.requiresHotReuseRefreshOnNextText {
+                let preSnap: SpotlightWindowSnapshot? = shouldVerifySpotlightFocus()
+                    ? spotlightPreflight(includeResultDigest: true)
+                    : nil
+                let preVisualDigest = preSnap?.visualDigest
+                    ?? currentWatchdogThumbnailReading().flatMap {
+                        SpotlightInputPolicy.spotlightResultRegionDigest(thumbnail: $0.thumbnail)
+                    }
+                spotlightQueryRevisionCounter &+= 1
+                replyState.spotlightHotReuseState = SpotlightHotReuseState(
+                    revision: spotlightQueryRevisionCounter,
+                    queryFocus: opened.verifiedFocus,
+                    preReuseQueryText: preSnap?.queryText,
+                    preReuseResultDigest: preSnap?.resultDigest,
+                    preReuseVisualDigest: preVisualDigest
+                )
+                spotlightOpenedByCurrentTurn?.requiresHotReuseRefreshOnNextText = false
             }
 
             let tx = KeyboardInputTransaction(

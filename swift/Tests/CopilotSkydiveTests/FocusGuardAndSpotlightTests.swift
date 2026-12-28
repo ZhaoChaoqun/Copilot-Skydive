@@ -2785,16 +2785,20 @@ final class FocusGuardAndSpotlightTests: XCTestCase {
             let activeApp = FocusGuardLockedBox<AppIdentity>(iina)
             let spotlightOpen = FocusGuardLockedBox<Bool>(false)
             let currentQuery = FocusGuardLockedBox<String>("")
-            let resultDigest = FocusGuardLockedBox<String>("Microsoft Edge — Application")
+            let resultDigest = FocusGuardLockedBox<String>("Round1 Early Placeholder")
             let typedTexts = FocusGuardLockedBox<[String]>([])
             let pressedKeys = FocusGuardLockedBox<[String]>([])
 
+            let shouldRefreshOnNextText = FocusGuardLockedBox<Bool>(false)
             let env = DesktopEnvironment(
                 captureFrame: { _ in frame },
                 frontmostAppProvider: { activeApp.value },
                 textAction: { text in
                     typedTexts.mutate { $0.append(text) }
                     currentQuery.value = text
+                    if shouldRefreshOnNextText.value {
+                        resultDigest.value = "Microsoft Teams — Application"
+                    }
                     return (true, nil)
                 },
                 pressKeysAction: { key, _ in
@@ -2836,12 +2840,19 @@ final class FocusGuardAndSpotlightTests: XCTestCase {
             await assertEventually { await transport.sentTurns.count == 2 }
             XCTAssertEqual(session.expectedKeyboardTarget, .spotlight(intent: .spotlightHotkey))
             XCTAssertEqual(session.spotlightOpenedByCurrentTurn?.verifiedFocus, .window(7042))
-            XCTAssertNotNil(
-                session.spotlightOpenedByCurrentTurn?.continuationHotReuseBaseline,
-                "Continuation into our still-open Spotlight window must capture pre-retype Gate-3 hot-reuse baseline"
+            XCTAssertEqual(
+                session.spotlightOpenedByCurrentTurn?.requiresHotReuseRefreshOnNextText,
+                true,
+                "Continuation into our still-open Spotlight window must arm fresh Gate-3 baseline capture before Round-2 text"
             )
 
-            // Round 2 retypes `"Microsoft Teams"` + Enter while resultDigest stays stale -> Gate 3 MUST block Enter!
+            // Delayed Round-1 result arrives BETWEEN Round 1 and Round 2 (while LLM is thinking!).
+            // Because baseline is captured immediately before Round-2 `text` executes (NOT prematurely
+            // at Round-1 end), this delayed Round-1 result MUST NOT falsely satisfy Round-2 Gate 3!
+            resultDigest.value = "Microsoft Edge — Application"
+
+            // Round 2 retypes `"Microsoft Teams"` + Enter while resultDigest stays `"Microsoft Edge — Application"`
+            // -> Gate 3 MUST still block Enter as stale!
             session.dispatchEventForTesting(.responseCreated)
             session.dispatchEventForTesting(.assistantTextDelta("press cmd+a\ntext Microsoft Teams\npress enter\n"))
             session.dispatchEventForTesting(.responseDone)
@@ -2854,10 +2865,11 @@ final class FocusGuardAndSpotlightTests: XCTestCase {
             XCTAssertEqual(commitEvt?["reason"] as? String, KeyboardTargetBlockReason.spotlightQueryStale.rawValue)
             XCTAssertEqual(commitEvt?["delivery_state"] as? String, KeyboardDeliveryState.fullyDelivered.rawValue)
 
-            // Round 3: now resultDigest refreshes to `"Microsoft Teams — Application"` -> Gate 3 PERMITS Enter!
+            // Round 3: after Round-3 `text` types `"Microsoft Teams"`, Spotlight refreshes its results
+            // from `"Microsoft Edge — Application"` -> `"Microsoft Teams — Application"` -> Gate 3 PERMITS Enter!
+            shouldRefreshOnNextText.value = true
             session.dispatchEventForTesting(.responseCreated)
             session.dispatchEventForTesting(.assistantTextDelta("press cmd+a\ntext Microsoft Teams\npress enter\n"))
-            resultDigest.value = "Microsoft Teams — Application"
             session.dispatchEventForTesting(.responseDone)
             await assertEventually { await transport.sentTurns.count == 4 }
             XCTAssertEqual(pressedKeys.value, ["cmd+a", "cmd+a", "enter"], "Refreshed Round-3 result digest must permit Gate-3 Return")

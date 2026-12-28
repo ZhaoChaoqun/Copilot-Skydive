@@ -1331,5 +1331,32 @@ final class InkClusterPlatterAndClearTests: XCTestCase {
         }
         XCTAssertEqual(driftedHitIDs, [faceTrackedShape.id], "Hovering drifted face-tracked shape must NOT include stationary shape 300pt away")
         XCTAssertEqual(driftedBounds.minX, 546, accuracy: 3.0)
+
+        // Stale-× guard: if the user hovered the 2-member cluster at zero offset and then `faceTrackedShape`
+        // moved 300pt away before the user clicked the stale `×`, `dismiss` MUST reject the stale target
+        // (matching exact `shapeIDs`, not only `key`) and NEVER delete the separated face-tracked member!
+        state.addShape(stationaryShape)
+        state.addShape(faceTrackedShape)
+        state.faceTrackingOffsets = [:]
+        let preDriftHit = try XCTUnwrap(
+            InkCloseHitTester.hitTest(
+                cursorCGPoint: CGPoint(x: 220, y: 200),
+                shapes: [stationaryShape, faceTrackedShape],
+                labels: [],
+                displayBounds: screenRect2x,
+                faceTrackingOffsets: [:]
+            )
+        )
+        panel.setInkCloseTargetForTesting(preDriftHit, displayID: display1)
+        state.faceTrackingOffsets = driftedOffsets
+        panel.dismissInkCloseTargetForTesting(preDriftHit)
+        XCTAssertTrue(
+            state.drawnShapes.contains(where: { $0.id == faceTrackedShape.id }),
+            "Clicking a stale hover × after a face-tracked member moved 300pt away must NEVER delete the separated member"
+        )
+        XCTAssertTrue(
+            state.drawnShapes.contains(where: { $0.id == stationaryShape.id }),
+            "Stale cluster target whose live member set changed must be rejected cleanly instead of partially firing"
+        )
     }
 }
