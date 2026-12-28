@@ -88,6 +88,7 @@ public enum SkydiveSystemPrompt {
         public let displayChangeNotice: String?
         public let pendingReviewSummary: String?
         public let dismissedAnnotationNotice: Bool
+        public let userClearedDesktopAnnotationsNotice: String?
         public let pictureWidth: Int?
         public let pictureHeight: Int?
         public let displayPointsPerPixel: Double?
@@ -114,6 +115,7 @@ public enum SkydiveSystemPrompt {
             displayChangeNotice: String? = nil,
             pendingReviewSummary: String? = nil,
             dismissedAnnotationNotice: Bool = false,
+            userClearedDesktopAnnotationsNotice: String? = nil,
             pictureWidth: Int? = nil,
             pictureHeight: Int? = nil,
             displayPointsPerPixel: Double? = nil,
@@ -139,6 +141,7 @@ public enum SkydiveSystemPrompt {
             self.displayChangeNotice = displayChangeNotice
             self.pendingReviewSummary = pendingReviewSummary
             self.dismissedAnnotationNotice = dismissedAnnotationNotice
+            self.userClearedDesktopAnnotationsNotice = userClearedDesktopAnnotationsNotice
             self.pictureWidth = pictureWidth
             self.pictureHeight = pictureHeight
             self.displayPointsPerPixel = displayPointsPerPixel
@@ -442,6 +445,10 @@ public enum SkydiveSystemPrompt {
 
         if state.dismissedAnnotationNotice {
             lines.append("Dismissed annotation.")
+        }
+
+        if let userClearNotice = state.userClearedDesktopAnnotationsNotice, !userClearNotice.isEmpty {
+            lines.append(userClearNotice)
         }
 
         if let displayNotice = state.displayChangeNotice, !displayNotice.isEmpty {

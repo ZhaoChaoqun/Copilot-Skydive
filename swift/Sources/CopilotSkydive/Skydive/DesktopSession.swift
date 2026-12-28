@@ -356,6 +356,10 @@ public final class DesktopSession {
     private var activeTurnStartedAt: CFAbsoluteTime?
     internal var pendingDisplayNotices: [String] = []
     internal var pendingMemoryUpdateNotices: [String] = []
+    internal var pendingUserClearedAnnotationsNotice: String? = nil
+
+    public static let userClearedDesktopAnnotationsNoticeText =
+        "User cleared desktop shapes, labels and ink. Tools reset. Start with absolute coordinates."
     internal var unconsolidatedTrajectories: [MemoryTrajectoryRecord] = []
     private var activeTurnUserPrompt: String = ""
     private var activeTurnFrontmostApps: [String] = []
@@ -510,6 +514,7 @@ public final class DesktopSession {
         var peekedMemoryNoticeCount: Int
         var peekedInterruptedActionSummary: String?
         var peekedVisualSummary: String?
+        var peekedUserClearedAnnotationsNotice: String?
         var launchState: LaunchState
     }
 
@@ -999,6 +1004,104 @@ public final class DesktopSession {
     internal func consumePeekedMemoryUpdateNotices(count: Int) {
         guard count > 0 else { return }
         pendingMemoryUpdateNotices.removeFirst(min(count, pendingMemoryUpdateNotices.count))
+    }
+
+    public enum DoubleEscapeOutcome: Equatable, Sendable {
+        case ignoredComposing
+        case interruptedActiveTurn
+        case clearedDesktopAnnotations
+        case noOp
+    }
+
+    internal func hasAnyDesktopAnnotationsOrActiveInkTool() -> Bool {
+        if state.hasDesktopAnnotations {
+            return true
+        }
+        if drawingOverlay.hasDesktopDrawings() {
+            return true
+        }
+        let activeCanvasIDs = Set(canvasWindows.listCanvases().map { $0.id.lowercased() })
+        return inkLayer.hasDesktopInkOrActiveTools(preservingCanvasIDs: activeCanvasIDs)
+    }
+
+    /// 3-tier Double-Escape handler:
+    /// - Ignored while inline text composing (`state.isTextComposing`).
+    /// - Busy (`hasActiveTurn` / running turn or commands / busy phase): interrupts active turn ONLY
+    ///   without clearing desktop annotations so the user can keep reading answer cards or markings.
+    /// - Idle: clears all desktop annotations cleanly via `clearDesktopAnnotationsByUser()` while
+    ///   preserving open floating Canvas windows and active voice session.
+    @discardableResult
+    public func handleDoubleEscape() -> DoubleEscapeOutcome {
+        guard !state.isTextComposing else { return .ignoredComposing }
+        let isBusy = hasActiveTurn
+            || commandRunnerTask != nil
+            || activeTurnTask != nil
+            || finalizeResponseTask != nil
+            || responseInFlight
+            || pendingSpeculativeTurn != nil
+            || isPromotingSpeculative
+            || NativeHUDInteraction.isBusyPhase(state.phase)
+        if isBusy {
+            interrupt(playCue: true, physicalTakeover: true)
+            return .interruptedActiveTurn
+        }
+        guard hasAnyDesktopAnnotationsOrActiveInkTool() else {
+            return .noOp
+        }
+        clearDesktopAnnotationsByUser()
+        return .clearedDesktopAnnotations
+    }
+
+    /// Canonical user-triggered clear-all for desktop annotations (invoked by Composer right-click
+    /// `"清除屏幕标注"`, MenuBar `"清空全部桌面标注"`, idle Double-Escape, and exiting voice sessions).
+    /// Clears desktop `drawingOverlay` shapes/labels/platters, desktop `inkLayer` strokes/texts across
+    /// all displays, and transient highlights while preserving standalone floating Canvas windows and
+    /// their contents; resets active ink tool state and queues a one-shot reset notice for the next turn.
+    public func clearDesktopAnnotationsByUser() {
+        let activeCanvasIDs = Set(canvasWindows.listCanvases().map { $0.id.lowercased() })
+        let hadHighlights = !state.highlights.isEmpty
+        let hadDesktopUI = state.hasDesktopAnnotations
+        let removedDesktopDrawings = drawingOverlay.clearAllDesktopTargets()
+        let inkResult = inkLayer.clearDesktopInkAndResetTools(preservingCanvasIDs: activeCanvasIDs)
+        for entry in inkResult.removedTexts {
+            resolvedInkTextContrastByID.removeValue(forKey: entry.id)
+            inkTextAttachedPIDByID.removeValue(forKey: entry.id)
+            if replyState.activeStreamingInkText?.id == entry.id {
+                replyState.activeStreamingInkText = nil
+                replyState.dismissedStreamingText1 = true
+            }
+        }
+
+        let didClearAnything = removedDesktopDrawings
+            || inkResult.removedStrokeCount > 0
+            || !inkResult.removedTexts.isEmpty
+            || inkResult.didResetTool
+            || hadHighlights
+            || hadDesktopUI
+
+        if didClearAnything {
+            pendingVisualSummary = nil
+            pendingUserClearedAnnotationsNotice = Self.userClearedDesktopAnnotationsNoticeText
+            invalidatePrewarmedFrames()
+            discardPendingSpeculative(reason: "user_cleared_annotations")
+            state.clearHighlights()
+            state.requestNarrationInterrupt(.clearCommand)
+        }
+        syncDrawingOverlayToAppState()
+    }
+
+    internal func consumeUserClearedAnnotationsNotice() -> String? {
+        defer { pendingUserClearedAnnotationsNotice = nil }
+        return pendingUserClearedAnnotationsNotice
+    }
+
+    internal func peekUserClearedAnnotationsNotice() -> String? {
+        pendingUserClearedAnnotationsNotice
+    }
+
+    internal func consumePeekedUserClearedAnnotationsNotice(matching notice: String?) {
+        guard let notice, pendingUserClearedAnnotationsNotice == notice else { return }
+        pendingUserClearedAnnotationsNotice = nil
     }
 
     public func refreshMemoryStateFromStore() async {
@@ -1854,7 +1957,11 @@ public final class DesktopSession {
         }
     }
 
-    public func stopVoiceSession(triggerConsolidation: Bool = true, playCue: Bool = true) {
+    public func stopVoiceSession(
+        triggerConsolidation: Bool = true,
+        playCue: Bool = true,
+        clearDesktopAnnotations: Bool = true
+    ) {
         clearAllPartialBrakes(markResolved: true)
         releaseVoiceHolds(discard: true)
         let wasVoiceActive = state.isVoiceActive || isVoiceLiveActive
@@ -1880,7 +1987,9 @@ public final class DesktopSession {
             await previousStopTask?.value
             await transport.stopVoiceTranscription()
         }
-        clearDesktopInkTexts()
+        if clearDesktopAnnotations {
+            clearDesktopAnnotationsByUser()
+        }
         clearDeferredPreemptedVoiceState(clearBuffer: true)
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
@@ -1902,6 +2011,8 @@ public final class DesktopSession {
     /// command runner, speculative inference, or pending voice utterance (checked via real execution
     /// state rather than UI `phase` alone), stops voice capture, returns cleanly to Idle `Control computer`,
     /// and plays at most ONE voice cue (`.interrupt` if cancelling an active task, else `.stopListening`).
+    /// When interrupting an actively running task, desktop annotations are preserved so answer cards
+    /// remain readable; when stopping an idle voice session, all desktop annotations are cleared cleanly.
     public func stopAll(triggerConsolidation: Bool = true, playCue: Bool = true) {
         cancelSpeechStoppedWatchdog()
         let hadActiveTask = hasActiveTurn
@@ -1921,7 +2032,11 @@ public final class DesktopSession {
             dismissAgentCursor(physicalTakeover: PhysicalInputMonitor.shared.isInterrupted())
         }
         if wasVoiceActive {
-            stopVoiceSession(triggerConsolidation: triggerConsolidation, playCue: false)
+            stopVoiceSession(
+                triggerConsolidation: triggerConsolidation,
+                playCue: false,
+                clearDesktopAnnotations: !hadActiveTask
+            )
         }
 
         state.isVoiceActive = false
@@ -2290,6 +2405,7 @@ public final class DesktopSession {
         lastSpeechStoppedAt = nil
         transcriptBuffer = ""
         pendingMemoryUpdateNotices.removeAll()
+        pendingUserClearedAnnotationsNotice = nil
         activeTurnUserPrompt = ""
         activeTurnFrontmostApps.removeAll()
         activeTurnExecutedMemoryCommands.removeAll()
@@ -3362,6 +3478,7 @@ public final class DesktopSession {
         let peekedDisplay = peekDisplayChangeNotice()
         let peekedMemory = peekMemoryUpdateNotices()
         let peekedInterrupted = peekInterruptedActionSummary()
+        let peekedUserClearNotice = peekUserClearedAnnotationsNotice()
         let tier2Header = buildTier2TurnHeader(
             confirmedCommands: [],
             errorDiagnostics: [],
@@ -3385,6 +3502,7 @@ public final class DesktopSession {
         pendingSpeculativeTurn?.peekedMemoryNoticeCount = peekedMemory.count
         pendingSpeculativeTurn?.peekedInterruptedActionSummary = peekedInterrupted
         pendingSpeculativeTurn?.peekedVisualSummary = pendingVisualSummary
+        pendingSpeculativeTurn?.peekedUserClearedAnnotationsNotice = peekedUserClearNotice
 
         let attachedImages = resolvedFrame
             .flatMap { $0.jpegData.isEmpty ? nil : [ScreenImageAttachment(jpegData: $0.jpegData)] } ?? []
@@ -3776,6 +3894,7 @@ public final class DesktopSession {
         consumePeekedMemoryUpdateNotices(count: resolved.peekedMemoryNoticeCount)
         consumePeekedInterruptedActionSummary(matching: resolved.peekedInterruptedActionSummary)
         deliverVisualSummary(resolved.peekedVisualSummary)
+        consumePeekedUserClearedAnnotationsNotice(matching: resolved.peekedUserClearedAnnotationsNotice)
 
         let promotedUID = utteranceID ?? resolved.telemetryUtteranceID
         let promotedUIDs = promotedUID.map { [$0] } ?? []
@@ -4633,11 +4752,16 @@ public final class DesktopSession {
         }
         cancelSpeechStoppedWatchdog()
         if RealtimeEvent.isTranscriptionConnectErrorMessage(message) {
-            // Stop broken voice capture cleanly (preserving any active LLM/desktop command turn)
-            // so subsequent PCM chunks do not trigger a per-frame reconnect storm.
+            // Stop broken voice capture cleanly (preserving any active LLM/desktop command turn
+            // and existing desktop annotations — error teardown must never clear user drawings
+            // or fabricate a user-cleared reset notice).
             let activeTurnRunning = hasActiveTurn
             if state.isVoiceActive || isVoiceLiveActive {
-                stopVoiceSession(triggerConsolidation: false, playCue: false)
+                stopVoiceSession(
+                    triggerConsolidation: false,
+                    playCue: false,
+                    clearDesktopAnnotations: false
+                )
             }
             if activeTurnRunning {
                 state.lastError = message
@@ -6397,6 +6521,9 @@ public final class DesktopSession {
         let memoryUpdateNotices = consumePendingNotices
             ? consumeMemoryUpdateNotices()
             : peekMemoryUpdateNotices().notices
+        let userClearedNotice = consumePendingNotices
+            ? consumeUserClearedAnnotationsNotice()
+            : peekUserClearedAnnotationsNotice()
         let activeCanvases = canvasWindows.listCanvases(forDisplay: currentEffectiveDisplayID())
         let activeCanvasesSummary: String? = activeCanvases.isEmpty
             ? nil
@@ -6418,6 +6545,7 @@ public final class DesktopSession {
             displayChangeNotice: displayChangeNotice,
             pendingReviewSummary: reviewSummary,
             dismissedAnnotationNotice: replyState.dismissedAnnotationInTurn,
+            userClearedDesktopAnnotationsNotice: userClearedNotice,
             pictureWidth: pictureW,
             pictureHeight: pictureH,
             displayPointsPerPixel: pointsPerPixel,

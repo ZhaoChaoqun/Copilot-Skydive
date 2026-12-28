@@ -498,12 +498,7 @@ public final class DesktopCanvasPanelController {
                 let host = NSHostingView(
                     rootView: GlassPlatterPanelView(
                         state: state,
-                        platterID: platterID,
-                        onClose: { [weak self] in
-                            guard let self else { return }
-                            let desktopCG = self.appKitRectToCG(self.geometry.panelFrame)
-                            _ = self.state.removeGlassPlatter(id: platterID, desktopBounds: desktopCG)
-                        }
+                        platterID: platterID
                     )
                 )
                 Self.attach(hostingView: host, to: panel, clippedCornerRadius: platter.cornerRadius)
@@ -518,6 +513,7 @@ public final class DesktopCanvasPanelController {
                         guard let self,
                               let movedPanel = self.platterPanels[platterID],
                               (NSEvent.pressedMouseButtons & 1) != 0 else { return }
+                        self.inkCloseController.hideImmediately()
                         let newCG = self.appKitRectToCG(movedPanel.frame)
                         let desktopCG = self.appKitRectToCG(self.geometry.panelFrame)
                         self.state.moveGlassPlatter(id: platterID, toScreenOrigin: newCG.origin, desktopBounds: desktopCG)

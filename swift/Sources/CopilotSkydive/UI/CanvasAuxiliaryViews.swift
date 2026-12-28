@@ -4,16 +4,10 @@ import SwiftUI
 // MARK: - 1. Draggable Liquid Glass Backing Container (`platter`)
 
 internal struct GlassPlatterPanelView: View {
-    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var state: AppState
     let platterID: String
-    let onClose: () -> Void
-
-    @State private var hoveringPlatter = false
-    @State private var hoveringClose = false
 
     var body: some View {
-        let palette = GlassPalette(colorScheme)
         let platter = state.glassPlatters.first(where: { $0.id == platterID })
         let radius = platter?.cornerRadius ?? 22.0
         let nsTint: NSColor? = platter?.tint.map { t in
@@ -29,59 +23,26 @@ internal struct GlassPlatterPanelView: View {
             return Color(red: t.red, green: t.green, blue: t.blue).opacity(0.76)
         }
 
-        ZStack(alignment: .topTrailing) {
-            ZStack {
-                Color.clear
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .skydiveLiquidGlass(
-                        cornerRadius: radius,
-                        tint: nsTint,
-                        clearStyle: false,
-                        interactive: true,
-                        includeShadow: false
-                    )
-                if let darkVeilColor {
-                    RoundedRectangle(cornerRadius: radius, style: .continuous)
-                        .fill(darkVeilColor)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: radius, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.85)
-                        )
-                        .allowsHitTesting(false)
-                }
-            }
-
-            Button(action: onClose) {
-                ZStack {
-                    Circle()
-                        .fill(
-                            palette.isDark
-                                ? Color(white: 0.18, opacity: hoveringClose ? 0.96 : 0.82)
-                                : Color(white: 0.96, opacity: hoveringClose ? 0.98 : 0.90)
-                        )
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(hoveringClose ? palette.primaryText : palette.iconMuted)
-                }
-                .frame(width: 20, height: 20)
-                .overlay(
-                    Circle()
-                        .strokeBorder(palette.isDark ? Color.white.opacity(0.20) : Color.black.opacity(0.12), lineWidth: 0.7)
+        ZStack {
+            Color.clear
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .skydiveLiquidGlass(
+                    cornerRadius: radius,
+                    tint: nsTint,
+                    clearStyle: false,
+                    interactive: true,
+                    includeShadow: false
                 )
-                .scaleEffect(hoveringClose ? 1.08 : 1.0)
+            if let darkVeilColor {
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .fill(darkVeilColor)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: radius, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.85)
+                    )
+                    .allowsHitTesting(false)
             }
-            .buttonStyle(.plain)
-            .padding(.top, 8)
-            .padding(.trailing, 8)
-            .opacity(hoveringPlatter || hoveringClose ? 1.0 : 0.0)
-            .allowsHitTesting(hoveringPlatter || hoveringClose)
-            .animation(.easeOut(duration: 0.14), value: hoveringPlatter)
-            .onHover { h in
-                withAnimation(.easeOut(duration: 0.12)) { hoveringClose = h }
-            }
-            .help("关闭毛玻璃底板")
         }
-        .onHover { hoveringPlatter = $0 }
     }
 }
 

@@ -269,9 +269,11 @@ public final class AppState: ObservableObject {
     public var onReleaseFocus: (() -> Void)?
     public var isComposerHoldingKeyboardFocus: (() -> Bool)?
     public var onDismissOverlay: (() -> Void)?
+    public var onClearDesktopAnnotations: (() -> Void)?
+    public var onDoubleEscape: (() -> Void)?
     public var onFloatingLabelDismissed: ((String) -> Void)?
     public var onShapeGroupDismissed: ((Set<String>) -> Void)?
-    public var onGlassPlatterDismissed: ((_ platterID: String, _ removedLabelIDs: [String]) -> Void)?
+    public var onGlassPlatterDismissed: ((String) -> Void)?
     public var onGlassPlatterMoved: ((_ platterID: String, _ newScreenRect: CGRect, _ movedLabels: [(id: String, x: Double, y: Double)]) -> Void)?
     public var onFloatingCanvasCleared: ((String) -> Void)?
     public var onFloatingCanvasClosed: ((String) -> Void)?
@@ -402,6 +404,13 @@ public final class AppState: ObservableObject {
         glassPlatters.filter {
             $0.canvasID == nil && Self.isAttachmentVisible(attachedAppPID: $0.attachedAppPID, activeExternalAppPID: activeExternalAppPID)
         }
+    }
+
+    public var hasDesktopAnnotations: Bool {
+        !highlights.isEmpty
+            || drawnShapes.contains { $0.canvasID == nil }
+            || floatingLabels.contains { $0.canvasID == nil }
+            || glassPlatters.contains { $0.canvasID == nil }
     }
 
     public func shapes(forCanvas canvasID: String) -> [DrawnShape] {
@@ -1037,33 +1046,53 @@ public final class AppState: ObservableObject {
     public func removeGlassPlatter(id rawID: String, desktopBounds: CGRect? = nil) -> Bool {
         let normalizedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalizedID.isEmpty else { return false }
-        let removedRects = glassPlatters
-            .filter { $0.id == normalizedID && $0.canvasID == nil }
-            .map(\.screenRect)
+        let removedDesktopPlatters = glassPlatters.filter { $0.id == normalizedID && $0.canvasID == nil }
+        let survivingDesktopPlatters = glassPlatters.filter { $0.id != normalizedID && $0.canvasID == nil }
         let before = glassPlatters.count
         glassPlatters.removeAll { $0.id == normalizedID }
         let didRemove = (glassPlatters.count != before)
-        var removedLabelIDs: [String] = []
-        if !removedRects.isEmpty,
+        guard didRemove else { return false }
+
+        // When canonical DesktopSession owns projection, delegate platter + contained-label
+        // ownership exclusively to canonical storage so UI never contradicts canonical rules.
+        if let onGlassPlatterDismissed {
+            onGlassPlatterDismissed(normalizedID)
+            return true
+        }
+
+        // Standalone AppState-only fallback (no DesktopSession attached).
+        if !removedDesktopPlatters.isEmpty,
            let bounds = desktopBounds,
            bounds.width > 1, bounds.height > 1 {
             floatingLabels.removeAll { label in
                 guard label.canvasID == nil else { return false }
-                let pt = CGPoint(
+                let anchor = CGPoint(
                     x: bounds.minX + CGFloat(label.x) * bounds.width,
                     y: bounds.minY + CGFloat(label.y) * bounds.height
                 )
-                let enclosed = removedRects.contains { $0.insetBy(dx: -4, dy: -4).contains(pt) }
-                if enclosed {
-                    removedLabelIDs.append(label.id)
+                let labelBounds = InkCloseHitTester.estimatedLabelBounds(for: label, displayBounds: bounds)
+                let center = CGPoint(x: labelBounds.midX, y: labelBounds.midY)
+                let matchingRemoved = removedDesktopPlatters.filter { platter in
+                    guard let ld = label.displayID, let pd = platter.displayID else { return true }
+                    return ld == pd
                 }
-                return enclosed
+                let enclosedByRemoved = matchingRemoved.contains {
+                    let expanded = $0.screenRect.insetBy(dx: -4, dy: -4)
+                    return expanded.contains(anchor) || expanded.contains(center)
+                }
+                guard enclosedByRemoved else { return false }
+                let matchingSurviving = survivingDesktopPlatters.filter { platter in
+                    guard let ld = label.displayID, let pd = platter.displayID else { return true }
+                    return ld == pd
+                }
+                let enclosedByOther = matchingSurviving.contains {
+                    let expanded = $0.screenRect.insetBy(dx: -4, dy: -4)
+                    return expanded.contains(anchor) || expanded.contains(center)
+                }
+                return !enclosedByOther
             }
         }
-        if didRemove {
-            onGlassPlatterDismissed?(normalizedID, removedLabelIDs)
-        }
-        return didRemove
+        return true
     }
 
     public func clearGlassPlatters(canvasID: String? = nil) {
@@ -1235,6 +1264,32 @@ public final class AppState: ObservableObject {
         inkBackgroundOn = false
         inkBackgroundColor = nil
         inkBackgroundCanvasID = nil
+    }
+
+    /// Clears only desktop-scoped overlays (shapes, labels, platters, highlights) while preserving
+    /// open standalone floating Canvas windows and their contents (`canvasID != nil`).
+    public func clearDesktopAnnotationsUIOnly() {
+        withOverlayUpdates {
+            clearHighlights()
+            let desktopShapeIDs = Set(drawnShapes.filter { $0.canvasID == nil }.map(\.id))
+            removeShapes(ids: desktopShapeIDs)
+            floatingLabels.removeAll { $0.canvasID == nil }
+            glassPlatters.removeAll { $0.canvasID == nil }
+            if inkBackgroundCanvasID == nil {
+                inkBackgroundOn = false
+                inkBackgroundColor = nil
+            }
+        }
+    }
+
+    /// Clears all desktop annotations via canonical `DesktopSession.clearDesktopAnnotationsByUser()`
+    /// when wired, or falls back to desktop-only UI clearing in standalone UI/demo contexts.
+    public func requestClearDesktopAnnotations() {
+        if let onClearDesktopAnnotations {
+            onClearDesktopAnnotations()
+        } else {
+            clearDesktopAnnotationsUIOnly()
+        }
     }
 
     /// Resets transient canvas overlays, drawn shapes, labels, platters, canvases, and answer state between automated eval cases.

@@ -26,14 +26,16 @@ extension DesktopSession {
             self?.handleShapeGroupDismissed(shapeIDs)
         }
 
-        state.onGlassPlatterDismissed = { [weak self] platterID, removedLabelIDs in
-            guard let self else { return }
-            _ = self.drawingOverlay.removeDrawing(id: platterID)
-            for labelID in removedLabelIDs {
-                if !self.inkLayer.removeText(matchingSyncID: labelID) {
-                    _ = self.drawingOverlay.removeDrawing(id: labelID)
-                }
-            }
+        state.onClearDesktopAnnotations = { [weak self] in
+            self?.clearDesktopAnnotationsByUser()
+        }
+
+        state.onDoubleEscape = { [weak self] in
+            _ = self?.handleDoubleEscape()
+        }
+
+        state.onGlassPlatterDismissed = { [weak self] platterID in
+            self?.handleGlassPlatterDismissed(platterID: platterID)
         }
 
         state.onGlassPlatterMoved = { [weak self] platterID, newScreenRect, movedLabels in
@@ -454,6 +456,49 @@ extension DesktopSession {
     }
 
     // MARK: - Canonical Overlay / Canvas / Ink -> AppState HUD Projection
+
+    internal func handleGlassPlatterDismissed(platterID: String) {
+        let result = drawingOverlay.removePlatterAndContainedLabels(id: platterID)
+        var removedAny = result.removed
+
+        if let platterRect = result.platterRect,
+           let target = result.target,
+           target.isDesktopTarget {
+            let targetDisplayID: CGDirectDisplayID = {
+                if case .display(let id) = target { return id }
+                return 0
+            }()
+            let expandedPlatter = platterRect.insetBy(dx: -4, dy: -4)
+            let pictureSize = inkLayer.pictureSize
+            let removedInkTexts = inkLayer.clearTexts(forDisplay: targetDisplayID, allDisplays: false) { entry in
+                guard entry.targetCanvasID == nil else { return true }
+                let bounds = entry.estimatedPictureBounds(in: pictureSize)
+                let center = CGPoint(x: bounds.midX, y: bounds.midY)
+                let insideRemoved = expandedPlatter.contains(entry.anchor) || expandedPlatter.contains(center)
+                guard insideRemoved else { return true }
+                let enclosedByOther = result.otherPlatterRects.contains { other in
+                    let expandedOther = other.insetBy(dx: -4, dy: -4)
+                    return expandedOther.contains(entry.anchor) || expandedOther.contains(center)
+                }
+                return enclosedByOther
+            }
+            if !removedInkTexts.isEmpty {
+                removedAny = true
+                for entry in removedInkTexts {
+                    resolvedInkTextContrastByID.removeValue(forKey: entry.id)
+                    inkTextAttachedPIDByID.removeValue(forKey: entry.id)
+                    if replyState.activeStreamingInkText?.id == entry.id {
+                        replyState.activeStreamingInkText = nil
+                        replyState.dismissedStreamingText1 = true
+                    }
+                }
+            }
+        }
+
+        if removedAny {
+            syncDrawingOverlayToAppState()
+        }
+    }
 
     internal func handleShapeGroupDismissed(_ shapeIDs: Set<String>) {
         guard !shapeIDs.isEmpty else { return }

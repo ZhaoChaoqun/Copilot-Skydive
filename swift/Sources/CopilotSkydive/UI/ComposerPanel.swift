@@ -2329,10 +2329,9 @@ private struct ComposerRootView: View {
             Toggle("语音提示音", isOn: $state.voiceCueSoundsEnabled)
             Toggle("发送后保持焦点", isOn: $state.keepFocusAfterSubmit)
             Divider()
-            if !state.drawnShapes.isEmpty || !state.highlights.isEmpty || !state.floatingLabels.isEmpty {
+            if state.hasDesktopAnnotations {
                 Button("清除屏幕标注") {
-                    state.clearHighlights()
-                    state.clearShapes()
+                    state.requestClearDesktopAnnotations()
                 }
             }
             Button("历史记录…") {
