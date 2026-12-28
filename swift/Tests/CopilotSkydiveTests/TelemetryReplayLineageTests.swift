@@ -944,9 +944,10 @@ final class TelemetryReplayLineageTests: XCTestCase {
             clock.advance(ms: 1000.0) // +1s per barge-in (t = 100, 101, 102, 103, 104, 105 -> now 106)
         }
 
-        // Advance +6.5s so now == 112.5:
-        // beta(101, age 11.5s) & gamma(102, age 10.5s) expire (>10s), while delta(103), epsilon(104), zeta(105) survive!
-        clock.advance(ms: 6500.0)
+        // Advance +12.0s (still within the 30.0s continuous-speech window):
+        // zeta(105) is pushed into the buffer (maxFragments == 4 evicts beta/u002),
+        // keeping gamma/u003, delta/u004, epsilon/u005, zeta/u006 + eta/u007 in lockstep!
+        clock.advance(ms: 12_000.0)
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u007")
         session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u007")
         session.dispatchEventForTesting(
@@ -954,8 +955,8 @@ final class TelemetryReplayLineageTests: XCTestCase {
             telemetryUtteranceID: "u007"
         )
 
-        // Advance +12.0s so ALL prior fragments expire (>10s).
-        clock.advance(ms: 12_000.0)
+        // Advance +31.0s of silence (>30.0s default window) so ALL prior fragments expire cleanly.
+        clock.advance(ms: 31_000.0)
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u008")
         session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u008")
         session.dispatchEventForTesting(
@@ -977,16 +978,15 @@ final class TelemetryReplayLineageTests: XCTestCase {
         XCTAssertTrue(t6Prompt.contains("zeta"))
         XCTAssertEqual(t6["utterance_ids"] as? [String], ["u002", "u003", "u004", "u005", "u006"])
 
-        // Turn 7: beta/u002 & gamma/u003 expired (>10s); only delta/u004, epsilon/u005, zeta/u006 + eta/u007 remain!
+        // Turn 7: within 30s window, capacity cap (4) retains gamma..zeta + eta in exact lockstep!
         let t7 = turnStarts[6]
         let t7Prompt = try XCTUnwrap(t7["prompt"] as? String)
         XCTAssertFalse(t7Prompt.contains("beta"))
-        XCTAssertFalse(t7Prompt.contains("gamma"))
-        XCTAssertTrue(t7Prompt.contains("delta | epsilon | zeta"))
+        XCTAssertTrue(t7Prompt.contains("gamma | delta | epsilon | zeta"))
         XCTAssertTrue(t7Prompt.contains("eta"))
-        XCTAssertEqual(t7["utterance_ids"] as? [String], ["u004", "u005", "u006", "u007"])
+        XCTAssertEqual(t7["utterance_ids"] as? [String], ["u003", "u004", "u005", "u006", "u007"])
 
-        // Turn 8: all earlier fragments expired (>10s); only theta/u008 remains!
+        // Turn 8: all earlier fragments expired (>30s silence); only theta/u008 remains!
         let t8 = turnStarts[7]
         XCTAssertEqual(t8["prompt"] as? String, "theta")
         XCTAssertEqual(t8["utterance_ids"] as? [String], ["u008"])

@@ -1,3 +1,4 @@
+import Carbon
 import CoreGraphics
 import XCTest
 @testable import CopilotSkydive
@@ -47,5 +48,60 @@ final class VoiceCommitRiskTests: XCTestCase {
         ] {
             XCTAssertFalse(VoiceCommitRisk.requiresBarrier(try DesktopCommandSyntax.parseCommandLine(line)), line)
         }
+    }
+
+    func testSpotlightLaunchEnterIsExemptWhileOtherTargetsAndDestructiveKeysRemainGuarded() throws {
+        let agentSpotlight = ExpectedKeyboardTarget.spotlight(intent: .spotlightHotkey)
+        let normalApp = ExpectedKeyboardTarget.app(
+            process: KeyboardProcessIdentity(pid: 777, bundleID: "com.apple.mail", appName: "Mail"),
+            windowID: 123,
+            intent: .turnContext
+        )
+
+        // Reversible Spotlight launch Enter (`press enter` / `return` / KeypadEnter) is exempt.
+        for line in ["press enter", "press return"] {
+            let cmd = try DesktopCommandSyntax.parseCommandLine(line)
+            XCTAssertFalse(
+                VoiceCommitRisk.requiresBarrier(cmd, activeModifierFlags: [], expectedKeyboardTarget: agentSpotlight),
+                "Agent-opened Spotlight \(line) must be exempt from VoiceCommitRisk"
+            )
+            XCTAssertTrue(
+                VoiceCommitRisk.requiresBarrier(cmd, activeModifierFlags: [], expectedKeyboardTarget: normalApp),
+                "Regular app \(line) must still require barrier under opt-in voiceHold"
+            )
+        }
+        XCTAssertFalse(
+            VoiceCommitRisk.requiresBarrier(
+                keyCode: CGKeyCode(kVK_ANSI_KeypadEnter),
+                flags: [],
+                expectedKeyboardTarget: agentSpotlight
+            )
+        )
+        XCTAssertTrue(
+            VoiceCommitRisk.requiresBarrier(
+                keyCode: CGKeyCode(kVK_ANSI_KeypadEnter),
+                flags: [],
+                expectedKeyboardTarget: normalApp
+            )
+        )
+
+        // Modified Enter, Delete/Backspace, and `hold return` remain guarded even in Spotlight.
+        for line in ["press cmd+enter", "press shift+enter", "hold return", "press delete", "press backspace"] {
+            let cmd = try DesktopCommandSyntax.parseCommandLine(line)
+            XCTAssertTrue(
+                VoiceCommitRisk.requiresBarrier(cmd, activeModifierFlags: [], expectedKeyboardTarget: agentSpotlight),
+                "\(line) must remain guarded"
+            )
+        }
+
+        // Non-`.spotlightHotkey` spotlight intent is not exempt.
+        let nonAgentSpotlight = ExpectedKeyboardTarget.spotlight(intent: .turnContext)
+        XCTAssertTrue(
+            VoiceCommitRisk.requiresBarrier(
+                try DesktopCommandSyntax.parseCommandLine("press enter"),
+                activeModifierFlags: [],
+                expectedKeyboardTarget: nonAgentSpotlight
+            )
+        )
     }
 }

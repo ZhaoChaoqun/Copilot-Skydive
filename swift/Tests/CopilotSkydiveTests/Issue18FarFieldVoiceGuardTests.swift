@@ -1229,18 +1229,18 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
         let finished = await waitUntil { session.state.phase == .idle }
         XCTAssertTrue(finished)
 
-        // Stale un-acted fragments (> 10.0s) expire instead of coalescing.
+        // Stale un-acted fragments (> 30.0s default window) expire instead of coalescing.
         session.dispatchEventForTesting(.userTranscript("expire this request", isFinal: true, utteranceMetrics: nearField))
         let pending = await waitUntil { await transport.sentTurns.count == 6 }
         XCTAssertTrue(pending)
-        clock.advance(by: 10.5)
+        clock.advance(by: 30.5)
         session.dispatchEventForTesting(.userTranscript("右", isFinal: true, utteranceMetrics: nearField))
         let sent7 = await waitUntil { await transport.sentTurns.count == 7 }
         XCTAssertTrue(sent7)
         let turn7 = await transport.sentTurns[6]
         XCTAssertFalse(
             turn7.contains("[Earlier unexecuted voice]"),
-            "Un-acted fragments older than 10.0s must expire; got:\n\(turn7)"
+            "Un-acted fragments older than 30.0s must expire; got:\n\(turn7)"
         )
 
         // Buffer enforces max 4 earlier fragments.

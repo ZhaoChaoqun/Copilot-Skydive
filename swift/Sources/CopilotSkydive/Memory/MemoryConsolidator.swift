@@ -220,15 +220,24 @@ public enum MemoryConsolidationTrigger {
         return false
     }
 
-    /// Trigger 1: General app-agnostic fallback / retry correction pattern:
-    /// (a) `text A` -> explicit clear/retarget (`press cmd+a`/`backspace`/`delete`/`esc`/`cmd+f`/`cmd+k`/`cmd+l` or `hotkey`)
-    ///     -> different `text B` -> successful interaction;
-    /// (b) failed command (`ok == false`) followed later by a successful substantive recovery action.
+    /// Trigger 1: General app-agnostic fallback / retry correction pattern evaluated strictly
+    /// per individual turn (never flattening unrelated turns together):
+    /// (a) within a single turn, `text A` -> explicit clear/retarget press (`cmd+a`/`backspace`/`delete`/`esc`/`cmd+f`/`cmd+k`/`cmd+l`)
+    ///     -> different `text B` -> successful interaction (ordinary successful `hotkey` is never treated as a retry);
+    /// (b) within a single turn, a failed command (`ok == false`) followed later by a successful substantive recovery action.
     public static func matchesFallbackRetryPattern(_ records: [MemoryTrajectoryRecord]) -> Bool {
-        let commands = records.flatMap(\.executedCommands)
+        for record in records {
+            if matchesFallbackRetryPattern(in: record.executedCommands) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func matchesFallbackRetryPattern(in commands: [MemoryExecutedCommand]) -> Bool {
         guard commands.count >= 2 else { return false }
 
-        // (a) Text replacement / query fallback followed by successful interaction
+        // (a) Within-turn text replacement / query fallback followed by successful interaction
         var lastTextPayload: String?
         var sawClearOrRetarget = false
         var sawReplacedText = false
@@ -236,7 +245,7 @@ public enum MemoryConsolidationTrigger {
         for cmd in commands {
             let tool = cmd.tool.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if sawReplacedText && cmd.ok {
-                if tool == "click" || tool == "hotkey" || tool == "text"
+                if tool == "click" || tool == "text"
                     || (tool == "press" && isSubmitPress(cmd.rawLine)) {
                     return true
                 }
@@ -258,15 +267,22 @@ public enum MemoryConsolidationTrigger {
                     lastTextPayload = payload
                     sawClearOrRetarget = false
                 }
+            } else if tool == "hotkey" {
+                // Routine successful app/system hotkeys (e.g. `hotkey spotlight`) switch context
+                // rather than retrying/clearing an input field.
+                if cmd.ok {
+                    lastTextPayload = nil
+                    sawClearOrRetarget = false
+                    sawReplacedText = false
+                }
             } else if lastTextPayload != nil && !sawReplacedText {
-                if tool == "hotkey"
-                    || (tool == "press" && isClearOrRetargetPress(cmd.rawLine)) {
+                if tool == "press" && isClearOrRetargetPress(cmd.rawLine) {
                     sawClearOrRetarget = true
                 }
             }
         }
 
-        // (b) Error diagnostic followed by recovery
+        // (b) Within-turn error diagnostic followed by substantive recovery
         var sawFailure = false
         for cmd in commands {
             let tool = cmd.tool.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

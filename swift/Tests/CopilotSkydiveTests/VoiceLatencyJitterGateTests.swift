@@ -1055,7 +1055,11 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
             let mockTransport = SharedMockRealtimeTransport()
             let session = DesktopSession(
                 state: state,
-                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0", "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0"]),
+                config: EnvConfig(values: [
+                    "SKYDIVE_POINTER_MARKER": "0",
+                    "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0",
+                    "SKYDIVE_VOICE_HOLD_ENABLED": "1",
+                ]),
                 realtime: mockTransport,
                 telemetry: silentTelemetry,
                 environment: .init(
@@ -1227,7 +1231,11 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
             let mockTransport = SharedMockRealtimeTransport()
             let session = DesktopSession(
                 state: state,
-                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0", "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0"]),
+                config: EnvConfig(values: [
+                    "SKYDIVE_POINTER_MARKER": "0",
+                    "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0",
+                    "SKYDIVE_VOICE_HOLD_ENABLED": "1",
+                ]),
                 realtime: mockTransport,
                 telemetry: silentTelemetry,
                 environment: .init(captureFrame: { _ in sharedFrame }, postActionSleep: { _ in })
