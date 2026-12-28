@@ -614,6 +614,14 @@ final class DSLCanvasAndColorFixesTests: XCTestCase {
             )
         )
 
+        // Self-retracing zero-area polyline (non-collinear vertices yet enclosed Shoelace area == 0) must also be rejected!
+        XCTAssertThrowsError(
+            try DesktopCommandSyntax.parseCommandLine(
+                "polyline 10,10 20,10 20,20 20,10 fill peach",
+                pictureBounds: pictureBounds
+            )
+        )
+
         // Positive control: a polygon whose first three vertices are collinear but fourth breaks collinearity succeeds.
         let nonDegenerate = try DesktopCommandSyntax.parseCommandLine(
             "polyline 10,10 50,10 100,10 100,80 fill peach",
@@ -632,6 +640,18 @@ final class DSLCanvasAndColorFixesTests: XCTestCase {
             }
             XCTAssertEqual(prose, [statusLine], "Legitimate punctuated post-sleep status '\(statusLine)' must be preserved")
             XCTAssertTrue(parser.suppressedPostCommandLines.isEmpty, "Unexpected suppression for '\(statusLine)'")
+        }
+
+        // Clean capitalized short English completions after non-sleep commands stay intact even without trailing period.
+        for completion in ["Ready", "All set", "Opened Teams", "Saved the file"] {
+            var parser = DesktopCommandSyntax.ReplyStreamParser(pictureBounds: pictureBounds)
+            let items = parser.feed("click\n\(completion)\n") + parser.finish()
+            let prose = items.compactMap { item -> String? in
+                if case .proseLine(let line) = item { return line }
+                return nil
+            }
+            XCTAssertEqual(prose, [completion], "Clean capitalized completion '\(completion)' must not be suppressed")
+            XCTAssertTrue(parser.suppressedPostCommandLines.isEmpty, "Unexpected suppression for '\(completion)'")
         }
     }
 

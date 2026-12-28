@@ -3263,32 +3263,47 @@ public enum DesktopCommandSyntax {
         }
 
         if !hasTerminalPunctuation {
-            if tokens.count <= 3 || trimmed.count <= 16 {
-                return true
-            }
-            if afterSleep,
-               let firstScalar = trimmed.unicodeScalars.first,
-               CharacterSet.lowercaseLetters.contains(firstScalar) {
-                return true
+            if afterSleep {
+                if tokens.count <= 3 || trimmed.count <= 16 {
+                    return true
+                }
+                if let firstScalar = trimmed.unicodeScalars.first,
+                   CharacterSet.lowercaseLetters.contains(firstScalar) {
+                    return true
+                }
+            } else {
+                // After non-sleep commands, preserve clean capitalized short completions
+                // (e.g. "Done", "All set", "Opened Teams", "Saved the file") while still
+                // suppressing anomalous lowercase/caseless/ALL-CAPS stray EOS fragments.
+                let isShortFragment = (tokens.count <= 3 || trimmed.count <= 16)
+                if isShortFragment,
+                   let firstScalar = trimmed.unicodeScalars.first,
+                   !CharacterSet.uppercaseLetters.contains(firstScalar) {
+                    return true
+                }
+                if tokens.count <= 3,
+                   let firstTok = tokens.first,
+                   firstTok.count >= 4,
+                   firstTok.unicodeScalars.allSatisfy({ $0.isASCII && $0.value >= 65 && $0.value <= 90 }) {
+                    return true
+                }
             }
         }
 
         return false
     }
 
-    /// Returns `true` when `points` span a non-zero polygon area (at least 3 non-collinear vertices
-    /// with triangle cross-product magnitude `> 1e-3`).
+    /// Returns `true` when `points` enclose a non-zero signed polygon area via the Shoelace formula
+    /// (closing last vertex to first, requiring `|area| > 1e-3`).
     public static func hasNonZeroPolygonArea(_ points: [SkydiveAppEvent.Point]) -> Bool {
         guard points.count >= 3 else { return false }
-        let p0 = points[0]
-        guard let p1 = points.dropFirst().first(where: { $0.x != p0.x || $0.y != p0.y }) else {
-            return false
+        var doubledSignedArea = 0.0
+        for i in 0..<points.count {
+            let a = points[i]
+            let b = points[(i + 1) % points.count]
+            doubledSignedArea += a.x * b.y - b.x * a.y
         }
-        let dx1 = p1.x - p0.x
-        let dy1 = p1.y - p0.y
-        return points.contains { pk in
-            abs(dx1 * (pk.y - p0.y) - dy1 * (pk.x - p0.x)) > 1e-3
-        }
+        return abs(doubledSignedArea) * 0.5 > 1e-3
     }
 
     private enum NonCJKLetterScript: Hashable {
