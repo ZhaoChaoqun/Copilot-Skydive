@@ -435,6 +435,13 @@ public final class SpeakerProfileStore: @unchecked Sendable {
     // Strictly RAM-only anonymous `other_N` clusters per device bucket (never serialized to disk).
     private var otherClustersByBucket: [String: [SessionOtherCluster]] = [:]
     private var nextOtherClusterID: Int = 1
+    // Monotonic generation bumped immediately when `clearAllProfiles` / `clearAllProfilesAsync` is invoked
+    // so pre-clear queued async auto-enrollment tasks can NEVER resurrect deleted profile files.
+    private var _profileGeneration: UInt64 = 0
+
+    public var currentProfileGeneration: UInt64 {
+        stateLock.withLock { _profileGeneration }
+    }
 
     public static func defaultStorageURL(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
@@ -513,7 +520,8 @@ public final class SpeakerProfileStore: @unchecked Sendable {
         snrDB: Double,
         isWakeConfirmed: Bool,
         isMixedSpeaker: Bool = false,
-        hasCompleteWindowCoverage: Bool? = nil
+        hasCompleteWindowCoverage: Bool? = nil,
+        expectedGeneration: UInt64? = nil
     ) -> Bool {
         let minVoicedMs = max(Configuration.hardFloorAutoEnrollMinVoicedMs, configuration.autoEnrollMinVoicedMs)
         let minSNRDB = max(
@@ -552,8 +560,13 @@ public final class SpeakerProfileStore: @unchecked Sendable {
 
         return ioQueue.sync {
             stateLock.lock()
+            let currentGen = _profileGeneration
             let snapshot = deviceProfiles
             stateLock.unlock()
+
+            if let expectedGeneration, currentGen != expectedGeneration {
+                return false
+            }
 
             let key = deviceBucket.bucketKey
             let existing = snapshot[key]?.prototypes ?? []
@@ -580,6 +593,12 @@ public final class SpeakerProfileStore: @unchecked Sendable {
             }
 
             stateLock.lock()
+            // Guard against a concurrent `clearAllProfiles` invoked after the initial generation check.
+            guard expectedGeneration == nil || _profileGeneration == expectedGeneration else {
+                stateLock.unlock()
+                _ = try? Self.removeStorageFileIfPresent(at: storageURL)
+                return false
+            }
             deviceProfiles = updated
             stateLock.unlock()
             return true
@@ -593,7 +612,8 @@ public final class SpeakerProfileStore: @unchecked Sendable {
         analysis: SpeakerWindowAnalysis,
         deviceBucket: AudioDeviceBucket,
         snrDB: Double,
-        isWakeConfirmed: Bool
+        isWakeConfirmed: Bool,
+        expectedGeneration: UInt64? = nil
     ) -> Bool {
         guard analysis.hasVerifiedVoicedDuration else { return false }
         return recordAutoEnrollmentCandidate(
@@ -603,7 +623,8 @@ public final class SpeakerProfileStore: @unchecked Sendable {
             snrDB: snrDB,
             isWakeConfirmed: isWakeConfirmed,
             isMixedSpeaker: analysis.isMixedSpeaker,
-            hasCompleteWindowCoverage: analysis.hasCompleteWindowCoverage
+            hasCompleteWindowCoverage: analysis.hasCompleteWindowCoverage,
+            expectedGeneration: expectedGeneration
         )
     }
 
@@ -796,23 +817,45 @@ public final class SpeakerProfileStore: @unchecked Sendable {
 
     /// One-click reset removing the local persistence file from disk FIRST and clearing in-memory
     /// Owner prototypes & RAM `other_N` clusters ONLY after disk removal succeeds.
+    /// Immediately bumps `currentProfileGeneration` so any pre-clear queued async auto-enrollment
+    /// task cannot resurrect the deleted file.
     /// Returns `false` (leaving memory in sync with disk) if the on-disk file cannot be deleted.
     @discardableResult
     public func clearAllProfiles() -> Bool {
-        ioQueue.sync {
-            do {
-                try Self.removeStorageFileIfPresent(at: storageURL)
-            } catch {
-                return false
-            }
-
-            stateLock.lock()
-            deviceProfiles.removeAll()
-            otherClustersByBucket.removeAll()
-            nextOtherClusterID = 1
-            stateLock.unlock()
-            return true
+        stateLock.withLock { _profileGeneration &+= 1 }
+        return ioQueue.sync {
+            performClearAllLockedOnIOQueue()
         }
+    }
+
+    /// Non-blocking off-main-actor variant of `clearAllProfiles()` executing disk deletion on `ioQueue`
+    /// while bumping `currentProfileGeneration` synchronously at invocation time to fence off any
+    /// pre-clear queued auto-enrollment tasks.
+    public func clearAllProfilesAsync(completion: @escaping @Sendable (Bool) -> Void) {
+        stateLock.withLock { _profileGeneration &+= 1 }
+        ioQueue.async { [weak self] in
+            guard let self else {
+                completion(false)
+                return
+            }
+            let ok = self.performClearAllLockedOnIOQueue()
+            completion(ok)
+        }
+    }
+
+    private func performClearAllLockedOnIOQueue() -> Bool {
+        do {
+            try Self.removeStorageFileIfPresent(at: storageURL)
+        } catch {
+            return false
+        }
+
+        stateLock.lock()
+        deviceProfiles.removeAll()
+        otherClustersByBucket.removeAll()
+        nextOtherClusterID = 1
+        stateLock.unlock()
+        return true
     }
 
     /// Removes all Owner prototypes and session `other_N` clusters for a single `AudioDeviceBucket`,

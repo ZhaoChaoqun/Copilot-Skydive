@@ -191,6 +191,7 @@ public final class AppState: ObservableObject {
     public static let singleDisplayDefaultsKey = "skydive.singleDisplay"
     public static let selectedDisplayIDDefaultsKey = "skydive.selectedDisplayID"
     public static let keepFocusAfterSubmitDefaultsKey = "skydive.keepFocusAfterSubmit"
+    public static let voiceInteractionModeDefaultsKey = "skydive.voiceInteractionMode"
 
     private let userDefaults: UserDefaults
 
@@ -236,6 +237,15 @@ public final class AppState: ObservableObject {
         }
     }
 
+    /// Voice interaction mode (`个人模式 / 会议助手 / 按键说话`), observed by MenuBarController and DesktopSession.
+    @Published public var voiceInteractionMode: VoiceInteractionMode {
+        didSet {
+            if oldValue != voiceInteractionMode {
+                onVoiceInteractionModeChanged?(voiceInteractionMode)
+            }
+        }
+    }
+
     // Independent Agent Cursor overlay
     @Published public var agentCursorVisible: Bool = false
     @Published public var agentCursorTarget: CGPoint = CGPoint(x: 640, y: 400)
@@ -265,6 +275,9 @@ public final class AppState: ObservableObject {
     public var onSubmitText: ((String) -> Void)?
     public var onSubmittedInk: ((SubmittedInkSnapshot) -> Void)?
     public var onVoiceCueSoundsEnabledChanged: ((Bool) -> Void)?
+    public var onVoiceInteractionModeChanged: ((VoiceInteractionMode) -> Void)?
+    public var onPushToTalkStateChanged: ((Bool) -> Void)?
+    public var onClearSpeakerProfiles: (() -> Void)?
     public var onFocusText: (() -> Void)?
     public var onReleaseFocus: (() -> Void)?
     public var isComposerHoldingKeyboardFocus: (() -> Bool)?
@@ -300,6 +313,13 @@ public final class AppState: ObservableObject {
         let savedSingle = userDefaults.object(forKey: Self.singleDisplayDefaultsKey) as? Bool ?? false
         let savedKeepFocus = userDefaults.object(forKey: Self.keepFocusAfterSubmitDefaultsKey) as? Bool ?? false
         let savedVoiceCues = VoiceCueSoundPlayer.resolveInitialEnabled(userDefaults: userDefaults)
+        let savedVoiceMode: VoiceInteractionMode = {
+            if let raw = userDefaults.string(forKey: Self.voiceInteractionModeDefaultsKey),
+               !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return VoiceInteractionMode.parse(raw)
+            }
+            return EnvConfig.shared.voiceInteractionMode
+        }()
         let savedSelectedID: CGDirectDisplayID? = {
             guard let num = userDefaults.object(forKey: Self.selectedDisplayIDDefaultsKey) as? NSNumber else {
                 return nil
@@ -312,9 +332,17 @@ public final class AppState: ObservableObject {
         self._selectedDisplayID = Published(initialValue: savedSelectedID)
         self._keepFocusAfterSubmit = Published(initialValue: savedKeepFocus)
         self._voiceCueSoundsEnabled = Published(initialValue: savedVoiceCues)
+        self._voiceInteractionMode = Published(initialValue: savedVoiceMode)
         self._clickEffectStyle = Published(initialValue: clickEffectStyle ?? ClickEffectStyle.loadSaved(defaults: userDefaults))
         if let cursorSpeedPreset {
             self.cursorSpeedPreset = cursorSpeedPreset
+        }
+    }
+
+    public func setVoiceInteractionMode(_ mode: VoiceInteractionMode, persist: Bool = true) {
+        voiceInteractionMode = mode
+        if persist {
+            userDefaults.set(mode.rawValue, forKey: Self.voiceInteractionModeDefaultsKey)
         }
     }
 
