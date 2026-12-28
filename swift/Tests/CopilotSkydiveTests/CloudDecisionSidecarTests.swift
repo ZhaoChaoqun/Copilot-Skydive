@@ -1,0 +1,1757 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import os
+import XCTest
+@testable import CopilotSkydive
+
+// MARK: - Deterministic Mock HTTP URLProtocol for Microsoft-Decision-1.1
+
+private final class MockDecisionHTTPProtocol: URLProtocol, @unchecked Sendable {
+    struct RecordedRequest: Sendable {
+        let method: String
+        let url: URL
+        let headers: [String: String]
+        let bodyData: Data
+    }
+
+    enum MockBehavior: Sendable {
+        case json(statusCode: Int, body: String, delayMs: UInt64 = 0)
+        case redirect(location: String, statusCode: Int = 302)
+    }
+
+    private static let lock = NSLock()
+    private static var handler: (@Sendable (RecordedRequest) -> MockBehavior)?
+    private static var recorded: [RecordedRequest] = []
+    private static var inFlightCount: Int = 0
+    private static var peakInFlightCount: Int = 0
+    private static var completedCount: Int = 0
+    private static var cancelledCount: Int = 0
+
+    static func reset(handler: (@Sendable (RecordedRequest) -> MockBehavior)? = nil) {
+        lock.withLock {
+            self.handler = handler
+            self.recorded.removeAll()
+            self.inFlightCount = 0
+            self.peakInFlightCount = 0
+            self.completedCount = 0
+            self.cancelledCount = 0
+        }
+    }
+
+    static var requests: [RecordedRequest] { lock.withLock { recorded } }
+    static var requestCount: Int { lock.withLock { recorded.count } }
+    static var postRequests: [RecordedRequest] { lock.withLock { recorded.filter { $0.method == "POST" } } }
+    static var getRequests: [RecordedRequest] { lock.withLock { recorded.filter { $0.method == "GET" } } }
+    static var peakConcurrency: Int { lock.withLock { peakInFlightCount } }
+    static var completedResponses: Int { lock.withLock { completedCount } }
+    static var cancelledTasks: Int { lock.withLock { cancelledCount } }
+
+    private let stopLock = NSLock()
+    private var isStopped = false
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let bodyData: Data = {
+            if let direct = request.httpBody { return direct }
+            guard let stream = request.httpBodyStream else { return Data() }
+            stream.open()
+            defer { stream.close() }
+            var out = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let n = stream.read(&buf, maxLength: buf.count)
+                if n > 0 { out.append(buf, count: n) } else { break }
+            }
+            return out
+        }()
+        let rec = RecordedRequest(
+            method: request.httpMethod ?? "GET",
+            url: request.url ?? URL(string: "https://invalid.local/")!,
+            headers: request.allHTTPHeaderFields ?? [:],
+            bodyData: bodyData
+        )
+        let currentHandler: (@Sendable (RecordedRequest) -> MockBehavior)? = Self.lock.withLock {
+            Self.recorded.append(rec)
+            Self.inFlightCount += 1
+            if Self.inFlightCount > Self.peakInFlightCount {
+                Self.peakInFlightCount = Self.inFlightCount
+            }
+            return Self.handler
+        }
+
+        let behavior = currentHandler?(rec) ?? .json(statusCode: 200, body: "{}", delayMs: 0)
+
+        let finish: @Sendable () -> Void = { [weak self] in
+            guard let self else { return }
+            let stopped = self.stopLock.withLock { self.isStopped }
+            Self.lock.withLock {
+                Self.inFlightCount = max(0, Self.inFlightCount - 1)
+                if !stopped { Self.completedCount += 1 }
+            }
+            guard !stopped else { return }
+            switch behavior {
+            case .json(let statusCode, let body, _):
+                let resp = HTTPURLResponse(
+                    url: rec.url,
+                    statusCode: statusCode,
+                    httpVersion: "HTTP/2.0",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                self.client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                self.client?.urlProtocol(self, didLoad: Data(body.utf8))
+                self.client?.urlProtocolDidFinishLoading(self)
+            case .redirect(let location, let statusCode):
+                let resp = HTTPURLResponse(
+                    url: rec.url,
+                    statusCode: statusCode,
+                    httpVersion: "HTTP/2.0",
+                    headerFields: ["Location": location]
+                )!
+                let targetURL = URL(string: location) ?? rec.url
+                var nextReq = self.request
+                nextReq.url = targetURL
+                self.client?.urlProtocol(self, wasRedirectedTo: nextReq, redirectResponse: resp)
+                // If the session delegate declines the redirect (`completionHandler(nil)`), deliver the 3xx response.
+                self.client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                self.client?.urlProtocolDidFinishLoading(self)
+            }
+        }
+
+        switch behavior {
+        case .json(_, _, let delayMs) where delayMs > 0:
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                deadline: .now() + .milliseconds(Int(delayMs)),
+                execute: finish
+            )
+        default:
+            DispatchQueue.global(qos: .userInitiated).async(execute: finish)
+        }
+    }
+
+    override func stopLoading() {
+        let shouldCountCancel = stopLock.withLock { () -> Bool in
+            if isStopped { return false }
+            isStopped = true
+            return true
+        }
+        if shouldCountCancel {
+            Self.lock.withLock {
+                // Only count explicit task cancellation while a request is still active in-flight.
+                if Self.inFlightCount > 0 {
+                    Self.cancelledCount += 1
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Deterministic Helpers
+
+private final class DecisionFakeClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: TimeInterval
+
+    init(start: TimeInterval = 500.0) { self.current = start }
+    var now: TimeInterval { lock.withLock { current } }
+    func advance(ms: Double) { lock.withLock { current += ms / 1000.0 } }
+}
+
+private final class DecisionAppLaunchRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var launches: [LocalPrepAppTarget] = []
+    func record(_ target: LocalPrepAppTarget) { lock.withLock { launches.append(target) } }
+    var targets: [LocalPrepAppTarget] { lock.withLock { launches } }
+    var count: Int { lock.withLock { launches.count } }
+}
+
+private actor DecisionControlledSSEHandle {
+    private var continuation: AsyncThrowingStream<Data, Error>.Continuation?
+    private var terminated = false
+
+    func attach(_ cont: AsyncThrowingStream<Data, Error>.Continuation) { continuation = cont }
+    func yieldSSE(_ payload: String) { continuation?.yield(Data(payload.utf8)) }
+    func finish() {
+        continuation?.finish()
+        continuation = nil
+    }
+    func markTerminated() { terminated = true }
+    var isTerminated: Bool { terminated }
+}
+
+private actor DecisionResponsesRecorder {
+    struct Entry {
+        let bodyData: Data
+        let handle: DecisionControlledSSEHandle
+    }
+
+    private var entries: [Entry] = []
+
+    func record(request: URLRequest, handle: DecisionControlledSSEHandle) {
+        entries.append(Entry(bodyData: request.httpBody ?? Data(), handle: handle))
+    }
+
+    func requestCount() -> Int { entries.count }
+    func handle(at idx: Int) -> DecisionControlledSSEHandle? {
+        guard idx >= 0 && idx < entries.count else { return nil }
+        return entries[idx].handle
+    }
+    func decodedBody(at idx: Int) throws -> [String: Any] {
+        guard idx >= 0 && idx < entries.count else { return [:] }
+        return (try JSONSerialization.jsonObject(with: entries[idx].bodyData) as? [String: Any]) ?? [:]
+    }
+    func userMessageText(at idx: Int) throws -> String {
+        let obj = try decodedBody(at: idx)
+        guard let input = obj["input"] as? [[String: Any]] else { return "" }
+        var texts: [String] = []
+        for item in input {
+            if let content = item["content"] as? [[String: Any]] {
+                for part in content {
+                    if let t = part["text"] as? String { texts.append(t) }
+                }
+            }
+        }
+        return texts.joined(separator: "\n")
+    }
+    func rawBodyText(at idx: Int) -> String {
+        guard idx >= 0 && idx < entries.count else { return "" }
+        return String(decoding: entries[idx].bodyData, as: UTF8.self)
+    }
+}
+
+// MARK: - CloudDecisionSidecarTests
+
+final class CloudDecisionSidecarTests: XCTestCase {
+
+    override func tearDown() {
+        MockDecisionHTTPProtocol.reset()
+        super.tearDown()
+    }
+
+    private static let verifiedCanStartResponseJSON = """
+    {"model":"microsoft-decision-1.1","answers":{"can_start_now":{"type":"noul","noul":0.9965},"is_cancel_or_correction":{"type":"noul","noul":0.0002}},"usage":{"input_tokens":265,"output_tokens":2}}
+    """
+
+    private static let holdResponseJSON = """
+    {"model":"microsoft-decision-1.1","answers":{"can_start_now":{"type":"noul","noul":0.42},"is_cancel_or_correction":{"type":"noul","noul":0.01}},"usage":{"input_tokens":250,"output_tokens":2}}
+    """
+
+    private static func makeInstalledCatalog() -> LocalInstalledAppCatalog {
+        LocalInstalledAppCatalog(installedApps: [
+            InstalledAppRecord(
+                canonicalName: "Microsoft Teams",
+                bundleID: "com.microsoft.teams2",
+                appURL: URL(fileURLWithPath: "/Applications/Microsoft Teams.app")
+            ),
+            InstalledAppRecord(
+                canonicalName: "Safari",
+                bundleID: "com.apple.Safari",
+                appURL: URL(fileURLWithPath: "/Applications/Safari.app")
+            ),
+            InstalledAppRecord(
+                canonicalName: "Google Chrome",
+                bundleID: "com.google.Chrome",
+                appURL: URL(fileURLWithPath: "/Applications/Google Chrome.app")
+            ),
+        ])
+    }
+
+    @MainActor
+    private func makeIsolatedState() throws -> (state: AppState, cleanup: () -> Void) {
+        let suiteName = "skydive.decision.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let state = AppState(userDefaults: defaults)
+        return (state, { defaults.removePersistentDomain(forName: suiteName) })
+    }
+
+    private func makeSolidFrame(displayID: CGDirectDisplayID = 801) throws -> CapturedFrame {
+        let width = 1280
+        let height = 720
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: cs,
+            bitmapInfo: bitmapInfo
+        ))
+        ctx.setFillColor(red: 0.10, green: 0.12, blue: 0.16, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let img = try XCTUnwrap(ctx.makeImage())
+        let geom = DisplayGeometry(
+            displayID: displayID,
+            originX: 0,
+            originY: 0,
+            screenWidth: 1280,
+            screenHeight: 720,
+            imageWidth: width,
+            imageHeight: height,
+            backingScaleFactor: 2.0
+        )
+        return CapturedFrame(
+            cgImage: img,
+            jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+            geometry: geom,
+            thumbnail: [UInt8](repeating: 32, count: 640),
+            capturedAt: CFAbsoluteTimeGetCurrent()
+        )
+    }
+
+    private func makeTelemetryFile() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-decision-telemetry-\(UUID().uuidString).jsonl")
+    }
+
+    private func readTelemetryRecords(at url: URL) throws -> [[String: Any]] {
+        let content = try String(contentsOf: url, encoding: .utf8)
+        return content.split(separator: "\n").compactMap { line in
+            guard let data = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return nil
+            }
+            return obj
+        }
+    }
+
+    private func sseCompletedPayload(responseID: String, deltas: [String]) -> String {
+        var out = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"\(responseID)\"}}\n\n"
+        for d in deltas {
+            let escaped = d
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+                .replacingOccurrences(of: "\n", with: "\\n")
+            out += "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"\(escaped)\"}\n\n"
+        }
+        out += "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"\(responseID)\",\"status\":\"completed\",\"usage\":{\"input_tokens\":120,\"output_tokens\":18}}}\n\n"
+        return out
+    }
+
+    @MainActor
+    private func waitUntil(
+        timeoutSeconds: TimeInterval = 2.0,
+        pollIntervalNs: UInt64 = 10_000_000,
+        condition: @escaping () async -> Bool
+    ) async -> Bool {
+        let deadline = CFAbsoluteTimeGetCurrent() + timeoutSeconds
+        while CFAbsoluteTimeGetCurrent() < deadline {
+            if await condition() { return true }
+            try? await Task.sleep(nanoseconds: pollIntervalNs)
+        }
+        return await condition()
+    }
+
+    @MainActor
+    private func makeSessionFixture(
+        envExtra: [String: String] = [:],
+        clock: DecisionFakeClock,
+        launchRecorder: DecisionAppLaunchRecorder = DecisionAppLaunchRecorder(),
+        telemetryURL: URL? = nil,
+        responsesRecorder: DecisionResponsesRecorder
+    ) throws -> (session: DesktopSession, state: AppState, cleanup: () -> Void) {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        var values: [String: String] = [
+            "AZURE_OPENAI_ENDPOINT": "https://chaoqun-skydive-jpe.openai.azure.com/",
+            "AZURE_OPENAI_API_KEY": "test-responses-key",
+            "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0",
+            "SKYDIVE_KV_WARMUP": "0",
+            "SKYDIVE_TELEMETRY": telemetryURL == nil ? "0" : "1",
+            "SKYDIVE_TELEMETRY_SCREENSHOTS": "0",
+            "SKYDIVE_JEV_MODE": "active",
+            "SKYDIVE_JEV_PREP_ENABLED": "1",
+            "SKYDIVE_CLOUD_DECISION_MODE": "active",
+            "SKYDIVE_DECISION_DEPLOYMENT": "ms-decision-1-1",
+            "SKYDIVE_DECISION_API_KEY": "test-decision-key",
+        ]
+        for (k, v) in envExtra { values[k] = v }
+        let cfg = EnvConfig(values: values)
+        let telemetry: TelemetryLogger
+        if let telemetryURL {
+            telemetry = TelemetryLogger(
+                config: cfg,
+                enabledOverride: true,
+                keepTextOverride: true,
+                eventsFileURL: telemetryURL
+            )
+        } else {
+            telemetry = TelemetryLogger(enabledOverride: false)
+        }
+        let frame = try makeSolidFrame()
+        let responsesClient = ResponsesClient(
+            config: cfg,
+            model: "gpt-6.1-terra",
+            sessionID: "decision-test-\(UUID().uuidString)",
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "test-responses-key"] },
+            streamExecutorOverride: { req in
+                let handle = DecisionControlledSSEHandle()
+                var capturedCont: AsyncThrowingStream<Data, Error>.Continuation!
+                let stream = AsyncThrowingStream<Data, Error> { cont in capturedCont = cont }
+                capturedCont.onTermination = { _ in Task { await handle.markTerminated() } }
+                await handle.attach(capturedCont)
+                await responsesRecorder.record(request: req, handle: handle)
+                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+        let sidecar = CloudDecisionSidecarClient(
+            config: cfg,
+            protocolClasses: [MockDecisionHTTPProtocol.self],
+            monotonicNowProvider: { clock.now }
+        )
+        let prepExecutor = LocalAppPrepExecutor(
+            launcher: { target in launchRecorder.record(target) },
+            frontmostBundleIDProvider: { "com.apple.finder" },
+            monotonicNowProvider: { clock.now }
+        )
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: responsesClient,
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Finder", bundleID: "com.apple.finder", pid: 801) },
+                postActionSleep: { _ in }
+            ),
+            jevDispatcher: JevClauseDispatcher(catalog: Self.makeInstalledCatalog()),
+            localAppPrepExecutor: prepExecutor,
+            cloudDecisionSidecar: sidecar
+        )
+        session.monotonicNowProvider = { clock.now }
+        session.nowProvider = { clock.now }
+        return (session, state, cleanup)
+    }
+
+    // MARK: - 1. EnvConfig Defaults & Endpoint Derivation
+
+    func testEnvConfigCloudDecisionDefaultsAndEndpointDerivation() {
+        let empty = EnvConfig(values: [:])
+        XCTAssertEqual(empty.cloudDecisionMode, .off, "Unconfigured deployment must default mode to off")
+        XCTAssertEqual(empty.decisionDeployment, "ms-decision-1-1")
+        XCTAssertEqual(empty.decisionMinElapsedMs, 1200.0, accuracy: 1e-6)
+        XCTAssertEqual(empty.decisionCadenceMs, 400.0, accuracy: 1e-6)
+        XCTAssertEqual(empty.decisionThreshold, 0.85, accuracy: 1e-6)
+        XCTAssertEqual(empty.decisionTimeoutMs, 850.0, accuracy: 1e-6)
+        XCTAssertEqual(empty.jevMode, .active)
+        XCTAssertTrue(empty.jevPrepEnabled)
+
+        let withDeployment = EnvConfig(values: ["SKYDIVE_DECISION_DEPLOYMENT": "ms-decision-1-1"])
+        XCTAssertEqual(withDeployment.cloudDecisionMode, .shadow, "Configured deployment without explicit mode defaults to shadow")
+
+        let active = EnvConfig(values: ["SKYDIVE_CLOUD_DECISION_MODE": "active"])
+        XCTAssertEqual(active.cloudDecisionMode, .active)
+        XCTAssertEqual(active.decisionDeployment, "ms-decision-1-1")
+
+        // Derived host conversion from `.openai.azure.com` & `.cognitiveservices.azure.com` -> `.services.ai.azure.com`
+        let fromOpenAI = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://chaoqun-skydive-jpe.openai.azure.com/"])
+        XCTAssertEqual(
+            CloudDecisionSidecarClient.resolveEndpointURL(config: fromOpenAI)?.absoluteString,
+            "https://chaoqun-skydive-jpe.services.ai.azure.com/providers/microsoft/v1/systemone"
+        )
+        let fromCogSvc = EnvConfig(values: [
+            "SKYDIVE_RESPONSES_ENDPOINT": "https://chaoqun-skydive-jpe.cognitiveservices.azure.com/openai/v1/responses"
+        ])
+        XCTAssertEqual(
+            CloudDecisionSidecarClient.resolveEndpointURL(config: fromCogSvc)?.absoluteString,
+            "https://chaoqun-skydive-jpe.services.ai.azure.com/providers/microsoft/v1/systemone"
+        )
+
+        // Explicit `SKYDIVE_DECISION_ENDPOINT` honored verbatim (host not rewritten).
+        let explicitHost = EnvConfig(values: ["SKYDIVE_DECISION_ENDPOINT": "https://custom-proxy.internal:8443"])
+        XCTAssertEqual(
+            CloudDecisionSidecarClient.resolveEndpointURL(config: explicitHost)?.absoluteString,
+            "https://custom-proxy.internal:8443/providers/microsoft/v1/systemone"
+        )
+        let explicitFull = EnvConfig(values: [
+            "SKYDIVE_DECISION_ENDPOINT": "https://chaoqun-skydive-jpe.services.ai.azure.com/providers/microsoft/v1/systemone"
+        ])
+        XCTAssertEqual(
+            CloudDecisionSidecarClient.resolveEndpointURL(config: explicitFull)?.absoluteString,
+            "https://chaoqun-skydive-jpe.services.ai.azure.com/providers/microsoft/v1/systemone"
+        )
+    }
+
+    // MARK: - 2. Mock HTTP Payload Shape, Noul Decoding, Validation & Privacy-Safe Telemetry
+
+    func testMockHTTPSystemOnePayloadNoulDecodingValidationAndPrivacySafeTelemetry() async throws {
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
+        }
+        let clock = DecisionFakeClock(start: 100.0)
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://chaoqun-skydive-jpe.openai.azure.com/",
+            "SKYDIVE_CLOUD_DECISION_MODE": "active",
+            "SKYDIVE_DECISION_DEPLOYMENT": "ms-decision-1-1",
+            "SKYDIVE_DECISION_API_KEY": "secret-decision-key",
+        ])
+        let client = CloudDecisionSidecarClient(
+            config: cfg,
+            protocolClasses: [MockDecisionHTTPProtocol.self],
+            monotonicNowProvider: { clock.now }
+        )
+
+        let secretTranscript = "打开 Safari 搜一下明天的天气，然后"
+        let result = await client.evaluate(snapshot: .init(
+            speechChainID: "chain_wire_1",
+            combinedText: secretTranscript,
+            chainStartedAtMonotonic: 98.5,
+            timestampMonotonic: 100.0,
+            frontmostApp: "Microsoft Teams",
+            activeTurnStatus: "idle"
+        ))
+
+        let verdict = try XCTUnwrap(result)
+        XCTAssertEqual(verdict.outcome, .dispatchEarly)
+        XCTAssertTrue(verdict.wouldDispatch)
+        XCTAssertEqual(verdict.canStartNow ?? -1, 0.9965, accuracy: 1e-6)
+        XCTAssertEqual(verdict.isCancelOrCorrection ?? -1, 0.0002, accuracy: 1e-6)
+
+        // Verify wire request shape.
+        let post = try XCTUnwrap(MockDecisionHTTPProtocol.postRequests.first)
+        XCTAssertEqual(
+            post.url.absoluteString,
+            "https://chaoqun-skydive-jpe.services.ai.azure.com/providers/microsoft/v1/systemone"
+        )
+        XCTAssertEqual(post.headers["api-key"], "secret-decision-key")
+        let bodyObj = try XCTUnwrap(JSONSerialization.jsonObject(with: post.bodyData) as? [String: Any])
+        XCTAssertEqual(bodyObj["model"] as? String, "ms-decision-1-1")
+        let stateObj = try XCTUnwrap(bodyObj["state"] as? [String: Any])
+        XCTAssertEqual(stateObj["user_partial_transcript"] as? String, secretTranscript)
+        XCTAssertEqual(stateObj["frontmost_app"] as? String, "Microsoft Teams")
+        XCTAssertEqual(stateObj["active_turn_status"] as? String, "idle")
+        let questions = try XCTUnwrap(bodyObj["questions"] as? [String: Any])
+        let qStart = try XCTUnwrap(questions["can_start_now"] as? [String: Any])
+        let qCancel = try XCTUnwrap(questions["is_cancel_or_correction"] as? [String: Any])
+        XCTAssertEqual(qStart["type"] as? String, "noul")
+        XCTAssertEqual(qCancel["type"] as? String, "noul")
+
+        // Verify privacy-safe telemetry NEVER contains raw transcript text.
+        let telemetryJSON = try String(
+            decoding: JSONSerialization.data(withJSONObject: verdict.telemetryFields),
+            as: UTF8.self
+        )
+        XCTAssertFalse(telemetryJSON.contains("Safari"), "Telemetry must NEVER leak raw transcript text")
+        XCTAssertFalse(telemetryJSON.contains("天气"), "Telemetry must NEVER leak raw transcript text")
+        XCTAssertEqual(verdict.telemetryFields["chain_id"] as? String, "chain_wire_1")
+        XCTAssertEqual(verdict.telemetryFields["would_dispatch"] as? Bool, true)
+
+        // Malformed / out-of-range noul scores must abstain cleanly.
+        XCTAssertNil(CloudDecisionSidecarClient.decodeScores(from: Data("{\"answers\":{\"can_start_now\":{\"type\":\"noul\",\"noul\":1.5},\"is_cancel_or_correction\":{\"type\":\"noul\",\"noul\":0.0}}}".utf8)))
+        XCTAssertNil(CloudDecisionSidecarClient.decodeScores(from: Data("{\"answers\":{\"can_start_now\":{\"type\":\"noul\",\"noul\":-0.1},\"is_cancel_or_correction\":{\"type\":\"noul\",\"noul\":0.0}}}".utf8)))
+        XCTAssertNil(CloudDecisionSidecarClient.decodeScores(from: Data("{\"answers\":{\"can_start_now\":{\"type\":\"noul\",\"noul\":true},\"is_cancel_or_correction\":{\"type\":\"noul\",\"noul\":0.0}}}".utf8)))
+        XCTAssertNil(CloudDecisionSidecarClient.decodeScores(from: Data("{\"answers\":{\"can_start_now\":{\"type\":\"choice\",\"noul\":0.9},\"is_cancel_or_correction\":{\"type\":\"noul\",\"noul\":0.0}}}".utf8)))
+    }
+
+    // MARK: - 3. Strict Redirect Rejection (`allow_redirects=False`)
+
+    func testRedirectIsRejectedWithoutFollowingAndReturnsAbstain() async throws {
+        MockDecisionHTTPProtocol.reset { _ in
+            .redirect(location: "https://evil.example.com/steal-token", statusCode: 302)
+        }
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_DECISION_ENDPOINT": "https://chaoqun-skydive-jpe.services.ai.azure.com",
+            "SKYDIVE_CLOUD_DECISION_MODE": "active",
+            "SKYDIVE_DECISION_API_KEY": "secret-token",
+        ])
+        let client = CloudDecisionSidecarClient(
+            config: cfg,
+            protocolClasses: [MockDecisionHTTPProtocol.self]
+        )
+
+        let result = await client.evaluate(snapshot: .init(
+            speechChainID: "chain_redirect",
+            combinedText: "查一下明天天气然后发给我",
+            chainStartedAtMonotonic: 10.0,
+            timestampMonotonic: 11.5,
+            frontmostApp: "Finder"
+        ))
+        let verdict = try XCTUnwrap(result)
+        XCTAssertEqual(verdict.outcome, .abstain)
+        XCTAssertEqual(verdict.abstainReason, "redirect_rejected")
+        XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, 1, "Redirect target must NEVER be requested")
+        XCTAssertFalse(
+            MockDecisionHTTPProtocol.requests.contains { $0.url.host == "evil.example.com" },
+            "Bearer/API-key must NEVER leak to redirect host"
+        )
+    }
+
+    // MARK: - 4. Non-Blocking Logical Timeout with Non-Destructive Connection Shielding
+
+    func testLogicalTimeoutReturnsPromptlyWhileUnderlyingHTTPTaskFinishesWithoutCancel() async throws {
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON, delayMs: 260)
+        }
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_DECISION_ENDPOINT": "https://chaoqun-skydive-jpe.services.ai.azure.com",
+            "SKYDIVE_CLOUD_DECISION_MODE": "active",
+            "SKYDIVE_DECISION_TIMEOUT_MS": "60",
+            "SKYDIVE_DECISION_API_KEY": "test-key",
+        ])
+        let client = CloudDecisionSidecarClient(
+            config: cfg,
+            protocolClasses: [MockDecisionHTTPProtocol.self]
+        )
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let result = await client.evaluate(snapshot: .init(
+            speechChainID: "chain_timeout",
+            combinedText: "查一下明天东京天气然后总结发给我",
+            chainStartedAtMonotonic: 10.0,
+            timestampMonotonic: 11.5,
+            frontmostApp: "Finder"
+        ))
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        let verdict = try XCTUnwrap(result)
+        XCTAssertEqual(verdict.outcome, .abstain)
+        XCTAssertEqual(verdict.abstainReason, "timeout")
+        XCTAssertLessThan(elapsedMs, 180.0, "Logical timeout must return promptly without waiting 260ms")
+
+        // Wait for the shielded HTTP task to finish cleanly (returning its warm HTTP/2 connection to the pool).
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(MockDecisionHTTPProtocol.cancelledTasks, 0, "Logical timeout must NOT cancel the underlying HTTP/2 task")
+        XCTAssertEqual(MockDecisionHTTPProtocol.completedResponses, 1, "Shielded HTTP task must finish cleanly to preserve pooled connection")
+    }
+
+    // MARK: - 5. Five-Gate Protection (Short Turn, 400ms Cadence, Delta Dedup, Single-Flight, Max-1 Dispatch, Warm-Up)
+
+    func testFiveGatesAndWarmUpLifecycle() async throws {
+        let clock = DecisionFakeClock(start: 200.0)
+        MockDecisionHTTPProtocol.reset { req in
+            if req.method == "GET" {
+                return .json(statusCode: 200, body: "")
+            }
+            let raw = String(decoding: req.bodyData, as: UTF8.self)
+            if raw.contains("发给我自己") {
+                return .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON, delayMs: 20)
+            }
+            return .json(statusCode: 200, body: Self.holdResponseJSON, delayMs: 80)
+        }
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_DECISION_ENDPOINT": "https://chaoqun-skydive-jpe.services.ai.azure.com",
+            "SKYDIVE_CLOUD_DECISION_MODE": "active",
+            "SKYDIVE_DECISION_API_KEY": "test-key",
+        ])
+        let client = CloudDecisionSidecarClient(
+            config: cfg,
+            protocolClasses: [MockDecisionHTTPProtocol.self],
+            monotonicNowProvider: { clock.now }
+        )
+
+        // Warm-up sends unauthenticated GET /, skips within 120s, and re-warms after 120s idle.
+        await client.warmUp()
+        XCTAssertEqual(MockDecisionHTTPProtocol.getRequests.count, 1)
+        XCTAssertNil(MockDecisionHTTPProtocol.getRequests.first?.headers["api-key"])
+        XCTAssertNil(MockDecisionHTTPProtocol.getRequests.first?.headers["Authorization"])
+        await client.warmUp()
+        XCTAssertEqual(MockDecisionHTTPProtocol.getRequests.count, 1, "Warm endpoint within 120s must not re-dial")
+        clock.advance(ms: 121_000)
+        await client.warmUp()
+        XCTAssertEqual(MockDecisionHTTPProtocol.getRequests.count, 2, "Cold endpoint after >=120s idle must re-warm")
+
+        let chainStart = clock.now
+
+        // Gate 1: < 1200ms short turn pays 0 calls.
+        clock.advance(ms: 1150)
+        let rShort = await client.evaluate(snapshot: .init(
+            speechChainID: "c5",
+            combinedText: "打开 Safari 搜天气",
+            chainStartedAtMonotonic: chainStart,
+            timestampMonotonic: clock.now,
+            frontmostApp: "Finder"
+        ))
+        XCTAssertNil(rShort)
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 0)
+
+        // Gate 2 + 3 + 4: First eligible tick at 1.20s fires call #1 (`hold`, 80ms delay).
+        // While call #1 is in flight, rapid partials overwrite pendingSnapshot without raising concurrency > 1.
+        clock.advance(ms: 50) // +1200ms
+        let followUps = OSAllocatedUnfairLock(initialState: [CloudDecisionResult]())
+        async let firstCall = client.evaluate(
+            snapshot: .init(
+                speechChainID: "c5",
+                combinedText: "查一下明天",
+                chainStartedAtMonotonic: chainStart,
+                timestampMonotonic: clock.now,
+                frontmostApp: "Finder"
+            ),
+            onFollowUpResult: { res in followUps.withLock { $0.append(res) } }
+        )
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        // Stale intermediate partial overwritten by latest pending snapshot while wall clock crosses >=400ms cadence.
+        clock.advance(ms: 250) // +1450ms
+        _ = await client.evaluate(snapshot: .init(
+            speechChainID: "c5",
+            combinedText: "查一下明天东",
+            chainStartedAtMonotonic: chainStart,
+            timestampMonotonic: clock.now,
+            frontmostApp: "Finder"
+        ))
+        clock.advance(ms: 200) // +1650ms (450ms after call #1 start)
+        _ = await client.evaluate(snapshot: .init(
+            speechChainID: "c5",
+            combinedText: "查一下明天东京天气",
+            chainStartedAtMonotonic: chainStart,
+            timestampMonotonic: clock.now,
+            frontmostApp: "Finder"
+        ))
+        let r1 = await firstCall
+        XCTAssertEqual(r1?.outcome, .hold)
+        XCTAssertEqual(MockDecisionHTTPProtocol.peakConcurrency, 1, "Single-flight must keep peak concurrency == 1")
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 2, "Only call #1 and latest pending snapshot should fire")
+        XCTAssertEqual(followUps.withLock { $0.count }, 1)
+
+        // Gate 3: < 400ms since last start (+1650 + 250 = +1900ms) -> skipped.
+        clock.advance(ms: 250)
+        let rTooSoon = await client.evaluate(snapshot: .init(
+            speechChainID: "c5",
+            combinedText: "查一下明天东京天气然后总结",
+            chainStartedAtMonotonic: chainStart,
+            timestampMonotonic: clock.now,
+            frontmostApp: "Finder"
+        ))
+        XCTAssertNil(rTooSoon)
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 2)
+
+        // Gate 4: >= 400ms (+2100ms) but only +1 CJK char ("然") -> skipped.
+        clock.advance(ms: 200)
+        let rTinyDelta = await client.evaluate(snapshot: .init(
+            speechChainID: "c5",
+            combinedText: "查一下明天东京天气然",
+            chainStartedAtMonotonic: chainStart,
+            timestampMonotonic: clock.now,
+            frontmostApp: "Finder"
+        ))
+        XCTAssertNil(rTinyDelta)
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 2)
+
+        // Gate 4 + Gate 5: +>=2 CJK chars ("发给我自己") at +2100ms -> triggers `.dispatchEarly` (call #3).
+        let rDispatch = await client.evaluate(snapshot: .init(
+            speechChainID: "c5",
+            combinedText: "查一下明天东京天气，然后发给我自己",
+            chainStartedAtMonotonic: chainStart,
+            timestampMonotonic: clock.now,
+            frontmostApp: "Finder"
+        ))
+        XCTAssertEqual(rDispatch?.outcome, .dispatchEarly)
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 3)
+
+        // Gate 5: Once dispatched, further partials on the same chain fire 0 calls!
+        clock.advance(ms: 700)
+        let rAfterDispatch = await client.evaluate(snapshot: .init(
+            speechChainID: "c5",
+            combinedText: "查一下明天东京天气，然后发给我自己说明天早点来",
+            chainStartedAtMonotonic: chainStart,
+            timestampMonotonic: clock.now,
+            frontmostApp: "Finder"
+        ))
+        XCTAssertNil(rAfterDispatch)
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 3, "At most 1 early dispatch per chain; polling must stop immediately")
+    }
+
+    // MARK: - 6. Cross-UID `u024` + `u025` SpeechChainTracker: Layer-0 Prep Short-Circuits Layer-1 Cloud
+
+    @MainActor
+    func testCrossUIDU024ToU025TriggersLocalAppPrepOnceAndShortCircuitsCloudDecision() async throws {
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
+        }
+        let clock = DecisionFakeClock(start: 100.0)
+        let launches = DecisionAppLaunchRecorder()
+        let responsesRecorder = DecisionResponsesRecorder()
+        let (session, state, cleanup) = try makeSessionFixture(
+            clock: clock,
+            launchRecorder: launches,
+            responsesRecorder: responsesRecorder
+        )
+        defer { cleanup() }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // u024: "打开 Teams" (0.0s .. 0.80s) -> single clause, no prep yet, 0 cloud calls (<1.2s).
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u024")
+        let initialChainID = try XCTUnwrap(session.speechChainTracker.activeChain?.chainID)
+        let initialStartedAt = try XCTUnwrap(session.speechChainTracker.activeChain?.startedAtMonotonic)
+        clock.advance(ms: 400)
+        session.dispatchEventForTesting(.userTranscript("打开 Teams", isFinal: false), telemetryUtteranceID: "u024")
+        clock.advance(ms: 400)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u024")
+        XCTAssertEqual(launches.count, 0)
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 0)
+
+        // 91ms pause -> u025 starts! Must inherit SAME chainID and SAME startedAtMonotonic clock!
+        clock.advance(ms: 91)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u025")
+        XCTAssertEqual(session.speechChainTracker.activeChain?.chainID, initialChainID, "u025 within <=1200ms must inherit u024 speechChainID")
+        XCTAssertEqual(
+            session.speechChainTracker.activeChain?.startedAtMonotonic ?? -1,
+            initialStartedAt,
+            accuracy: 1e-6,
+            "u025 must NOT reset chainStartedAt monotonic clock"
+        )
+
+        // u024 Final ("打开 Teams") arrives while u025 is speaking -> deferred into unactedVoiceBuffer + chain.
+        clock.advance(ms: 60)
+        session.dispatchEventForTesting(.userTranscript("打开 Teams", isFinal: true), telemetryUtteranceID: "u024")
+
+        // u025 live partial at t+1250ms (>= 1200ms!): Layer-0 MUST trigger NSWorkspace Teams ONCE
+        // AND short-circuit Layer-1 cloud Decision (0 cloud POST calls!).
+        clock.advance(ms: 300) // total elapsed = 1251ms >= 1200ms
+        session.dispatchEventForTesting(.userTranscript("给我自己发一条消息", isFinal: false), telemetryUtteranceID: "u025")
+        let launched = await waitUntil { launches.count == 1 }
+        XCTAssertTrue(launched, "Cross-UID u024+u025 must trigger Layer-0 LocalAppPrepExecutor for Teams")
+        XCTAssertEqual(launches.targets.first?.bundleID, "com.microsoft.teams2")
+        XCTAssertEqual(session.speechChainTracker.activeChain?.isClaimedByLocalPrep, true)
+
+        // Further u025 partial at t+1800ms must NOT open Teams twice and must keep cloud calls at 0.
+        clock.advance(ms: 550)
+        session.dispatchEventForTesting(.userTranscript("给我自己发一条消息说明天早一点来", isFinal: false), telemetryUtteranceID: "u025")
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(launches.count, 1, "Teams must NEVER be opened twice")
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 0, "CLAIMED_BY_LOCAL_PREP must short-circuit Layer-1 cloud Decision (0 cloud calls)")
+
+        // u025 Final submits with coalesced u024+u025 AND Tier-2 `[Prep executed: Opened Microsoft Teams locally ...]`.
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.userTranscript("给我自己发一条消息说明天早一点来", isFinal: true), telemetryUtteranceID: "u025")
+        let submitted = await waitUntil { await responsesRecorder.requestCount() == 1 }
+        XCTAssertTrue(submitted)
+        let reqBody = await responsesRecorder.rawBodyText(at: 0)
+        XCTAssertTrue(reqBody.contains("[Prep executed: Opened Microsoft Teams locally"), "Final turn must carry Tier-2 local prep receipt")
+    }
+
+    // MARK: - 7. General Non-App Compound Utterance & Pure-Cloud (`SKYDIVE_JEV_PREP_ENABLED=false`) Early Dispatch
+
+    @MainActor
+    func testPureCloudModeDispatchesEarlyTurnWithTier2LivePartialHeaderAndZeroTier1Mutation() async throws {
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
+        }
+        let clock = DecisionFakeClock(start: 300.0)
+        let launches = DecisionAppLaunchRecorder()
+        let responsesRecorder = DecisionResponsesRecorder()
+        let telemetryURL = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: telemetryURL) }
+
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "0"],
+            clock: clock,
+            launchRecorder: launches,
+            telemetryURL: telemetryURL,
+            responsesRecorder: responsesRecorder
+        )
+        defer { cleanup() }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_cloud_1")
+        clock.advance(ms: 1300) // >= 1200ms
+        session.dispatchEventForTesting(
+            .userTranscript("打开 Safari 搜一下明天的天气，然后", isFinal: false),
+            telemetryUtteranceID: "u_cloud_1"
+        )
+
+        let earlyDispatched = await waitUntil { await responsesRecorder.requestCount() == 1 }
+        XCTAssertTrue(earlyDispatched, "Cloud Decision active verdict must directly dispatch early planner turn")
+        XCTAssertEqual(launches.count, 0, "With SKYDIVE_JEV_PREP_ENABLED=0, local NSWorkspace prep must not run")
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 1)
+
+        let bodyObj = try await responsesRecorder.decodedBody(at: 0)
+        let userText = try await responsesRecorder.userMessageText(at: 0)
+        XCTAssertTrue(userText.contains(DesktopSession.livePartialTier2Header), "Early turn must include Tier-2 [Live partial ...] header")
+        XCTAssertTrue(userText.contains("打开 Safari 搜一下明天的天气，然后"))
+
+        // Verify ZERO Tier-1 system prompt mutation (Tier-1 `instructions` must NOT contain `[Live partial`).
+        let tier1Instructions = (bodyObj["instructions"] as? String) ?? ""
+        XCTAssertFalse(tier1Instructions.contains("[Live partial"), "Tier-1 system prompt must remain 100% immutable")
+
+        // Verify privacy-safe `voice.cloud_decision_tick` telemetry logged without raw transcript text.
+        session.telemetry.flush()
+        let records = try readTelemetryRecords(at: telemetryURL)
+        let tick = try XCTUnwrap(records.first { ($0["name"] as? String) == "voice.cloud_decision_tick" })
+        XCTAssertEqual(tick["outcome"] as? String, "dispatch_early")
+        XCTAssertEqual(tick["would_dispatch"] as? Bool, true)
+        let tickJSON = try String(decoding: JSONSerialization.data(withJSONObject: tick), as: UTF8.self)
+        XCTAssertFalse(tickJSON.contains("Safari"), "voice.cloud_decision_tick must never log raw transcript text")
+
+        // Part B: With `SKYDIVE_JEV_PREP_ENABLED=1` (default), a general non-app compound utterance
+        // still routes through Layer-1 CloudDecisionSidecarClient and dispatches an early turn.
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
+        }
+        let clockB = DecisionFakeClock(start: 350.0)
+        let recorderB = DecisionResponsesRecorder()
+        let launchesB = DecisionAppLaunchRecorder()
+        let (sessionB, stateB, cleanupB) = try makeSessionFixture(
+            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "1"],
+            clock: clockB,
+            launchRecorder: launchesB,
+            responsesRecorder: recorderB
+        )
+        defer { cleanupB() }
+        await sessionB.wireRealtimeEventsForTesting()
+        stateB.isVoiceActive = true
+        stateB.phase = .listening
+
+        sessionB.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_non_app_1")
+        clockB.advance(ms: 1300)
+        sessionB.dispatchEventForTesting(
+            .userTranscript("查一下明天东京的天气，然后总结一下", isFinal: false),
+            telemetryUtteranceID: "u_non_app_1"
+        )
+        let nonAppDispatched = await waitUntil { await recorderB.requestCount() == 1 }
+        XCTAssertTrue(nonAppDispatched, "General non-app compound utterance must trigger Cloud Decision early dispatch even with local prep enabled")
+        XCTAssertEqual(launchesB.count, 0)
+        let userTextB = try await recorderB.userMessageText(at: 0)
+        XCTAssertTrue(userTextB.contains(DesktopSession.livePartialTier2Header))
+    }
+
+    // MARK: - 8. Branch 1: Early Turn Already Completed -> Continues on `previous_response_id`
+
+    @MainActor
+    func testBranch1EarlyTurnAlreadyCompletedContinuesOnPreviousResponseIDWithRemainingInstructions() async throws {
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
+        }
+        let clock = DecisionFakeClock(start: 400.0)
+        let responsesRecorder = DecisionResponsesRecorder()
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "0"],
+            clock: clock,
+            responsesRecorder: responsesRecorder
+        )
+        defer { cleanup() }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // 1. Trigger early planner turn via Cloud Decision.
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_b1")
+        clock.advance(ms: 1300)
+        let partial = "打开 Safari 搜一下明天的天气，然后"
+        session.dispatchEventForTesting(.userTranscript(partial, isFinal: false), telemetryUtteranceID: "u_b1")
+        let req1Sent = await waitUntil { await responsesRecorder.requestCount() == 1 }
+        XCTAssertTrue(req1Sent)
+
+        // 2. Complete the early turn cleanly BEFORE Final arrives (commits `previous_response_id = "resp_early_b1"`).
+        let rawH1 = await responsesRecorder.handle(at: 0)
+        let h1 = try XCTUnwrap(rawH1)
+        await h1.yieldSSE(sseCompletedPayload(
+            responseID: "resp_early_b1",
+            deltas: ["ink text1 white 24 200,200:Started weather search\nstop\n"]
+        ))
+        await h1.finish()
+        let completedEarly = await waitUntil { !session.isEarlyPlannerTurnRunningForTesting && session.hasActiveEarlyPlannerTurnForTesting }
+        XCTAssertTrue(completedEarly, "Early turn should finish cleanly while awaiting Final for Branch 1")
+
+        // 3. Full Final arrives -> Branch 1 must continue on `previous_response_id = "resp_early_b1"` with Tier-2 header!
+        clock.advance(ms: 300)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_b1")
+        let fullFinal = "打开 Safari 搜一下明天的天气，然后把结果发给我自己"
+        session.dispatchEventForTesting(.userTranscript(fullFinal, isFinal: true), telemetryUtteranceID: "u_b1")
+
+        let req2Sent = await waitUntil { await responsesRecorder.requestCount() == 2 }
+        XCTAssertTrue(req2Sent, "Branch 1 must dispatch continuation turn for remaining clause")
+
+        let req2Obj = try await responsesRecorder.decodedBody(at: 1)
+        let req2Text = try await responsesRecorder.userMessageText(at: 1)
+        XCTAssertEqual(
+            req2Obj["previous_response_id"] as? String,
+            "resp_early_b1",
+            "Branch 1 must continue directly on the early turn's committed previous_response_id"
+        )
+        XCTAssertTrue(
+            req2Text.contains("[User finished speaking; earlier partial \"\(partial)\" already started"),
+            "Branch 1 must inject Tier-2 early-turn continuation notice"
+        )
+        XCTAssertTrue(req2Text.contains(fullFinal))
+    }
+
+    // MARK: - 9. Branch 2: Running Early Turn + Additive Final Continues Without Cancelling & Identical Final No-Ops
+
+    @MainActor
+    func testBranch2RunningEarlyTurnQueuesAdditiveFinalWithoutCancellingAndIdenticalFinalDoesNotDuplicate() async throws {
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
+        }
+        let clock = DecisionFakeClock(start: 500.0)
+        let responsesRecorder = DecisionResponsesRecorder()
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "0"],
+            clock: clock,
+            responsesRecorder: responsesRecorder
+        )
+        defer { cleanup() }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // Part A: Early turn still in-flight when additive Final arrives -> MUST NOT cancel stream 1!
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_b2_add")
+        clock.advance(ms: 1300)
+        let partial = "查一下明天东京的天气，然后"
+        session.dispatchEventForTesting(.userTranscript(partial, isFinal: false), telemetryUtteranceID: "u_b2_add")
+        let req1Sent = await waitUntil { await responsesRecorder.requestCount() == 1 }
+        XCTAssertTrue(req1Sent)
+        let rawH1 = await responsesRecorder.handle(at: 0)
+        let h1 = try XCTUnwrap(rawH1)
+
+        // Deliver additive Final while Stream 1 is STILL open / awaiting TTFT.
+        clock.advance(ms: 250)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_b2_add")
+        let fullFinal = "查一下明天东京的天气，然后总结发给我自己"
+        session.dispatchEventForTesting(.userTranscript(fullFinal, isFinal: true), telemetryUtteranceID: "u_b2_add")
+        try? await Task.sleep(nanoseconds: 60_000_000)
+
+        let h1TerminatedDuringSpeech = await h1.isTerminated
+        XCTAssertFalse(h1TerminatedDuringSpeech, "Branch 2 must NOT brutally cancel an in-progress good first step")
+        let countBeforeStep1Done = await responsesRecorder.requestCount()
+        XCTAssertEqual(countBeforeStep1Done, 1, "Continuation must wait for step 1 rather than aborting it mid-flight")
+
+        // Now Step 1 completes (`stop`) -> queued additive Final hands off seamlessly on `previous_response_id = "resp_early_b2"`!
+        await h1.yieldSSE(sseCompletedPayload(
+            responseID: "resp_early_b2",
+            deltas: ["ink text1 white 24 220,220:Checking Tokyo weather\nstop\n"]
+        ))
+        await h1.finish()
+
+        let req2Sent = await waitUntil { await responsesRecorder.requestCount() == 2 }
+        XCTAssertTrue(req2Sent, "Branch 2 queued Final must automatically execute once Step 1 finishes")
+        let req2Obj = try await responsesRecorder.decodedBody(at: 1)
+        let req2Text = try await responsesRecorder.userMessageText(at: 1)
+        XCTAssertEqual(req2Obj["previous_response_id"] as? String, "resp_early_b2")
+        XCTAssertTrue(req2Text.contains("[User finished speaking; earlier partial \"\(partial)\" already started"))
+        XCTAssertTrue(req2Text.contains(fullFinal))
+
+        // Complete req2 cleanly before Part B.
+        let rawH2 = await responsesRecorder.handle(at: 1)
+        let h2 = try XCTUnwrap(rawH2)
+        await h2.yieldSSE(sseCompletedPayload(responseID: "resp_b2_done", deltas: ["stop\n"]))
+        await h2.finish()
+        _ = await waitUntil { !session.hasActiveEarlyPlannerTurnForTesting && state.phase == .listening }
+
+        // Part B: Exact identical Final (outer whitespace only) -> MUST NOT dispatch a duplicate turn!
+        clock.advance(ms: 2000)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_b2_same")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("查一下明天上海天气", isFinal: false), telemetryUtteranceID: "u_b2_same")
+        let req3Sent = await waitUntil { await responsesRecorder.requestCount() == 3 }
+        XCTAssertTrue(req3Sent)
+        let rawH3 = await responsesRecorder.handle(at: 2)
+        let h3 = try XCTUnwrap(rawH3)
+
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_b2_same")
+        session.dispatchEventForTesting(.userTranscript("  查一下明天上海天气  ", isFinal: true), telemetryUtteranceID: "u_b2_same")
+        await h3.yieldSSE(sseCompletedPayload(responseID: "resp_b2_same", deltas: ["stop\n"]))
+        await h3.finish()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        let finalCount = await responsesRecorder.requestCount()
+        XCTAssertEqual(finalCount, 3, "Identical Final must NOT trigger a duplicate turn")
+    }
+
+    // MARK: - 10. Branch 3: Contradiction / Brake Immediately Cancels In-Flight Early Turn
+
+    @MainActor
+    func testBranch3ContradictionAndBrakeCancelInFlightEarlyTurnImmediately() async throws {
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
+        }
+        let clock = DecisionFakeClock(start: 600.0)
+        let responsesRecorder = DecisionResponsesRecorder()
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "0"],
+            clock: clock,
+            responsesRecorder: responsesRecorder
+        )
+        defer { cleanup() }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // Part A: Target contradiction (`lexical_rewrite`: Safari -> Chrome) cancels stream 1 & replans!
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_b3_rewrite")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("打开 Safari 搜一下明天的天气", isFinal: false), telemetryUtteranceID: "u_b3_rewrite")
+        let req1Sent = await waitUntil { await responsesRecorder.requestCount() == 1 }
+        XCTAssertTrue(req1Sent)
+        let rawH1 = await responsesRecorder.handle(at: 0)
+        let h1 = try XCTUnwrap(rawH1)
+
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_b3_rewrite")
+        session.dispatchEventForTesting(.userTranscript("打开 Chrome 搜一下明天的天气", isFinal: true), telemetryUtteranceID: "u_b3_rewrite")
+
+        let h1Cancelled = await waitUntil { await h1.isTerminated }
+        XCTAssertTrue(h1Cancelled, "Branch 3 contradiction must immediately cancel in-flight early stream")
+        let req2Sent = await waitUntil { await responsesRecorder.requestCount() == 2 }
+        XCTAssertTrue(req2Sent, "Branch 3 contradiction must immediately replan from full Final")
+        let req2Text = try await responsesRecorder.userMessageText(at: 1)
+        XCTAssertTrue(req2Text.contains("打开 Chrome 搜一下明天的天气"))
+        XCTAssertFalse(req2Text.contains("[User finished speaking; earlier partial"), "Replan must not claim cancelled partial already succeeded")
+
+        // Complete req2 cleanly before Part B.
+        let rawH2 = await responsesRecorder.handle(at: 1)
+        let h2 = try XCTUnwrap(rawH2)
+        await h2.yieldSSE(sseCompletedPayload(responseID: "resp_b3_replan", deltas: ["stop\n"]))
+        await h2.finish()
+        _ = await waitUntil { state.phase == .listening }
+
+        // Part B: Pure cancel / brake Final ("算了") cancels in-flight early stream and sends ZERO replan!
+        clock.advance(ms: 2000)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_b3_cancel")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("查一下明天东京天气，然后", isFinal: false), telemetryUtteranceID: "u_b3_cancel")
+        let req3Sent = await waitUntil { await responsesRecorder.requestCount() == 3 }
+        XCTAssertTrue(req3Sent)
+        let rawH3 = await responsesRecorder.handle(at: 2)
+        let h3 = try XCTUnwrap(rawH3)
+
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_b3_cancel")
+        session.dispatchEventForTesting(.userTranscript("算了", isFinal: true), telemetryUtteranceID: "u_b3_cancel")
+
+        let h3Cancelled = await waitUntil { await h3.isTerminated }
+        XCTAssertTrue(h3Cancelled, "Pure cancel Final must immediately cancel in-flight early stream")
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        let finalCount = await responsesRecorder.requestCount()
+        XCTAssertEqual(finalCount, 3, "Pure cancel must stop cleanly without sending a replan request")
+        XCTAssertFalse(session.hasActiveEarlyPlannerTurnForTesting)
+    }
+
+    // MARK: - 11. Round-1 Playbook B P1 Negative Controls (Fixes 1–7)
+
+    @MainActor
+    func testP1_1RevisedPartialSearchAliceToBobDiscardsStaleVerdictAndEvaluatesBob() async throws {
+        // Round-2 #1: Word/token-boundary prefix checks must reject mid-word, mid-number, and token-joining extensions.
+        XCTAssertFalse(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Search Ann", currentText: "Search Anna"))
+        XCTAssertFalse(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Type 1", currentText: "Type 10"))
+        XCTAssertFalse(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Type 1", currentText: "Type 1.5"))
+        XCTAssertFalse(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Open a", currentText: "Open a.com"))
+        XCTAssertFalse(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "file", currentText: "file_2"))
+        XCTAssertFalse(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "1", currentText: "1,000"))
+        XCTAssertFalse(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Set 10", currentText: "Set 10%"))
+        XCTAssertTrue(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Search Ann", currentText: "Search Ann and reply"))
+        XCTAssertTrue(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Type 1", currentText: "Type 1, then save"))
+        if case .contradictionOrCancel = EarlyTurnFinalClassification.classify(dispatchedPartial: "Search Ann", fullFinal: "Search Anna") {
+            // Expected
+        } else {
+            XCTFail("'Search Ann' -> 'Search Anna' must not classify as additive")
+        }
+        if case .contradictionOrCancel = EarlyTurnFinalClassification.classify(dispatchedPartial: "Type 1", fullFinal: "Type 10") {
+            // Expected
+        } else {
+            XCTFail("'Type 1' -> 'Type 10' must not classify as additive")
+        }
+        if case .contradictionOrCancel = EarlyTurnFinalClassification.classify(dispatchedPartial: "Type 1", fullFinal: "Type 1.5") {
+            // Expected
+        } else {
+            XCTFail("'Type 1' -> 'Type 1.5' must not classify as additive")
+        }
+        if case .contradictionOrCancel = EarlyTurnFinalClassification.classify(dispatchedPartial: "Open a", fullFinal: "Open a.com") {
+            // Expected
+        } else {
+            XCTFail("'Open a' -> 'Open a.com' must not classify as additive")
+        }
+
+        // Round-2 #2: Even when Alice completes in 100ms (<400ms cadence) while Bob is pending,
+        // Bob is NOT dropped — the sidecar schedules a delayed retry for the remaining cadence window and dispatches Bob!
+        MockDecisionHTTPProtocol.reset { req in
+            let raw = String(decoding: req.bodyData, as: UTF8.self)
+            if raw.contains("Search Alice") {
+                return .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON, delayMs: 100)
+            }
+            return .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON, delayMs: 10)
+        }
+        let liveClockOffset: TimeInterval = 0
+        let responsesRecorder = DecisionResponsesRecorder()
+        let realNow: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime + liveClockOffset }
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://chaoqun-skydive-jpe.openai.azure.com/",
+            "AZURE_OPENAI_API_KEY": "test-responses-key",
+            "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0",
+            "SKYDIVE_KV_WARMUP": "0",
+            "SKYDIVE_TELEMETRY": "0",
+            "SKYDIVE_JEV_MODE": "active",
+            "SKYDIVE_JEV_PREP_ENABLED": "0",
+            "SKYDIVE_CLOUD_DECISION_MODE": "active",
+            "SKYDIVE_DECISION_DEPLOYMENT": "ms-decision-1-1",
+            "SKYDIVE_DECISION_CADENCE_MS": "220",
+            "SKYDIVE_DECISION_API_KEY": "test-decision-key",
+        ])
+        let frame = try makeSolidFrame()
+        let responsesClient = ResponsesClient(
+            config: cfg,
+            model: "gpt-6.1-terra",
+            sessionID: "decision-p1-1-r2",
+            telemetry: TelemetryLogger(enabledOverride: false),
+            headersProviderOverride: { ["api-key": "test-responses-key"] },
+            streamExecutorOverride: { req in
+                let handle = DecisionControlledSSEHandle()
+                var capturedCont: AsyncThrowingStream<Data, Error>.Continuation!
+                let stream = AsyncThrowingStream<Data, Error> { cont in capturedCont = cont }
+                capturedCont.onTermination = { _ in Task { await handle.markTerminated() } }
+                await handle.attach(capturedCont)
+                await responsesRecorder.record(request: req, handle: handle)
+                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+        let sidecar = CloudDecisionSidecarClient(
+            config: cfg,
+            protocolClasses: [MockDecisionHTTPProtocol.self],
+            monotonicNowProvider: realNow
+        )
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: responsesClient,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Finder", bundleID: "com.apple.finder", pid: 801) },
+                postActionSleep: { _ in }
+            ),
+            jevDispatcher: JevClauseDispatcher(catalog: Self.makeInstalledCatalog()),
+            cloudDecisionSidecar: sidecar
+        )
+        let syntheticStartOffset = realNow() - 1.35
+        var usePastStart = true
+        session.monotonicNowProvider = { usePastStart ? syntheticStartOffset : realNow() }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_p1_rev")
+        usePastStart = false
+        session.dispatchEventForTesting(.userTranscript("Search Alice", isFinal: false), telemetryUtteranceID: "u_p1_rev")
+
+        // Wait until Alice is in flight, then revise to Bob ONLY ~30ms later (Alice finishes at 100ms < 220ms cadence!).
+        let aliceSent = await waitUntil { MockDecisionHTTPProtocol.postRequests.count == 1 }
+        XCTAssertTrue(aliceSent)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        session.dispatchEventForTesting(.userTranscript("Search Bob", isFinal: false), telemetryUtteranceID: "u_p1_rev")
+
+        // Alice completes at ~100ms (< 220ms cadence), discards stale verdict, preserves Bob, and retries after remaining ~120ms!
+        let dispatched = await waitUntil(timeoutSeconds: 1.5) { await responsesRecorder.requestCount() == 1 }
+        XCTAssertTrue(dispatched, "Revised partial 'Search Bob' must NOT be dropped when Alice finishes before cadence window")
+        let reqText = try await responsesRecorder.userMessageText(at: 0)
+        XCTAssertTrue(reqText.contains("Search Bob"), "Early turn must dispatch revised 'Search Bob', got: \(reqText)")
+        XCTAssertFalse(reqText.contains("Search Alice"), "Stale 'Search Alice' verdict must NEVER be dispatched")
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 2, "Both Alice (discarded) and Bob (retried after cadence) should be scored")
+    }
+
+    @MainActor
+    func testP1_2IdleBrakeInvalidatesInFlightCloudDecision() async throws {
+        MockDecisionHTTPProtocol.reset { _ in
+            // Delay positive verdict so idle "算了" brake arrives while cloud Decision is still in flight.
+            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON, delayMs: 140)
+        }
+        let clock = DecisionFakeClock(start: 800.0)
+        let responsesRecorder = DecisionResponsesRecorder()
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "0"],
+            clock: clock,
+            responsesRecorder: responsesRecorder
+        )
+        defer { cleanup() }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_p1_brake")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("查一下明天东京天气，然后", isFinal: false), telemetryUtteranceID: "u_p1_brake")
+
+        let cloudInFlight = await waitUntil { MockDecisionHTTPProtocol.postRequests.count == 1 }
+        XCTAssertTrue(cloudInFlight)
+
+        // Idle partial triggers brake BEFORE the in-flight cloud response returns.
+        clock.advance(ms: 50)
+        session.dispatchEventForTesting(.userTranscript("算了", isFinal: false), telemetryUtteranceID: "u_p1_brake")
+        XCTAssertEqual(session.speechChainTracker.activeChain?.braked, true)
+
+        // Wait well past the 140ms delayed cloud response -> ZERO early planner turns may dispatch!
+        try? await Task.sleep(nanoseconds: 240_000_000)
+        let dispatchedCount = await responsesRecorder.requestCount()
+        XCTAssertEqual(dispatchedCount, 0, "Idle brake must invalidate in-flight cloud Decision and NEVER dispatch cancelled plan")
+        XCTAssertFalse(session.hasActiveEarlyPlannerTurnForTesting)
+    }
+
+    @MainActor
+    func testP1_3AnonymousAndUntrackedUIDNeverHijackActiveChain() async throws {
+        // Unit verification on SpeechChainTracker directly.
+        var tracker = SpeechChainTracker()
+        let (chain, _) = tracker.onSpeechStarted(utteranceID: "u_real_1", at: 100.0, hasUnactedPrior: false)
+        XCTAssertTrue(tracker.matchesChain(utteranceID: "u_real_1", chainID: chain.chainID))
+        XCTAssertFalse(tracker.matchesChain(utteranceID: nil, chainID: chain.chainID), "Anonymous nil UID must NEVER match active chain")
+        XCTAssertFalse(tracker.matchesChain(utteranceID: "", chainID: chain.chainID), "Empty UID must NEVER match active chain")
+        XCTAssertFalse(tracker.matchesChain(utteranceID: "u_stranger", chainID: chain.chainID), "Untracked UID must NEVER match active chain")
+
+        // Unknown / nil UIDs must not attach or mutate active chain via stop / deferred / partial.
+        tracker.onSpeechStopped(utteranceID: nil, at: 100.5)
+        tracker.onSpeechStopped(utteranceID: "u_stranger", at: 100.6)
+        XCTAssertNil(tracker.activeChain?.lastSegmentEndedAtMonotonic, "Untracked/anonymous stop must not mutate chain stop time")
+        XCTAssertNil(tracker.recordDeferredFinal("unrelated", utteranceID: nil, at: 100.7))
+        XCTAssertNil(tracker.recordDeferredFinal("unrelated", utteranceID: "u_stranger", at: 100.7))
+        XCTAssertNil(tracker.updateLivePartial("unrelated", utteranceID: nil, at: 100.8))
+        XCTAssertNil(tracker.updateLivePartial("unrelated", utteranceID: "u_stranger", at: 100.8))
+        XCTAssertEqual(tracker.activeChain?.utteranceIDs, ["u_real_1"])
+        XCTAssertEqual(tracker.activeChain?.livePartialText, "")
+
+        // Integration verification: late anonymous Final (`telemetryUtteranceID: nil`) must NEVER hijack an active early turn!
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
+        }
+        let clock = DecisionFakeClock(start: 900.0)
+        let responsesRecorder = DecisionResponsesRecorder()
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "0"],
+            clock: clock,
+            responsesRecorder: responsesRecorder
+        )
+        defer { cleanup() }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_chain_owner")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("查一下明天东京天气，然后", isFinal: false), telemetryUtteranceID: "u_chain_owner")
+        let req1Sent = await waitUntil { await responsesRecorder.requestCount() == 1 }
+        XCTAssertTrue(req1Sent)
+        let rawH1 = await responsesRecorder.handle(at: 0)
+        let h1 = try XCTUnwrap(rawH1)
+
+        // Complete the early turn so it awaits `u_chain_owner`'s real Final.
+        await h1.yieldSSE(sseCompletedPayload(responseID: "resp_owner_early", deltas: ["stop\n"]))
+        await h1.finish()
+        let earlyWaiting = await waitUntil { session.hasActiveEarlyPlannerTurnForTesting && !session.isEarlyPlannerTurnRunningForTesting }
+        XCTAssertTrue(earlyWaiting)
+
+        // An unrelated anonymous Final (`telemetryUtteranceID: nil`) arrives -> must NOT match `u_chain_owner`'s early chain!
+        let ownerChainID = try XCTUnwrap(session.speechChainTracker.activeChain?.chainID)
+        XCTAssertFalse(session.speechChainTracker.matchesChain(utteranceID: nil, chainID: ownerChainID))
+        XCTAssertFalse(session.speechChainTracker.matchesChain(utteranceID: "u_late_other", chainID: ownerChainID))
+    }
+
+    @MainActor
+    func testP1_4StrictIdenticalFinalNeverSwallowsCaseOrInternalPunctuationRevisions() async throws {
+        // Pure classifier checks:
+        XCTAssertEqual(
+            EarlyTurnFinalClassification.classify(dispatchedPartial: "Type ABC", fullFinal: "  Type ABC  "),
+            .identical,
+            "Exact match after trimming outer whitespace must be .identical"
+        )
+        if case .contradictionOrCancel = EarlyTurnFinalClassification.classify(dispatchedPartial: "Type ABC", fullFinal: "Type abc") {
+            // Expected: case revision is NEVER swallowed as identical!
+        } else {
+            XCTFail("Case-only revision 'Type ABC' -> 'Type abc' must NOT be treated as .identical")
+        }
+        if case .contradictionOrCancel = EarlyTurnFinalClassification.classify(dispatchedPartial: "Send 1.5", fullFinal: "Send 1,5") {
+            // Expected: internal punctuation revision is NEVER swallowed as identical!
+        } else {
+            XCTFail("Internal punctuation revision 'Send 1.5' -> 'Send 1,5' must NOT be treated as .identical")
+        }
+        if case .contradictionOrCancel = EarlyTurnFinalClassification.classify(dispatchedPartial: "Type ABC", fullFinal: "Type abc and save") {
+            // Expected: case revision inside prefix must NOT silently slip through as additive!
+        } else {
+            XCTFail("Case revision inside prefix 'Type ABC' -> 'Type abc and save' must NOT be treated as additive")
+        }
+
+        // End-to-end DesktopSession check: "Type ABC" -> "Type abc" cancels & replans (NOT swallowed!).
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
+        }
+        let clock = DecisionFakeClock(start: 1000.0)
+        let responsesRecorder = DecisionResponsesRecorder()
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "0"],
+            clock: clock,
+            responsesRecorder: responsesRecorder
+        )
+        defer { cleanup() }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_p1_case")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("Type ABC", isFinal: false), telemetryUtteranceID: "u_p1_case")
+        let req1Sent = await waitUntil { await responsesRecorder.requestCount() == 1 }
+        XCTAssertTrue(req1Sent)
+        let rawH1 = await responsesRecorder.handle(at: 0)
+        let h1 = try XCTUnwrap(rawH1)
+
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_p1_case")
+        session.dispatchEventForTesting(.userTranscript("Type abc", isFinal: true), telemetryUtteranceID: "u_p1_case")
+
+        let h1Cancelled = await waitUntil { await h1.isTerminated }
+        XCTAssertTrue(h1Cancelled, "Case revision Final must cancel in-flight early turn instead of swallowing")
+        let req2Sent = await waitUntil { await responsesRecorder.requestCount() == 2 }
+        XCTAssertTrue(req2Sent, "Case revision Final must dispatch replan with 'Type abc'")
+        let req2Text = try await responsesRecorder.userMessageText(at: 1)
+        XCTAssertTrue(req2Text.contains("Type abc"))
+    }
+
+    @MainActor
+    func testP1_5EarlyPlannerDispatchedBlocksSubsequentLayer0LocalPrepOnSameChain() async throws {
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
+        }
+        let clock = DecisionFakeClock(start: 1100.0)
+        let launches = DecisionAppLaunchRecorder()
+        let responsesRecorder = DecisionResponsesRecorder()
+        // Both Layer-0 (`SKYDIVE_JEV_PREP_ENABLED=1`) and Layer-1 (`active`) enabled!
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "1"],
+            clock: clock,
+            launchRecorder: launches,
+            responsesRecorder: responsesRecorder
+        )
+        defer { cleanup() }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // 1. Non-app leading partial triggers Layer-1 Cloud Decision early planner dispatch.
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_p1_mutex")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("查一下明天天气，然后", isFinal: false), telemetryUtteranceID: "u_p1_mutex")
+        let req1Sent = await waitUntil { await responsesRecorder.requestCount() == 1 }
+        XCTAssertTrue(req1Sent)
+        XCTAssertEqual(session.speechChainTracker.activeChain?.earlyPlannerDispatched, true)
+
+        // 2. Early turn completes cleanly while user is STILL speaking on the SAME chain (`hasActiveTurn` -> false).
+        let rawH1 = await responsesRecorder.handle(at: 0)
+        let h1 = try XCTUnwrap(rawH1)
+        await h1.yieldSSE(sseCompletedPayload(responseID: "resp_mutex_early", deltas: ["stop\n"]))
+        await h1.finish()
+        let earlyFinished = await waitUntil { !session.isEarlyPlannerTurnRunningForTesting && session.hasActiveEarlyPlannerTurnForTesting }
+        XCTAssertTrue(earlyFinished)
+
+        // 3. Subsequent partials on the SAME chain now match an installed app open ("打开 Teams 然后发消息")
+        // across 2 frames spanning >=250ms -> MUST NOT trigger Layer-0 LocalAppPrepExecutor!
+        clock.advance(ms: 100)
+        session.dispatchEventForTesting(.userTranscript("打开 Teams 然后发消息", isFinal: false), telemetryUtteranceID: "u_p1_mutex")
+        clock.advance(ms: 300)
+        session.dispatchEventForTesting(.userTranscript("打开 Teams 然后发消息给张三", isFinal: false), telemetryUtteranceID: "u_p1_mutex")
+        try? await Task.sleep(nanoseconds: 80_000_000)
+
+        XCTAssertEqual(launches.count, 0, "Once earlyPlannerDispatched == true, later partials on the same chain must NEVER run Layer-0 local prep")
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 1, "No second cloud Decision call either")
+    }
+
+    func testP1_6ImplicitEndpointDerivationRejectsNonAzureAndInsecureHTTPEndpoints() async {
+        // Plain HTTP implicit endpoints MUST be rejected (`nil`).
+        XCTAssertNil(CloudDecisionSidecarClient.resolveEndpointURL(config: EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "http://chaoqun-skydive-jpe.openai.azure.com/",
+        ])))
+        XCTAssertNil(CloudDecisionSidecarClient.resolveEndpointURL(config: EnvConfig(values: [
+            "SKYDIVE_RESPONSES_ENDPOINT": "http://chaoqun-skydive-jpe.services.ai.azure.com/openai/v1/responses",
+        ])))
+
+        // Arbitrary non-Azure HTTPS hosts MUST be rejected on implicit derivation (`nil`).
+        XCTAssertNil(CloudDecisionSidecarClient.resolveEndpointURL(config: EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://evil.example.com/",
+        ])))
+        XCTAssertNil(CloudDecisionSidecarClient.resolveEndpointURL(config: EnvConfig(values: [
+            "SKYDIVE_RESPONSES_ENDPOINT": "https://api.openai.com/v1/responses",
+        ])))
+        XCTAssertNil(CloudDecisionSidecarClient.resolveEndpointURL(config: EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://.openai.azure.com/",
+        ])))
+
+        // Explicit `SKYDIVE_DECISION_ENDPOINT` with plain `http://` MUST also be rejected (`nil`).
+        XCTAssertNil(CloudDecisionSidecarClient.resolveEndpointURL(config: EnvConfig(values: [
+            "SKYDIVE_DECISION_ENDPOINT": "http://chaoqun-skydive-jpe.services.ai.azure.com",
+        ])))
+
+        // Valid HTTPS recognized Azure AI host `.services.ai.azure.com` passes cleanly.
+        XCTAssertEqual(
+            CloudDecisionSidecarClient.resolveEndpointURL(config: EnvConfig(values: [
+                "AZURE_OPENAI_ENDPOINT": "https://chaoqun-skydive-jpe.services.ai.azure.com/",
+            ]))?.absoluteString,
+            "https://chaoqun-skydive-jpe.services.ai.azure.com/providers/microsoft/v1/systemone"
+        )
+
+        // Rejected endpoint abstains cleanly with 0 network calls!
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
+        }
+        let insecureClient = CloudDecisionSidecarClient(
+            config: EnvConfig(values: [
+                "AZURE_OPENAI_ENDPOINT": "https://evil.example.com/",
+                "SKYDIVE_CLOUD_DECISION_MODE": "active",
+                "SKYDIVE_DECISION_API_KEY": "secret",
+            ]),
+            protocolClasses: [MockDecisionHTTPProtocol.self]
+        )
+        let res = await insecureClient.evaluate(snapshot: .init(
+            speechChainID: "c_insecure",
+            combinedText: "查一下明天天气然后发给我",
+            chainStartedAtMonotonic: 10.0,
+            timestampMonotonic: 12.0,
+            frontmostApp: "Finder"
+        ))
+        XCTAssertEqual(res?.outcome, .abstain)
+        XCTAssertEqual(res?.abstainReason, "missing_or_insecure_endpoint")
+        XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, 0, "Insecure/non-Azure endpoint must make 0 HTTP calls")
+    }
+
+    func testP1_7TruePhysicalSingleFlightDuringShieldedTimeoutAndWallClockCadence() async throws {
+        // Part A: Request submitted AFTER 50ms logical timeout while Request 1 (240ms) is STILL physically in flight
+        // must NOT overlap Request 1 (peak concurrency strictly == 1)!
+        let clock = DecisionFakeClock(start: 1200.0)
+        MockDecisionHTTPProtocol.reset { req in
+            let raw = String(decoding: req.bodyData, as: UTF8.self)
+            if !raw.contains("发给我自己") {
+                return .json(statusCode: 200, body: Self.holdResponseJSON, delayMs: 240)
+            }
+            return .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON, delayMs: 10)
+        }
+        let client = CloudDecisionSidecarClient(
+            config: EnvConfig(values: [
+                "SKYDIVE_DECISION_ENDPOINT": "https://chaoqun-skydive-jpe.services.ai.azure.com",
+                "SKYDIVE_CLOUD_DECISION_MODE": "active",
+                "SKYDIVE_DECISION_TIMEOUT_MS": "50",
+                "SKYDIVE_DECISION_CADENCE_MS": "400",
+                "SKYDIVE_DECISION_API_KEY": "test-key",
+            ]),
+            protocolClasses: [MockDecisionHTTPProtocol.self],
+            monotonicNowProvider: { clock.now }
+        )
+
+        let start = clock.now
+        clock.advance(ms: 1300) // t = +1300ms
+        let followUps = OSAllocatedUnfairLock(initialState: [CloudDecisionResult]())
+        let r1 = await client.evaluate(
+            snapshot: .init(
+                speechChainID: "c_phys",
+                combinedText: "第一段查询内容",
+                chainStartedAtMonotonic: start,
+                timestampMonotonic: clock.now,
+                frontmostApp: "Finder"
+            ),
+            onFollowUpResult: { res in followUps.withLock { $0.append(res) } }
+        )
+        XCTAssertEqual(r1?.outcome, .abstain)
+        XCTAssertEqual(r1?.abstainReason, "timeout")
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 1)
+
+        // Advance wall clock by 450ms (>=400ms cadence), while Request 1 (240ms real delay) is STILL physically running!
+        clock.advance(ms: 450)
+        let rDuringShield = await client.evaluate(snapshot: .init(
+            speechChainID: "c_phys",
+            combinedText: "第一段查询内容然后发给我自己",
+            chainStartedAtMonotonic: start,
+            timestampMonotonic: clock.now,
+            frontmostApp: "Finder"
+        ))
+        XCTAssertNil(rDuringShield, "Tick arriving during shielded physical flight must queue instead of overlapping")
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 1, "Must NOT launch overlapping HTTP request while Request 1 is still physically in flight")
+        XCTAssertEqual(MockDecisionHTTPProtocol.peakConcurrency, 1)
+
+        // Wait for Request 1 (240ms) to finish physically -> queued snapshot drains cleanly afterwards with peakConcurrency == 1!
+        let drained = await waitUntil(timeoutSeconds: 1.5) {
+            MockDecisionHTTPProtocol.postRequests.count == 2 && followUps.withLock { $0.count == 1 }
+        }
+        XCTAssertTrue(drained, "Queued snapshot must drain cleanly after shielded physical task completes")
+        XCTAssertEqual(MockDecisionHTTPProtocol.peakConcurrency, 1, "Peak physical HTTP concurrency must NEVER exceed 1")
+        XCTAssertEqual(followUps.withLock { $0.first?.outcome }, .dispatchEarly)
+
+        // Part B: Wall-clock cadence check — queued snapshot whose older `timestampMonotonic` was only 100ms
+        // after Request 1 started STILL fires once actual wall-clock time reaches >= 400ms, AND a request
+        // arriving when wall-clock time is only 200ms after `lastRequestStartedAt` is blocked even if
+        // `snapshot.timestampMonotonic` claims +500ms!
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.holdResponseJSON, delayMs: 80)
+        }
+        let clockB = DecisionFakeClock(start: 2000.0)
+        let clientB = CloudDecisionSidecarClient(
+            config: EnvConfig(values: [
+                "SKYDIVE_DECISION_ENDPOINT": "https://chaoqun-skydive-jpe.services.ai.azure.com",
+                "SKYDIVE_CLOUD_DECISION_MODE": "active",
+                "SKYDIVE_DECISION_CADENCE_MS": "400",
+                "SKYDIVE_DECISION_API_KEY": "test-key",
+            ]),
+            protocolClasses: [MockDecisionHTTPProtocol.self],
+            monotonicNowProvider: { clockB.now }
+        )
+        let startB = clockB.now
+        clockB.advance(ms: 1300) // wall clock = 2001.300
+        let firstB = await clientB.evaluate(snapshot: .init(
+            speechChainID: "c_cadence",
+            combinedText: "查一下天气",
+            chainStartedAtMonotonic: startB,
+            timestampMonotonic: clockB.now,
+            frontmostApp: "Finder"
+        ))
+        XCTAssertEqual(firstB?.outcome, .hold)
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 1)
+
+        // Wall clock only advanced 200ms (< 400ms), even though snapshot carries a misleading +500ms timestamp -> MUST block!
+        clockB.advance(ms: 200)
+        let blockedByWallClock = await clientB.evaluate(snapshot: .init(
+            speechChainID: "c_cadence",
+            combinedText: "查一下天气然后发给我",
+            chainStartedAtMonotonic: startB,
+            timestampMonotonic: startB + 1.80,
+            frontmostApp: "Finder"
+        ))
+        XCTAssertNil(blockedByWallClock, "Cadence must be enforced against actual wall-clock time since lastRequestStartedAt")
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 1)
+
+        // Wall clock advances another 210ms (total 410ms >= 400ms), even with an older queued snapshot timestamp (+1.40s) -> MUST fire!
+        clockB.advance(ms: 210)
+        let allowedByWallClock = await clientB.evaluate(snapshot: .init(
+            speechChainID: "c_cadence",
+            combinedText: "查一下天气然后发给我",
+            chainStartedAtMonotonic: startB,
+            timestampMonotonic: startB + 1.40,
+            frontmostApp: "Finder"
+        ))
+        XCTAssertEqual(allowedByWallClock?.outcome, .hold, "Queued snapshot with older timestamp must fire once actual wall-clock cadence >= 400ms")
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 2)
+
+        // Part C (Round-2 #3): `reset()` while a shielded HTTP request is draining MUST preserve
+        // `physicalInFlight == true`, monotonically increment `globalResetGeneration`, and reject old-generation verdicts!
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON, delayMs: 220)
+        }
+        let clockC = DecisionFakeClock(start: 3000.0)
+        let clientC = CloudDecisionSidecarClient(
+            config: EnvConfig(values: [
+                "SKYDIVE_DECISION_ENDPOINT": "https://chaoqun-skydive-jpe.services.ai.azure.com",
+                "SKYDIVE_CLOUD_DECISION_MODE": "active",
+                "SKYDIVE_DECISION_TIMEOUT_MS": "50",
+                "SKYDIVE_DECISION_API_KEY": "test-key",
+            ]),
+            protocolClasses: [MockDecisionHTTPProtocol.self],
+            monotonicNowProvider: { clockC.now }
+        )
+        let startC = clockC.now
+        clockC.advance(ms: 1300)
+        let genBefore = await clientC.globalResetGenerationForTesting
+        let timedOutBeforeReset = await clientC.evaluate(snapshot: .init(
+            speechChainID: "c_reset_guard",
+            combinedText: "查一下明天的日程然后安排会议",
+            chainStartedAtMonotonic: startC,
+            timestampMonotonic: clockC.now,
+            frontmostApp: "Finder"
+        ))
+        XCTAssertEqual(timedOutBeforeReset?.outcome, .abstain)
+        XCTAssertEqual(timedOutBeforeReset?.abstainReason, "timeout")
+        let inFlightBeforeReset = await clientC.isPhysicalInFlightForTesting
+        XCTAssertTrue(inFlightBeforeReset)
+
+        // Call reset() while the 220ms shielded HTTP task is STILL physically draining!
+        await clientC.reset()
+        let genAfter = await clientC.globalResetGenerationForTesting
+        let inFlightAfterReset = await clientC.isPhysicalInFlightForTesting
+        XCTAssertEqual(genAfter, genBefore + 1, "reset() must monotonically increment globalResetGeneration")
+        XCTAssertTrue(inFlightAfterReset, "reset() must NOT clear physicalInFlight while shielded request is still draining")
+
+        // A post-reset evaluation while the old request is draining must NOT overlap (peakConcurrency == 1)!
+        let postResetQueued = await clientC.evaluate(snapshot: .init(
+            speechChainID: "c_post_reset",
+            combinedText: "打开设置查看网络状态",
+            chainStartedAtMonotonic: startC,
+            timestampMonotonic: clockC.now,
+            frontmostApp: "Finder"
+        ))
+        XCTAssertNil(postResetQueued)
+        XCTAssertEqual(MockDecisionHTTPProtocol.peakConcurrency, 1)
+
+        // Wait for old shielded task to drain -> clears physicalInFlight cleanly without overlapping!
+        let clearedAfterDrain = await waitUntil(timeoutSeconds: 1.5) {
+            let inFlight = await clientC.isPhysicalInFlightForTesting
+            return MockDecisionHTTPProtocol.postRequests.count == 2 && !inFlight
+        }
+        XCTAssertTrue(clearedAfterDrain)
+        XCTAssertEqual(MockDecisionHTTPProtocol.peakConcurrency, 1)
+    }
+
+    @MainActor
+    func testStaleRevokedPermitFromInterruptedTurnDoesNotBlockNextIdleLayer0OrLayer1PreDispatch() async throws {
+        // Reproduces live recording `copilot-auto-6a170e41-20261228-214316` (`u014`):
+        // After an earlier turn ends interrupted (`executionPermit.revoke()`), starting a brand-new idle
+        // utterance must cleanly allow BOTH Layer-0 `LocalAppPrepExecutor` AND Layer-1 `CloudDecisionSidecarClient`
+        // without `execution_permit_blocked`, and a blocked prep must never burn its dispatch slot!
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
+        }
+        let clock = DecisionFakeClock(start: 4000.0)
+        let launches = DecisionAppLaunchRecorder()
+        let responsesRecorder = DecisionResponsesRecorder()
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "1"],
+            clock: clock,
+            launchRecorder: launches,
+            responsesRecorder: responsesRecorder
+        )
+        defer { cleanup() }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // 1. Simulate a prior turn interrupted (`executionPermit.revoke()` leaving a dead `.revoked` permit).
+        session.submitTextPrompt("previous turn")
+        let priorSent = await waitUntil { await responsesRecorder.requestCount() == 1 }
+        XCTAssertTrue(priorSent)
+        session.interrupt(playCue: false)
+        XCTAssertTrue(session.executionPermit.isRevoked, "Interrupt revokes the interrupted turn's permit")
+
+        // 2. Brand-new idle utterance `u014` matches Layer-0 Teams prep across 2 frames / >=250ms:
+        // MUST execute cleanly (NOT blocked by `execution_permit_blocked`)!
+        clock.advance(ms: 1000)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u014")
+        XCTAssertFalse(session.executionPermit.isRevoked, "New idle speechStarted must clear stale revoked permit")
+        clock.advance(ms: 300)
+        session.dispatchEventForTesting(.userTranscript("打开 Teams 给玉玲", isFinal: false), telemetryUtteranceID: "u014")
+        clock.advance(ms: 300)
+        session.dispatchEventForTesting(.userTranscript("打开 Teams 给玉玲发一条消息说晚上好", isFinal: false), telemetryUtteranceID: "u014")
+
+        let teamsLaunched = await waitUntil { launches.count == 1 }
+        XCTAssertTrue(teamsLaunched, "Layer-0 LocalAppPrepExecutor must not be blocked by stale revoked permit from prior turn")
+        XCTAssertEqual(launches.targets.first?.bundleID, "com.microsoft.teams2")
+
+        // 3. Verify blocked prep rolls back its dispatch slot cleanly (e.g. temporary text composing -> unblocked later).
+        clock.advance(ms: 2000)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u015_rollback")
+        state.isTextComposing = true
+        clock.advance(ms: 300)
+        session.dispatchEventForTesting(.userTranscript("打开 Safari 然后", isFinal: false), telemetryUtteranceID: "u015_rollback")
+        clock.advance(ms: 300)
+        session.dispatchEventForTesting(.userTranscript("打开 Safari 然后搜天气", isFinal: false), telemetryUtteranceID: "u015_rollback")
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(launches.count, 1, "Composing must still block prep")
+
+        // Once composing clears, the rolled-back slot allows retry on the next partial!
+        state.isTextComposing = false
+        clock.advance(ms: 300)
+        session.dispatchEventForTesting(.userTranscript("打开 Safari 然后搜明天天气", isFinal: false), telemetryUtteranceID: "u015_rollback")
+        let safariLaunchedAfterUnblock = await waitUntil { launches.count == 2 }
+        XCTAssertTrue(safariLaunchedAfterUnblock, "Blocked prep must release its dispatch slot so subsequent unblocked partial succeeds")
+        XCTAssertEqual(launches.targets.last?.bundleID, "com.apple.Safari")
+
+        // 4. Revoke permit again while idle (without calling speechStarted first, testing buildPrepSafetyContext directly)
+        // and verify Layer-1 Cloud Decision early dispatch also succeeds cleanly on a new non-app utterance!
+        session.interrupt(playCue: false)
+        XCTAssertTrue(session.executionPermit.isRevoked)
+        clock.advance(ms: 2000)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u016_cloud")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("查一下明天东京天气，然后总结一下", isFinal: false), telemetryUtteranceID: "u016_cloud")
+        let cloudDispatched = await waitUntil { await responsesRecorder.requestCount() == 2 }
+        XCTAssertTrue(cloudDispatched, "Layer-1 Cloud Decision early dispatch must not be blocked by stale revoked permit from prior turn")
+    }
+}
