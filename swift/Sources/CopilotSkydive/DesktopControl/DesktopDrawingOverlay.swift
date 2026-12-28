@@ -547,6 +547,82 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
         }
     }
 
+    /// Atomically removes the `.platter` drawing matching `id` (searching the active desktop/display
+    /// target first, then other targets) AND any `.label` drawings on the same target whose origin or
+    /// center falls inside that platter's picture rect and not inside any other surviving `.platter`.
+    public func removePlatterAndContainedLabels(id rawID: String) -> (
+        removed: Bool,
+        platterRect: CGRect?,
+        otherPlatterRects: [CGRect],
+        target: Target?,
+        removedLabelIDs: [String]
+    ) {
+        let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else {
+            return (false, nil, [], nil, [])
+        }
+        return lock.withLock {
+            func removeFromTarget(_ key: Target) -> (
+                removed: Bool,
+                platterRect: CGRect?,
+                otherPlatterRects: [CGRect],
+                target: Target?,
+                removedLabelIDs: [String]
+            )? {
+                guard var list = nodesByTarget[key], !list.isEmpty else { return nil }
+                guard let platterIndex = list.firstIndex(where: {
+                    $0.drawing.id == normalized && $0.drawing.kind == .platter
+                }) else {
+                    return nil
+                }
+                let platterRect = list[platterIndex].drawing.boundingRect
+                let otherPlatterRects = list
+                    .filter { $0.drawing.kind == .platter && $0.drawing.id != normalized }
+                    .map { $0.drawing.boundingRect }
+
+                let expandedPlatter = platterRect.insetBy(dx: -4, dy: -4)
+                var removedLabelIDs: [String] = []
+                list.removeAll { node in
+                    if node.drawing.id == normalized && node.drawing.kind == .platter {
+                        return true
+                    }
+                    guard node.drawing.kind == .label else { return false }
+                    let labelRect = node.drawing.boundingRect
+                    let origin = node.drawing.rect?.origin ?? node.drawing.points.first ?? labelRect.origin
+                    let center = CGPoint(x: labelRect.midX, y: labelRect.midY)
+                    let insideRemoved = expandedPlatter.contains(origin) || expandedPlatter.contains(center)
+                    guard insideRemoved else { return false }
+                    let insideOther = otherPlatterRects.contains { other in
+                        let expandedOther = other.insetBy(dx: -4, dy: -4)
+                        return expandedOther.contains(origin) || expandedOther.contains(center)
+                    }
+                    if insideOther {
+                        return false
+                    }
+                    removedLabelIDs.append(node.drawing.id)
+                    return true
+                }
+                if list.isEmpty {
+                    nodesByTarget.removeValue(forKey: key)
+                } else {
+                    nodesByTarget[key] = list
+                }
+                return (true, platterRect, otherPlatterRects, key, removedLabelIDs)
+            }
+
+            let activeTarget = resolveTargetLocked(.desktop)
+            if let result = removeFromTarget(activeTarget) {
+                return result
+            }
+            for key in Array(nodesByTarget.keys) where key != activeTarget {
+                if let result = removeFromTarget(key) {
+                    return result
+                }
+            }
+            return (false, nil, [], nil, [])
+        }
+    }
+
     @discardableResult
     public func hitTestDismiss(at point: CGPoint, target: Target = .desktop) -> Bool {
         dismissAnnotationAt(point: point, target: target)
@@ -560,6 +636,32 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
             } else {
                 nodesByTarget.removeAll()
             }
+        }
+    }
+
+    /// Returns `true` if any desktop target (`.desktop` or `.display(...)`) holds at least one drawing.
+    public func hasDesktopDrawings() -> Bool {
+        lock.withLock {
+            nodesByTarget.contains { target, nodes in
+                target.isDesktopTarget && !nodes.isEmpty
+            }
+        }
+    }
+
+    /// Clears all desktop targets (`.desktop` and `.display(...)`) across all displays while preserving
+    /// standalone floating canvas drawings (`.canvas(...)`). Returns `true` if any drawing was removed.
+    @discardableResult
+    public func clearAllDesktopTargets() -> Bool {
+        lock.withLock {
+            var removedAny = false
+            nodesByTarget = nodesByTarget.filter { target, nodes in
+                if target.isDesktopTarget {
+                    if !nodes.isEmpty { removedAny = true }
+                    return false
+                }
+                return true
+            }
+            return removedAny
         }
     }
 

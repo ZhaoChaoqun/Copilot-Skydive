@@ -336,6 +336,7 @@ public enum VirtualInput {
         guard let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: down) else {
             throw DesktopControlError.cannotCreateKeyboardEvent
         }
+        ev.setIntegerValueField(.eventSourceUserData, value: syntheticEventUserData)
         if isModifierFlagsChanged {
             ev.type = .flagsChanged
         }

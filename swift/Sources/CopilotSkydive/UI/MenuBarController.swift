@@ -16,6 +16,7 @@ public final class MenuBarController: NSObject {
     private var statusHeaderItem: NSMenuItem?
     private var voiceMenuItem: NSMenuItem?
     private var interruptMenuItem: NSMenuItem?
+    private var clearDesktopAnnotationsMenuItem: NSMenuItem?
     private var cursorSpeedItems: [CursorSpeedPreset: NSMenuItem] = [:]
     private var clickEffectSubmenu: NSMenu?
     private var clickEffectItems: [ClickEffectStyle: NSMenuItem] = [:]
@@ -65,11 +66,22 @@ public final class MenuBarController: NSObject {
     @MainActor
     internal var previewClickEffectMenuItemForTesting: NSMenuItem? { previewClickEffectMenuItem }
 
-    // Global hotkeys (CGEventTap primary + Carbon fallback) & local AppKit Escape monitor
+    @MainActor
+    internal var clearDesktopAnnotationsMenuItemForTesting: NSMenuItem? { clearDesktopAnnotationsMenuItem }
+
+    @MainActor
+    internal var statusMenuForTesting: NSMenu? { statusItem?.menu }
+
+    // Global hotkeys (CGEventTap primary + Carbon fallback) & Double-Escape monitors
+    public static let doubleEscapeWindowSeconds: CFAbsoluteTime = 0.65
     private let voiceHotKeyID: UInt32 = 1
     private let textHotKeyID: UInt32 = 2
     private var hotKeyManager: GlobalHotKeyManager?
     private var localKeyMonitor: Any?
+    private var globalKeyMonitor: Any?
+    private let shortcutDoubleEscapeDetector = DoubleEscapeDetector(
+        windowSeconds: MenuBarController.doubleEscapeWindowSeconds
+    )
 
     @MainActor
     public init(
@@ -99,6 +111,10 @@ public final class MenuBarController: NSObject {
             NSEvent.removeMonitor(monitor)
             localKeyMonitor = nil
         }
+        if let monitor = globalKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalKeyMonitor = nil
+        }
         cancellables.removeAll()
     }
 
@@ -111,6 +127,10 @@ public final class MenuBarController: NSObject {
         if let monitor = localKeyMonitor {
             NSEvent.removeMonitor(monitor)
             localKeyMonitor = nil
+        }
+        if let monitor = globalKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalKeyMonitor = nil
         }
         cancellables.removeAll()
         if let item = statusItem {
@@ -170,6 +190,15 @@ public final class MenuBarController: NSObject {
         interruptItem.target = self
         interruptMenuItem = interruptItem
         menu.addItem(interruptItem)
+
+        let clearAnnotationsItem = NSMenuItem(
+            title: "清空全部桌面标注",
+            action: #selector(handleClearDesktopAnnotations),
+            keyEquivalent: ""
+        )
+        clearAnnotationsItem.target = self
+        clearDesktopAnnotationsMenuItem = clearAnnotationsItem
+        menu.addItem(clearAnnotationsItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -486,6 +515,11 @@ public final class MenuBarController: NSObject {
     }
 
     @MainActor
+    @objc private func handleClearDesktopAnnotations() {
+        state.requestClearDesktopAnnotations()
+    }
+
+    @MainActor
     @objc private func handleSelectCursorSpeed(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
               let preset = CursorSpeedPreset(rawValue: raw) else { return }
@@ -676,9 +710,21 @@ public final class MenuBarController: NSObject {
             )
         ]
 
-        let manager = GlobalHotKeyManager(bindings: bindings) { [weak self] firedID in
-            self?.dispatchHotKey(id: firedID)
-        }
+        let manager = GlobalHotKeyManager(
+            bindings: bindings,
+            onPassThroughKeyDown: { [weak self] keyCode, flags, isAutoRepeat, isSynthetic, timestamp in
+                self?.handleObservedKeyDown(
+                    keyCode: keyCode,
+                    flags: flags,
+                    isAutoRepeat: isAutoRepeat,
+                    isSynthetic: isSynthetic,
+                    timestamp: timestamp
+                )
+            },
+            onTrigger: { [weak self] firedID in
+                self?.dispatchHotKey(id: firedID)
+            }
+        )
         hotKeyManager = manager
         manager.start()
     }
@@ -696,26 +742,90 @@ public final class MenuBarController: NSObject {
     }
 
     @MainActor
+    @discardableResult
+    internal func handleObservedKeyDown(
+        keyCode: CGKeyCode,
+        flags: CGEventFlags = [],
+        isAutoRepeat: Bool = false,
+        isSynthetic: Bool = false,
+        timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    ) -> Bool {
+        guard !isAutoRepeat, !isSynthetic else { return false }
+        let relevantMods = flags.intersection(GlobalHotKeyMatcher.relevantModifiers)
+        if keyCode == DoubleEscapeDetector.escapeKeyCode && !relevantMods.isEmpty {
+            shortcutDoubleEscapeDetector.reset()
+            return false
+        }
+        if state.isTextComposing {
+            shortcutDoubleEscapeDetector.reset()
+            return false
+        }
+        guard shortcutDoubleEscapeDetector.recordKeyDown(keyCode: keyCode, timestamp: timestamp) else {
+            return false
+        }
+        shortcutDoubleEscapeDetector.reset()
+        if let onDoubleEscape = state.onDoubleEscape {
+            onDoubleEscape()
+        } else if NativeHUDInteraction.isBusyPhase(state.phase) {
+            state.onInterrupt?()
+        } else if state.hasDesktopAnnotations {
+            state.requestClearDesktopAnnotations()
+        }
+        return true
+    }
+
+    @MainActor
     private func installLocalKeyMonitor() {
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
-            // Escape (keyCode 53) interrupts busy agent phases only when NOT inline text composing
-            // (single Escape while composing is handled by FloatingKeyPanel.cancelOperation to dismiss input).
-            if event.keyCode == 53 {
-                let intercepted = MainActor.assumeIsolated { () -> Bool in
-                    guard !self.state.isTextComposing else { return false }
+            let isSynthetic = event.cgEvent?.getIntegerValueField(.eventSourceUserData) == VirtualInput.syntheticEventUserData
+            let flags = event.cgEvent?.flags ?? []
+            let isRepeat = event.isARepeat
+            let keyCode = CGKeyCode(event.keyCode)
+            let now = CFAbsoluteTimeGetCurrent()
+            let intercepted = MainActor.assumeIsolated { () -> Bool in
+                guard !isSynthetic, !self.state.isTextComposing else { return false }
+                // Single Escape while Copilot Skydive itself is focused & busy interrupts immediately.
+                if keyCode == DoubleEscapeDetector.escapeKeyCode {
                     let phase = self.state.phase
                     if phase == .thinking || phase == .working || phase == .responding {
+                        self.shortcutDoubleEscapeDetector.reset()
                         self.state.onInterrupt?()
                         return true
                     }
-                    return false
                 }
-                if intercepted {
-                    return nil
+                // Fallback local Double-Escape when CGEventTap is unavailable so single Esc is never double-counted.
+                if !(self.hotKeyManager?.isCGEventTapActive ?? false) {
+                    _ = self.handleObservedKeyDown(
+                        keyCode: keyCode,
+                        flags: flags,
+                        isAutoRepeat: isRepeat,
+                        isSynthetic: isSynthetic,
+                        timestamp: now
+                    )
                 }
+                return false
             }
-            return event
+            return intercepted ? nil : event
+        }
+        // Passive global fallback for Double-Escape when CGEventTap is unavailable (e.g. prior to Accessibility grant).
+        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return }
+            let isSynthetic = event.cgEvent?.getIntegerValueField(.eventSourceUserData) == VirtualInput.syntheticEventUserData
+            let flags = event.cgEvent?.flags ?? []
+            let isRepeat = event.isARepeat
+            let keyCode = CGKeyCode(event.keyCode)
+            let now = CFAbsoluteTimeGetCurrent()
+            Task { @MainActor [weak self] in
+                guard let self, !(self.hotKeyManager?.isCGEventTapActive ?? false) else { return }
+                _ = self.handleObservedKeyDown(
+                    keyCode: keyCode,
+                    flags: flags,
+                    isAutoRepeat: isRepeat,
+                    isSynthetic: isSynthetic,
+                    timestamp: now
+                )
+            }
         }
     }
 }

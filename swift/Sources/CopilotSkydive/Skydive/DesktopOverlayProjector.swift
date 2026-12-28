@@ -26,14 +26,16 @@ extension DesktopSession {
             self?.handleShapeGroupDismissed(shapeIDs)
         }
 
+        state.onClearDesktopAnnotations = { [weak self] in
+            self?.clearDesktopAnnotationsByUser()
+        }
+
+        state.onDoubleEscape = { [weak self] in
+            _ = self?.handleDoubleEscape()
+        }
+
         state.onGlassPlatterDismissed = { [weak self] platterID, removedLabelIDs in
-            guard let self else { return }
-            _ = self.drawingOverlay.removeDrawing(id: platterID)
-            for labelID in removedLabelIDs {
-                if !self.inkLayer.removeText(matchingSyncID: labelID) {
-                    _ = self.drawingOverlay.removeDrawing(id: labelID)
-                }
-            }
+            self?.handleGlassPlatterDismissed(platterID: platterID, removedLabelIDs: removedLabelIDs)
         }
 
         state.onGlassPlatterMoved = { [weak self] platterID, newScreenRect, movedLabels in
@@ -454,6 +456,57 @@ extension DesktopSession {
     }
 
     // MARK: - Canonical Overlay / Canvas / Ink -> AppState HUD Projection
+
+    internal func handleGlassPlatterDismissed(platterID: String, removedLabelIDs: [String]) {
+        let result = drawingOverlay.removePlatterAndContainedLabels(id: platterID)
+        var removedAny = result.removed
+
+        for labelID in removedLabelIDs {
+            if inkLayer.removeText(matchingSyncID: labelID) {
+                removedAny = true
+                if let active = replyState.activeStreamingInkText,
+                   "ink_text_\(active.id.uuidString.prefix(8).lowercased())" == labelID.lowercased() {
+                    replyState.activeStreamingInkText = nil
+                    replyState.dismissedStreamingText1 = true
+                }
+            } else if drawingOverlay.removeDrawing(id: labelID) {
+                removedAny = true
+            }
+        }
+
+        if let platterRect = result.platterRect,
+           let target = result.target,
+           target.isDesktopTarget {
+            let targetDisplayID: CGDirectDisplayID = {
+                if case .display(let id) = target { return id }
+                return 0
+            }()
+            let expandedPlatter = platterRect.insetBy(dx: -4, dy: -4)
+            let removedInkTexts = inkLayer.clearTexts(forDisplay: targetDisplayID, allDisplays: false) { entry in
+                guard entry.targetCanvasID == nil else { return true }
+                guard expandedPlatter.contains(entry.anchor) else { return true }
+                let enclosedByOther = result.otherPlatterRects.contains {
+                    $0.insetBy(dx: -4, dy: -4).contains(entry.anchor)
+                }
+                return enclosedByOther
+            }
+            if !removedInkTexts.isEmpty {
+                removedAny = true
+                for entry in removedInkTexts {
+                    resolvedInkTextContrastByID.removeValue(forKey: entry.id)
+                    inkTextAttachedPIDByID.removeValue(forKey: entry.id)
+                    if replyState.activeStreamingInkText?.id == entry.id {
+                        replyState.activeStreamingInkText = nil
+                        replyState.dismissedStreamingText1 = true
+                    }
+                }
+            }
+        }
+
+        if removedAny {
+            syncDrawingOverlayToAppState()
+        }
+    }
 
     internal func handleShapeGroupDismissed(_ shapeIDs: Set<String>) {
         guard !shapeIDs.isEmpty else { return }

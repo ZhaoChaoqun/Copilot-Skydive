@@ -101,6 +101,7 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
     public let hotKeySignature: OSType
 
     private let deduplicator: GlobalHotKeyDeduplicator
+    private let onPassThroughKeyDown: (@MainActor (_ keyCode: CGKeyCode, _ flags: CGEventFlags, _ isAutoRepeat: Bool, _ isSynthetic: Bool, _ timestamp: CFAbsoluteTime) -> Void)?
     private let onTrigger: @MainActor (UInt32) -> Void
     private let lock = NSLock()
     private var isActive = false
@@ -120,11 +121,13 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         bindings: [GlobalHotKeyMatcher.Binding],
         hotKeySignature: OSType = 0x534B5944,
         deduplicator: GlobalHotKeyDeduplicator = GlobalHotKeyDeduplicator(),
+        onPassThroughKeyDown: (@MainActor (_ keyCode: CGKeyCode, _ flags: CGEventFlags, _ isAutoRepeat: Bool, _ isSynthetic: Bool, _ timestamp: CFAbsoluteTime) -> Void)? = nil,
         onTrigger: @escaping @MainActor (UInt32) -> Void
     ) {
         self.matcher = GlobalHotKeyMatcher(bindings: bindings)
         self.hotKeySignature = hotKeySignature
         self.deduplicator = deduplicator
+        self.onPassThroughKeyDown = onPassThroughKeyDown
         self.onTrigger = onTrigger
     }
 
@@ -195,6 +198,21 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
             let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
             switch mgr.matcher.match(keyCode: code, flags: event.flags, isAutoRepeat: isRepeat) {
             case .passThrough:
+                if !isRepeat, mgr.onPassThroughKeyDown != nil, mgr.lock.withLock({ mgr.isActive }) {
+                    let keyCode = CGKeyCode(code)
+                    let flags = event.flags
+                    let isSynthetic = event.getIntegerValueField(.eventSourceUserData) == VirtualInput.syntheticEventUserData
+                    let now = CFAbsoluteTimeGetCurrent()
+                    DispatchQueue.main.async { [weak mgr] in
+                        mgr?.deliverPassThroughKeyDown(
+                            keyCode: keyCode,
+                            flags: flags,
+                            isAutoRepeat: isRepeat,
+                            isSynthetic: isSynthetic,
+                            timestamp: now
+                        )
+                    }
+                }
                 return Unmanaged.passUnretained(event)
             case .swallowOnly:
                 return mgr.lock.withLock { mgr.isActive } ? nil : Unmanaged.passUnretained(event)
@@ -302,5 +320,18 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         _ = source
         guard lock.withLock({ isActive }), deduplicator.shouldTrigger(id: id) else { return }
         MainActor.assumeIsolated { onTrigger(id) }
+    }
+
+    internal func deliverPassThroughKeyDown(
+        keyCode: CGKeyCode,
+        flags: CGEventFlags,
+        isAutoRepeat: Bool,
+        isSynthetic: Bool,
+        timestamp: CFAbsoluteTime
+    ) {
+        guard lock.withLock({ isActive }), let observer = onPassThroughKeyDown else { return }
+        MainActor.assumeIsolated {
+            observer(keyCode, flags, isAutoRepeat, isSynthetic, timestamp)
+        }
     }
 }

@@ -600,6 +600,154 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
+    /// Returns `true` when any display contains desktop-scoped strokes/texts (outside `preservingCanvasIDs`)
+    /// or an active ink tool gesture / transient positioning state.
+    public func hasDesktopInkOrActiveTools(preservingCanvasIDs activeCanvasIDs: Set<String>) -> Bool {
+        let normalizedCanvases = Set(
+            activeCanvasIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        func isPreservedCanvas(_ cid: String?) -> Bool {
+            guard let key = cid?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !key.isEmpty else {
+                return false
+            }
+            return normalizedCanvases.contains(key)
+        }
+        return lock.withLock {
+            for state in statesByDisplay.values {
+                if state.strokes.contains(where: { !isPreservedCanvas($0.targetCanvasID) }) {
+                    return true
+                }
+                if state.texts.contains(where: { !isPreservedCanvas($0.targetCanvasID) }) {
+                    return true
+                }
+                if state.activeTool != nil
+                    || state.activeStroke != nil
+                    || state.bgPositionedPoint != nil
+                    || state.selectionStartPoint != nil
+                    || state.selection.selectionRect != nil
+                    || state.platterCursor.activeTool != nil {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    /// Clears all desktop-scoped ink strokes, texts, stashed streaming previews, desktop clipboard strokes,
+    /// and resets active ink tool state across all displays, while preserving strokes and texts bound to
+    /// open standalone floating canvases (`preservingCanvasIDs`).
+    @discardableResult
+    public func clearDesktopInkAndResetTools(
+        preservingCanvasIDs activeCanvasIDs: Set<String>
+    ) -> (removedStrokeCount: Int, removedTexts: [InkText], didResetTool: Bool) {
+        let normalizedCanvases = Set(
+            activeCanvasIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        func isPreservedCanvas(_ cid: String?) -> Bool {
+            guard let key = cid?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !key.isEmpty else {
+                return false
+            }
+            return normalizedCanvases.contains(key)
+        }
+
+        return lock.withLock {
+            var removedStrokeCount = 0
+            var removedTexts: [InkText] = []
+            var didResetTool = false
+
+            for displayID in Array(stashedTextsByStreamingID.keys) {
+                guard var stashMap = stashedTextsByStreamingID[displayID] else { continue }
+                for (streamID, stashed) in stashMap {
+                    let keptStashed = stashed.filter { isPreservedCanvas($0.targetCanvasID) }
+                    if keptStashed.isEmpty {
+                        stashMap.removeValue(forKey: streamID)
+                    } else {
+                        stashMap[streamID] = keptStashed
+                    }
+                }
+                if stashMap.isEmpty {
+                    stashedTextsByStreamingID.removeValue(forKey: displayID)
+                } else {
+                    stashedTextsByStreamingID[displayID] = stashMap
+                }
+            }
+
+            for displayID in Array(statesByDisplay.keys) {
+                guard var state = statesByDisplay[displayID] else { continue }
+
+                var keptStrokes: [InkStroke] = []
+                for stroke in state.strokes {
+                    if isPreservedCanvas(stroke.targetCanvasID) {
+                        keptStrokes.append(stroke)
+                    } else {
+                        removedStrokeCount += 1
+                    }
+                }
+
+                if let active = state.activeStroke {
+                    didResetTool = true
+                    if isPreservedCanvas(active.targetCanvasID) {
+                        if active.hasDrawnPath {
+                            keptStrokes.append(active)
+                        }
+                    } else {
+                        removedStrokeCount += 1
+                    }
+                }
+                if state.activeTool != nil
+                    || state.bgPositionedPoint != nil
+                    || state.selectionStartPoint != nil
+                    || state.selection.selectionRect != nil
+                    || state.platterCursor.activeTool != nil
+                    || state.background.isOn
+                    || state.bgExplicitlyOff {
+                    didResetTool = true
+                }
+
+                var keptTexts: [InkText] = []
+                for entry in state.texts {
+                    if isPreservedCanvas(entry.targetCanvasID) {
+                        keptTexts.append(entry)
+                    } else {
+                        removedTexts.append(entry)
+                        stashedTextsByStreamingID[displayID]?.removeValue(forKey: entry.id)
+                    }
+                }
+
+                let keptClipboard = state.selection.clipboardStrokes.filter { isPreservedCanvas($0.targetCanvasID) }
+                let survivingIDs = Set(keptStrokes.map(\.id))
+
+                state.strokes = keptStrokes
+                state.texts = keptTexts
+                state.background = InkBackground()
+                state.bgExplicitlyOff = false
+                state.selection = InkSelectionEdit(
+                    selectedStrokeIDs: state.selection.selectedStrokeIDs.intersection(survivingIDs),
+                    clipboardStrokes: keptClipboard,
+                    selectionRect: nil
+                )
+                state.activeTool = nil
+                state.activeStroke = nil
+                state.platterCursor = InkPlatterCursor()
+                state.closePanel = InkClosePanel()
+                state.bgPositionedPoint = nil
+                state.selectionStartPoint = nil
+
+                if state.strokes.isEmpty && state.texts.isEmpty && state.selection.clipboardStrokes.isEmpty {
+                    statesByDisplay.removeValue(forKey: displayID)
+                } else {
+                    statesByDisplay[displayID] = state
+                }
+            }
+
+            return (removedStrokeCount, removedTexts, didResetTool)
+        }
+    }
+
     /// Migrates all ink strokes and `ink text1` entries bound to `canvasID` from `oldFrame` to `newFrame`,
     /// moving them to `targetDisplayID` when dragged across displays so canvas ink stays attached.
     public func migrateCanvasInk(
