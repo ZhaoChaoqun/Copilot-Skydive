@@ -5369,6 +5369,7 @@ public final class DesktopSession {
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        guard mayExtendUnactedBufferOnPartial(trimmed, utteranceID: utteranceID) else { return }
 
         // P1 #3: Require an explicit non-empty UID; never let an anonymous (`nil`) or untracked UID hijack a chain.
         guard let uid = utteranceID, !uid.isEmpty else {
@@ -5588,6 +5589,14 @@ public final class DesktopSession {
             earlyChainID: result.speechChainID,
             prepChainID: result.speechChainID
         )
+        // Track the initial early-planner utterance UID(s) immediately so Double-Escape / interrupt()
+        // arriving before the first `speechStopped` still marks them `.resolved`.
+        for uid in activeChain.utteranceIDs where !uid.isEmpty {
+            pendingBargeInUtteranceUIDs.insert(uid)
+        }
+        if let activeUID = activeVoiceTelemetryUtteranceID, !activeUID.isEmpty {
+            pendingBargeInUtteranceUIDs.insert(activeUID)
+        }
     }
 
     /// Handles the arriving full `Final` transcript for a speech chain that already dispatched an early
@@ -7681,7 +7690,9 @@ public final class DesktopSession {
                 if let id = normalizedItemID { recordStoppedOrSupersededUtteranceID(id) }
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty, !state.isMuted {
-                    let resolvedBrakeUID = incomingUID ?? activeVoiceTelemetryUtteranceID
+                    // Never fall back to a newer utterance's `activeVoiceTelemetryUtteranceID` when a
+                    // partial-brake Final lacks `uid` (matched only by `itemID`): fail closed in PTT mode.
+                    let resolvedBrakeUID = incomingUID
                     if hasActiveTurn || isPromotingSpeculative {
                         discardPendingSpeculative(reason: "cancelled")
                         let executing = replyState.executingCommandKind.map { $0 != .sleep } ?? false
@@ -8155,7 +8166,8 @@ public final class DesktopSession {
                 state.transcriptFeedback.showListeningPartial(text)
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
-                    if mayExtendUnactedBufferOnPartial(trimmed, utteranceID: incomingUID) {
+                    let partialAllowed = mayExtendUnactedBufferOnPartial(trimmed, utteranceID: incomingUID)
+                    if partialAllowed {
                         unactedVoiceBuffer.noteSpeechActivity(at: nowProvider())
                     }
                     let partialNow = monotonicNowProvider()
@@ -8165,11 +8177,13 @@ public final class DesktopSession {
                         at: partialNow,
                         isStablePartial: false
                     )
-                    evaluateUnifiedVoiceChainSidecar(
-                        partialText: trimmed,
-                        utteranceID: incomingUID,
-                        at: partialNow
-                    )
+                    if partialAllowed {
+                        evaluateUnifiedVoiceChainSidecar(
+                            partialText: trimmed,
+                            utteranceID: incomingUID,
+                            at: partialNow
+                        )
+                    }
                     if prewarmedFrame == nil && speechOnsetTask == nil {
                         startSpeechOnsetPrewarm(overwriteSnapshot: false)
                     }

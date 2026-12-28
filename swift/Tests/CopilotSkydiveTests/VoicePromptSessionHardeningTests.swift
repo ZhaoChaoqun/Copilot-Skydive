@@ -1336,9 +1336,30 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
             .userTranscript("顺便记到日历", isFinal: true, utteranceMetrics: nearFieldMetrics(), itemID: "it_e2"),
             telemetryUtteranceID: "u_early_2"
         )
-        try? await Task.sleep(nanoseconds: 60_000_000)
-        let sentCount = await transport.sentTurns.count
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        var sentCount = await transport.sentTurns.count
         XCTAssertEqual(sentCount, 1, "Interrupted Early-Planner continuation UID must be resolved and never resubmit")
+
+        // Also verify interrupting the INITIAL early-planner UID *before* its first `speechStopped`!
+        mono.advance(seconds: 3.0)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_early_init")
+        mono.advance(seconds: 1.5)
+        session.dispatchEventForTesting(
+            .userTranscript("打开备忘录记一下明天安排", isFinal: false, utteranceMetrics: nearFieldMetrics(), itemID: "it_ei"),
+            telemetryUtteranceID: "u_early_init"
+        )
+        let secondEarlyDispatched = await waitUntil { await transport.sentTurns.count == 2 }
+        XCTAssertTrue(secondEarlyDispatched)
+
+        // Double-Escape BEFORE `speechStopped` ever fires on `u_early_init`.
+        session.interrupt(playCue: false)
+        session.dispatchEventForTesting(
+            .userTranscript("打开备忘录记一下明天安排", isFinal: true, utteranceMetrics: nearFieldMetrics(), itemID: "it_ei"),
+            telemetryUtteranceID: "u_early_init"
+        )
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        sentCount = await transport.sentTurns.count
+        XCTAssertEqual(sentCount, 2, "Initial early-planner UID interrupted before speechStopped must be resolved")
     }
 
     @MainActor
@@ -1519,5 +1540,28 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 60_000_000)
         let afterNonPTTRewrite = await transport.sentTurns.count
         XCTAssertEqual(afterNonPTTRewrite, 1, "Non-PTT rewritten partial-brake Final must not submit in PTT mode")
+
+        // ItemID-only (nil UID) partial-brake rewrite MUST fail closed in PTT mode even if a newer PTT utterance started!
+        session.submitTextPrompt("Active turn 2")
+        let activeTurn2Sent = await waitUntil { await transport.sentTurns.count == 2 }
+        XCTAssertTrue(activeTurn2Sent)
+        session.dispatchEventForTesting(.responseCreated)
+        session.setPushToTalkActive(false)
+        session.dispatchEventForTesting(
+            .userTranscript("不要", isFinal: false, utteranceMetrics: nearFieldMetrics(peak: 0.025), itemID: "it_nil_uid_pb"),
+            telemetryUtteranceID: nil
+        )
+        // Newer genuine PTT utterance starts so `activeVoiceTelemetryUtteranceID` has PTT=true.
+        session.setPushToTalkActive(true)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_newer_ptt")
+        // Late nil-UID rewritten Final for `it_nil_uid_pb` MUST NOT inherit `u_newer_ptt`'s PTT=true!
+        session.dispatchEventForTesting(
+            .userTranscript("不要太快", isFinal: true, utteranceMetrics: nearFieldMetrics(peak: 0.06), itemID: "it_nil_uid_pb"),
+            telemetryUtteranceID: nil
+        )
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let afterNilUIDRewrite = await transport.sentTurns.count
+        XCTAssertEqual(afterNilUIDRewrite, 2, "Nil-UID partial-brake rewrite must fail closed in PTT mode without borrowing newer PTT UID")
+        XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
     }
 }
