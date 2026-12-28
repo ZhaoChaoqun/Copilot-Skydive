@@ -1981,9 +1981,6 @@ public final class DesktopSession {
         let interruptedGeneration = epochCoordinator.currentEpoch
         _ = handleInterruptedExternalActionsIfNeeded()
         resetSteering(discardSpeech: discardSpeechHolds)
-        if !discardSpeechHolds {
-            releaseVoiceHolds(discard: false)
-        }
         bumpTurnEpoch()
         activeTurnTask?.cancel()
         activeTurnTask = nil
@@ -2542,20 +2539,27 @@ public final class DesktopSession {
     }
 
     private func releaseVoiceHolds(discard: Bool) {
+        if hasActiveTurn, let baseline = holdFocusBaseline, !focusMatches(baseline) {
+            focusDriftedDuringVoiceHold = true
+        }
         for (uid, timer) in voiceHolds {
             timer.cancel()
             if discard { voiceUtteranceLedger.insert(uid, .resolved) }
         }
         voiceHolds.removeAll()
         holdFocusBaseline = nil
-        focusDriftedDuringVoiceHold = false
+        if !hasActiveTurn {
+            focusDriftedDuringVoiceHold = false
+        }
         executionPermit.release()
     }
 
     private func resetSteering(discardSpeech: Bool) {
         executionPermit.revoke()
-        // A merge can race a second onset. Carry the newer utterance's hold into the new request.
+        // A merge or fail-closed abort can race a younger onset. Carry surviving holds and
+        // their timers intact when `discardSpeech == false`.
         if discardSpeech { releaseVoiceHolds(discard: true) }
+        focusDriftedDuringVoiceHold = false
         yieldingResponseGeneration = nil
         steeringInbox = SteeringInbox()
         effectLedger = EffectLedger()
@@ -3900,11 +3904,7 @@ public final class DesktopSession {
                         yieldingResponseGeneration = nil
                     }
                     acknowledgeSteering(forGeneration: gen)
-                } else if let yieldingGen = yieldingResponseGeneration {
-                    activeTurnDeliveredVisualSummary = nil
-                    yieldingResponseGeneration = nil
-                    acknowledgeSteering(forGeneration: yieldingGen)
-                } else if steeringInbox.inFlightGeneration == nil {
+                } else if yieldingResponseGeneration == nil && steeringInbox.inFlightGeneration == nil {
                     activeTurnDeliveredVisualSummary = nil
                     acknowledgeSteering(forGeneration: nil)
                 }
@@ -4193,32 +4193,46 @@ public final class DesktopSession {
             if matchPartialBrake(uid: incomingUID, itemID: normalizedItemID, consume: isFinal) {
                 guard isFinal else { return }
                 // A stop prefix ("不要" / "不对") can grow into a replacement request ("不要太快" /
-                // "不对，打开 Chrome"). Never revive the old plan; promote a non-brake Final cleanly,
-                // deferring into unactedVoiceBuffer if a newer utterance is currently speaking.
+                // "不对，打开 Chrome"). Never revive the old plan; route a non-brake Final cleanly
+                // whether the session is idle, awaiting a newer onset, or already running a newer turn.
                 if let uid = incomingUID { voiceUtteranceLedger.insert(uid, .resolved) }
                 if let id = normalizedItemID { recordStoppedOrSupersededUtteranceID(id) }
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty, !hasActiveTurn, !isPromotingSpeculative, !state.isMuted {
-                    let routeDecision = voiceRouter.route(trimmed, metrics: utteranceMetrics, unacted: false)
-                    if routeDecision == .steer || routeDecision == .merge {
-                        let newerSpeechActive =
-                            (voiceUtteranceActive || awaitingVoiceUtteranceFinal)
-                            && incomingUID != nil
-                            && activeVoiceTelemetryUtteranceID != nil
-                            && incomingUID != activeVoiceTelemetryUtteranceID
-                        if newerSpeechActive {
-                            let now = nowProvider()
-                            unactedVoiceBuffer.record(
-                                fragment: trimmed,
-                                at: now,
-                                now: now,
-                                telemetryUtteranceID: incomingUID,
-                                allowCompoundRedirect: true
-                            )
-                            hasDeferredPreemptedVoiceFragments = !unactedVoiceBuffer.isEmpty
-                            discardPendingSpeculative(reason: "cancelled")
-                        } else {
+                if !trimmed.isEmpty, !state.isMuted {
+                    if hasActiveTurn || isPromotingSpeculative {
+                        discardPendingSpeculative(reason: "cancelled")
+                        let executing = replyState.executingCommandKind.map { $0 != .sleep } ?? false
+                        let unacted = isPromotingSpeculative || (isUnactedVoiceTurn && !executing)
+                        switch voiceRouter.route(trimmed, metrics: utteranceMetrics, unacted: unacted) {
+                        case .brake, .ignore:
+                            break
+                        case .steer:
+                            enqueueSteering(trimmed, uid: incomingUID ?? normalizedItemID ?? telemetry.allocateVoiceUtteranceID())
+                        case .merge:
                             submitVoiceFallback(trimmed, onset: nil, utteranceID: incomingUID)
+                        }
+                    } else {
+                        let routeDecision = voiceRouter.route(trimmed, metrics: utteranceMetrics, unacted: false)
+                        if routeDecision == .steer || routeDecision == .merge {
+                            let newerSpeechActive =
+                                (voiceUtteranceActive || awaitingVoiceUtteranceFinal)
+                                && incomingUID != nil
+                                && activeVoiceTelemetryUtteranceID != nil
+                                && incomingUID != activeVoiceTelemetryUtteranceID
+                            if newerSpeechActive {
+                                let now = nowProvider()
+                                unactedVoiceBuffer.record(
+                                    fragment: trimmed,
+                                    at: now,
+                                    now: now,
+                                    telemetryUtteranceID: incomingUID,
+                                    allowCompoundRedirect: true
+                                )
+                                hasDeferredPreemptedVoiceFragments = !unactedVoiceBuffer.isEmpty
+                                discardPendingSpeculative(reason: "cancelled")
+                            } else {
+                                submitVoiceFallback(trimmed, onset: nil, utteranceID: incomingUID)
+                            }
                         }
                     }
                 }

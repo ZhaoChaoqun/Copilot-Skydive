@@ -1219,18 +1219,63 @@ final class VoiceSteeringTests: XCTestCase {
             let sent = try XCTUnwrap(sentTextsB.last)
             XCTAssertTrue(sent.text.contains("别发，改给玉林"), sent.text)
         }
+
+        // Subcase C: u1 partial-brakes ("不对"), younger u2 starts and already launches an acted Turn 2
+        //            (`hasActiveTurn == true`), then delayed u1 revised Final ("不对，打开 Chrome") arrives
+        //            -> MUST steer Turn 2 instead of being silently dropped!
+        do {
+            let transport = SharedMockRealtimeTransport()
+            let actions = SharedLockedBox<[String]>([])
+            let session = await start(transport, actions: actions)
+            defer { session.interrupt(playCue: false) }
+
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u1c")
+            session.dispatchEventForTesting(.assistantTextDelta("press enter\n"))
+            let parked = await waitUntil { session.replyState.executingCommandKind == .press }
+            XCTAssertTrue(parked)
+
+            session.dispatchEventForTesting(
+                .userTranscript("不对", isFinal: false, utteranceMetrics: metrics(0.020), itemID: "item-u1c"),
+                telemetryUtteranceID: "u1c"
+            )
+            // Younger u2c starts and launches Turn 2, which executes an action (`press left`).
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u2c")
+            session.dispatchEventForTesting(
+                .userTranscript("Move left", isFinal: true, utteranceMetrics: metrics(0.06), itemID: "item-u2c"),
+                telemetryUtteranceID: "u2c"
+            )
+            let turn2Started = await waitUntil { await transport.userTexts.count == 2 }
+            XCTAssertTrue(turn2Started)
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("press left\n"))
+            let acted = await waitUntil { actions.value == ["left"] && !session.isCommandRunnerActive }
+            XCTAssertTrue(acted)
+
+            // Delayed revised Final for u1c arrives while Turn 2 is active -> MUST steer Turn 2!
+            session.dispatchEventForTesting(
+                .userTranscript("不对，打开 Chrome", isFinal: true, utteranceMetrics: metrics(0.05), itemID: "item-u1c"),
+                telemetryUtteranceID: "u1c"
+            )
+            let steered = await waitUntil { await transport.userTexts.count == 3 }
+            XCTAssertTrue(steered, "Delayed partial-brake revised Final arriving during an active newer turn must route via steering instead of dropping")
+            let sentTextsC = await transport.userTexts
+            let steeredReq = try XCTUnwrap(sentTextsC.last)
+            XCTAssertTrue(steeredReq.text.contains("不对，打开 Chrome"), steeredReq.text)
+            XCTAssertEqual(actions.value, ["left"])
+        }
     }
 
     @MainActor
     func testCodex3FocusBaselineCapturedAtHoldOnsetCatchesDriftDuringSleepBeforeBarrier() async {
-        // Test BOTH cases:
+        // Test ALL 3 cases:
         // 1. Hold still active when sleep ends and `press enter` reaches barrier.
-        // 2. Hold engaged during sleep, focus drifted during sleep, and hold even released before sleep ended!
-        for releaseBeforeSleepEnds in [false, true] {
+        // 2. Hold engaged during sleep, focus drifted during sleep, and hold released via benign discard before sleep ended.
+        // 3. Hold engaged during sleep, focus drifted during sleep, and user muted (`releaseVoiceHolds`) while turn stayed active!
+        for mode in ["releaseAfterBarrier", "discardDuringSleep", "muteDuringSleep"] {
             let transport = SharedMockRealtimeTransport()
             let actions = SharedLockedBox<[String]>([])
             let windowID = SharedLockedBox<CGWindowID>(4321)
-            let sleepEntered = expectation(description: "Sleep entered (\(releaseBeforeSleepEnds))")
+            let sleepEntered = expectation(description: "Sleep entered (\(mode))")
             let sleepGate = SharedLockedBox<CheckedContinuation<Void, Never>?>(nil)
 
             let session = await start(transport, actions: actions, frontmostWindow: windowID)
@@ -1249,13 +1294,15 @@ final class VoiceSteeringTests: XCTestCase {
 
             // Focus drifts to Window 9999 DURING sleep BEFORE `press enter` ever reaches `mayDispatch`!
             windowID.value = 9999
-            if releaseBeforeSleepEnds {
+            if mode == "discardDuringSleep" {
                 session.dispatchEventForTesting(.speechDiscarded(reason: .shortBurst), telemetryUtteranceID: "drift-utt")
+            } else if mode == "muteDuringSleep" {
+                session.toggleMute()
             }
 
             // Sleep finishes -> `press enter` reaches barrier.
             sleepGate.value?.resume()
-            if !releaseBeforeSleepEnds {
+            if mode == "releaseAfterBarrier" {
                 let parkedOnPress = await waitUntil { session.replyState.executingCommandKind == .press }
                 XCTAssertTrue(parkedOnPress)
                 session.dispatchEventForTesting(.speechDiscarded(reason: .shortBurst), telemetryUtteranceID: "drift-utt")
@@ -1263,7 +1310,7 @@ final class VoiceSteeringTests: XCTestCase {
 
             let aborted = await waitUntil { !session.isCommandRunnerActive }
             XCTAssertTrue(aborted)
-            XCTAssertTrue(actions.value.isEmpty, "Focus drift during sleep before barrier must block Enter (releaseBeforeSleepEnds=\(releaseBeforeSleepEnds))")
+            XCTAssertTrue(actions.value.isEmpty, "Focus drift during sleep before barrier must block Enter (mode=\(mode))")
             XCTAssertTrue(session.replyState.abortedBatchOnError)
             XCTAssertTrue(session.replyState.errorDiagnostics.contains { $0.contains("Focus changed during speech") })
         }
@@ -1334,9 +1381,11 @@ final class VoiceSteeringTests: XCTestCase {
         session.dispatchEventForTesting(.userTranscript("Steering C", isFinal: true, utteranceMetrics: metrics(0.06)), telemetryUtteranceID: "steer-c")
         XCTAssertEqual(session.steeringInbox.pending.map(\.id), ["steer-c"])
 
-        // Stale gen1 terminal event MUST NOT falsely acknowledge Steering B (genB)!
+        // Stale gen1 AND untagged (nil) terminal events MUST NOT falsely acknowledge versioned Steering B (genB)!
         session.dispatchEventForTesting(.responseDone, responseGeneration: gen1)
         XCTAssertEqual(session.steeringInbox.inFlight.map(\.id), ["steer-b"], "Stale older generation must not acknowledge Steering B")
+        session.dispatchEventForTesting(.responseDone, responseGeneration: nil)
+        XCTAssertEqual(session.steeringInbox.inFlight.map(\.id), ["steer-b"], "Untagged terminal event must not acknowledge versioned Steering B")
 
         // Before C's continuation sends, B's matching terminal `.responseDone(generation: genB)` arrives
         // proving ResponsesClient already committed B in conversation history!
@@ -1403,16 +1452,30 @@ final class VoiceSteeringTests: XCTestCase {
         let countAfterStaleA = await transport.userTexts.count
         XCTAssertEqual(countAfterStaleA, 1)
 
-        // Younger uB's valid Final MUST NOT have been marked `.resolved` and MUST run cleanly!
+        // Replacement turn starting while younger uB is STILL speaking MUST inherit uB's surviving hold
+        // and keep `press enter` blocked!
+        session.submitTextPrompt("Replacement task")
+        let replacementSent = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(replacementSent)
+        XCTAssertTrue(session.executionPermit.isHeld, "Younger uB's surviving hold must stay armed on a replacement turn")
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("press enter\n"))
+        let parkedReplacement = await waitUntil { session.replyState.executingCommandKind == .press }
+        XCTAssertTrue(parkedReplacement)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(actions.value, ["draft"], "Replacement turn's Enter must stay blocked while surviving uB is still speaking")
+
+        // Younger uB's valid Final MUST NOT have been marked `.resolved` and MUST steer cleanly without posting Enter!
         session.dispatchEventForTesting(
             .userTranscript("打开 Chrome", isFinal: true, utteranceMetrics: metrics(0.06)),
             telemetryUtteranceID: "uB"
         )
-        let ranB = await waitUntil { await transport.userTexts.count == 2 }
+        let ranB = await waitUntil { await transport.userTexts.count == 3 }
         XCTAssertTrue(ranB, "Timing out older uA must NEVER mark younger unrelated uB resolved or drop uB's Final")
         let textsUB = await transport.userTexts
         let sentB = try XCTUnwrap(textsUB.last)
         XCTAssertTrue(sentB.text.contains("打开 Chrome"), sentB.text)
+        XCTAssertEqual(actions.value, ["draft"], "Held Enter on replacement turn must never execute once uB steers")
     }
 
     @MainActor
