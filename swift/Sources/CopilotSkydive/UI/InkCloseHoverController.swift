@@ -182,19 +182,35 @@ public enum InkCloseHitTester {
         return false
     }
 
-    private static func isActiveCloseTarget(_ activeTarget: InkCloseTarget?, matching candidate: InkCloseTarget) -> Bool {
-        guard let activeTarget else { return false }
-        switch (activeTarget, candidate) {
-        case (.inkCluster(let a, _, _, _), .inkCluster(let b, _, _, _)):
-            return a == b
-        case (.shapeGroup(let a, _, _), .shapeGroup(let b, _, _)):
-            return a == b
-        case (.label(let a, _), .label(let b, _)):
-            return a == b
-        case (.platter(let a, _), .platter(let b, _)):
-            return a == b
-        default:
-            return false
+    private static func resolveLiveActiveTarget(
+        _ activeTarget: InkCloseTarget,
+        shapes: [DrawnShape],
+        labels: [FloatingLabel],
+        platters: [GlassPlatter]
+    ) -> InkCloseTarget? {
+        switch activeTarget {
+        case .platter(let id, _):
+            guard let live = platters.first(where: { $0.id == id }) else { return nil }
+            return .platter(id: live.id, bounds: live.screenRect)
+        case .label(let id, _):
+            guard labels.contains(where: { $0.id == id }) else { return nil }
+            return activeTarget
+        case .inkCluster(let key, _, _, _):
+            guard let live = buildIndexedInkClusters(from: shapes, gap: inkClusterGap)
+                .first(where: { $0.cluster.key == key })?.cluster else {
+                return nil
+            }
+            return .inkCluster(
+                key: live.key,
+                shapeIDs: live.shapeIDs,
+                bounds: live.bounds,
+                strokeBounds: live.strokeBounds
+            )
+        case .shapeGroup(let key, _, _):
+            let members = shapes.filter { !isSpatialInkStroke($0) && clusterKey(for: $0) == key }
+            guard let first = members.first else { return nil }
+            let unionBounds = members.dropFirst().reduce(first.screenBounds) { $0.union($1.screenBounds) }
+            return .shapeGroup(key: key, shapeIDs: members.map(\.id), bounds: unionBounds)
         }
     }
 
@@ -417,22 +433,27 @@ public enum InkCloseHitTester {
         platterLocalRects: [CGRect] = [],
         activeTarget: InkCloseTarget? = nil
     ) -> InkCloseTarget? {
+        // 0. If the user is moving onto an already-visible `×` button (`activeTarget.closeRect`),
+        //    keep that target pinned first so a higher z-order stroke/dot can never steal the close click.
+        if let active = activeTarget,
+           closeHitRect(
+               for: active.bounds,
+               displayBounds: displayBounds,
+               visibleBounds: visibleBounds
+           ).contains(cursorCGPoint),
+           let liveActive = resolveLiveActiveTarget(active, shapes: shapes, labels: labels, platters: platters) {
+            return liveActive
+        }
+
         let effectivePlatterLocalRects: [CGRect] = platterLocalRects.isEmpty
             ? platters.map { $0.screenRect.offsetBy(dx: -displayBounds.minX, dy: -displayBounds.minY) }
             : platterLocalRects
 
-        // 1. Prefer top-most frosted platters directly under cursor (or hovering an already-visible `×` corner)
+        // 1. Prefer top-most frosted platters directly under cursor
         //    so hovering any text line inside a platter card dismisses the entire card atomically.
         for platter in platters.reversed() {
-            let candidate = InkCloseTarget.platter(id: platter.id, bounds: platter.screenRect)
-            let hitActiveClose = isActiveCloseTarget(activeTarget, matching: candidate)
-                && closeHitRect(
-                    for: platter.screenRect,
-                    displayBounds: displayBounds,
-                    visibleBounds: visibleBounds
-                ).contains(cursorCGPoint)
-            if platter.screenRect.contains(cursorCGPoint) || hitActiveClose {
-                return candidate
+            if platter.screenRect.contains(cursorCGPoint) {
+                return .platter(id: platter.id, bounds: platter.screenRect)
             }
         }
 
@@ -445,14 +466,7 @@ public enum InkCloseHitTester {
                 visibleBounds: visibleBounds,
                 platterLocalRects: effectivePlatterLocalRects
             )
-            let candidate = InkCloseTarget.label(id: label.id, bounds: bounds)
-            let hitActiveClose = isActiveCloseTarget(activeTarget, matching: candidate)
-                && closeHitRect(
-                    for: bounds,
-                    displayBounds: displayBounds,
-                    visibleBounds: visibleBounds
-                ).contains(cursorCGPoint)
-            if bounds.insetBy(dx: -hoverSlop, dy: -hoverSlop).contains(cursorCGPoint) || hitActiveClose {
+            if bounds.insetBy(dx: -hoverSlop, dy: -hoverSlop).contains(cursorCGPoint) {
                 if let owner = enclosingPlatter(
                     for: label,
                     labelBounds: bounds,
@@ -461,7 +475,7 @@ public enum InkCloseHitTester {
                 ) {
                     return .platter(id: owner.id, bounds: owner.screenRect)
                 }
-                return candidate
+                return .label(id: label.id, bounds: bounds)
             }
         }
 
@@ -524,34 +538,18 @@ public enum InkCloseHitTester {
         for candidate in candidates {
             switch candidate {
             case .ink(let cluster, let memberShapes, _):
-                let target = InkCloseTarget.inkCluster(
-                    key: cluster.key,
-                    shapeIDs: cluster.shapeIDs,
-                    bounds: cluster.bounds,
-                    strokeBounds: cluster.strokeBounds
-                )
-                let hitActiveClose = isActiveCloseTarget(activeTarget, matching: target)
-                    && closeHitRect(
-                        for: cluster.bounds,
-                        displayBounds: displayBounds,
-                        visibleBounds: visibleBounds
-                    ).contains(cursorCGPoint)
-                let hitMember = memberShapes.contains { pointHitsShape(cursorCGPoint, shape: $0, slop: hoverSlop) }
-                if hitMember || hitActiveClose {
-                    return target
+                if memberShapes.contains(where: { pointHitsShape(cursorCGPoint, shape: $0, slop: hoverSlop) }) {
+                    return .inkCluster(
+                        key: cluster.key,
+                        shapeIDs: cluster.shapeIDs,
+                        bounds: cluster.bounds,
+                        strokeBounds: cluster.strokeBounds
+                    )
                 }
 
             case .group(let key, let ids, let bounds, let memberShapes, _):
-                let target = InkCloseTarget.shapeGroup(key: key, shapeIDs: ids, bounds: bounds)
-                let hitActiveClose = isActiveCloseTarget(activeTarget, matching: target)
-                    && closeHitRect(
-                        for: bounds,
-                        displayBounds: displayBounds,
-                        visibleBounds: visibleBounds
-                    ).contains(cursorCGPoint)
-                let hitMember = memberShapes.contains { pointHitsShape(cursorCGPoint, shape: $0, slop: hoverSlop) }
-                if hitMember || hitActiveClose {
-                    return target
+                if memberShapes.contains(where: { pointHitsShape(cursorCGPoint, shape: $0, slop: hoverSlop) }) {
+                    return .shapeGroup(key: key, shapeIDs: ids, bounds: bounds)
                 }
             }
         }

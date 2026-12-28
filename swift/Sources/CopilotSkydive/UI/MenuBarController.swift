@@ -74,7 +74,7 @@ public final class MenuBarController: NSObject {
 
     // Global hotkeys (CGEventTap primary + Carbon fallback) & Double-Escape monitors
     public static let doubleEscapeWindowSeconds: CFAbsoluteTime = 0.65
-    internal static let busyEscapeSuppressWindowSeconds: CFAbsoluteTime = 0.15
+    internal static let escapeEchoSuppressWindowSeconds: CFAbsoluteTime = 0.15
     private let voiceHotKeyID: UInt32 = 1
     private let textHotKeyID: UInt32 = 2
     private var hotKeyManager: GlobalHotKeyManager?
@@ -83,7 +83,7 @@ public final class MenuBarController: NSObject {
     private let shortcutDoubleEscapeDetector = DoubleEscapeDetector(
         windowSeconds: MenuBarController.doubleEscapeWindowSeconds
     )
-    private var lastBusyEscapeInterruptTimestamp: CFAbsoluteTime? = nil
+    private var lastSuppressedEscapeTimestamp: CFAbsoluteTime? = nil
 
     @MainActor
     public init(
@@ -762,10 +762,10 @@ public final class MenuBarController: NSObject {
             shortcutDoubleEscapeDetector.reset()
             return false
         }
-        // Suppress async EventTap delivery of an Escape keypress that already triggered a busy interrupt.
+        // Suppress async EventTap echoes of an Escape keypress already consumed locally (busy interrupt or composing exit).
         if keyCode == DoubleEscapeDetector.escapeKeyCode,
-           let lastBusy = lastBusyEscapeInterruptTimestamp,
-           abs(timestamp - lastBusy) <= Self.busyEscapeSuppressWindowSeconds {
+           let lastSuppressed = lastSuppressedEscapeTimestamp,
+           abs(timestamp - lastSuppressed) <= Self.escapeEchoSuppressWindowSeconds {
             shortcutDoubleEscapeDetector.reset()
             return false
         }
@@ -782,7 +782,7 @@ public final class MenuBarController: NSObject {
             state.requestClearDesktopAnnotations()
         }
         if wasBusyBeforeTrigger {
-            lastBusyEscapeInterruptTimestamp = timestamp
+            lastSuppressedEscapeTimestamp = timestamp
         }
         return true
     }
@@ -799,6 +799,9 @@ public final class MenuBarController: NSObject {
         guard !isSynthetic else { return false }
         if state.isTextComposing {
             shortcutDoubleEscapeDetector.reset()
+            if keyCode == DoubleEscapeDetector.escapeKeyCode {
+                lastSuppressedEscapeTimestamp = timestamp
+            }
             return false
         }
         // Single Escape while Copilot Skydive itself is focused & busy interrupts immediately.
@@ -807,7 +810,7 @@ public final class MenuBarController: NSObject {
             let phase = state.phase
             if relevantMods.isEmpty && (phase == .thinking || phase == .working || phase == .responding) {
                 shortcutDoubleEscapeDetector.reset()
-                lastBusyEscapeInterruptTimestamp = timestamp
+                lastSuppressedEscapeTimestamp = timestamp
                 state.onInterrupt?()
                 return true
             }

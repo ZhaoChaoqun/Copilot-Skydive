@@ -829,16 +829,19 @@ final class InkClusterPlatterAndClearTests: XCTestCase {
         // Press 1st idle Esc before entering inline text composing.
         XCTAssertFalse(menuBar.handleObservedKeyDown(keyCode: 53, timestamp: 300.00))
 
-        // Enter composing and press Esc via local monitor -> must reset detector before returning early.
+        // Enter composing and press Esc via local monitor -> must reset detector AND suppress async EventTap echo.
         state.isTextComposing = true
-        XCTAssertFalse(menuBar.handleLocalKeyDown(keyCode: 53, timestamp: 300.15))
+        XCTAssertFalse(menuBar.handleLocalKeyDown(keyCode: 53, timestamp: 300.150))
 
-        // Exit composing and press a single Esc within 650ms of the pre-composing Esc -> must NOT clear!
+        // Exit composing and immediately receive the delayed async EventTap echo of that SAME composing Esc.
         state.isTextComposing = false
-        XCTAssertFalse(menuBar.handleObservedKeyDown(keyCode: 53, timestamp: 300.35))
+        XCTAssertFalse(menuBar.handleObservedKeyDown(keyCode: 53, timestamp: 300.149))
+
+        // A subsequent single idle Esc within 650ms must NOT pair with either pre-composing Esc or the suppressed echo!
+        XCTAssertFalse(menuBar.handleObservedKeyDown(keyCode: 53, timestamp: 300.350))
         XCTAssertTrue(
             state.drawnShapes.contains(where: { $0.shapeID == "compose_guard_box" }),
-            "Esc while composing must reset Double-Escape detector so pre- and post-composing Esc never pair"
+            "Composing Esc and its delayed EventTap echo must never rearm idle Double-Escape clear"
         )
     }
 
@@ -963,6 +966,29 @@ final class InkClusterPlatterAndClearTests: XCTestCase {
             activeTarget: diagHit
         )
         XCTAssertEqual(activeCloseCornerHit, diagHit, "Visible active target's closeRect must stay hit-testable")
+
+        // 4b. A newer higher-z-order dot placed right at `diagCloseCenter` must NOT steal hover away from `activeTarget`'s visible `×`.
+        let newerDotAtClose = DrawnShape(
+            kind: .pen,
+            color: .parse("red"),
+            lineWidth: 6,
+            points: [diagCloseCenter],
+            shapeID: "ink_newdot01",
+            displayID: 301
+        )
+        let activePinnedOverNewerDot = InkCloseHitTester.hitTest(
+            cursorCGPoint: diagCloseCenter,
+            shapes: [diagonal, distantShort, newerDotAtClose],
+            labels: [],
+            displayBounds: display,
+            visibleBounds: visible,
+            activeTarget: diagHit
+        )
+        XCTAssertEqual(
+            activePinnedOverNewerDot,
+            diagHit,
+            "Active target's visible closeRect must take priority before scanning higher-z-order strokes/dots"
+        )
 
         // 5. P2 checks: ink bg-only state is eligible for idle Double-Escape clear, and clearing active streaming ink text1 sets dismissedStreamingText1 = true.
         let (state, session, _, _, cleanup) = try makeSession(displayID: 301, screenRect: screenRect2x)
