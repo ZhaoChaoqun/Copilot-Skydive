@@ -148,11 +148,11 @@ public struct RapidPressBurstWatchdog: Sendable {
             return .abort(makeAbortDecision(reason: reason, abortedCount: queuedPressCountIncludingCurrent))
         }
 
-        if currentPID <= 0 {
+        if initialPID <= 0 || currentPID <= 0 {
             return .pauseAndReverify(.unknown)
         }
 
-        if initialPID > 0 && currentPID != initialPID {
+        if currentPID != initialPID {
             switch currentDisposition {
             case .passiveOverlay:
                 return .pauseAndReverify(.passiveOverlay)
@@ -164,9 +164,15 @@ public struct RapidPressBurstWatchdog: Sendable {
             }
         }
 
-        if let expectedWin = initialWindowID, let currentWin = currentWindowID, currentWin != expectedWin {
-            pendingAbortReason = .foregroundAppChanged
-            return .abort(makeAbortDecision(reason: .foregroundAppChanged, abortedCount: queuedPressCountIncludingCurrent))
+        if let expectedWin = initialWindowID {
+            guard let currentWin = currentWindowID else {
+                // Known original window disappeared / unreadable: must re-verify, never assume match.
+                return .pauseAndReverify(.unknown)
+            }
+            if currentWin != expectedWin {
+                pendingAbortReason = .foregroundAppChanged
+                return .abort(makeAbortDecision(reason: .foregroundAppChanged, abortedCount: queuedPressCountIncludingCurrent))
+            }
         }
 
         if currentDisposition == .unknown {

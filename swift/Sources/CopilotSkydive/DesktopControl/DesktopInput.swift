@@ -348,6 +348,8 @@ public final class CommandExecutor: @unchecked Sendable {
         /// typing. Returning a non-nil reason aborts remaining chunks immediately without stealing
         /// focus back or replaying already-delivered chunks (Issue #98).
         public var checkKeyboardInFlight: (@Sendable () -> KeyboardTargetBlockReason?)?
+        /// Optional Gate 3 defense-in-depth hook invoked right before an embedded `\n` Return inside `text`.
+        public var beforeEmbeddedReturn: (@Sendable () throws -> Void)?
         /// Optional observation hook fired after each UTF-16 chunk is posted (for deterministic tests).
         public var onUnicodeChunkPosted: (@Sendable ([UInt16]) -> Void)?
         public var sleepAsync: (@Sendable (UInt64) async -> Void)?
@@ -1042,6 +1044,7 @@ public final class CommandExecutor: @unchecked Sendable {
 
         let (postEvents, pictureTime) = lock.withLock { (settings.postEvents, _currentPictureMonotonicTime) }
         let inFlightCheck = delegates.checkKeyboardInFlight
+        let beforeEmbeddedReturn = delegates.beforeEmbeddedReturn
         let onChunkPosted = delegates.onUnicodeChunkPosted
         let totalUTF16 = payload.utf16.count
         let isShort = totalUTF16 <= DesktopText.shortTextNaturalTypingThreshold
@@ -1106,6 +1109,7 @@ public final class CommandExecutor: @unchecked Sendable {
                                     detail: "Aborted multiline Return after \(deliveredUTF16Units)/\(totalUTF16) UTF-16 unit(s) without stealing focus back."
                                 )
                             }
+                            try beforeEmbeddedReturn?()
                             do {
                                 try VirtualInput.postKey(keyCode: 36, down: true, flags: [], postEvents: postEvents)
                             } catch let err as DesktopControlError {

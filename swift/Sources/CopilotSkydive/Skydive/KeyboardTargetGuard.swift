@@ -28,6 +28,7 @@ public enum KeyboardTargetBlockReason: String, Equatable, Sendable {
     case spotlightNotQueryReady = "spotlight_not_query_ready"
     case spotlightQueryStale = "spotlight_query_stale"
     case focusGenerationDrifted = "focus_generation_drifted"
+    case unconfirmedTargetOwnership = "unconfirmed_target_ownership"
 }
 
 /// 3-state Gate 1 validation outcome so non-standard Electron/WebView/Terminal inputs
@@ -139,6 +140,8 @@ public struct KeyboardAXFocusContext: Equatable, Sendable {
 
     public let axAvailable: Bool
     public let focusedElementPID: pid_t?
+    public let focusedElementBundleID: String?
+    public let focusedElementAppName: String?
     public let role: String?
     public let subrole: String?
     public let isEditable: Bool?
@@ -146,12 +149,16 @@ public struct KeyboardAXFocusContext: Equatable, Sendable {
     public init(
         axAvailable: Bool,
         focusedElementPID: pid_t? = nil,
+        focusedElementBundleID: String? = nil,
+        focusedElementAppName: String? = nil,
         role: String? = nil,
         subrole: String? = nil,
         isEditable: Bool? = nil
     ) {
         self.axAvailable = axAvailable
         self.focusedElementPID = focusedElementPID
+        self.focusedElementBundleID = focusedElementBundleID
+        self.focusedElementAppName = focusedElementAppName
         self.role = role
         self.subrole = subrole
         self.isEditable = isEditable
@@ -188,9 +195,12 @@ public struct KeyboardAXFocusContext: Equatable, Sendable {
             } else {
                 editable = nil
             }
+            let runningApp = gotPID ? NSRunningApplication(processIdentifier: pid) : nil
             return KeyboardAXFocusContext(
                 axAvailable: true,
                 focusedElementPID: gotPID ? pid : nil,
+                focusedElementBundleID: runningApp?.bundleIdentifier,
+                focusedElementAppName: runningApp?.localizedName,
                 role: role,
                 subrole: subrole,
                 isEditable: editable
@@ -307,6 +317,8 @@ public struct KeyboardTargetGuard: Sendable {
         public var isSecureInputActive: @Sendable () -> Bool
         public var isComposerFocused: @Sendable () -> Bool
         public var spotlightState: (@Sendable () -> SpotlightOverlayState)?
+        public var frontmostWindowID: (@Sendable (pid_t) -> CGWindowID?)?
+        public var hasModalSheet: (@Sendable (pid_t) -> Bool)?
 
         public init(
             observeTarget: @escaping @Sendable () -> KeyboardTargetSnapshot,
@@ -314,7 +326,9 @@ public struct KeyboardTargetGuard: Sendable {
             isProcessAlive: @escaping @Sendable (KeyboardProcessIdentity) -> Bool = { KeyboardProcessIdentity.isLiveProcessAlive($0) },
             isSecureInputActive: @escaping @Sendable () -> Bool = { SecureInputFocus.isSecureInputActive() },
             isComposerFocused: @escaping @Sendable () -> Bool = { false },
-            spotlightState: (@Sendable () -> SpotlightOverlayState)? = nil
+            spotlightState: (@Sendable () -> SpotlightOverlayState)? = nil,
+            frontmostWindowID: (@Sendable (pid_t) -> CGWindowID?)? = nil,
+            hasModalSheet: (@Sendable (pid_t) -> Bool)? = nil
         ) {
             self.observeTarget = observeTarget
             self.focusGeneration = focusGeneration
@@ -322,6 +336,8 @@ public struct KeyboardTargetGuard: Sendable {
             self.isSecureInputActive = isSecureInputActive
             self.isComposerFocused = isComposerFocused
             self.spotlightState = spotlightState
+            self.frontmostWindowID = frontmostWindowID
+            self.hasModalSheet = hasModalSheet
         }
     }
 
@@ -374,8 +390,9 @@ public struct KeyboardTargetGuard: Sendable {
             }
 
             if !expectedProcess.matchesProcess(observed.process) {
+                // Never conflate persistent PID == 0 (missing ownership) with allowed Electron `.unknown`.
                 if observed.process.pid <= 0 {
-                    return .unknown("observed_pid_unavailable")
+                    return .mismatch(.unconfirmedTargetOwnership)
                 }
                 if FocusDisposition.isInteractiveOrSensitiveSystemApp(
                     bundleID: observed.process.bundleID,
@@ -386,7 +403,19 @@ public struct KeyboardTargetGuard: Sendable {
                 return .mismatch(.crossAppFocusDrift)
             }
 
-            if let expWin = expectedWindowID, let obsWin = observed.windowID, expWin != obsWin {
+            if let expWin = expectedWindowID {
+                if let obsWin = observed.windowID {
+                    if expWin != obsWin {
+                        return .mismatch(.windowChanged)
+                    }
+                } else if let winProbe = probes.frontmostWindowID {
+                    if winProbe(expectedProcess.pid) != expWin {
+                        return .mismatch(.windowChanged)
+                    }
+                }
+            }
+
+            if let sheetProbe = probes.hasModalSheet, sheetProbe(expectedProcess.pid) {
                 return .mismatch(.windowChanged)
             }
 
@@ -395,14 +424,20 @@ public struct KeyboardTargetGuard: Sendable {
             }
 
             if let focusedPID = ax.focusedElementPID, focusedPID > 0, focusedPID != expectedProcess.pid {
-                let focusedBundle = NSRunningApplication(processIdentifier: focusedPID)?.bundleIdentifier
-                let focusedName = NSRunningApplication(processIdentifier: focusedPID)?.localizedName
+                let focusedBundle = ax.focusedElementBundleID
+                    ?? NSRunningApplication(processIdentifier: focusedPID)?.bundleIdentifier
+                let focusedName = ax.focusedElementAppName
+                    ?? NSRunningApplication(processIdentifier: focusedPID)?.localizedName
                 if FocusDisposition.isInteractiveOrSensitiveSystemApp(bundleID: focusedBundle, name: focusedName) {
                     return .mismatch(.sensitiveOverlayActive)
                 }
-                if !FocusDisposition.isPassiveOverlayCandidate(bundleID: focusedBundle, name: focusedName) {
+                // Never exempt an interactive/editable overlay input (e.g. NotificationCenter inline reply box)
+                // as a passive overlay: only non-editable passive elements may pass as `.unknown`.
+                if ax.confirmsEditableInput
+                    || !FocusDisposition.isPassiveOverlayCandidate(bundleID: focusedBundle, name: focusedName) {
                     return .mismatch(.axTargetPIDMismatch)
                 }
+                return .unknown("passive_overlay_non_editable_ax")
             }
 
             if ax.confirmsEditableInput {
@@ -410,8 +445,8 @@ public struct KeyboardTargetGuard: Sendable {
             }
 
             // Electron / WebView / Terminal / custom canvas controls frequently expose generic AX roles
-            // (`AXWebArea`, `AXGroup`, `AXScrollArea`, `AXUnknown`, or nil): return `.unknown` (allowed)
-            // so non-standard inputs are never false-positive blocked.
+            // (`AXWebArea`, `AXGroup`, `AXScrollArea`, `AXUnknown`, or nil) on a verified matching PID:
+            // return `.unknown` (allowed) so non-standard inputs are never false-positive blocked.
             return .unknown("non_standard_ax_role:\(ax.role ?? "nil")")
         }
     }
@@ -427,7 +462,8 @@ public struct KeyboardTargetGuard: Sendable {
 
     /// Creates a fast, lock-free-friendly per-chunk guard closure for `CommandExecutor.executeText`.
     /// Aborts remaining UTF-16 chunks immediately on event-driven `focusGeneration` drift,
-    /// `(pid, launchDate)` process exit/replacement, Composer focus, Secure Input, or Spotlight focus loss.
+    /// `(pid, launchDate)` process exit/replacement, same-PID window switch or modal sheet,
+    /// Composer focus, Secure Input, or live Spotlight/Campo dismissal.
     /// NEVER steals focus back and NEVER replays delivered chunks.
     public func makeInFlightChecker(
         expected: ExpectedKeyboardTarget?,
@@ -446,9 +482,17 @@ public struct KeyboardTargetGuard: Sendable {
             }
             if let expected {
                 switch expected {
-                case .app(let expectedProcess, _, _):
+                case .app(let expectedProcess, let expectedWindowID, _):
                     if !probes.isProcessAlive(expectedProcess) {
                         return .processExitedOrReplaced
+                    }
+                    if let expectedWindowID, let winProbe = probes.frontmostWindowID {
+                        if winProbe(expectedProcess.pid) != expectedWindowID {
+                            return .windowChanged
+                        }
+                    }
+                    if let sheetProbe = probes.hasModalSheet, sheetProbe(expectedProcess.pid) {
+                        return .windowChanged
                     }
                 case .spotlight:
                     if let spotState = probes.spotlightState?(), spotState != .queryReady {
@@ -534,6 +578,7 @@ public struct SpotlightHotReuseState: Equatable, Sendable {
     public let queryFocus: DesktopSession.SpotlightWindowSnapshot.QueryFocus
     public let preReuseQueryText: String?
     public let preReuseResultDigest: String?
+    public let preReuseVisualDigest: String?
     public var expectedQueryText: String?
     public var typedAt: CFAbsoluteTime?
     public var postTextBaselineThumbnail: [UInt8]?
@@ -543,6 +588,7 @@ public struct SpotlightHotReuseState: Equatable, Sendable {
         queryFocus: DesktopSession.SpotlightWindowSnapshot.QueryFocus,
         preReuseQueryText: String? = nil,
         preReuseResultDigest: String? = nil,
+        preReuseVisualDigest: String? = nil,
         expectedQueryText: String? = nil,
         typedAt: CFAbsoluteTime? = nil,
         postTextBaselineThumbnail: [UInt8]? = nil
@@ -551,6 +597,7 @@ public struct SpotlightHotReuseState: Equatable, Sendable {
         self.queryFocus = queryFocus
         self.preReuseQueryText = preReuseQueryText
         self.preReuseResultDigest = preReuseResultDigest
+        self.preReuseVisualDigest = preReuseVisualDigest
         self.expectedQueryText = expectedQueryText
         self.typedAt = typedAt
         self.postTextBaselineThumbnail = postTextBaselineThumbnail
@@ -566,14 +613,33 @@ public enum SpotlightHotReuseRefreshStatus: Equatable, Sendable {
 /// Scoped Spotlight adapter enforcing `.queryReady` vs `.actionOnly` vs `.closed` classification
 /// and bounded hot-reuse `QueryRevision` refresh verification (zero added delay on cold opens).
 public enum SpotlightInputPolicy {
-    /// Maximum bounded poll window (~350ms, within 250–450ms) for Spotlight hot-reuse result refresh.
+    /// Maximum bounded wall-clock poll window (~350ms, within 250–450ms) for Spotlight hot-reuse result refresh.
     public static let hotReuseRefreshTimeoutNs: UInt64 = 350_000_000
     /// Poll cadence while awaiting Spotlight hot-reuse query/result refresh.
     public static let hotReusePollIntervalNs: UInt64 = 25_000_000
-    /// Bounded settle floor when AX cannot inspect Spotlight result rows directly.
-    public static let hotReuseFallbackSettleNs: UInt64 = 280_000_000
-    /// Minimum elapsed settle time after typing when visual thumbnail delta confirms dropdown refresh.
-    public static let hotReuseVisualSettleMinNs: UInt64 = 100_000_000
+
+    /// Computes a quantized 4-bit luma digest over the centered Spotlight search + dropdown result
+    /// region of a 32×20 `SCStream` grayscale thumbnail (columns `6..<26`, rows `3..<17`).
+    /// Noise-tolerant to 1–2 luma jitter while immediately reflecting dropdown/top-hit refreshes.
+    public static func spotlightResultRegionDigest(thumbnail: [UInt8]) -> String? {
+        let width = 32
+        let height = 20
+        guard thumbnail.count == width * height else { return nil }
+        var hex = ""
+        hex.reserveCapacity(70)
+        let digits = Array("0123456789abcdef")
+        for row in stride(from: 3, to: 17, by: 2) {
+            for col in stride(from: 6, to: 26, by: 2) {
+                let sum = Int(thumbnail[row * width + col])
+                    + Int(thumbnail[row * width + col + 1])
+                    + Int(thumbnail[(row + 1) * width + col])
+                    + Int(thumbnail[(row + 1) * width + col + 1])
+                let bucket = min(15, max(0, (sum / 4) / 16))
+                hex.append(digits[bucket])
+            }
+        }
+        return hex
+    }
 
     /// Classifies a `SpotlightWindowSnapshot` into `.queryReady`, `.actionOnly`, or `.closed`.
     /// - `.queryReady`: visible Spotlight/Campo window AND verified editable query field focus
@@ -598,14 +664,18 @@ public enum SpotlightInputPolicy {
         return snapshot.isVisible ? .actionOnly : .closed
     }
 
-    /// Evaluates whether a hot-reused Spotlight query (`cmd+a` + `backspace` -> `text`) has refreshed
-    /// before allowing an immediate `press enter`. Never invoked for cold-open Spotlight launches.
+    /// Evaluates whether a hot-reused Spotlight query (`cmd+a` + `backspace` -> `text`) has positive
+    /// refresh evidence before allowing immediate `press enter`. Fail-closed: NEVER blindly permits
+    /// Enter on elapsed time alone when no AX digest, revision advance, or result-region visual refresh
+    /// was observed. Never invoked for cold-open Spotlight launches.
     public static func evaluateHotReuseRefresh(
         state: SpotlightHotReuseState,
         snapshot: DesktopSession.SpotlightWindowSnapshot?,
         elapsedNs: UInt64,
+        observedVisualDigest: String? = nil,
         visualChangedSinceText: Bool = false
     ) -> SpotlightHotReuseRefreshStatus {
+        _ = elapsedNs
         let overlayState = classify(snapshot)
         guard overlayState == .queryReady, let snapshot, snapshot.queryFocus == state.queryFocus else {
             return .lostFocus(overlayState)
@@ -628,18 +698,18 @@ public enum SpotlightInputPolicy {
             }
         }
 
-        // 3. If AX/provider exposes a result digest, require non-empty AND changed from pre-reuse stale hit
-        //    whenever the query text actually changed (or pre-reuse text is unknown).
+        let normalizedPreQuery = state.preReuseQueryText?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedExpectedQuery = state.expectedQueryText?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let queryChanged = (normalizedPreQuery == nil)
+            || (normalizedExpectedQuery == nil)
+            || (normalizedPreQuery != normalizedExpectedQuery)
+
+        // 3. AX result digest evidence: must be non-empty AND changed from pre-reuse hit when query changed.
         if let currentDigest = snapshot.resultDigest {
             let trimmed = currentDigest.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
                 return .pending("results_empty")
             }
-            let normalizedPreQuery = state.preReuseQueryText?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let normalizedExpectedQuery = state.expectedQueryText?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let queryChanged = (normalizedPreQuery == nil)
-                || (normalizedExpectedQuery == nil)
-                || (normalizedPreQuery != normalizedExpectedQuery)
             if queryChanged,
                let preDigest = state.preReuseResultDigest?.trimmingCharacters(in: .whitespacesAndNewlines),
                !preDigest.isEmpty,
@@ -649,21 +719,57 @@ public enum SpotlightInputPolicy {
             return .refreshed
         }
 
-        // 4. Explicit revision confirmed without needing a separate digest.
+        // 4. Explicit revision confirmation.
         if let observedRevision = snapshot.queryRevision, observedRevision >= state.revision {
             return .refreshed
         }
 
-        // 5. Fallback when AX does not expose result rows:
-        //    - If live SCStream thumbnail changed after typing and minimum visual settle elapsed -> refreshed.
-        //    - Otherwise wait the bounded fallback settle floor (`hotReuseFallbackSettleNs`).
-        if visualChangedSinceText && elapsedNs >= hotReuseVisualSettleMinNs {
+        // 5. Real Spotlight result-region luma digest / SCStream visual refresh evidence.
+        let effectiveVisualDigest = snapshot.visualDigest ?? observedVisualDigest
+        if let curVisual = effectiveVisualDigest, !curVisual.isEmpty,
+           let preVisual = state.preReuseVisualDigest, !preVisual.isEmpty {
+            if curVisual != preVisual {
+                return .refreshed
+            }
+            return .pending("visual_digest_unchanged")
+        }
+        if visualChangedSinceText {
             return .refreshed
         }
-        if elapsedNs >= hotReuseFallbackSettleNs {
-            return .refreshed
+
+        // Fail closed: never blindly permit Enter after a fixed timer with zero positive refresh evidence!
+        return .pending("no_positive_refresh_evidence")
+    }
+
+    /// Splits embedded `\n` / `\r\n` / `\r` inside a `text` command targeting Spotlight so the
+    /// literal query text runs through Gate 1 + Gate 2 and the trailing Return runs through the
+    /// exact same Gate 3 hot-reuse freshness verification before sending Return (P1 #4).
+    public static func splitEmbeddedReturnForGate3(
+        _ command: SkydiveAppEvent.Command
+    ) -> (current: SkydiveAppEvent.Command, deferred: [SkydiveAppEvent.Command])? {
+        guard command.kind == .text, let payload = command.text, !payload.isEmpty else {
+            return nil
         }
-        return .pending("awaiting_hot_reuse_settle")
+        guard let nlIdx = payload.firstIndex(where: { $0 == "\n" || $0 == "\r" }) else {
+            return nil
+        }
+        let head = String(payload[..<nlIdx])
+        var nextIdx = payload.index(after: nlIdx)
+        if payload[nlIdx] == "\r", nextIdx < payload.endIndex, payload[nextIdx] == "\n" {
+            nextIdx = payload.index(after: nextIdx)
+        }
+        let tail = String(payload[nextIdx...])
+        let enterCmd = SkydiveAppEvent.Command(kind: .press, rawLine: "press enter", keyToken: "enter")
+        if head.isEmpty {
+            let deferred = tail.isEmpty ? [] : [SkydiveAppEvent.Command(kind: .text, rawLine: "text \(tail)", text: tail)]
+            return (current: enterCmd, deferred: deferred)
+        }
+        let textCmd = SkydiveAppEvent.Command(kind: .text, rawLine: "text \(head)", text: head)
+        var deferred: [SkydiveAppEvent.Command] = [enterCmd]
+        if !tail.isEmpty {
+            deferred.append(SkydiveAppEvent.Command(kind: .text, rawLine: "text \(tail)", text: tail))
+        }
+        return (current: textCmd, deferred: deferred)
     }
 
     /// Returns `true` when `command` is an unmodified submit key (`enter` / `return` / `kp_enter`)

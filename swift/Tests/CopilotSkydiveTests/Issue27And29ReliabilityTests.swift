@@ -896,6 +896,16 @@ final class Issue27And29ReliabilityTests: XCTestCase {
     func testAlreadyOpenSpotlightReplacesQueryWithoutTogglingAfterEscape() async throws {
         let frame = try makeSolidFrame(tagByte: 180)
         let actions = ReliabilityLockedBox<[String]>([])
+        let preReuseThumb = [UInt8](repeating: 80, count: 32 * 20)
+        let refreshedThumb: [UInt8] = {
+            var buf = [UInt8](repeating: 80, count: 32 * 20)
+            for y in 6..<14 {
+                for x in 10..<22 {
+                    buf[y * 32 + x] = 210
+                }
+            }
+            return buf
+        }()
         let env = DesktopEnvironment(
             captureFrame: { _ in frame },
             frontmostApp: { ("Editor", "test.editor", 101) },
@@ -912,7 +922,8 @@ final class Issue27And29ReliabilityTests: XCTestCase {
                 actions.mutate { $0.append(name) }
                 return (true, name)
             },
-            isSpotlightVisible: { actions.value.last != "enter" }
+            isSpotlightVisible: { actions.value.last != "enter" },
+            streamThumbnail: { actions.value.contains("Query") ? refreshedThumb : preReuseThumb }
         )
         let session = DesktopSession(
             state: AppState(), config: EnvConfig(values: [:]), realtime: ReliabilityMockTransport(),
@@ -964,13 +975,20 @@ final class Issue27And29ReliabilityTests: XCTestCase {
             )
             XCTAssertFalse(session.isSpotlightVisibleForRecheck())
             session.spotlightWindowSnapshotProvider = {
+                let refreshedDigest = actions.value.contains("Query") ? "Query — Application" : "Previous — Hit"
                 if legacy {
-                    var snapshot = DesktopSession.SpotlightWindowSnapshot(legacySpotlightWindowIDs: [91])
+                    var snapshot = DesktopSession.SpotlightWindowSnapshot(
+                        legacySpotlightWindowIDs: [91],
+                        resultDigest: refreshedDigest
+                    )
                     snapshot.queryFocus = .window(91)
                     return snapshot
                 }
                 // A stale Siri window is still visible even when the query field loses focus.
-                var snapshot = DesktopSession.SpotlightWindowSnapshot(campoOverlayWindowIDs: [80, 81])
+                var snapshot = DesktopSession.SpotlightWindowSnapshot(
+                    campoOverlayWindowIDs: [80, 81],
+                    resultDigest: refreshedDigest
+                )
                 if actions.value.count < expected.count { snapshot.queryFocus = .window(81) }
                 return snapshot
             }

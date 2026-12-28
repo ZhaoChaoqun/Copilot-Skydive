@@ -614,16 +614,23 @@ public enum SecureInputFocus {
             let expAppAX = AXUIElementCreateApplication(expPID)
             AXUIElementSetMessagingTimeout(expAppAX, 0.05)
             var expFocusedWin: CFTypeRef?
-            let hasAXFocusedWindow = AXUIElementCopyAttributeValue(
+            let winErr = AXUIElementCopyAttributeValue(
                 expAppAX,
                 kAXFocusedWindowAttribute as CFString,
                 &expFocusedWin
-            ) == .success && expFocusedWin != nil
-            if let expWinID = expectedWindowID {
-                let currentWinID = frontmostWindowID(forPID: expPID)
-                originalWindowUnchanged = hasAXFocusedWindow && (currentWinID == expWinID)
-            } else {
-                originalWindowUnchanged = hasAXFocusedWindow
+            )
+            // Only confirm or negate window continuity when AX succeeds; AX lookup failure
+            // leaves `originalWindowUnchanged == nil` -> `.unknown` (never falsely `.changed`).
+            if winErr == .success, expFocusedWin != nil {
+                if let expWinID = expectedWindowID {
+                    if let currentWinID = frontmostWindowID(forPID: expPID) {
+                        originalWindowUnchanged = (currentWinID == expWinID)
+                    } else {
+                        originalWindowUnchanged = nil
+                    }
+                } else {
+                    originalWindowUnchanged = true
+                }
             }
         }
 
@@ -764,5 +771,35 @@ public enum SecureInputFocus {
             }
         }
         return nil
+    }
+
+    /// Returns `true` when `pid` currently presents a focused modal sheet or system/app dialog
+    /// (`AXSheet`, `AXDialog`, `AXSystemDialog`, or non-empty `AXSheets` on its focused window),
+    /// allowing Gate 2 to catch same-PID modal sheets even when the layer-0 `CGWindowID` is unchanged.
+    public static func hasFocusedModalSheet(forPID pid: pid_t) -> Bool {
+        guard pid > 0, !ExternalAppTracker.shared.isSelfApp(pid: pid), AXIsProcessTrusted() else {
+            return false
+        }
+        let appAX = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appAX, 0.05)
+        var winRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appAX, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+              let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() else {
+            return false
+        }
+        let winAX = winRef as! AXUIElement
+        AXUIElementSetMessagingTimeout(winAX, 0.05)
+        let liveWin = LiveAXUIElement(winAX, maxChildren: 0)
+        let role = liveWin.role ?? ""
+        let subrole = liveWin.subrole ?? ""
+        if role == "AXSheet" || subrole == "AXSheet" || subrole == "AXDialog" || subrole == "AXSystemDialog" {
+            return true
+        }
+        var sheetsRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(winAX, "AXSheets" as CFString, &sheetsRef) == .success,
+           let sheets = sheetsRef as? [Any], !sheets.isEmpty {
+            return true
+        }
+        return false
     }
 }

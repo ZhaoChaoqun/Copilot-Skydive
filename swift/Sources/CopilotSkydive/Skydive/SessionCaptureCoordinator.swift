@@ -48,6 +48,7 @@ extension DesktopSession {
         public var queryFocus: QueryFocus?
         public var queryText: String?
         public var resultDigest: String?
+        public var visualDigest: String?
         public var queryRevision: UInt64?
 
         public var isVisible: Bool {
@@ -64,6 +65,7 @@ extension DesktopSession {
             queryFocus: QueryFocus? = nil,
             queryText: String? = nil,
             resultDigest: String? = nil,
+            visualDigest: String? = nil,
             queryRevision: UInt64? = nil
         ) {
             self.legacySpotlightWindowIDs = legacySpotlightWindowIDs
@@ -71,6 +73,7 @@ extension DesktopSession {
             self.queryFocus = queryFocus
             self.queryText = queryText
             self.resultDigest = resultDigest
+            self.visualDigest = visualDigest
             self.queryRevision = queryRevision
         }
     }
@@ -257,6 +260,9 @@ extension DesktopSession {
         snapshot.queryFocus = focusedQueryWindowID.map(SpotlightWindowSnapshot.QueryFocus.window)
         snapshot.queryText = focusedQueryText
         snapshot.resultDigest = focusedResultDigest
+        if identifyFocusedQuery, let liveThumb = ScreenCaptureManager.shared.latestStreamThumbnail() {
+            snapshot.visualDigest = SpotlightInputPolicy.spotlightResultRegionDigest(thumbnail: liveThumb)
+        }
         return snapshot
     }
 
@@ -357,7 +363,9 @@ extension DesktopSession {
     }
 
     internal func shouldVerifySpotlightFocus() -> Bool {
-        if env.isSpotlightVisible != nil || spotlightWindowSnapshotProvider != nil {
+        if env.isSpotlightVisible != nil
+            || spotlightWindowSnapshotProvider != nil
+            || liveSpotlightSnapshotProbeForTesting != nil {
             return true
         }
         return commandExecutor.settings.postEvents
@@ -372,6 +380,7 @@ extension DesktopSession {
         guard shouldVerifySpotlightFocus() else { return false }
         if let check = env.isSpotlightVisible { return check() }
         if let provider = spotlightWindowSnapshotProvider { return provider()?.isVisible == true }
+        if let liveProbe = liveSpotlightSnapshotProbeForTesting { return liveProbe()?.isVisible == true }
         return Self.isSpotlightOverlayVisibleLive()
     }
 
@@ -379,9 +388,13 @@ extension DesktopSession {
         if let check = env.isSpotlightVisible {
             var snapshot = SpotlightWindowSnapshot()
             if check() { snapshot.queryFocus = .injected }
+            if let thumb = currentWatchdogThumbnailReading()?.thumbnail {
+                snapshot.visualDigest = SpotlightInputPolicy.spotlightResultRegionDigest(thumbnail: thumb)
+            }
             return snapshot
         }
         if let provider = spotlightWindowSnapshotProvider { return provider() }
+        if let liveProbe = liveSpotlightSnapshotProbeForTesting { return liveProbe() }
         return Self.visibleSpotlightWindowSnapshotLive(identifyFocusedQuery: true)
     }
 
@@ -416,7 +429,10 @@ extension DesktopSession {
             return SpotlightVerificationOutcome(verified: ok, observedState: state)
         }
         let pollIntervalNs = Self.spotlightVerificationPollIntervalNs
-        let maxIntervals = max(1, Int(Self.spotlightVerificationTimeoutNs / pollIntervalNs))
+        let timeoutNs = Self.spotlightVerificationTimeoutNs
+        let maxIntervals = max(1, Int(timeoutNs / pollIntervalNs))
+        let useSimulatedClock = (env.postActionSleep != nil)
+        let deadlineMonotonic = monotonicNowProvider() + (Double(timeoutNs) / 1_000_000_000.0)
 
         if let boolCheck = env.isSpotlightVisible {
             for attempt in 0...maxIntervals {
@@ -430,8 +446,11 @@ extension DesktopSession {
                     if let customSleep = env.postActionSleep {
                         await customSleep(pollIntervalNs)
                     } else {
+                        let remainingSec = deadlineMonotonic - monotonicNowProvider()
+                        if remainingSec <= 0 { break }
+                        let stepNs = min(pollIntervalNs, UInt64(max(1.0, remainingSec * 1_000_000_000.0)))
                         let completed = await Self.sleepCheckingEpoch(
-                            nanoseconds: pollIntervalNs,
+                            nanoseconds: stepNs,
                             expectedEpoch: epoch,
                             coordinator: epochCoordinator
                         )
@@ -444,8 +463,9 @@ extension DesktopSession {
             return SpotlightVerificationOutcome(verified: false, observedState: .closed)
         }
 
+        let liveProbe = self.liveSpotlightSnapshotProbeForTesting
         let snapshotCheck: @Sendable () -> SpotlightWindowSnapshot? = spotlightWindowSnapshotProvider ?? {
-            Self.visibleSpotlightWindowSnapshotLive(identifyFocusedQuery: true)
+            liveProbe?() ?? Self.visibleSpotlightWindowSnapshotLive(identifyFocusedQuery: true)
         }
         var remainingPreCampoIDs = preHotkeySnapshot?.campoOverlayWindowIDs ?? []
         var lastObservedState: SpotlightOverlayState = .closed
@@ -473,11 +493,14 @@ extension DesktopSession {
                 }
             }
             if attempt < maxIntervals {
-                if let customSleep = env.postActionSleep {
+                if useSimulatedClock, let customSleep = env.postActionSleep {
                     await customSleep(pollIntervalNs)
                 } else {
+                    let remainingSec = deadlineMonotonic - monotonicNowProvider()
+                    if remainingSec <= 0 { break }
+                    let stepNs = min(pollIntervalNs, UInt64(max(1.0, remainingSec * 1_000_000_000.0)))
                     let completed = await Self.sleepCheckingEpoch(
-                        nanoseconds: pollIntervalNs,
+                        nanoseconds: stepNs,
                         expectedEpoch: epoch,
                         coordinator: epochCoordinator
                     )
@@ -496,9 +519,11 @@ extension DesktopSession {
         case failed(reason: KeyboardTargetBlockReason, observedState: SpotlightOverlayState, detail: String)
     }
 
-    /// Bounded poll (`~250–450ms` max) verifying Spotlight query/result refresh after hot reuse
-    /// (`cmd+a` + `backspace` -> `text`) before allowing immediate `press enter` (Issue #98 Defect A).
-    /// NEVER called for normal cold-open Spotlight launches (0ms added delay on cold open).
+    /// Bounded poll (`~350ms` real wall-clock monotonic deadline) verifying positive Spotlight
+    /// query/result refresh evidence (AX result digest change, revision advance, or Spotlight
+    /// result-region luma digest change) after hot reuse (`cmd+a` + `backspace` -> `text`) before
+    /// allowing immediate `press enter` (Issue #98 Defect A). Fail-closed on timeout; NEVER called
+    /// for normal cold-open Spotlight launches (0ms added delay on cold open).
     internal func waitForSpotlightHotReuseRefresh(
         _ hotReuse: SpotlightHotReuseState,
         epoch: UInt64
@@ -506,10 +531,11 @@ extension DesktopSession {
         let pollNs = SpotlightInputPolicy.hotReusePollIntervalNs
         let timeoutNs = spotlightHotReuseRefreshTimeoutNs
         let maxPolls = max(1, Int(timeoutNs / pollNs))
-        let startMonotonic = hotReuse.typedAt ?? CFAbsoluteTimeGetCurrent()
+        let startMonotonic = monotonicNowProvider()
+        let deadlineMonotonic = startMonotonic + (Double(timeoutNs) / 1_000_000_000.0)
         let useSimulatedClock = (env.postActionSleep != nil)
         var simulatedElapsedNs: UInt64 = 0
-        var lastPendingReason = "awaiting_hot_reuse_settle"
+        var lastPendingReason = "no_positive_refresh_evidence"
         var lastObservedState: SpotlightOverlayState = .queryReady
 
         for attempt in 0...maxPolls {
@@ -520,15 +546,17 @@ extension DesktopSession {
             if useSimulatedClock {
                 elapsedNs = simulatedElapsedNs
             } else {
-                let sec = max(0, CFAbsoluteTimeGetCurrent() - startMonotonic)
+                let sec = max(0, monotonicNowProvider() - startMonotonic)
                 elapsedNs = UInt64(min(Double(UInt64.max), sec * 1_000_000_000.0))
             }
 
             let snapshot = spotlightPreflight()
             lastObservedState = SpotlightInputPolicy.classify(snapshot)
+            let currentThumb = currentWatchdogThumbnailReading()?.thumbnail
+            let observedVisualDigest = snapshot?.visualDigest
+                ?? currentThumb.flatMap { SpotlightInputPolicy.spotlightResultRegionDigest(thumbnail: $0) }
             var visualChanged = false
-            if let baseThumb = hotReuse.postTextBaselineThumbnail,
-               let curThumb = currentWatchdogThumbnailReading()?.thumbnail {
+            if let baseThumb = hotReuse.postTextBaselineThumbnail, let curThumb = currentThumb {
                 let diff = ScreenCaptureManager.thumbnailMaxBlockMAD(curThumb, baseThumb)
                 visualChanged = diff >= RapidPressBurstWatchdog.defaultNoOpThreshold
             }
@@ -537,6 +565,7 @@ extension DesktopSession {
                 state: hotReuse,
                 snapshot: snapshot,
                 elapsedNs: elapsedNs,
+                observedVisualDigest: observedVisualDigest,
                 visualChangedSinceText: visualChanged
             ) {
             case .refreshed:
@@ -552,12 +581,18 @@ extension DesktopSession {
             }
 
             if attempt < maxPolls {
-                if let customSleep = env.postActionSleep {
-                    await customSleep(pollNs)
+                if useSimulatedClock {
+                    if simulatedElapsedNs >= timeoutNs { break }
+                    if let customSleep = env.postActionSleep {
+                        await customSleep(pollNs)
+                    }
                     simulatedElapsedNs &+= pollNs
                 } else {
+                    let remainingSec = deadlineMonotonic - monotonicNowProvider()
+                    if remainingSec <= 0 { break }
+                    let stepNs = min(pollNs, UInt64(max(1.0, remainingSec * 1_000_000_000.0)))
                     let ok = await Self.sleepCheckingEpoch(
-                        nanoseconds: pollNs,
+                        nanoseconds: stepNs,
                         expectedEpoch: epoch,
                         coordinator: epochCoordinator
                     )
@@ -777,10 +812,40 @@ extension DesktopSession {
             processAliveClosure = { $0.pid > 0 }
         }
         let spotlightClosure: (@Sendable () -> SpotlightOverlayState)?
-        if expected?.isSpotlight == true, let provider = self.spotlightWindowSnapshotProvider {
-            spotlightClosure = { SpotlightInputPolicy.classify(provider()) }
+        if expected?.isSpotlight == true && shouldVerifySpotlightFocus() {
+            if let boolCheck = env.isSpotlightVisible {
+                spotlightClosure = { boolCheck() ? .queryReady : .closed }
+            } else if let provider = self.spotlightWindowSnapshotProvider {
+                spotlightClosure = { SpotlightInputPolicy.classify(provider()) }
+            } else {
+                // Production Gate 2 live Spotlight/Campo probe: catches non-activating Campo
+                // dismissal mid-typing even when the underlying app PID/generation stays unchanged.
+                let liveProbe = self.liveSpotlightSnapshotProbeForTesting
+                spotlightClosure = {
+                    let snap = liveProbe?() ?? Self.visibleSpotlightWindowSnapshotLive(identifyFocusedQuery: true)
+                    return SpotlightInputPolicy.classify(snap)
+                }
+            }
         } else {
             spotlightClosure = nil
+        }
+
+        let windowIDClosure: (@Sendable (pid_t) -> CGWindowID?)?
+        if let injectedWin = self.liveWindowIDProbeForTesting {
+            windowIDClosure = injectedWin
+        } else if isLiveOSMode {
+            windowIDClosure = { SecureInputFocus.frontmostWindowID(forPID: $0) }
+        } else {
+            windowIDClosure = nil
+        }
+
+        let modalSheetClosure: (@Sendable (pid_t) -> Bool)?
+        if let injectedSheet = self.liveModalSheetProbeForTesting {
+            modalSheetClosure = injectedSheet
+        } else if isLiveOSMode {
+            modalSheetClosure = { SecureInputFocus.hasFocusedModalSheet(forPID: $0) }
+        } else {
+            modalSheetClosure = nil
         }
 
         let monitor = self.physicalMonitor
@@ -790,7 +855,9 @@ extension DesktopSession {
             isProcessAlive: processAliveClosure,
             isSecureInputActive: secureInputClosure,
             isComposerFocused: { isComposerFocusedSnapshot || monitor.isTextComposing },
-            spotlightState: spotlightClosure
+            spotlightState: spotlightClosure,
+            frontmostWindowID: windowIDClosure,
+            hasModalSheet: modalSheetClosure
         )
         return KeyboardTargetGuard(probes: probes)
     }
@@ -821,23 +888,66 @@ extension DesktopSession {
                 state.onReleaseFocus?()
             }
 
-            // If a transient passive overlay is momentarily flickering over the expected external app,
-            // pause briefly and confirm original PID/window focus instead of typing into the overlay.
+            // If a transient passive overlay or `.unknown` / `PID == 0` focus flickers over the expected
+            // external app, wait for confirmed restoration; fail closed immediately if unconfirmed!
             if case .app(let expectedProc, let expectedWin, _) = expectedKeyboardTarget {
                 let liveObs = observeForegroundFocusForSession(
                     expectedPID: expectedProc.pid,
                     expectedWindowID: expectedWin
                 )
-                if liveObs.rawFrontmost.pid != expectedProc.pid,
-                   (liveObs.disposition == .passiveOverlay || liveObs.disposition == .unknown) {
-                    _ = await waitForTransientOverlayClearIfNeeded(
-                        expectedPID: expectedProc.pid,
-                        expectedWindowID: expectedWin,
-                        initialObservation: liveObs,
-                        epoch: epoch
-                    )
-                    guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
-                        return KeyboardPreflightResult(allowed: false, guardInstance: nil, baselineGeneration: 0, expected: expectedKeyboardTarget)
+                if liveObs.rawFrontmost.pid != expectedProc.pid
+                    || liveObs.rawFrontmost.pid <= 0
+                    || liveObs.disposition == .passiveOverlay
+                    || liveObs.disposition == .unknown {
+                    if liveObs.disposition == .passiveOverlay || liveObs.disposition == .unknown || liveObs.rawFrontmost.pid <= 0 {
+                        let reverify = await waitForTransientOverlayClearIfNeeded(
+                            expectedPID: expectedProc.pid,
+                            expectedWindowID: expectedWin,
+                            initialObservation: liveObs,
+                            epoch: epoch
+                        )
+                        guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+                            return KeyboardPreflightResult(allowed: false, guardInstance: nil, baselineGeneration: 0, expected: expectedKeyboardTarget)
+                        }
+                        if !reverify.confirmed {
+                            let finalObs = reverify.finalObservation
+                            let blockReason: KeyboardTargetBlockReason = finalObs.rawFrontmost.pid <= 0
+                                ? .unconfirmedTargetOwnership
+                                : (FocusDisposition.isInteractiveOrSensitiveSystemApp(
+                                    bundleID: finalObs.rawFrontmost.bundleID,
+                                    name: finalObs.rawFrontmost.name
+                                ) ? .sensitiveOverlayActive : .crossAppFocusDrift)
+                            let deliveryState: KeyboardDeliveryState = .notStarted
+                            let skippedCount = pendingCommands.count + 1
+                            replyState.abortedBatchOnError = true
+                            replyState.activeKeyboardTransaction = nil
+                            replyState.spotlightHotReuseState = nil
+                            let diagnostic = DesktopControlError.keyboardTargetBlocked(
+                                deliveryState: deliveryState,
+                                reason: blockReason,
+                                detail: "Preflight target re-verification failed for \(cmd.kind.rawValue) (expected_pid=\(expectedProc.pid), observed=\(finalObs.rawFrontmost.name)/\(finalObs.rawFrontmost.pid))."
+                            ).localizedDescription
+                            replyState.errorDiagnostics.append(diagnostic)
+                            telemetry.logEvent(
+                                "keyboard.target_guard_blocked",
+                                fields: KeyboardTargetGuard.telemetryFields(
+                                    gate: "preflight",
+                                    command: cmd.kind.rawValue,
+                                    reason: blockReason,
+                                    deliveryState: deliveryState,
+                                    expected: expectedKeyboardTarget,
+                                    observed: nil,
+                                    extra: [
+                                        "observed_pid": Int(finalObs.rawFrontmost.pid),
+                                        "observed_bundle_id": finalObs.rawFrontmost.bundleID,
+                                        "focus_disposition": finalObs.disposition.rawValue,
+                                        "skipped_commands": skippedCount,
+                                    ]
+                                )
+                            )
+                            pendingCommands.removeAll()
+                            return KeyboardPreflightResult(allowed: false, guardInstance: nil, baselineGeneration: 0, expected: expectedKeyboardTarget)
+                        }
                     }
                 }
             }

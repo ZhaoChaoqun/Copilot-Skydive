@@ -279,6 +279,13 @@ public final class DesktopSession {
     /// Optional test hook supplying deterministic Spotlight WindowServer snapshots (for macOS 27.3
     /// `com.apple.campo` pre-hotkey/post-hotkey Guard 2 verification without disturbing `env.isSpotlightVisible` tests).
     internal var spotlightWindowSnapshotProvider: (@Sendable () -> SpotlightWindowSnapshot?)?
+    /// Optional production-seam test hook overriding only the final live WindowServer/AX Spotlight probe
+    /// while still exercising the full production `makeKeyboardTargetGuard()` Gate 2 closure.
+    internal var liveSpotlightSnapshotProbeForTesting: (@Sendable () -> SpotlightWindowSnapshot?)?
+    /// Optional production-seam `@Sendable` window-ID probe exercised by production Gate 2 wiring.
+    internal var liveWindowIDProbeForTesting: (@Sendable (pid_t) -> CGWindowID?)?
+    /// Optional production-seam `@Sendable` modal-sheet probe exercised by production Gate 2 wiring.
+    internal var liveModalSheetProbeForTesting: (@Sendable (pid_t) -> Bool)?
     /// Optional test hook supplying deterministic 3-state `ForegroundFocusObservation` readings (Issue #74).
     internal var focusObservationProvider: (@Sendable (pid_t?, CGWindowID?) -> ForegroundFocusObservation)?
     /// Optional test hook supplying deterministic `KeyboardTargetGuard.Probes` (Issue #98).
@@ -5336,6 +5343,9 @@ public final class DesktopSession {
     }
 
     internal func currentFrontmostWindowID(forPID pid: pid_t) -> CGWindowID? {
+        if let sendableOverride = liveWindowIDProbeForTesting {
+            return sendableOverride(pid)
+        }
         if let override = frontmostWindowIDProviderForTesting {
             return override(pid)
         }
@@ -7588,9 +7598,26 @@ public final class DesktopSession {
                 return
             }
 
-            let cmd = next.command
-            let rawLine = next.rawLine
+            var cmd = next.command
+            var rawLine = next.rawLine
             let streamingInkTextID = next.streamingInkTextID
+            // P1 #4: When `text` targeting Spotlight embeds `\n` / `\r` (e.g. `text "Chrome\n"`),
+            // split out Return so it flows through the exact same Gate 3 hot-reuse freshness check!
+            let isTargetingSpotlight = (expectedKeyboardTarget?.isSpotlight == true)
+                || replyState.spotlightHotReuseState != nil
+                || replyState.awaitingSpotlightVerification
+            if isTargetingSpotlight,
+               cmd.kind == .text,
+               let split = SpotlightInputPolicy.splitEmbeddedReturnForGate3(cmd) {
+                cmd = split.current
+                rawLine = split.current.rawLine ?? rawLine
+                if !split.deferred.isEmpty {
+                    let deferredItems: [(rawLine: String, command: SkydiveAppEvent.Command, streamingInkTextID: UUID?)] = split.deferred.map {
+                        (rawLine: $0.rawLine ?? $0.kind.rawValue, command: $0, streamingInkTextID: nil)
+                    }
+                    pendingCommands.insert(contentsOf: deferredItems, at: 0)
+                }
+            }
             let cmdDescription = Self.compactExternalActionDescription(for: cmd)
             let isExternalOSAction = Self.externalOSActionCommands.contains(cmd.kind)
             let isVisualAction = Self.visualActionCommands.contains(cmd.kind)
@@ -8139,14 +8166,20 @@ public final class DesktopSession {
                     expectedKeyboardTarget = .spotlight(intent: .spotlightHotkey)
                 }
                 if let focus = spotlight?.queryFocus {
-                    // Hot reuse (`cmd+a` + `backspace`): bump client-side `QueryRevision` so Gate 3
-                    // verifies query/result refresh before allowing immediate `press enter`.
+                    // Hot reuse (`cmd+a` + `backspace`): bump client-side `QueryRevision` and capture
+                    // both AX digest and real Spotlight result-region luma digest so Gate 3 requires
+                    // positive refresh evidence before allowing immediate `press enter`.
                     spotlightQueryRevisionCounter &+= 1
+                    let preVisualDigest = spotlight?.visualDigest
+                        ?? currentWatchdogThumbnailReading().flatMap {
+                            SpotlightInputPolicy.spotlightResultRegionDigest(thumbnail: $0.thumbnail)
+                        }
                     replyState.spotlightHotReuseState = SpotlightHotReuseState(
                         revision: spotlightQueryRevisionCounter,
                         queryFocus: focus,
                         preReuseQueryText: spotlight?.queryText,
-                        preReuseResultDigest: spotlight?.resultDigest
+                        preReuseResultDigest: spotlight?.resultDigest,
+                        preReuseVisualDigest: preVisualDigest
                     )
                 } else {
                     // Cold-open Spotlight launch: zero added hot-reuse delay before `press enter`.
