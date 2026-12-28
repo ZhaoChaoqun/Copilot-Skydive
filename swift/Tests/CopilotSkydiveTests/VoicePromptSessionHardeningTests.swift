@@ -23,6 +23,27 @@ private final class HardeningClock: @unchecked Sendable {
     }
 }
 
+private final class HardeningDecisionDispatchProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let json = #"{"model":"microsoft-decision-1.1","answers":{"can_start_now":{"type":"noul","noul":0.9965},"is_cancel_or_correction":{"type":"noul","noul":0.0002}},"usage":{"input_tokens":10,"output_tokens":2}}"#
+        let data = Data(json.utf8)
+        let response = HTTPURLResponse(
+            url: request.url ?? URL(string: "https://unit-test.services.ai.azure.com")!,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 private actor HardeningSpeculativeTransport: RealtimeTransport {
     struct SentTurn: Sendable {
         let text: String
@@ -1251,5 +1272,252 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
             ]
         )
         XCTAssertEqual(MemoryConsolidationTrigger.evaluate(records: [realErrorRecovery]), .fallbackRetryPattern)
+    }
+
+    // MARK: - Round-2 Delta Negative Controls
+
+    @MainActor
+    func testEarlyPlannerContinuationUIDResolvedOnInterruptCannotResubmit() async throws {
+        _ = NSApplication.shared
+        let frame = makeTaggedFrame(tagByte: 0x61)
+        let transport = HardeningSpeculativeTransport()
+        let mono = HardeningClock(start: 500.0)
+        let state = AppState()
+        state.isVoiceActive = true
+
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_POINTER_MARKER": "0",
+            "SKYDIVE_JEV_MODE": "off",
+            "SKYDIVE_CLOUD_DECISION_MODE": "active",
+            "SKYDIVE_DECISION_MIN_ELAPSED_MS": "0",
+            "SKYDIVE_DECISION_ENDPOINT": "https://unit-test.services.ai.azure.com",
+            "SKYDIVE_DECISION_API_KEY": "test-key",
+        ])
+        let sidecar = CloudDecisionSidecarClient(
+            config: cfg,
+            protocolClasses: [HardeningDecisionDispatchProtocol.self],
+            monotonicNowProvider: { mono.now }
+        )
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 951) },
+                postActionSleep: { _ in }
+            ),
+            cloudDecisionSidecar: sidecar
+        )
+        defer { session.interrupt(playCue: false) }
+        session.monotonicNowProvider = { mono.now }
+
+        // Trigger a real Early-Planner turn on u_early_1.
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_early_1")
+        mono.advance(seconds: 1.5)
+        session.dispatchEventForTesting(
+            .userTranscript("查一下明天的天气然后发给我", isFinal: false, utteranceMetrics: nearFieldMetrics(), itemID: "it_e1"),
+            telemetryUtteranceID: "u_early_1"
+        )
+        let earlyDispatched = await waitUntil { await transport.sentTurns.count == 1 }
+        XCTAssertTrue(earlyDispatched, "Cloud Decision should dispatch an early planner turn")
+
+        // User continues the same early chain with u_early_2 (takes `continuingActiveEarlyTurnChain` branch),
+        // then hits Double-Escape (`interrupt(playCue: false)`).
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_early_1")
+        mono.advance(seconds: 0.2)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_early_2")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_early_2")
+        session.interrupt(playCue: false)
+
+        // Delayed Final for u_early_2 arrives AFTER interrupt -> MUST be dropped and never resubmit!
+        session.dispatchEventForTesting(
+            .userTranscript("顺便记到日历", isFinal: true, utteranceMetrics: nearFieldMetrics(), itemID: "it_e2"),
+            telemetryUtteranceID: "u_early_2"
+        )
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        let sentCount = await transport.sentTurns.count
+        XCTAssertEqual(sentCount, 1, "Interrupted Early-Planner continuation UID must be resolved and never resubmit")
+    }
+
+    @MainActor
+    func testScreenLockQuarantinesPreemptedOlderUtteranceAndClearsPendingPartialBrakes() async throws {
+        _ = NSApplication.shared
+        let frame = makeTaggedFrame(tagByte: 0x62)
+        let transport = HardeningSpeculativeTransport()
+        let state = AppState()
+        state.isVoiceActive = true
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 952) },
+                postActionSleep: { _ in }
+            )
+        )
+        defer { session.interrupt(playCue: false) }
+
+        // Subcase A: Pre-lock uA stops and is preempted by uB (uA sits in preempted tracking awaiting Final).
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "uA_preempt")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "uA_preempt")
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "uB_preempt")
+
+        session.handleScreenLockStateChanged(locked: true)
+        session.handleScreenLockStateChanged(locked: false)
+
+        // Delayed Final for preempted uA arrives AFTER unlock -> MUST be dropped!
+        session.dispatchEventForTesting(
+            .userTranscript("发消息给所有人", isFinal: true, utteranceMetrics: nearFieldMetrics(), itemID: "it_A_preempt"),
+            telemetryUtteranceID: "uA_preempt"
+        )
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let afterPreemptedCount = await transport.sentTurns.count
+        XCTAssertEqual(afterPreemptedCount, 0, "Pre-lock preempted A Final must be quarantined and dropped after unlock")
+
+        // Subcase B: Pending partial brake (`u_pb` -> "不要") while idle is ALSO cleared & resolved on lock.
+        session.submitTextPrompt("Draft task")
+        let seededTurn = await waitUntil { await transport.sentTurns.count == 1 }
+        XCTAssertTrue(seededTurn)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(
+            .userTranscript("不要", isFinal: false, utteranceMetrics: nearFieldMetrics(peak: 0.025), itemID: "it_pb"),
+            telemetryUtteranceID: "u_pb"
+        )
+
+        session.handleScreenLockStateChanged(locked: true)
+        session.handleScreenLockStateChanged(locked: false)
+
+        session.dispatchEventForTesting(
+            .userTranscript("不要太快", isFinal: true, utteranceMetrics: nearFieldMetrics(), itemID: "it_pb"),
+            telemetryUtteranceID: "u_pb"
+        )
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let sentCount = await transport.sentTurns.count
+        XCTAssertEqual(sentCount, 1, "Pending partial-brake rewrite must be cleared/resolved on lock and blocked after unlock")
+    }
+
+    @MainActor
+    func testFirstPostUnlockTextTurnSucceedsAfterMissedUnlockNotification() async throws {
+        _ = NSApplication.shared
+        let liveLocked = SharedLockedBox(true)
+        let freshFrame = makeTaggedFrame(tagByte: 0x63)
+        let transport = HardeningSpeculativeTransport()
+        let state = AppState()
+        state.isVoiceActive = true
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in freshFrame },
+                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 953) },
+                postActionSleep: { _ in }
+            )
+        )
+        defer { session.interrupt(playCue: false) }
+        session.liveScreenLockProbeForTesting = { liveLocked.value }
+
+        // Lock notification latches true, then macOS unlocks while dropping the unlock notification.
+        session.handleScreenLockStateChanged(locked: true)
+        liveLocked.value = false
+
+        // First post-unlock action is a TEXT turn (never called isScreenLockedNow() beforehand!).
+        session.submitTextPrompt("Check status")
+        let sent = await waitUntil { await transport.sentTurns.count == 1 }
+        XCTAssertTrue(sent, "First post-unlock text turn must self-heal before snapshotting generation and never hang")
+        let attached = await transport.sentTurns[0].attachedJPEGs.first
+        XCTAssertEqual(attached, freshFrame.jpegData)
+    }
+
+    @MainActor
+    func testFastUserSwitchingConsoleResignAndPTTPartialAdmissionGuards() async throws {
+        _ = NSApplication.shared
+        let frame = makeTaggedFrame(tagByte: 0x64)
+        let transport = HardeningSpeculativeTransport()
+        let clock = HardeningClock(start: 4_000.0)
+        let state = AppState()
+        state.isVoiceActive = true
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 954) },
+                postActionSleep: { _ in }
+            )
+        )
+        defer { session.interrupt(playCue: false) }
+        session.nowProvider = { clock.now }
+        // Simulate Fast User Switching: CGSSessionScreenIsLocked is absent (`false`), yet console session resigned active.
+        session.liveScreenLockProbeForTesting = { false }
+
+        session.handleConsoleSessionActiveChanged(active: false)
+        XCTAssertTrue(
+            session.isScreenLockedNow(),
+            "Console resign-active (Fast User Switching) must NOT be cleared by CGSSessionScreenIsLocked == false"
+        )
+        session.dispatchEventForTesting(
+            .userTranscript("打开备忘录", isFinal: true, utteranceMetrics: nearFieldMetrics()),
+            telemetryUtteranceID: "u_fsu"
+        )
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let blockedCount = await transport.sentTurns.count
+        XCTAssertEqual(blockedCount, 0)
+
+        session.handleConsoleSessionActiveChanged(active: true)
+        XCTAssertFalse(session.isScreenLockedNow(), "Console become-active must clear isConsoleSessionInactive")
+
+        // Part B (PTT partial activity & partial-brake rewrite admission guard):
+        state.voiceInteractionMode = .pushToTalk
+        session.setPushToTalkActive(true)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_ptt_1")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_ptt_1")
+        session.setPushToTalkActive(false)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_noptt_2")
+        session.dispatchEventForTesting(
+            .userTranscript("admitted ptt clause", isFinal: true, utteranceMetrics: nearFieldMetrics(), itemID: "it_ptt_1"),
+            telemetryUtteranceID: "u_ptt_1"
+        )
+        XCTAssertEqual(session.unactedVoiceBuffer.lastActivityAt, 4_000.0)
+
+        // Non-PTT partial at +6s MUST NOT extend unactedVoiceBuffer.lastActivityAt!
+        clock.advance(seconds: 6.0)
+        session.dispatchEventForTesting(
+            .stablePartialTranscript("bystander talking", utteranceMetrics: nearFieldMetrics(), itemID: "it_noptt_2"),
+            telemetryUtteranceID: "u_noptt_2"
+        )
+        XCTAssertEqual(
+            session.unactedVoiceBuffer.lastActivityAt,
+            4_000.0,
+            "Non-PTT partial in PTT mode must not extend unactedVoiceBuffer inactivity anchor"
+        )
+
+        // Non-PTT partial brake ("别发") growing into rewrite ("别发，打开 Chrome") MUST NOT submit in PTT mode!
+        session.submitTextPrompt("Active turn")
+        let activeTurnSent = await waitUntil { await transport.sentTurns.count == 1 }
+        XCTAssertTrue(activeTurnSent)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_noptt_brake")
+        session.dispatchEventForTesting(
+            .userTranscript("别发", isFinal: false, utteranceMetrics: nearFieldMetrics(peak: 0.025), itemID: "it_npb"),
+            telemetryUtteranceID: "u_noptt_brake"
+        )
+        session.dispatchEventForTesting(
+            .userTranscript("别发，打开 Chrome", isFinal: true, utteranceMetrics: nearFieldMetrics(peak: 0.06), itemID: "it_npb"),
+            telemetryUtteranceID: "u_noptt_brake"
+        )
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        let afterNonPTTRewrite = await transport.sentTurns.count
+        XCTAssertEqual(afterNonPTTRewrite, 1, "Non-PTT rewritten partial-brake Final must not submit in PTT mode")
     }
 }

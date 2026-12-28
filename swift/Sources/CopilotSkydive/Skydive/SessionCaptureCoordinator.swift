@@ -1794,10 +1794,12 @@ extension DesktopSession {
         forceFresh: Bool,
         includeMultiDisplayStrip: Bool = true
     ) async -> CapturedFrame? {
-        let captureInvalidationGeneration = frameInvalidationGeneration
         guard !Task.isCancelled, !isScreenLockedNow() else {
             return nil
         }
+        // Snapshot generation AFTER `isScreenLockedNow()` so missed-unlock self-heal
+        // never self-invalidates this fresh post-unlock capture.
+        let captureInvalidationGeneration = frameInvalidationGeneration
         if faceAnchorTracker.isTrackingActive {
             flushFaceTrackingCanonicalOffsets()
         }

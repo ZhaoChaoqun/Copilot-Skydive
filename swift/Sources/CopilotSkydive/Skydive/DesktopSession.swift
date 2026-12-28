@@ -570,6 +570,7 @@ public final class DesktopSession {
     private var faceTrackingAppVisibilityCancellable: AnyCancellable?
     private var screenLockCancellables: Set<AnyCancellable> = []
     private var isScreenLockedByNotification: Bool = false
+    private var isConsoleSessionInactive: Bool = false
     internal var frameInvalidationGeneration: UInt64 = 0
     /// Optional deterministic test hook overriding macOS screen-lock detection (`Issue #102`).
     internal var screenLockStateProviderForTesting: (() -> Bool)? = nil
@@ -1391,7 +1392,7 @@ public final class DesktopSession {
             .publisher(for: NSWorkspace.sessionDidResignActiveNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.handleScreenLockStateChanged(locked: true)
+                self?.handleConsoleSessionActiveChanged(active: false)
             }
             .store(in: &screenLockCancellables)
 
@@ -1399,7 +1400,7 @@ public final class DesktopSession {
             .publisher(for: NSWorkspace.sessionDidBecomeActiveNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.handleScreenLockStateChanged(locked: false)
+                self?.handleConsoleSessionActiveChanged(active: true)
             }
             .store(in: &screenLockCancellables)
     }
@@ -1407,6 +1408,9 @@ public final class DesktopSession {
     internal func isScreenLockedNow() -> Bool {
         if let override = screenLockStateProviderForTesting {
             return override()
+        }
+        if isConsoleSessionInactive {
+            return true
         }
         if let liveProbe = liveScreenLockProbeForTesting {
             let liveLocked = liveProbe()
@@ -1463,18 +1467,27 @@ public final class DesktopSession {
         uid: String?,
         itemID: String? = nil
     ) {
-        for candidate in [uid, activeVoiceTelemetryUtteranceID] {
-            if let candidate, !candidate.isEmpty {
-                voiceUtteranceLedger.insert(candidate, .resolved)
-                pendingBargeInUtteranceUIDs.remove(candidate)
-                localAppPrepExecutor.cancelUtterance(candidate)
-                jevPrepTasksByUtterance.removeValue(forKey: candidate)?.task.cancel()
-            }
+        var uidsToResolve: [String] = []
+        if let uid, !uid.isEmpty { uidsToResolve.append(uid) }
+        if let active = activeVoiceTelemetryUtteranceID, !active.isEmpty { uidsToResolve.append(active) }
+        uidsToResolve.append(contentsOf: pendingBargeInUtteranceUIDs)
+        uidsToResolve.append(contentsOf: preemptedTelemetryUtteranceIDByItemID.values)
+        uidsToResolve.append(contentsOf: pendingAnonymousPreemptedTelemetryUtteranceIDs)
+        for candidate in uidsToResolve where !candidate.isEmpty {
+            voiceUtteranceLedger.insert(candidate, .resolved)
+            pendingBargeInUtteranceUIDs.remove(candidate)
+            localAppPrepExecutor.cancelUtterance(candidate)
+            jevPrepTasksByUtterance.removeValue(forKey: candidate)?.task.cancel()
+        }
+        for preemptedItemID in preemptedUtteranceIDs where !preemptedItemID.isEmpty {
+            recordCancelledUtteranceID(preemptedItemID)
+            recordStoppedOrSupersededUtteranceID(preemptedItemID)
         }
         if let itemID, !itemID.isEmpty {
             recordCancelledUtteranceID(itemID)
             recordStoppedOrSupersededUtteranceID(itemID)
         }
+        clearAllPartialBrakes(markResolved: true)
         if let cid = speechChainTracker.activeChain?.chainID {
             localAppPrepExecutor.cancelUtterance(cid)
             jevPrepTasksByUtterance.removeValue(forKey: cid)?.task.cancel()
@@ -1506,6 +1519,25 @@ public final class DesktopSession {
             // Require a fresh post-unlock capture before resuming turns.
             invalidateCachedFramesForScreenLock()
             telemetry.logEvent("session.screen_unlocked", fields: [:])
+        }
+    }
+
+    internal func handleConsoleSessionActiveChanged(active: Bool) {
+        let wasInactive = isConsoleSessionInactive
+        isConsoleSessionInactive = !active
+        if !active {
+            quarantineVoiceUtteranceWhileLocked(uid: activeVoiceTelemetryUtteranceID, itemID: activeUtteranceID)
+            resetVoiceStateForScreenLock()
+            invalidateCachedFramesForScreenLock()
+            if hasActiveTurn {
+                interruptInternal(playCue: false, physicalTakeover: false, discardSpeechHolds: true)
+            }
+            if !wasInactive {
+                telemetry.logEvent("session.console_resigned_active", fields: [:])
+            }
+        } else if wasInactive {
+            invalidateCachedFramesForScreenLock()
+            telemetry.logEvent("session.console_became_active", fields: [:])
         }
     }
 
@@ -1546,6 +1578,39 @@ public final class DesktopSession {
             "reason": report.reason,
             "remaining_count": unactedVoiceBuffer.count,
         ])
+    }
+
+    private func mayExtendUnactedBufferOnPartial(
+        _ text: String,
+        utteranceID: String?
+    ) -> Bool {
+        if state.voiceInteractionMode == .pushToTalk {
+            let resolvedUID = (utteranceID?.isEmpty == false ? utteranceID : nil) ?? activeVoiceTelemetryUtteranceID
+            let onsetHeld = resolvedUID.flatMap { pttActiveAtSpeechStartByUID[$0] } ?? false
+            if !onsetHeld && !VoiceAdmissionPolicy.isUrgentBrakePhrase(text) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func evaluateRewrittenPartialBrakeAdmission(
+        _ text: String,
+        utteranceMetrics: SpeechUtteranceMetrics?,
+        utteranceID: String?
+    ) -> (shouldProceed: Bool, pendingContext: PendingVoiceAdmissionContext?) {
+        // The urgent brake already ran on the partial; submitting a replacement command in PTT mode
+        // strictly requires PTT held at speech onset (even if the rewrite still starts with a brake prefix).
+        if state.voiceInteractionMode == .pushToTalk {
+            let onsetHeld = consumeSpeechStartPTTBinding(uid: utteranceID)
+            guard onsetHeld else { return (false, nil) }
+            recordSpeechStartPTTBinding(uid: utteranceID, active: true)
+        }
+        return evaluateVoiceAdmissionForFinal(
+            text,
+            utteranceMetrics: utteranceMetrics,
+            utteranceID: utteranceID
+        )
     }
 
     @discardableResult
@@ -5971,9 +6036,15 @@ public final class DesktopSession {
                 try await realtime.connect()
             }
             guard !Task.isCancelled, epoch == turnEpoch else { return }
-            if source == "voice", blockVoiceTurnIfScreenLocked(stage: "run_user_turn", utteranceID: activeTurnRawVoiceUtteranceID) {
-                interruptInternal(playCue: false, physicalTakeover: false, discardSpeechHolds: true)
-                return
+            if source == "voice" {
+                if blockVoiceTurnIfScreenLocked(stage: "run_user_turn", utteranceID: activeTurnRawVoiceUtteranceID) {
+                    interruptInternal(playCue: false, physicalTakeover: false, discardSpeechHolds: true)
+                    return
+                }
+            } else {
+                // Reconcile/self-heal screen-lock notification latch BEFORE snapshotting `turnInvalidationGeneration`
+                // so the first post-unlock text turn never self-invalidates its own fresh capture.
+                _ = isScreenLockedNow()
             }
 
             let turnInvalidationGeneration = frameInvalidationGeneration
@@ -5988,7 +6059,11 @@ public final class DesktopSession {
                 }
                 frame = await captureLatestFrame(forceFresh: true)
             }
-            guard !Task.isCancelled, epoch == turnEpoch, frameInvalidationGeneration == turnInvalidationGeneration else { return }
+            guard !Task.isCancelled, epoch == turnEpoch else { return }
+            if frameInvalidationGeneration != turnInvalidationGeneration {
+                interruptInternal(playCue: false, physicalTakeover: false, discardSpeechHolds: true)
+                return
+            }
             if source == "voice", blockVoiceTurnIfScreenLocked(stage: "run_user_turn_post_capture", utteranceID: activeTurnRawVoiceUtteranceID) {
                 interruptInternal(playCue: false, physicalTakeover: false, discardSpeechHolds: true)
                 return
@@ -7356,8 +7431,14 @@ public final class DesktopSession {
                 )
                 return true
             }()
-            if !isIdleOrReady && !continuingActiveEarlyTurnChain {
-                holdVoiceCommit(startedTelemetryUID, timeout: 90)
+            if !isIdleOrReady {
+                if continuingActiveEarlyTurnChain {
+                    if !startedTelemetryUID.isEmpty {
+                        pendingBargeInUtteranceUIDs.insert(startedTelemetryUID)
+                    }
+                } else {
+                    holdVoiceCommit(startedTelemetryUID, timeout: 90)
+                }
             }
             telemetry.logEvent("voice.speech_started", fields: [
                 "utterance_id": startedTelemetryUID,
@@ -7482,7 +7563,11 @@ public final class DesktopSession {
                 )
             }()
             if hasActiveTurn || isPromotingSpeculative {
-                if !stoppedMatchesRunningEarlyTurn {
+                if stoppedMatchesRunningEarlyTurn {
+                    if !stoppedTelemetryUID.isEmpty {
+                        pendingBargeInUtteranceUIDs.insert(stoppedTelemetryUID)
+                    }
+                } else {
                     let holdTimeout = (speechStoppedFinalTimeoutSeconds.isFinite && speechStoppedFinalTimeoutSeconds > 0)
                         ? speechStoppedFinalTimeoutSeconds
                         : 35.0
@@ -7555,7 +7640,9 @@ public final class DesktopSession {
             }
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
-            unactedVoiceBuffer.noteSpeechActivity(at: nowProvider())
+            if mayExtendUnactedBufferOnPartial(trimmed, utteranceID: incomingUID) {
+                unactedVoiceBuffer.noteSpeechActivity(at: nowProvider())
+            }
             recordPartialForClauseTimeline(
                 trimmed,
                 utteranceID: incomingUID,
@@ -7594,6 +7681,7 @@ public final class DesktopSession {
                 if let id = normalizedItemID { recordStoppedOrSupersededUtteranceID(id) }
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty, !state.isMuted {
+                    let resolvedBrakeUID = incomingUID ?? activeVoiceTelemetryUtteranceID
                     if hasActiveTurn || isPromotingSpeculative {
                         discardPendingSpeculative(reason: "cancelled")
                         let executing = replyState.executingCommandKind.map { $0 != .sleep } ?? false
@@ -7602,28 +7690,42 @@ public final class DesktopSession {
                         case .brake, .ignore:
                             break
                         case .steer:
+                            let admission = evaluateRewrittenPartialBrakeAdmission(
+                                trimmed,
+                                utteranceMetrics: utteranceMetrics,
+                                utteranceID: resolvedBrakeUID
+                            )
+                            guard admission.shouldProceed else { return }
+                            pendingVoiceAdmissionContext = admission.pendingContext
                             routeAdmittedSteering(trimmed, uid: incomingUID ?? normalizedItemID ?? telemetry.allocateVoiceUtteranceID())
                         case .merge:
+                            let admission = evaluateRewrittenPartialBrakeAdmission(
+                                trimmed,
+                                utteranceMetrics: utteranceMetrics,
+                                utteranceID: resolvedBrakeUID
+                            )
+                            guard admission.shouldProceed else { return }
+                            pendingVoiceAdmissionContext = admission.pendingContext
                             submitVoiceFallback(trimmed, onset: nil, utteranceID: incomingUID)
                         }
                     } else {
                         let routeDecision = voiceRouter.route(trimmed, metrics: utteranceMetrics, unacted: false)
                         if routeDecision == .steer || routeDecision == .merge {
+                            let admission = evaluateRewrittenPartialBrakeAdmission(
+                                trimmed,
+                                utteranceMetrics: utteranceMetrics,
+                                utteranceID: resolvedBrakeUID
+                            )
+                            guard admission.shouldProceed else {
+                                localAppPrepExecutor.cancelUtterance(incomingUID)
+                                return
+                            }
                             let newerSpeechActive =
                                 (voiceUtteranceActive || awaitingVoiceUtteranceFinal)
                                 && incomingUID != nil
                                 && activeVoiceTelemetryUtteranceID != nil
                                 && incomingUID != activeVoiceTelemetryUtteranceID
                             if newerSpeechActive {
-                                let admission = evaluateVoiceAdmissionForFinal(
-                                    trimmed,
-                                    utteranceMetrics: utteranceMetrics,
-                                    utteranceID: incomingUID
-                                )
-                                guard admission.shouldProceed else {
-                                    localAppPrepExecutor.cancelUtterance(incomingUID)
-                                    return
-                                }
                                 let now = nowProvider()
                                 pruneUnactedVoiceBuffer(now: now)
                                 if let eviction = unactedVoiceBuffer.record(
@@ -7638,6 +7740,7 @@ public final class DesktopSession {
                                 hasDeferredPreemptedVoiceFragments = !unactedVoiceBuffer.isEmpty
                                 discardPendingSpeculative(reason: "cancelled")
                             } else {
+                                pendingVoiceAdmissionContext = admission.pendingContext
                                 submitVoiceFallback(trimmed, onset: nil, utteranceID: incomingUID)
                             }
                         }
@@ -8052,7 +8155,9 @@ public final class DesktopSession {
                 state.transcriptFeedback.showListeningPartial(text)
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
-                    unactedVoiceBuffer.noteSpeechActivity(at: nowProvider())
+                    if mayExtendUnactedBufferOnPartial(trimmed, utteranceID: incomingUID) {
+                        unactedVoiceBuffer.noteSpeechActivity(at: nowProvider())
+                    }
                     let partialNow = monotonicNowProvider()
                     recordPartialForClauseTimeline(
                         trimmed,
