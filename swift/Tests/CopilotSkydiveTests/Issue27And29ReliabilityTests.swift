@@ -322,7 +322,7 @@ final class Issue27And29ReliabilityTests: XCTestCase {
     // MARK: - Issue #29: Stale `prewarmedFrame` invalidation & Interrupted-Action Tier-2 Summary
 
     @MainActor
-    func testInterruptedTurnAfterExternalActionInvalidatesPrewarmedFrameAndSurfacesTier2SummaryOnce() async throws {
+    func testSteeringAfterExternalActionInvalidatesPrewarmedFrameAndSurfacesTier2SummaryOnce() async throws {
         let preActionFrame = try makeSolidFrame(tagByte: 30, capturedAt: CFAbsoluteTimeGetCurrent() - 1.0)
         let postActionFrame = try makeSolidFrame(tagByte: 210, capturedAt: CFAbsoluteTimeGetCurrent())
         let captureIndex = ReliabilityLockedBox(0)
@@ -378,7 +378,8 @@ final class Issue27And29ReliabilityTests: XCTestCase {
         XCTAssertNil(session.prewarmedFrame, "speechStarted during an active turn must not prewarm a stale frame")
         XCTAssertEqual(captureIndex.value, 1)
 
-        // Turn 2 final transcript arrives -> interrupts Turn 1, captures fresh post-action frame, and injects Tier-2 note.
+        // The voice update keeps the task alive, captures a fresh frame and injects the confirmed effect.
+        let epoch = session.turnEpoch
         session.dispatchEventForTesting(.speechStopped)
         session.dispatchEventForTesting(.userTranscript("I say command and you act.", isFinal: true))
         let turn2Sent = await waitUntil { await transport.sentTurns.count == 2 }
@@ -396,10 +397,11 @@ final class Issue27And29ReliabilityTests: XCTestCase {
             "Turn 2 must send the freshly captured post-action screenshot, not the stale prewarmedFrame"
         )
         XCTAssertTrue(
-            turn2.text.contains("Interrupted prior turn executed: hotkey spotlight"),
-            "Turn 2 Tier-2 header must inform the model about the interrupted turn's executed OS action"
+            turn2.text.contains("[EffectLedger]") && turn2.text.contains("hotkey spotlight"),
+            "The steering continuation must report the executed OS action"
         )
-        XCTAssertNil(session.lastInterruptedActionSummary, "Interrupted action summary must be consumed once")
+        XCTAssertEqual(session.turnEpoch, epoch)
+        XCTAssertNil(session.lastInterruptedActionSummary, "Steering must not create a hard-interrupt notice")
 
         // Turn 3 must NOT repeat the consumed interrupted-action note.
         session.dispatchEventForTesting(.responseCreated)
@@ -413,7 +415,7 @@ final class Issue27And29ReliabilityTests: XCTestCase {
         XCTAssertTrue(turn3Sent)
         let turn3 = await transport.sentTurns[2]
         XCTAssertFalse(
-            turn3.text.contains("Interrupted prior turn executed:"),
+            turn3.text.contains("Interrupted prior turn executed:") || turn3.text.contains("[EffectLedger]"),
             "Interrupted action summary must only appear once on the immediately following turn"
         )
     }

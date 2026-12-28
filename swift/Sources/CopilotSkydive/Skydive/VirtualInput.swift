@@ -190,9 +190,10 @@ public enum VirtualInput {
 
     /// Runs a blocking desktop input closure off the main thread on the serial input queue.
     public static func performOffMain<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
-        await withCheckedContinuation { cont in
+        let permit = ExecutionPermit.current
+        return await withCheckedContinuation { cont in
             inputQueue.async {
-                cont.resume(returning: work())
+                cont.resume(returning: ExecutionPermit.$current.withValue(permit, operation: work))
             }
         }
     }
@@ -285,7 +286,11 @@ public enum VirtualInput {
         flags: CGEventFlags = [],
         postEvents: Bool = true
     ) throws {
-        guard postEvents else { return }
+        let requiresCommit = VoiceCommitRisk.requiresBarrier(mouseButton: button)
+        if !postEvents {
+            if down { try ExecutionPermit.post(commit: requiresCommit) {} }
+            return
+        }
         let (eventType, cgBtn): (CGEventType, CGMouseButton) = {
             switch (button, down) {
             case (.left, true): return (.leftMouseDown, .left)
@@ -302,7 +307,8 @@ public enum VirtualInput {
         ev.setIntegerValueField(.eventSourceUserData, value: syntheticEventUserData)
         ev.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
         if !flags.isEmpty { ev.flags = flags }
-        ev.post(tap: .cghidEventTap)
+        if down { try ExecutionPermit.post(commit: requiresCommit) { ev.post(tap: .cghidEventTap) } }
+        else { ev.post(tap: .cghidEventTap) }
     }
 
     public static func postScroll(dy: Int, dx: Int, postEvents: Bool = true) {
@@ -321,7 +327,11 @@ public enum VirtualInput {
         isModifierFlagsChanged: Bool = false,
         postEvents: Bool = true
     ) throws {
-        guard postEvents else { return }
+        let requiresCommit = VoiceCommitRisk.requiresBarrier(keyCode: keyCode, flags: flags)
+        if !postEvents {
+            if down { try ExecutionPermit.post(commit: requiresCommit) {} }
+            return
+        }
         let source = CGEventSource(stateID: .hidSystemState)
         guard let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: down) else {
             throw DesktopControlError.cannotCreateKeyboardEvent
@@ -330,12 +340,21 @@ public enum VirtualInput {
             ev.type = .flagsChanged
         }
         ev.flags = flags
-        ev.post(tap: .cghidEventTap)
+        if down {
+            try ExecutionPermit.post(commit: requiresCommit) {
+                ev.post(tap: .cghidEventTap)
+            }
+        } else {
+            ev.post(tap: .cghidEventTap)
+        }
     }
 
     public static func postUnicodeChunk(_ units: [UniChar], interChunkDelayUs: UInt32, postEvents: Bool = true) throws {
         guard !units.isEmpty else { return }
-        guard postEvents else { return }
+        if !postEvents {
+            try ExecutionPermit.post(commit: false) {}
+            return
+        }
         guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
               let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
             throw DesktopControlError.cannotCreateKeyboardEvent
@@ -344,7 +363,7 @@ public enum VirtualInput {
         up.flags = []
         down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
         up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-        down.post(tap: .cghidEventTap)
+        try ExecutionPermit.post(commit: false) { down.post(tap: .cghidEventTap) }
         usleep(4_000)
         up.post(tap: .cghidEventTap)
         if interChunkDelayUs > 0 {

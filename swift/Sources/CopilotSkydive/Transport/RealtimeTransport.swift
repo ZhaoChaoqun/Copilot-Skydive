@@ -121,11 +121,33 @@ public enum SpeculativePromotionResult: Sendable, Equatable {
     case failed(reason: String)
 }
 
+/// Classifies why a started speech utterance ended without a final transcript so `DesktopSession`
+/// releases a commit barrier ONLY on confirmed benign local discards and fails closed on ASR failures.
+public enum SpeechDiscardReason: String, Sendable, Equatable {
+    case shortBurst
+    case farField
+    case cleared
+    case commitFailed
+    case serverError
+    case disconnected
+
+    public var allowsCommitRelease: Bool {
+        switch self {
+        case .shortBurst, .farField, .cleared:
+            return true
+        case .commitFailed, .serverError, .disconnected:
+            return false
+        }
+    }
+}
+
 public enum RealtimeEvent: Sendable {
     case connected(backend: String)
     case disconnected(reason: String)
     case speechStarted
     case speechStopped
+    /// Terminal for the contextual utterance ID only; no final transcript will follow.
+    case speechDiscarded(reason: SpeechDiscardReason = .shortBurst)
     case asrCommitTimedOut(utteranceID: String?, itemID: String?, connectionGeneration: UInt64)
     case stablePartialTranscript(String, utteranceMetrics: SpeechUtteranceMetrics? = nil, itemID: String? = nil)
     case userTranscript(String, isFinal: Bool, utteranceMetrics: SpeechUtteranceMetrics? = nil, itemID: String? = nil)

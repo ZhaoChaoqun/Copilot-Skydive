@@ -33,35 +33,41 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
         activeTurnMinPeakRMS overrideActiveTurnMinPeakRMS: Double? = nil,
         minUtterancePeakRMS overrideMinUtterancePeakRMS: Double? = nil
     ) -> Decision {
-        let effectiveMinPeakRMS = max(0.0, overrideMinUtterancePeakRMS ?? self.minUtterancePeakRMS)
-        let effectiveActiveMinPeakRMS = max(0.0, overrideActiveTurnMinPeakRMS ?? self.activeTurnMinPeakRMS)
+        ActiveTurnBargeInGuard(
+            minUtterancePeakRMS: overrideMinUtterancePeakRMS ?? self.minUtterancePeakRMS,
+            activeTurnMinPeakRMS: overrideActiveTurnMinPeakRMS ?? self.activeTurnMinPeakRMS
+        ).evaluate(segments: Self.normalizedSegments(from: transcript), peakRMS: utteranceMetrics?.peakRMS)
+    }
 
-        let segments = Self.normalizedSegments(from: transcript)
+    /// Server-side VAD can omit acoustic metrics.
+    func allowsBasePeak(_ peakRMS: Double?) -> Bool {
+        guard let peakRMS else { return true }
+        return peakRMS.isFinite && peakRMS >= minUtterancePeakRMS
+    }
+
+    /// Share one normalization pass with the active-turn router and retain rejection reasons.
+    func evaluate(segments: [String], peakRMS: Double?, isBrake: Bool = false) -> Decision {
         guard !segments.isEmpty else {
             return .ignore(reason: "empty_after_normalization")
         }
 
-        let compact = segments.joined()
-        let spaceJoined = segments.joined(separator: " ")
-
-        let isExplicitControl = Self.isExplicitControlCommand(compact: compact, spaceJoined: spaceJoined, segments: segments)
-        let isDirectional = Self.isDirectionalCommand(compact: compact)
-
         // Even explicit control / directional commands must stay above the base near-field floor
         // when acoustic metrics are available so far-field ghost fragments cannot interrupt.
-        if let metrics = utteranceMetrics, effectiveMinPeakRMS > 0.0, metrics.peakRMS < effectiveMinPeakRMS {
+        if !allowsBasePeak(peakRMS) {
             return .ignore(reason: "far_field_ghost")
         }
 
-        if isExplicitControl {
+        let compact = segments.joined()
+        let spaceJoined = segments.joined(separator: " ")
+        if isBrake || Self.isExplicitControlCommand(compact: compact, spaceJoined: spaceJoined, segments: segments) {
             return .allow(reason: "explicit_control_command")
         }
-        if isDirectional {
+        if Self.isDirectionalCommand(compact: compact) {
             return .allow(reason: "directional_command")
         }
 
         // Non-command utterances during an active turn must satisfy the stricter active-turn near-field RMS floor.
-        if let metrics = utteranceMetrics, effectiveActiveMinPeakRMS > 0.0, metrics.peakRMS < effectiveActiveMinPeakRMS {
+        if let peakRMS, activeTurnMinPeakRMS > 0.0, peakRMS < activeTurnMinPeakRMS {
             return .ignore(reason: "low_energy_during_active_turn")
         }
 
@@ -108,7 +114,7 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
         "停", "停停", "停停停", "停下", "停一下", "停住", "停止", "别动", "不要动",
         "别发", "别发了", "别点", "别点了", "不要", "不要了", "不要发", "不要发了",
         "不要点", "不要点了", "不要做", "不要执行", "取消", "取消吧", "算了", "算了吧",
-        "暂停", "撤回", "撤销", "不用", "不用了",
+        "暂停", "撤回", "撤销", "不用", "不用了", "别删", "不要删", "别提交", "不要提交", "别按", "不要按",
         // English explicit stop / cancel / abort utterances
         "stop", "cancel", "abort", "nevermind", "dont", "donot", "pause", "undo", "forgetit"
     ]
@@ -116,6 +122,7 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
     private static let shortCancelPrefixesZH: [String] = [
         "停止", "停下", "停一", "停停", "停住", "停别", "停不要",
         "别动", "不要动", "别发", "别点", "不要发", "不要点", "不要继续",
+        "别删", "不要删", "别提交", "不要提交", "别按", "不要按", "别发送", "不要发送",
         "取消", "算了", "暂停", "不用了"
     ]
 
@@ -127,6 +134,39 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
         "send", "click", "do", "run", "type", "press", "submit", "post",
         "delete", "touch", "move", "open", "execute", "continue"
     ]
+
+    /// Local cancellation consumes the utterance. Unlike the fragment-discard rule below,
+    /// it must leave compound stop+redirect requests (e.g. "别发，改给玉林", "不对，打开 Chrome",
+    /// "cancel my meeting", "停止播放音乐") for the model.
+    static func isStandaloneBrake(_ segments: [String]) -> Bool {
+        guard !segments.isEmpty else { return false }
+        return matchesAfterStrippingInterjections(segments: segments) { compact, _, words in
+            if exactCancelCommands.contains(compact) { return true }
+            switch compact {
+            case "不对", "错了", "不是", "别", "等一下", "等等", "等会", "等会儿", "不要继续",
+                 "别发送", "不要发送", "别发送了", "不要发送了", "别发出去", "不要发出去", "别点那个", "不要点那个",
+                 "别删了", "不要删了", "别提交了", "不要提交了",
+                 "停别发", "停别发了", "停不要发", "停不要发了", "停一下吧",
+                 "no", "nope", "wrong", "wait", "holdon", "stopnow", "stopit", "stopplease", "cancelthat":
+                return true
+            default:
+                break
+            }
+            let verbIndex: Int
+            if words.first == "dont" {
+                verbIndex = 1
+            } else if words.starts(with: ["do", "not"]) {
+                verbIndex = 2
+            } else {
+                return false
+            }
+            guard words.indices.contains(verbIndex), cancelNegatedActionVerbsEN.contains(words[verbIndex]) else {
+                return false
+            }
+            return words.count == verbIndex + 1
+                || (words.count == verbIndex + 2 && ["it", "that", "this", "yet", "please"].contains(words[verbIndex + 1]))
+        }
+    }
 
     /// Returns `true` when `transcript` is an explicit stop/cancel/abort utterance so any pending
     /// un-acted voice fragments are discarded rather than executed after the user cancelled.
@@ -205,7 +245,7 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
 
     private static let fillerTokensEN: Set<String> = [
         "um", "umm", "uh", "uhh", "er", "erm", "ah", "oh",
-        "hm", "hmm", "hmmm", "mm", "mhm",
+        "hm", "hmm", "hmmm", "mm", "mhm", "uhhuh",
         "yeah", "yep", "yup", "yes", "ok", "okay", "alright", "right", "sure",
         "so", "well", "like", "just", "and", "but", "then", "because"
     ]
@@ -223,7 +263,7 @@ public struct ActiveTurnBargeInGuard: Sendable, Equatable {
         .union(.symbols)
         .union(.whitespacesAndNewlines)
 
-    private static func normalizedSegments(from raw: String) -> [String] {
+    static func normalizedSegments(from raw: String) -> [String] {
         raw.lowercased()
             .replacingOccurrences(of: "'", with: "")
             .replacingOccurrences(of: "’", with: "")
@@ -408,12 +448,17 @@ public struct UnactedVoiceFragmentBuffer: Equatable, Sendable {
         fragment rawText: String,
         at timestamp: CFAbsoluteTime,
         now: CFAbsoluteTime,
-        telemetryUtteranceID: String? = nil
+        telemetryUtteranceID: String? = nil,
+        allowCompoundRedirect: Bool = false
     ) {
         pruneExpired(now: now)
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        guard !ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(trimmed) else { return }
+        if allowCompoundRedirect {
+            guard !ActiveTurnBargeInGuard.isStandaloneBrake(ActiveTurnBargeInGuard.normalizedSegments(from: trimmed)) else { return }
+        } else {
+            guard !ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(trimmed) else { return }
+        }
         guard (now - timestamp) <= maxWindowSeconds else { return }
         entries.append(UnactedVoiceFragment(
             text: trimmed,

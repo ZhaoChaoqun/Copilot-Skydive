@@ -476,7 +476,7 @@ public final class CommandExecutor: @unchecked Sendable {
                     requestedSpeed: command.moveSpeed,
                     isDragging: heldButton != nil,
                     sleepEnabled: postEvents,
-                    shouldCancel: { self.physicalMonitor.isInterrupted() },
+                    shouldCancel: { self.physicalMonitor.isInterrupted() || ExecutionPermit.current?.isRevoked == true },
                     emitStep: { waypoint in
                         if let btn = heldButton {
                             VirtualInput.postMouseDrag(
@@ -572,7 +572,10 @@ public final class CommandExecutor: @unchecked Sendable {
         }
 
         let clickResult = await VirtualInput.performOffMain { [self] () -> Result<Void, DesktopControlError> in
+            let requiresBarrier = VoiceCommitRisk.requiresBarrier(mouseButton: button)
+            var postedAnyClick = false
             do {
+                try ExecutionPermit.checkDispatch(commit: requiresBarrier)
                 if postEvents {
                     VirtualInput.warpAndMoveCursor(
                         to: screenPoint,
@@ -591,15 +594,31 @@ public final class CommandExecutor: @unchecked Sendable {
                         throw DesktopControlError.userInputConflict("Click interrupted.")
                     }
                     try VirtualInput.postMouseButton(button, down: true, at: screenPoint, clickState: resolvedClickState, flags: flags, postEvents: postEvents)
+                    postedAnyClick = true
                     if postEvents && pacing.mouseDownHoldUs > 0 { usleep(pacing.mouseDownHoldUs) }
                     try VirtualInput.postMouseButton(button, down: false, at: screenPoint, clickState: resolvedClickState, flags: flags, postEvents: postEvents)
                     if postEvents && pacing.postClickSettleUs > 0 { usleep(pacing.postClickSettleUs) }
                 } else {
                     for c in 1...requestedCount {
                         if self.physicalMonitor.isInterrupted() {
+                            if postedAnyClick {
+                                throw DesktopControlError.partiallyDispatchedOutcomeUnknown(
+                                    "click \(button.rawValue) interrupted after \(c - 1)/\(requestedCount) click(s)"
+                                )
+                            }
                             throw DesktopControlError.userInputConflict("Click interrupted.")
                         }
-                        try VirtualInput.postMouseButton(button, down: true, at: screenPoint, clickState: c, flags: flags, postEvents: postEvents)
+                        do {
+                            try VirtualInput.postMouseButton(button, down: true, at: screenPoint, clickState: c, flags: flags, postEvents: postEvents)
+                        } catch let err as DesktopControlError {
+                            if postedAnyClick {
+                                throw DesktopControlError.partiallyDispatchedOutcomeUnknown(
+                                    "click \(button.rawValue) interrupted after \(c - 1)/\(requestedCount) click(s)"
+                                )
+                            }
+                            throw err
+                        }
+                        postedAnyClick = true
                         if postEvents && pacing.mouseDownHoldUs > 0 { usleep(pacing.mouseDownHoldUs) }
                         try VirtualInput.postMouseButton(button, down: false, at: screenPoint, clickState: c, flags: flags, postEvents: postEvents)
                         if postEvents {
@@ -638,9 +657,19 @@ public final class CommandExecutor: @unchecked Sendable {
         }
         let dx = command.scrollDX ?? 0
         let postEvents = lock.withLock { settings.postEvents }
-        await VirtualInput.performOffMain {
-            VirtualInput.postScroll(dy: dy, dx: dx, postEvents: postEvents)
+        let res = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
+            do {
+                try ExecutionPermit.post(commit: false) {
+                    VirtualInput.postScroll(dy: dy, dx: dx, postEvents: postEvents)
+                }
+                return .success(())
+            } catch let err as DesktopControlError {
+                return .failure(err)
+            } catch {
+                return .failure(.executionFailed(error.localizedDescription))
+            }
         }
+        try res.get()
         return DesktopInput.CompletedCommand(command: command, summary: "Scrolled dy=\(dy), dx=\(dx).")
     }
 
@@ -793,9 +822,14 @@ public final class CommandExecutor: @unchecked Sendable {
                 )
             }
 
-            let res = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
+            let res = await VirtualInput.performOffMain { [self] () -> Result<Void, DesktopControlError> in
                 do {
-                    try VirtualInput.postMouseButton(button, down: true, at: pt, clickState: 1, flags: flags, postEvents: postEvents)
+                    // Release on interruption must see any posted hold before we leave the input queue.
+                    // Lock order is strictly `CommandExecutor.lock -> ExecutionPermit.lock`.
+                    try lock.withLock {
+                        try VirtualInput.postMouseButton(button, down: true, at: pt, clickState: 1, flags: flags, postEvents: postEvents)
+                        _state.heldButtons.append(DesktopInput.HeldButton(button: button, lastPoint: pt))
+                    }
                     return .success(())
                 } catch let err as DesktopControlError {
                     return .failure(err)
@@ -804,9 +838,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 }
             }
             try res.get()
-            lock.withLock {
-                _state.heldButtons.append(DesktopInput.HeldButton(button: button, lastPoint: pt))
-            }
+            if ExecutionPermit.current?.isRevoked == true { _ = releaseAllHeldInputs(); throw CancellationError() }
             return DesktopInput.CompletedCommand(
                 command: command,
                 summary: "Holding mouse \(button.rawValue).",
@@ -829,15 +861,18 @@ public final class CommandExecutor: @unchecked Sendable {
         }()
         let postEvents = settings.postEvents
 
-        let res = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
+        let res = await VirtualInput.performOffMain { [self] () -> Result<Void, DesktopControlError> in
             do {
-                try VirtualInput.postKey(
-                    keyCode: key.keyCode,
-                    down: true,
-                    flags: newFlags,
-                    isModifierFlagsChanged: key.isModifier,
-                    postEvents: postEvents
-                )
+                try lock.withLock {
+                    try VirtualInput.postKey(
+                        keyCode: key.keyCode,
+                        down: true,
+                        flags: newFlags,
+                        isModifierFlagsChanged: key.isModifier,
+                        postEvents: postEvents
+                    )
+                    _state.heldKeys.append(heldEntry)
+                }
                 return .success(())
             } catch let err as DesktopControlError {
                 return .failure(err)
@@ -846,7 +881,7 @@ public final class CommandExecutor: @unchecked Sendable {
             }
         }
         try res.get()
-        lock.withLock { _state.heldKeys.append(heldEntry) }
+        if ExecutionPermit.current?.isRevoked == true { _ = releaseAllHeldInputs(); throw CancellationError() }
         return DesktopInput.CompletedCommand(command: command, summary: "Holding \(key.canonicalName).")
     }
 
@@ -870,26 +905,64 @@ public final class CommandExecutor: @unchecked Sendable {
         let chunkLimit = isShort ? 2 : DesktopText.unicodeChunkSize
         let chunkDelayUs: UInt32 = isShort ? 8_000 : 6_000
         let tokens = DesktopText.tokenizeTypeText(payload)
+        let requiresBarrier = tokens.contains(.returnKey)
 
         let res = await VirtualInput.performOffMain { [self] () -> Result<Void, DesktopControlError> in
             self.periodGuard.withDisabled {
+                var postedAnyToken = false
                 do {
+                    try ExecutionPermit.checkDispatch(commit: requiresBarrier)
                     for token in tokens {
                         if self.physicalMonitor.isInterrupted() {
+                            if postedAnyToken {
+                                throw DesktopControlError.partiallyDispatchedOutcomeUnknown(
+                                    "text input interrupted after partial output"
+                                )
+                            }
                             throw DesktopControlError.userInputConflict("Text input interrupted.")
                         }
                         switch token {
                         case .text(let seg):
                             for chunk in DesktopText.chunkUTF16(seg, maxUnitsPerChunk: chunkLimit) {
-                                try VirtualInput.postUnicodeChunk(chunk, interChunkDelayUs: chunkDelayUs, postEvents: postEvents)
+                                do {
+                                    try VirtualInput.postUnicodeChunk(chunk, interChunkDelayUs: chunkDelayUs, postEvents: postEvents)
+                                } catch let err as DesktopControlError {
+                                    if postedAnyToken {
+                                        throw DesktopControlError.partiallyDispatchedOutcomeUnknown(
+                                            "text input interrupted mid-sequence"
+                                        )
+                                    }
+                                    throw err
+                                }
+                                postedAnyToken = true
                             }
                         case .returnKey:
-                            try VirtualInput.postKey(keyCode: 36, down: true, flags: [], postEvents: postEvents)
+                            do {
+                                try VirtualInput.postKey(keyCode: 36, down: true, flags: [], postEvents: postEvents)
+                            } catch let err as DesktopControlError {
+                                if postedAnyToken {
+                                    throw DesktopControlError.partiallyDispatchedOutcomeUnknown(
+                                        "multiline text interrupted before Return"
+                                    )
+                                }
+                                throw err
+                            }
+                            postedAnyToken = true
                             if postEvents { usleep(12_000) }
                             try VirtualInput.postKey(keyCode: 36, down: false, flags: [], postEvents: postEvents)
                             if postEvents { usleep(16_000) }
                         case .tabKey:
-                            try VirtualInput.postKey(keyCode: 48, down: true, flags: [], postEvents: postEvents)
+                            do {
+                                try VirtualInput.postKey(keyCode: 48, down: true, flags: [], postEvents: postEvents)
+                            } catch let err as DesktopControlError {
+                                if postedAnyToken {
+                                    throw DesktopControlError.partiallyDispatchedOutcomeUnknown(
+                                        "text input interrupted before Tab"
+                                    )
+                                }
+                                throw err
+                            }
+                            postedAnyToken = true
                             if postEvents { usleep(12_000) }
                             try VirtualInput.postKey(keyCode: 48, down: false, flags: [], postEvents: postEvents)
                             if postEvents { usleep(16_000) }
@@ -924,12 +997,23 @@ public final class CommandExecutor: @unchecked Sendable {
         let postEvents = lock.withLock { settings.postEvents }
         if hotkey == .showDesktop {
             if !postEvents {
+                try ExecutionPermit.checkDispatch(commit: false)
                 return DesktopInput.CompletedCommand(command: command, summary: "Simulated hotkey show_desktop.")
             }
-            let detail = await VirtualInput.performOffMain {
-                VirtualInput.triggerShowDesktop()
+            let detail = await VirtualInput.performOffMain { () -> Result<String, DesktopControlError> in
+                do {
+                    var result = ""
+                    try ExecutionPermit.post(commit: false) {
+                        result = VirtualInput.triggerShowDesktop()
+                    }
+                    return .success(result)
+                } catch let err as DesktopControlError {
+                    return .failure(err)
+                } catch {
+                    return .failure(.executionFailed(error.localizedDescription))
+                }
             }
-            return DesktopInput.CompletedCommand(command: command, summary: detail)
+            return DesktopInput.CompletedCommand(command: command, summary: try detail.get())
         }
 
         let binding = SymbolicHotKeyDispatcher.resolveBinding(for: hotkey)
@@ -986,6 +1070,7 @@ public final class CommandExecutor: @unchecked Sendable {
         guard let pt = command.point, pt.isAbsolute else {
             throw DesktopControlError.confirmRequiresAbsoluteCoordinates
         }
+        try ExecutionPermit.checkDispatch(commit: true)
         let screenPt = try resolveScreenPoint(from: pt)
         let msg = try await delegates.onConfirm?(ms, screenPt) ?? "Confirmed review at (\(Int(pt.x)),\(Int(pt.y)))."
         return DesktopInput.CompletedCommand(command: command, summary: msg)
