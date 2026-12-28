@@ -292,6 +292,7 @@ final class VoiceSteeringTests: XCTestCase {
         frontmostPID: SharedLockedBox<pid_t> = .init(456),
         frontmostWindow: SharedLockedBox<CGWindowID> = .init(4321),
         activeDisplay: SharedLockedBox<CGDirectDisplayID> = .init(42),
+        voiceHoldEnabled: Bool = true,
         pressHook: (@Sendable (String, Int) async -> Bool)? = nil,
         textHook: (@Sendable (String) async -> (ok: Bool, error: String?))? = nil
     ) async -> DesktopSession {
@@ -300,7 +301,12 @@ final class VoiceSteeringTests: XCTestCase {
         let state = AppState()
         state.isVoiceActive = true
         let session = DesktopSession(
-            state: state, config: .init(values: ["SKYDIVE_POINTER_MARKER": "0"]), realtime: transport,
+            state: state,
+            config: .init(values: [
+                "SKYDIVE_POINTER_MARKER": "0",
+                "SKYDIVE_VOICE_HOLD_ENABLED": voiceHoldEnabled ? "1" : "0",
+            ]),
+            realtime: transport,
             telemetry: .init(enabledOverride: false),
             environment: .init(
                 captureFrame: { fresh in captures.mutate { $0.append(fresh) }; return frame },
@@ -476,7 +482,7 @@ final class VoiceSteeringTests: XCTestCase {
             let frame = makeSharedSyntheticFrame()
             let session = DesktopSession(
                 state: state,
-                config: .init(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                config: .init(values: ["SKYDIVE_POINTER_MARKER": "0", "SKYDIVE_VOICE_HOLD_ENABLED": "1"]),
                 realtime: transport,
                 telemetry: .init(enabledOverride: false),
                 environment: .init(
@@ -543,7 +549,7 @@ final class VoiceSteeringTests: XCTestCase {
             let windowID = SharedLockedBox<CGWindowID>(4321)
             let session = DesktopSession(
                 state: state,
-                config: .init(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                config: .init(values: ["SKYDIVE_POINTER_MARKER": "0", "SKYDIVE_VOICE_HOLD_ENABLED": "1"]),
                 realtime: transport,
                 telemetry: .init(enabledOverride: false),
                 environment: .init(
@@ -654,6 +660,7 @@ final class VoiceSteeringTests: XCTestCase {
             config: .init(values: [
                 "SKYDIVE_POINTER_MARKER": "0",
                 "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1",
+                "SKYDIVE_VOICE_HOLD_ENABLED": "1",
             ]),
             realtime: transport,
             telemetry: .init(enabledOverride: false),

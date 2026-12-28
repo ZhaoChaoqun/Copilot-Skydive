@@ -529,6 +529,48 @@ public enum SecureInputFocus {
         IsSecureEventInputEnabled()
     }
 
+    /// Returns `true` when `app` represents the macOS lock screen (`loginwindow`).
+    public static func isLockScreenApp(_ app: AppIdentity?) -> Bool {
+        guard let app else { return false }
+        let bundle = app.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if bundle == "com.apple.loginwindow" {
+            return true
+        }
+        let name = app.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return name == "loginwindow"
+    }
+
+    /// Evaluates a CoreGraphics session dictionary (`CGSessionCopyCurrentDictionary()`)
+    /// for `CGSSessionScreenIsLocked == true`.
+    public static func isSessionDictionaryScreenLocked(_ sessionDict: [String: Any]?) -> Bool {
+        guard let sessionDict else { return false }
+        if let locked = sessionDict["CGSSessionScreenIsLocked"] as? Bool {
+            return locked
+        }
+        if let lockedNum = sessionDict["CGSSessionScreenIsLocked"] as? NSNumber {
+            return lockedNum.boolValue
+        }
+        return false
+    }
+
+    /// Injectable macOS screen-lock detector: returns `true` when
+    /// `CGSessionCopyCurrentDictionary()` reports `CGSSessionScreenIsLocked == true`
+    /// OR the frontmost app is `com.apple.loginwindow` / `loginwindow`.
+    public static func isScreenLocked(
+        sessionDictionaryProvider: () -> [String: Any]? = {
+            CGSessionCopyCurrentDictionary() as? [String: Any]
+        },
+        frontmostAppProvider: () -> AppIdentity? = rawFrontmostApp
+    ) -> Bool {
+        if isSessionDictionaryScreenLocked(sessionDictionaryProvider()) {
+            return true
+        }
+        if isLockScreenApp(frontmostAppProvider()) {
+            return true
+        }
+        return false
+    }
+
     public static func ensureKeyboardInjectionAllowed(
         checkSecureInput: () -> Bool = isSecureInputActive
     ) throws {

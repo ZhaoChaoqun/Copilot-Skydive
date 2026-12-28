@@ -712,6 +712,11 @@ public struct EnvConfig: Sendable {
         return (raw?.isEmpty == false) ? raw : nil
     }
     public var overlayCapturable: Bool { bool("SKYDIVE_OVERLAY_CAPTURABLE", default: true) }
+    /// Opt-in client-side VAD commit barrier (`SKYDIVE_VOICE_HOLD_ENABLED`, default `false`).
+    /// Disabled by default to align with Original ChatGPT Skydive and avoid freezing mid-speech
+    /// compound execution; `<40ms` partial Fast Brake, Confirm Gate, Physical Input Yield, and
+    /// Double-Escape remain unconditionally active.
+    public var voiceHoldEnabled: Bool { bool("SKYDIVE_VOICE_HOLD_ENABLED", default: false) }
     /// Maximum LLM continuation turns per user request (`SKYDIVE_MAX_CONTINUATION_TURNS`, default `150`; `0` disables the turn cap).
     public var maxContinuationTurns: Int {
         guard let raw = self["SKYDIVE_MAX_CONTINUATION_TURNS"]?.trimmingCharacters(in: .whitespacesAndNewlines),

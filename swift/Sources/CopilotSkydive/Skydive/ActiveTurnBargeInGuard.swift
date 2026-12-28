@@ -408,13 +408,44 @@ public struct UnactedVoiceFragment: Equatable, Sendable {
     }
 }
 
+public struct UnactedVoiceEvictionReport: Equatable, Sendable {
+    public let evictedCount: Int
+    public let oldestAgeMs: Double
+    public let reason: String
+
+    public init(evictedCount: Int, oldestAgeMs: Double, reason: String) {
+        self.evictedCount = evictedCount
+        self.oldestAgeMs = max(0.0, oldestAgeMs)
+        self.reason = reason
+    }
+
+    fileprivate static func merged(
+        _ first: UnactedVoiceEvictionReport?,
+        _ second: UnactedVoiceEvictionReport?
+    ) -> UnactedVoiceEvictionReport? {
+        switch (first, second) {
+        case (nil, nil): return nil
+        case (let a?, nil): return a
+        case (nil, let b?): return b
+        case (let a?, let b?):
+            return UnactedVoiceEvictionReport(
+                evictedCount: a.evictedCount + b.evictedCount,
+                oldestAgeMs: max(a.oldestAgeMs, b.oldestAgeMs),
+                reason: b.reason
+            )
+        }
+    }
+}
+
 public struct UnactedVoiceFragmentBuffer: Equatable, Sendable {
     public static let defaultMaxFragments: Int = 4
-    public static let defaultMaxWindowSeconds: TimeInterval = 10.0
+    public static let defaultMaxWindowSeconds: TimeInterval = 15.0
+    public static let defaultMaxTotalRetentionSeconds: TimeInterval = 30.0
 
     public let maxFragments: Int
     public let maxWindowSeconds: TimeInterval
     public private(set) var entries: [UnactedVoiceFragment] = []
+    public private(set) var lastActivityAt: CFAbsoluteTime? = nil
 
     public init(
         maxFragments: Int = UnactedVoiceFragmentBuffer.defaultMaxFragments,
@@ -427,6 +458,26 @@ public struct UnactedVoiceFragmentBuffer: Equatable, Sendable {
     public var isEmpty: Bool { entries.isEmpty }
     public var count: Int { entries.count }
 
+    /// Absolute upper bound on single-entry retention during sustained continuous monologues
+    /// (`30.0s` at the default `15.0s` window) so multi-clause speech is retained without ghost hijacks.
+    private var maxTotalRetentionSeconds: TimeInterval {
+        max(maxWindowSeconds * 2.0, maxWindowSeconds)
+    }
+
+    private func effectiveActivityAnchor() -> CFAbsoluteTime? {
+        guard let latestCaptured = entries.map(\.capturedAt).max() else { return nil }
+        return lastActivityAt.map { max($0, latestCaptured) } ?? latestCaptured
+    }
+
+    /// Extends the inactivity anchor while admitted non-empty speech continues within the active
+    /// retention window (never revives already-expired entries).
+    public mutating func noteSpeechActivity(at now: CFAbsoluteTime) {
+        guard !entries.isEmpty, let anchor = effectiveActivityAnchor(), (now - anchor) <= maxWindowSeconds else {
+            return
+        }
+        lastActivityAt = max(lastActivityAt ?? now, now)
+    }
+
     /// Distinct non-empty `telemetryUtteranceID` values from the currently retained fragments in order.
     public var retainedUtteranceIDs: [String] {
         var result: [String] = []
@@ -438,36 +489,86 @@ public struct UnactedVoiceFragmentBuffer: Equatable, Sendable {
         return result
     }
 
-    public mutating func pruneExpired(now: CFAbsoluteTime) {
-        entries.removeAll { entry in
-            (now - entry.capturedAt) > maxWindowSeconds
+    /// Evicts expired entries relative to the most recent admitted speech activity in the buffer
+    /// (plus the absolute retention cap), returning privacy-safe eviction statistics if any dropped.
+    @discardableResult
+    public mutating func pruneExpired(now: CFAbsoluteTime) -> UnactedVoiceEvictionReport? {
+        guard !entries.isEmpty, let anchor = effectiveActivityAnchor() else {
+            lastActivityAt = nil
+            return nil
         }
+
+        if (now - anchor) > maxWindowSeconds {
+            let oldestAgeMs = entries.map { max(0.0, (now - $0.capturedAt) * 1000.0) }.max() ?? 0.0
+            let count = entries.count
+            entries.removeAll()
+            lastActivityAt = nil
+            return UnactedVoiceEvictionReport(evictedCount: count, oldestAgeMs: oldestAgeMs, reason: "ttl_expired")
+        }
+
+        let hardLimit = maxTotalRetentionSeconds
+        var evictedCount = 0
+        var oldestAgeMs = 0.0
+        entries.removeAll { entry in
+            let age = now - entry.capturedAt
+            if age > hardLimit {
+                evictedCount += 1
+                oldestAgeMs = max(oldestAgeMs, age * 1000.0)
+                return true
+            }
+            return false
+        }
+        if entries.isEmpty { lastActivityAt = nil }
+        return evictedCount > 0
+            ? UnactedVoiceEvictionReport(evictedCount: evictedCount, oldestAgeMs: oldestAgeMs, reason: "max_retention_expired")
+            : nil
     }
 
+    @discardableResult
     public mutating func record(
         fragment rawText: String,
         at timestamp: CFAbsoluteTime,
         now: CFAbsoluteTime,
         telemetryUtteranceID: String? = nil,
         allowCompoundRedirect: Bool = false
-    ) {
-        pruneExpired(now: now)
+    ) -> UnactedVoiceEvictionReport? {
+        let pruned = pruneExpired(now: now)
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return pruned }
         if allowCompoundRedirect {
-            guard !ActiveTurnBargeInGuard.isStandaloneBrake(ActiveTurnBargeInGuard.normalizedSegments(from: trimmed)) else { return }
+            guard !ActiveTurnBargeInGuard.isStandaloneBrake(ActiveTurnBargeInGuard.normalizedSegments(from: trimmed)) else {
+                return pruned
+            }
         } else {
-            guard !ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(trimmed) else { return }
+            guard !ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(trimmed) else {
+                return pruned
+            }
         }
-        guard (now - timestamp) <= maxWindowSeconds else { return }
+        let allowedAge = entries.isEmpty ? maxWindowSeconds : maxTotalRetentionSeconds
+        guard (now - timestamp) <= allowedAge else {
+            return .merged(
+                pruned,
+                UnactedVoiceEvictionReport(
+                    evictedCount: 1,
+                    oldestAgeMs: (now - timestamp) * 1000.0,
+                    reason: entries.isEmpty ? "ttl_expired" : "max_retention_expired"
+                )
+            )
+        }
         entries.append(UnactedVoiceFragment(
             text: trimmed,
             capturedAt: timestamp,
             telemetryUtteranceID: telemetryUtteranceID
         ))
-        if entries.count > maxFragments {
-            entries.removeFirst(entries.count - maxFragments)
-        }
+        lastActivityAt = max(lastActivityAt ?? max(timestamp, now), max(timestamp, now))
+        guard entries.count > maxFragments else { return pruned }
+        let overflow = entries.count - maxFragments
+        let droppedOldestMs = entries.prefix(overflow).map { max(0.0, (now - $0.capturedAt) * 1000.0) }.max() ?? 0.0
+        entries.removeFirst(overflow)
+        return .merged(
+            pruned,
+            UnactedVoiceEvictionReport(evictedCount: overflow, oldestAgeMs: droppedOldestMs, reason: "capacity_limit")
+        )
     }
 
     public mutating func composePrompt(
@@ -479,6 +580,7 @@ public struct UnactedVoiceFragmentBuffer: Equatable, Sendable {
         if ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(latest) {
             let discarded = entries.count
             entries.removeAll()
+            lastActivityAt = nil
             return (latest, 0, discarded)
         }
         guard !entries.isEmpty else {
@@ -491,7 +593,11 @@ public struct UnactedVoiceFragmentBuffer: Equatable, Sendable {
 
     public mutating func popLatestFragment(now: CFAbsoluteTime) -> UnactedVoiceFragment? {
         pruneExpired(now: now)
-        return entries.popLast()
+        let popped = entries.popLast()
+        if entries.isEmpty {
+            lastActivityAt = nil
+        }
+        return popped
     }
 
     public mutating func popLatest(now: CFAbsoluteTime) -> String? {
@@ -500,12 +606,14 @@ public struct UnactedVoiceFragmentBuffer: Equatable, Sendable {
 
     public mutating func clear() {
         entries.removeAll()
+        lastActivityAt = nil
     }
 
     @discardableResult
     public mutating func clearAndCount() -> Int {
         let count = entries.count
         entries.removeAll()
+        lastActivityAt = nil
         return count
     }
 }
