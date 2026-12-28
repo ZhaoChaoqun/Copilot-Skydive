@@ -809,6 +809,10 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         transcriptionClient.lastSpeechStoppedPartialTranscript(forUtteranceID: utteranceID)
     }
 
+    public nonisolated var emitsPartialClauseTimelineTelemetry: Bool {
+        transcriptionClient.emitsPartialClauseTimelineTelemetry
+    }
+
     public func compactAfterCompletedTurn() async {
         await responsesClient.compactAfterCompletedTurn()
     }
