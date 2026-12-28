@@ -2860,4 +2860,55 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
         XCTAssertEqual(pendingAfter, 0)
         XCTAssertTrue(collector.discardedReasons.contains(.serverError), "Uncommitted pre-registered segment abort must fail closed")
     }
+
+    /// R2 #5 (Final P1 — Sequence-ordered unbound fallback): When older promoted utterance A
+    /// (`commitSequence = 1`, `boundItemID == nil`) was committed BEFORE younger active utterance B
+    /// (`commitSequence = 2`, `boundItemID == nil`) was muted, A's legitimate Final arriving before A's
+    /// ACK MUST still deliver to A (because `1 < 2`), while a delayed Final for muted B arriving before
+    /// even younger utterance C's (`commitSequence = 3`) ACK MUST be dropped cleanly (`3 >= 2`).
+    func testR2_5PromotedOlderUnboundASurvivesMuteOfYoungerUnboundBAndStillBlocksMutedBFromPoisoningC() async throws {
+        let clock = JitterMockClock(start: 3600.0)
+        let collector = JitterEventCollector()
+        let predictor = JitterSequencePredictor(responses: [], fallback: 0.10, inferenceMs: 5.0)
+        let client = try await makeReadyClient(
+            config: EnvConfig(values: [:]),
+            predictor: predictor,
+            clock: clock,
+            collector: collector
+        )
+
+        // Utterance A (seq 1): tentative commit at 800ms -> promoted at 1200ms, server has NOT sent `committed(item_A)` yet!
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<30 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        XCTAssertEqual(collector.speechStoppedCount, 1)
+        let uidA = collector.entries.first(where: { if case .speechStopped = $0.event { return true }; return false })?.telemetryUtteranceID
+        XCTAssertNotNil(uidA)
+
+        // Younger utterance B (seq 2): tentative commit at 800ms (also `boundItemID == nil`), then user mutes!
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<20 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        try await client.clearAudioBuffer()
+
+        // Utterance A's legitimate Final arrives BEFORE any `committed(item_A)` ACK: MUST deliver cleanly to A (`seq 1 < seq 2`)!
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"pre_ack_A","transcript":"打开计算器"}"#)
+        XCTAssertEqual(collector.completedEntries.count, 1, "Older pre-suppression promoted A must NOT be dropped by younger muted B")
+        XCTAssertEqual(collector.completedEntries.first?.transcript, "打开计算器")
+        XCTAssertEqual(collector.completedEntries.first?.uid, uidA)
+
+        // Even younger utterance C (seq 3): commits cleanly (`boundItemID == nil`), then delayed Final for muted B arrives before C's ACK!
+        predictor.reset(responses: [0.96], fallback: 0.96, inferenceMs: 5.0)
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<10 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"delayed_B","transcript":"静音前的B"}"#)
+        XCTAssertEqual(collector.completedEntries.count, 1, "Delayed Final for muted B must still be blocked from claiming younger C (seq 3 >= seq 2)")
+
+        // C's ACK + Final arrive -> C delivers cleanly!
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"live_C"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"live_C","transcript":"打开日历"}"#)
+        XCTAssertEqual(collector.completedEntries.map(\.transcript), ["打开计算器", "打开日历"])
+        let pendingEnd = await client.pendingASRCommits().count
+        let hasChainEnd = await client.hasActiveContinuationStateForTesting()
+        XCTAssertEqual(pendingEnd, 0)
+        XCTAssertFalse(hasChainEnd)
+    }
 }

@@ -745,6 +745,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
     private struct PendingCommitSlot {
         let token: UUID
+        let commitSequence: UInt64
         var commit: PendingASRCommit
         let context: CommittedTurnContext
         var deadlineTask: Task<Void, Never>?
@@ -1035,7 +1036,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private var continuationChains: [ContinuationUtteranceChain] = []
     private var suppressedItemIDs: Set<String> = []
     private var suppressedItemIDOrder: [String] = []
-    private var unacknowledgedSuppressedGeneration: UInt64?
+    private var nextCommitSequence: UInt64 = 0
+    private var oldestUnacknowledgedSuppressedCommit: (generation: UInt64, sequence: UInt64)?
     private var inFlightOutboundVADSendCount = 0
     private var turnOperationGeneration: UInt64 = 0
     private var audioBufferClearEpoch: UInt64 = 0
@@ -1735,6 +1737,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         inFlightOutboundVADSendCount = max(0, inFlightOutboundVADSendCount - 1)
         if inFlightOutboundVADSendCount == 0 {
             wakeFlushTurnWaiters()
+            isolateTaintedGenerationIntoDormancyIfSafe()
         }
     }
 
@@ -2367,15 +2370,15 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 return
             }
 
-            let isTaintedGen = (unacknowledgedSuppressedGeneration == connectionGeneration)
+            let suppressedSeq = oldestSuppressedSequenceForCurrentGeneration
             let (itemID, removedSlot) = consumeCompletedItem(
                 from: json,
-                allowUnboundFallback: !isTaintedGen
+                maxFallbackSequenceExclusive: suppressedSeq
             )
-            if removedSlot == nil && isTaintedGen {
+            if removedSlot == nil && suppressedSeq != nil {
                 // On a generation tainted by an unacknowledged muted/suppressed commit, any
-                // completed event that fails exact bound-itemID correlation belongs to the
-                // suppressed commit — drop it cleanly without claiming a younger unbound slot.
+                // completed event failing exact bound-itemID correlation and not matching an
+                // older pre-suppression slot belongs to the suppressed commit — drop cleanly.
                 if !itemID.isEmpty {
                     recordFinishedItemID(itemID)
                     recordSuppressedItemID(itemID)
@@ -2456,15 +2459,22 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 }
                 return
             }
-            let isTaintedGen = (unacknowledgedSuppressedGeneration == connectionGeneration)
+            let suppressedSeq = oldestSuppressedSequenceForCurrentGeneration
             if let itemID = failedItemID {
                 removeCommittedItemID(itemID)
                 recordFinishedItemID(itemID)
-                consumedSlot = removePendingCommitSlot(matchingItemID: itemID, fallbackUnboundOldest: !isTaintedGen)
-            } else if !isTaintedGen {
-                consumedSlot = removeOldestPendingCommitSlot(unboundOnly: false)
+                consumedSlot = removePendingCommitSlot(
+                    matchingItemID: itemID,
+                    fallbackUnboundOldest: true,
+                    maxFallbackSequenceExclusive: suppressedSeq
+                )
+            } else {
+                consumedSlot = removeOldestPendingCommitSlot(
+                    unboundOnly: false,
+                    maxSequenceExclusive: suppressedSeq
+                )
             }
-            if consumedSlot == nil && isTaintedGen {
+            if consumedSlot == nil && suppressedSeq != nil {
                 if let failedItemID { recordSuppressedItemID(failedItemID) }
                 isolateTaintedGenerationIntoDormancyIfSafe()
                 return
@@ -3403,9 +3413,12 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 await self?.handlePendingCommitDeadlineExpired(token: token, connectionGeneration: commitGen)
             }
         }
+        nextCommitSequence &+= 1
+        let commitSequence = nextCommitSequence
         pendingCommitSlots.append(
             PendingCommitSlot(
                 token: token,
+                commitSequence: commitSequence,
                 commit: commit,
                 context: context,
                 deadlineTask: deadlineTask
@@ -3432,7 +3445,11 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         return slot
     }
 
-    private func removePendingCommitSlot(matchingItemID itemID: String, fallbackUnboundOldest: Bool) -> PendingCommitSlot? {
+    private func removePendingCommitSlot(
+        matchingItemID itemID: String,
+        fallbackUnboundOldest: Bool,
+        maxFallbackSequenceExclusive: UInt64? = nil
+    ) -> PendingCommitSlot? {
         if let exactIdx = pendingCommitSlots.firstIndex(where: {
             $0.boundItemID == itemID || $0.commit.utteranceID == itemID
         }) {
@@ -3441,12 +3458,18 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             return slot
         }
         if fallbackUnboundOldest {
-            return removeOldestPendingCommitSlot(unboundOnly: true)
+            return removeOldestPendingCommitSlot(
+                unboundOnly: true,
+                maxSequenceExclusive: maxFallbackSequenceExclusive
+            )
         }
         return nil
     }
 
-    private func removeOldestPendingCommitSlot(unboundOnly: Bool) -> PendingCommitSlot? {
+    private func removeOldestPendingCommitSlot(
+        unboundOnly: Bool,
+        maxSequenceExclusive: UInt64? = nil
+    ) -> PendingCommitSlot? {
         let idx: Int?
         if unboundOnly {
             idx = pendingCommitSlots.firstIndex(where: { $0.boundItemID == nil })
@@ -3454,6 +3477,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             idx = pendingCommitSlots.isEmpty ? nil : 0
         }
         guard let idx else { return nil }
+        if let cap = maxSequenceExclusive, pendingCommitSlots[idx].commitSequence >= cap {
+            return nil
+        }
         let slot = pendingCommitSlots.remove(at: idx)
         slot.deadlineTask?.cancel()
         return slot
@@ -4330,12 +4356,20 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
     }
 
+    private var oldestSuppressedSequenceForCurrentGeneration: UInt64? {
+        guard let suppressed = oldestUnacknowledgedSuppressedCommit,
+              suppressed.generation == connectionGeneration else {
+            return nil
+        }
+        return suppressed.sequence
+    }
+
     /// Removes a cancelled/muted slot from the live `pendingCommitSlots` FIFO immediately so an
     /// un-echoed muted commit can NEVER poison unbound correlation for a subsequent live utterance.
     /// Any already-bound server `itemID` is moved to `suppressedItemIDs` (explicit-ID match only);
-    /// if the suppressed slot was still unbound (`boundItemID == nil`), marks its WebSocket
-    /// generation tainted so unbound fallback is disabled on this generation and live sockets
-    /// isolate cleanly into `.dormant` once no promoted finalized chains remain.
+    /// if the suppressed slot was still unbound (`boundItemID == nil`), records its `(generation,
+    /// commitSequence)` watermark so older pre-suppression unbound slots remain eligible for FIFO
+    /// fallback while younger post-suppression unbound slots require exact `boundItemID` match.
     private func quarantinePendingCommitSlot(token: UUID) {
         guard let slot = removePendingCommitSlot(token: token) else { return }
         if let itemID = slot.boundItemID, !itemID.isEmpty {
@@ -4343,7 +4377,14 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             recordFinishedItemID(itemID)
             recordSuppressedItemID(itemID)
         } else {
-            unacknowledgedSuppressedGeneration = slot.commit.connectionGeneration
+            let gen = slot.commit.connectionGeneration
+            if let existing = oldestUnacknowledgedSuppressedCommit, existing.generation == gen {
+                if slot.commitSequence < existing.sequence {
+                    oldestUnacknowledgedSuppressedCommit = (gen, slot.commitSequence)
+                }
+            } else {
+                oldestUnacknowledgedSuppressedCommit = (gen, slot.commitSequence)
+            }
         }
     }
 
@@ -4351,7 +4392,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         guard outboundSenderOverride == nil,
               !explicitlyDisconnected,
               handshakeState == .ready,
-              unacknowledgedSuppressedGeneration == connectionGeneration,
+              oldestSuppressedSequenceForCurrentGeneration != nil,
+              inFlightOutboundVADSendCount == 0,
               pendingCommitSlots.isEmpty,
               continuationChains.isEmpty,
               !vad.isSpeaking,
@@ -4443,7 +4485,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         recentlyFinishedItemIDs.removeAll()
         suppressedItemIDs.removeAll()
         suppressedItemIDOrder.removeAll()
-        unacknowledgedSuppressedGeneration = nil
+        oldestUnacknowledgedSuppressedCommit = nil
         timedOutCommitRecords.removeAll()
         timedOutItemIDs.removeAll()
         timedOutItemIDOrder.removeAll()
@@ -4762,7 +4804,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
     private func consumeCompletedItem(
         from json: [String: Any],
-        allowUnboundFallback: Bool = true
+        maxFallbackSequenceExclusive: UInt64? = nil
     ) -> (itemID: String, slot: PendingCommitSlot?) {
         let itemID: String
         if let explicitID = json["item_id"] as? String, !explicitID.isEmpty {
@@ -4775,12 +4817,19 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
 
         if !itemID.isEmpty,
-           let slot = removePendingCommitSlot(matchingItemID: itemID, fallbackUnboundOldest: allowUnboundFallback) {
+           let slot = removePendingCommitSlot(
+               matchingItemID: itemID,
+               fallbackUnboundOldest: true,
+               maxFallbackSequenceExclusive: maxFallbackSequenceExclusive
+           ) {
             utteranceAliasMap.store(serverItemID: itemID, utteranceID: slot.context.utteranceID)
             return (itemID, slot)
         }
-        if itemID.isEmpty && allowUnboundFallback,
-           let slot = removeOldestPendingCommitSlot(unboundOnly: false) {
+        if itemID.isEmpty,
+           let slot = removeOldestPendingCommitSlot(
+               unboundOnly: false,
+               maxSequenceExclusive: maxFallbackSequenceExclusive
+           ) {
             return (itemID, slot)
         }
         return (itemID, nil)
