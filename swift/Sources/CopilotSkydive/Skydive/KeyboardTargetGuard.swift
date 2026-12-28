@@ -330,6 +330,10 @@ public struct KeyboardTargetGuard: Sendable {
         public var isComposerFocused: @Sendable () -> Bool
         public var spotlightState: (@Sendable () -> SpotlightOverlayState)?
         public var spotlightFocus: (@Sendable () -> DesktopSession.SpotlightWindowSnapshot.QueryFocus?)?
+        /// Lightweight `CGWindowList`-only window visibility check for Gate 2 (`in_flight` mid-typing)
+        /// verifying that the already Gate-1-verified Spotlight `windowID` is still on screen without
+        /// running the heavy AX query probe or 24-node AX children walk on every chunk.
+        public var spotlightWindowVisible: (@Sendable (Int) -> Bool)?
         public var frontmostWindowID: (@Sendable (pid_t) -> CGWindowID?)?
         public var hasModalSheet: (@Sendable (pid_t) -> Bool)?
 
@@ -341,6 +345,7 @@ public struct KeyboardTargetGuard: Sendable {
             isComposerFocused: @escaping @Sendable () -> Bool = { false },
             spotlightState: (@Sendable () -> SpotlightOverlayState)? = nil,
             spotlightFocus: (@Sendable () -> DesktopSession.SpotlightWindowSnapshot.QueryFocus?)? = nil,
+            spotlightWindowVisible: (@Sendable (Int) -> Bool)? = nil,
             frontmostWindowID: (@Sendable (pid_t) -> CGWindowID?)? = nil,
             hasModalSheet: (@Sendable (pid_t) -> Bool)? = nil
         ) {
@@ -351,6 +356,7 @@ public struct KeyboardTargetGuard: Sendable {
             self.isComposerFocused = isComposerFocused
             self.spotlightState = spotlightState
             self.spotlightFocus = spotlightFocus
+            self.spotlightWindowVisible = spotlightWindowVisible
             self.frontmostWindowID = frontmostWindowID
             self.hasModalSheet = hasModalSheet
         }
@@ -510,13 +516,24 @@ public struct KeyboardTargetGuard: Sendable {
                         return .windowChanged
                     }
                 case .spotlight:
-                    if let spotState = probes.spotlightState?(), spotState != .queryReady {
-                        return .spotlightNotQueryReady
-                    }
-                    if let expectedFocus = baselineSpotlightFocus,
-                       let focusProbe = probes.spotlightFocus,
-                       focusProbe() != expectedFocus {
-                        return .spotlightNotQueryReady
+                    if case .window(let expectedWID) = baselineSpotlightFocus,
+                       let visibleProbe = probes.spotlightWindowVisible {
+                        // Gate 2 mid-typing into an already Gate-1-verified Spotlight window:
+                        // rely on lightweight CGWindowList visibility of the exact Gate-1 windowID
+                        // so a transient 50ms AX stall during Campo autocomplete refresh never aborts
+                        // typing mid-word, while dismissal or Window A -> B swap aborts immediately.
+                        if !visibleProbe(expectedWID) {
+                            return .spotlightNotQueryReady
+                        }
+                    } else {
+                        if let spotState = probes.spotlightState?(), spotState != .queryReady {
+                            return .spotlightNotQueryReady
+                        }
+                        if let expectedFocus = baselineSpotlightFocus,
+                           let focusProbe = probes.spotlightFocus,
+                           focusProbe() != expectedFocus {
+                            return .spotlightNotQueryReady
+                        }
                     }
                 }
             }

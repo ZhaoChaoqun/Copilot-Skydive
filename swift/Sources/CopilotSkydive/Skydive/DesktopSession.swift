@@ -280,9 +280,22 @@ public final class DesktopSession {
     /// Optional test hook supplying deterministic Spotlight WindowServer snapshots (for macOS 27.3
     /// `com.apple.campo` pre-hotkey/post-hotkey Guard 2 verification without disturbing `env.isSpotlightVisible` tests).
     internal var spotlightWindowSnapshotProvider: (@Sendable () -> SpotlightWindowSnapshot?)?
+    /// Tracks a Spotlight window opened by `hotkey spotlight` within the current turn so
+    /// subsequent rounds in the SAME turn (e.g. `press cmd+a` + `text ...` to refine/retry)
+    /// preserve `.spotlightHotkey` intent instead of failing with `sensitive_overlay_active`.
+    internal struct TurnOpenedSpotlightState: Equatable, Sendable {
+        let turnEpoch: UInt64
+        let verifiedFocus: SpotlightWindowSnapshot.QueryFocus?
+        let underlyingAppPID: pid_t?
+        let preHotkeySnapshot: SpotlightWindowSnapshot?
+    }
+
     /// Optional production-seam test hook overriding only the final live WindowServer/AX Spotlight probe
     /// while still exercising the full production `makeKeyboardTargetGuard()` Gate 2 closure.
     internal var liveSpotlightSnapshotProbeForTesting: (@Sendable () -> SpotlightWindowSnapshot?)?
+    /// Optional production-seam test hook capturing `(identifyFocusedQuery, includeResultDigest)` flags
+    /// passed by Gate 1 / Gate 2 / Gate 3 live Spotlight probes.
+    internal var liveSpotlightLiveQueryForTesting: (@Sendable (_ identifyFocusedQuery: Bool, _ includeResultDigest: Bool) -> SpotlightWindowSnapshot?)?
     /// Optional production-seam `@Sendable` window-ID probe exercised by production Gate 2 wiring.
     internal var liveWindowIDProbeForTesting: (@Sendable (pid_t) -> CGWindowID?)?
     /// Optional production-seam `@Sendable` modal-sheet probe exercised by production Gate 2 wiring.
@@ -298,6 +311,9 @@ public final class DesktopSession {
     /// Expected keyboard target established by prior intent (turn screenshot, `click`, `hotkey spotlight`,
     /// or focus-establishing shortcut) — never unconditionally self-seeded at `text` time.
     internal var expectedKeyboardTarget: ExpectedKeyboardTarget?
+    /// Spotlight overlay opened by `hotkey spotlight` in the active turn; cleared automatically when
+    /// Spotlight closes/swaps, the underlying target app changes, or the turn ends.
+    internal var spotlightOpenedByCurrentTurn: TurnOpenedSpotlightState?
     /// Client-side monotonic Spotlight hot-reuse query revision counter.
     internal var spotlightQueryRevisionCounter: UInt64 = 0
     /// Clock provider for deterministic testing of voice-fragment coalescing expiry windows.
@@ -2800,6 +2816,7 @@ public final class DesktopSession {
         replyState.preHotkeySpotlightSnapshot = nil
         replyState.activeKeyboardTransaction = nil
         replyState.spotlightHotReuseState = nil
+        spotlightOpenedByCurrentTurn = nil
         expectedKeyboardTarget = nil
         if wasActive {
             recordActiveTurnTrajectoryIfNonEmpty(interrupted: true)
@@ -3047,6 +3064,7 @@ public final class DesktopSession {
         turnCommandIndex = 0
         latestAssistantReply = ""
         replyState.reset()
+        spotlightOpenedByCurrentTurn = nil
         resetTurnLatencyMilestones(origin: monotonicNowProvider())
         pendingPhysicalYieldFence = nil
         physicalMonitor.reset()
@@ -3186,6 +3204,7 @@ public final class DesktopSession {
         replyState.preHotkeySpotlightSnapshot = nil
         replyState.activeKeyboardTransaction = nil
         replyState.spotlightHotReuseState = nil
+        spotlightOpenedByCurrentTurn = nil
         expectedKeyboardTarget = nil
         cancelMemoryConsolidation(clearBufferedTrajectories: true)
         lastCapturedGeometry = nil
@@ -6648,6 +6667,7 @@ public final class DesktopSession {
         turnCommandIndex = 0
         latestAssistantReply = ""
         replyState.reset()
+        spotlightOpenedByCurrentTurn = nil
         resetTurnLatencyMilestones(origin: monotonicNowProvider())
         pendingPhysicalYieldFence = nil
         physicalMonitor.reset()
@@ -8478,7 +8498,9 @@ public final class DesktopSession {
                     if Self.observationRequiringCommands.contains(cmd.kind) && cmd.kind != .confirm && cmd.kind != .confirmCancel {
                         try appSession.ensureNoPendingReview(nowMonotonic: monotonicNowProvider())
                     }
-                    let spotlight = isSpotlightHotkey && shouldVerifySpotlightFocus() ? spotlightPreflight() : nil
+                    let spotlight = isSpotlightHotkey && shouldVerifySpotlightFocus()
+                        ? spotlightPreflight(includeResultDigest: true)
+                        : nil
                     if isExternalOSAction {
                         effectLedger.executingExternalAction = true
                     }
@@ -8794,6 +8816,29 @@ public final class DesktopSession {
                 replyState.preHotkeySpotlightSnapshot = spotlight
                 if shouldVerifySpotlightFocus() || keyboardTargetGuardProbes != nil {
                     expectedKeyboardTarget = .spotlight(intent: .spotlightHotkey)
+                    let underlyingPID: pid_t? = {
+                        let lowerBundle = frontBefore.bundleID.lowercased()
+                        if frontBefore.pid > 0,
+                           lowerBundle != "com.apple.spotlight",
+                           lowerBundle != "com.apple.campo",
+                           !FocusDisposition.isPassiveOverlayCandidate(bundleID: frontBefore.bundleID, name: frontBefore.name),
+                           !ExternalAppTracker.shared.isSelfApp(pid: frontBefore.pid, bundleID: frontBefore.bundleID, name: frontBefore.name) {
+                            return frontBefore.pid
+                        }
+                        if let prev = spotlightOpenedByCurrentTurn?.underlyingAppPID, prev > 0 {
+                            return prev
+                        }
+                        if let defaultPID = turnDefaultTargetApp?.pid, defaultPID > 0 {
+                            return defaultPID
+                        }
+                        return nil
+                    }()
+                    spotlightOpenedByCurrentTurn = TurnOpenedSpotlightState(
+                        turnEpoch: epoch,
+                        verifiedFocus: spotlight?.queryFocus,
+                        underlyingAppPID: underlyingPID,
+                        preHotkeySnapshot: spotlight
+                    )
                 }
                 if let focus = spotlight?.queryFocus {
                     // Hot reuse (`cmd+a` + `backspace`): bump client-side `QueryRevision` and capture
@@ -8815,6 +8860,9 @@ public final class DesktopSession {
                     // Cold-open Spotlight launch: zero added hot-reuse delay before `press enter`.
                     replyState.spotlightHotReuseState = nil
                 }
+            } else if cmd.kind == .hotkey {
+                spotlightOpenedByCurrentTurn = nil
+                replyState.spotlightHotReuseState = nil
             } else if cmd.kind == .text {
                 if var tx = replyState.activeKeyboardTransaction {
                     let utf16Count = cmd.text?.utf16.count ?? 0
@@ -8832,13 +8880,26 @@ public final class DesktopSession {
                 tx.deliveryState = .submitted
                 if tx.expectedTarget?.isSpotlight == true {
                     expectedKeyboardTarget = nil
+                    replyState.awaitingSpotlightVerification = false
+                    replyState.preHotkeySpotlightSnapshot = nil
                 }
                 replyState.activeKeyboardTransaction = nil
                 replyState.spotlightHotReuseState = nil
+            } else if cmd.kind == .press,
+                      let rawKey = cmd.keyToken?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                      rawKey == "esc" || rawKey == "escape" {
+                spotlightOpenedByCurrentTurn = nil
+                replyState.spotlightHotReuseState = nil
+                if expectedKeyboardTarget?.isSpotlight == true {
+                    expectedKeyboardTarget = nil
+                    establishExpectedKeyboardTarget(intent: .turnContext)
+                }
             } else if cmd.kind == .click {
+                spotlightOpenedByCurrentTurn = nil
                 establishExpectedKeyboardTarget(intent: .click)
                 replyState.spotlightHotReuseState = nil
             } else if let pressIntent = SpotlightInputPolicy.targetIntentForPress(cmd) {
+                spotlightOpenedByCurrentTurn = nil
                 establishExpectedKeyboardTarget(intent: pressIntent)
                 replyState.spotlightHotReuseState = nil
             }
@@ -9762,11 +9823,17 @@ public final class DesktopSession {
         }
 
         // A fresh launch can still need its first verification after yielding. Reused query
-        // focus is valid only for this batch, and a stop/recheck always starts clean.
+        // focus is valid only for this batch, and a stop/recheck always starts clean — EXCEPT
+        // when this SAME turn opened Spotlight via `hotkey spotlight` and that exact Spotlight
+        // window is still visibly open over the same underlying app (so Round 2 `press cmd+a` +
+        // `text ...` retries inside our own Spotlight window instead of hitting `sensitive_overlay_active`).
         let pendingLaunch = recheck == nil && !stopErrorSelfHeal && (steering || replyState.preHotkeySpotlightSnapshot?.queryFocus == nil)
         let keepSpotlightTarget = pendingLaunch && replyState.awaitingSpotlightVerification
         replyState.reset(preserveSpotlightVerification: pendingLaunch)
         if keepSpotlightTarget {
+            expectedKeyboardTarget = .spotlight(intent: .spotlightHotkey)
+        } else if spotlightOpenedByCurrentTurn?.verifiedFocus != nil,
+                  refreshAgentOpenedSpotlightIfStillActive(epoch: epoch) {
             expectedKeyboardTarget = .spotlight(intent: .spotlightHotkey)
         } else {
             expectedKeyboardTarget = nil
@@ -9880,6 +9947,7 @@ public final class DesktopSession {
         replyState.preHotkeySpotlightSnapshot = nil
         replyState.activeKeyboardTransaction = nil
         replyState.spotlightHotReuseState = nil
+        spotlightOpenedByCurrentTurn = nil
         expectedKeyboardTarget = nil
         replyState.activeStreamingInkText = nil
         replyState.dismissedStreamingText1 = false
@@ -10100,6 +10168,7 @@ public final class DesktopSession {
         replyState.preHotkeySpotlightSnapshot = nil
         replyState.activeKeyboardTransaction = nil
         replyState.spotlightHotReuseState = nil
+        spotlightOpenedByCurrentTurn = nil
         expectedKeyboardTarget = nil
         state.isStreamingAnswer = false
         state.blossomStatus.clearTaskTitle()

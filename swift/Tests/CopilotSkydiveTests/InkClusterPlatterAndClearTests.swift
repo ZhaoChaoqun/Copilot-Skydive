@@ -1024,4 +1024,199 @@ final class InkClusterPlatterAndClearTests: XCTestCase {
         )
         _ = state
     }
+
+    // MARK: - 6. Issue #88: Unified Spatial Clustering across Mixed Shapes + Ink & Transparent Close Panel
+
+    @MainActor
+    func testUnifiedSpatialClusterMergesMixedCirclesLineAndInkFlowerDismissesAtomicallyAndRendersTransparentClosePanel() async throws {
+        let display1: CGDirectDisplayID = 301
+        let display2: CGDirectDisplayID = 302
+        let screen2 = CGRect(x: 2560, y: 0, width: 1920, height: 1080)
+        // Non-1.0 ptScale (2.0): 1280x720 picture -> 2560x1440 screen.
+        let (state, session, panel, _, cleanup) = try makeSession(displayID: display1, screenRect: screenRect2x)
+        defer { cleanup() }
+
+        // Mixed flower on the right side (6 circles + 1 line + 2 ink pen strokes = 9 elements),
+        // all within <= 36pt screen edge-to-edge gap on Display 1 (including explicit and auto IDs).
+        let flowerCommands: [String] = [
+            // 1 center circle + 5 petal circles around (800, 260) in picture coords -> (1600, 520) screen coords
+            "circle 800,260,18 yellow fill yellow id flower_center",
+            "circle 800,224,18 pink fill pink id petal_top",
+            "circle 834,248,18 pink fill pink id petal_tr",
+            "circle 821,289,18 pink fill pink",
+            "circle 779,289,18 pink fill pink",
+            "circle 766,248,18 pink fill pink",
+            // 1 green stem line connecting directly under the petals
+            "line 800,305,800,420 green width 5 id flower_stem",
+            // 2 freehand ink pen leaves attached to the stem
+            "ink pen green 4 798,355 765,338 758,352 796,368",
+            "ink pen green 4 802,370 835,352 842,366 804,382",
+            // Distant unrelated circle (> 400pt away on the left) — must stay untouched!
+            "circle 140,180,30 orange fill orange id distant_sun",
+        ]
+        for line in flowerCommands {
+            _ = try await session.executeCommandForTesting(
+                try DesktopCommandSyntax.parseCommandLine(line, pictureBounds: pictureBounds)
+            )
+        }
+        session.syncDrawingOverlayToAppStateForTesting()
+
+        XCTAssertEqual(session.drawingOverlay.drawings(forDisplay: display1).count, 8, "6 flower circles + 1 stem line + 1 distant sun")
+        XCTAssertEqual(session.inkLayer.strokes(forDisplay: display1).count, 2, "2 ink pen leaves")
+        XCTAssertEqual(state.visibleDesktopShapes.count, 10)
+
+        let distantSun = try XCTUnwrap(state.visibleDesktopShapes.first(where: { $0.shapeID == "distant_sun" }))
+        let flowerShapes = state.visibleDesktopShapes.filter { $0.id != distantSun.id }
+        XCTAssertEqual(flowerShapes.count, 9)
+        let expectedFlowerUUIDs = Set(flowerShapes.map(\.id))
+
+        // 1. Unified Union-Find clusters all 9 mixed elements into ONE cluster, keeping distant_sun separate.
+        let clusters = InkCloseHitTester.inkClusters(from: state.visibleDesktopShapes)
+        XCTAssertEqual(clusters.count, 2, "Mixed 6 circles + 1 line + 2 ink leaves must merge into 1 cluster while distant_sun stays separate")
+        let flowerCluster = try XCTUnwrap(clusters.first(where: { $0.shapeIDs.count == 9 }))
+        XCTAssertEqual(Set(flowerCluster.shapeIDs), expectedFlowerUUIDs)
+        XCTAssertEqual(flowerCluster.strokeBounds.count, 9)
+
+        // 2. Attachment-scope isolation: an overlapping shape pinned to a different `attachedAppPID`
+        //    must NOT merge with the unattached desktop flower cluster.
+        let otherAppOverlay = DrawnShape(
+            kind: .rect,
+            color: .parse("cyan"),
+            rect: CGRect(x: 1580, y: 500, width: 80, height: 60),
+            shapeID: "other_app_box",
+            attachedAppPID: 7777,
+            displayID: display1
+        )
+        let clustersWithOtherPID = InkCloseHitTester.inkClusters(from: state.visibleDesktopShapes + [otherAppOverlay])
+        XCTAssertEqual(clustersWithOtherPID.count, 3, "Shape pinned to a distinct attachedAppPID must not merge into desktop flower cluster")
+        XCTAssertEqual(
+            Set(clustersWithOtherPID.first(where: { $0.shapeIDs.count == 9 })?.shapeIDs ?? []),
+            expectedFlowerUUIDs
+        )
+
+        // 3. Exact geometry guard: a long diagonal vector `line` must NOT false-merge with a distant `circle`
+        //    sitting inside the diagonal line's empty AABB corner.
+        let diagLine = DrawnShape(
+            kind: .line,
+            color: .parse("cyan"),
+            lineWidth: 4,
+            startPoint: CGPoint(x: 100, y: 100),
+            endPoint: CGPoint(x: 700, y: 700),
+            shapeID: "diag_line",
+            displayID: display1
+        )
+        let distantCornerCircle = DrawnShape(
+            kind: .circle,
+            color: .parse("yellow"),
+            lineWidth: 3,
+            center: CGPoint(x: 140, y: 660),
+            radius: 20,
+            shapeID: "corner_circle",
+            displayID: display1
+        )
+        XCTAssertEqual(
+            InkCloseHitTester.inkClusters(from: [diagLine, distantCornerCircle]).count,
+            2,
+            "Long diagonal vector line must use exact segment distance and never false-merge with a distant circle in its empty AABB corner"
+        )
+        XCTAssertNil(
+            InkCloseHitTester.hitTest(
+                cursorCGPoint: CGPoint(x: 160, y: 560),
+                shapes: [diagLine],
+                labels: [],
+                displayBounds: screenRect2x
+            ),
+            "Hovering empty whitespace inside a diagonal vector line's AABB must not false-hit"
+        )
+
+        // 4. Hovering a circle petal, the stem line, OR an ink leaf all return the EXACT SAME 9-element `.inkCluster`!
+        let petalShape = try XCTUnwrap(state.visibleDesktopShapes.first(where: { $0.shapeID == "petal_top" }))
+        let stemShape = try XCTUnwrap(state.visibleDesktopShapes.first(where: { $0.shapeID == "flower_stem" }))
+        let leafShape = try XCTUnwrap(state.visibleDesktopShapes.first(where: { $0.kind == .pen }))
+
+        let probePoints: [(String, CGPoint)] = [
+            ("petal circle", CGPoint(x: petalShape.screenBounds.midX, y: petalShape.screenBounds.midY)),
+            ("stem line", CGPoint(x: stemShape.screenBounds.midX, y: stemShape.screenBounds.midY)),
+            ("ink leaf", CGPoint(x: leafShape.screenBounds.midX, y: leafShape.screenBounds.midY)),
+        ]
+        var flowerHitForDismiss: InkCloseTarget?
+        for (label, pt) in probePoints {
+            let hit = try XCTUnwrap(
+                InkCloseHitTester.hitTest(
+                    cursorCGPoint: pt,
+                    shapes: state.visibleDesktopShapes,
+                    labels: [],
+                    platters: [],
+                    displayBounds: screenRect2x
+                ),
+                "Hovering \(label) must hit the unified flower cluster"
+            )
+            guard case .inkCluster(let key, let ids, _, let memberBounds) = hit else {
+                return XCTFail("Hovering \(label) must return .inkCluster, got \(hit)")
+            }
+            XCTAssertEqual(key, flowerCluster.key)
+            XCTAssertEqual(Set(ids), expectedFlowerUUIDs, "Hovering \(label) must target all 9 mixed flower elements")
+            XCTAssertEqual(memberBounds.count, 9)
+            flowerHitForDismiss = hit
+        }
+
+        // Hovering the isolated distant sun still returns its own `.shapeGroup` (`id:distant_sun`)!
+        let sunHit = try XCTUnwrap(
+            InkCloseHitTester.hitTest(
+                cursorCGPoint: CGPoint(x: distantSun.screenBounds.midX, y: distantSun.screenBounds.midY),
+                shapes: state.visibleDesktopShapes,
+                labels: [],
+                platters: [],
+                displayBounds: screenRect2x
+            )
+        )
+        guard case .shapeGroup(let sunKey, let sunIDs, _) = sunHit else {
+            return XCTFail("Isolated distant vector circle should return .shapeGroup, got \(sunHit)")
+        }
+        XCTAssertEqual(sunKey, "id:distant_sun")
+        XCTAssertEqual(sunIDs, [distantSun.id])
+
+        // 5. Clicking the single `×` erases ALL 7 vector flower drawings + BOTH ink leaves atomically,
+        //    leaving `distant_sun` intact, with zero resurrection across Display 1 -> Display 2 -> Display 1!
+        panel.dismissInkCloseTargetForTesting(try XCTUnwrap(flowerHitForDismiss))
+        XCTAssertEqual(session.drawingOverlay.drawings(forDisplay: display1).map(\.id), ["distant_sun"])
+        XCTAssertTrue(session.inkLayer.strokes(forDisplay: display1).isEmpty)
+        XCTAssertEqual(state.drawnShapes.map(\.shapeID), ["distant_sun"])
+
+        let frame2 = try makeDisplayFrame(displayID: display2, screenRect: screen2)
+        session.drawingOverlay.setActiveDisplay(display2)
+        session.inkLayer.setActiveDisplay(display2)
+        session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: frame2.geometry))
+        session.syncDrawingOverlayToAppStateForTesting()
+        XCTAssertTrue(state.drawnShapes.isEmpty)
+
+        let frame1 = try makeDisplayFrame(displayID: display1, screenRect: screenRect2x)
+        session.drawingOverlay.setActiveDisplay(display1)
+        session.inkLayer.setActiveDisplay(display1)
+        session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: frame1.geometry))
+        session.syncDrawingOverlayToAppStateForTesting()
+        session.syncDrawingOverlayToAppStateForTesting()
+
+        XCTAssertEqual(session.drawingOverlay.drawings(forDisplay: display1).map(\.id), ["distant_sun"])
+        XCTAssertTrue(session.inkLayer.strokes(forDisplay: display1).isEmpty, "Dismissed mixed flower ink leaves must never resurrect")
+        XCTAssertEqual(state.drawnShapes.map(\.shapeID), ["distant_sun"], "Distant sun >36pt away must remain untouched")
+
+        // 6. Clean circular `×` button panel contract: transparent NSPanel + NSHostingView with
+        //    shadow padding so SwiftUI's circular drop shadow never clips into a grey square box.
+        let closePanel = panel.inkClosePanelForTesting
+        XCTAssertFalse(closePanel.isOpaque, "InkClosePanel must be non-opaque")
+        XCTAssertEqual(closePanel.backgroundColor, .clear, "InkClosePanel backgroundColor must be .clear")
+        XCTAssertFalse(closePanel.hasShadow, "InkClosePanel must disable NSWindow square shadow")
+        XCTAssertEqual(closePanel.frame.width, InkCloseHitTester.closePanelSize, accuracy: 0.5)
+        XCTAssertEqual(closePanel.frame.height, InkCloseHitTester.closePanelSize, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(
+            InkCloseHitTester.closePanelSize,
+            InkCloseHitTester.closeButtonSize + 16,
+            "InkClosePanel must provide ample transparent padding around the 24x24 circle so its circular shadow never clips into a square"
+        )
+        let hostView = try XCTUnwrap(closePanel.contentView)
+        XCTAssertFalse(hostView.isOpaque, "InkClosePanel hostingView must be non-opaque")
+        XCTAssertNil(hostView.layer?.backgroundColor, "InkClosePanel hostingView layer backgroundColor must be nil")
+        XCTAssertEqual(hostView.layer?.isOpaque, false)
+    }
 }

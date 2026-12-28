@@ -2213,4 +2213,465 @@ final class FocusGuardAndSpotlightTests: XCTestCase {
             XCTAssertEqual(reason, .spotlightQueryStale)
         }
     }
+
+    // MARK: - Live Spotlight Gate-2 Transient AX Stall & Multi-Round Continuation Fixes
+
+    @MainActor
+    func testProductionGate2MidTypingSucceedsOnTransientAXNilWhileStillAbortingOnWindowDisappearOrSwap() async throws {
+        // Reproduces live session `copilot-auto-6a170e41-20261228-214316` where Gate 2 ran the heavy
+        // AX query probe + 24-node AX children walk on every 2-char chunk of `"Microsoft Teams"` and
+        // aborted at char 12/15 when Campo transiently stalled >50ms (`queryFocus == nil`).
+        let frame = makeFocusGuardFrame(tagByte: 162)
+        let underlyingApp = AppIdentity(name: "IINA", bundleID: "com.colliderli.iina", pid: 9301)
+
+        // Subcase A: Gate 2 runs lightweight CGWindowList (`identifyFocusedQuery == false`,
+        // `includeResultDigest == false`) and succeeds across all 8 chunks of `"Microsoft Teams"`
+        // even when AX transiently returns `nil` mid-typing!
+        do {
+            let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-gate2-ax-stall-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+            let telemetry = TelemetryLogger(directory: tmpDir, enabledOverride: true, keepTextOverride: true)
+            let transport = FocusGuardMockTransport()
+            let spotlightOpen = FocusGuardLockedBox<Bool>(false)
+            let inTypingPhase = FocusGuardLockedBox<Bool>(false)
+            let inFlightQueryFlags = FocusGuardLockedBox<[(identifyFocusedQuery: Bool, includeResultDigest: Bool)]>([])
+            let allQueryFlags = FocusGuardLockedBox<[(identifyFocusedQuery: Bool, includeResultDigest: Bool)]>([])
+            let postedChunks = FocusGuardLockedBox<[[UInt16]]>([])
+            let pressedKeys = FocusGuardLockedBox<[String]>([])
+
+            let env = DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { underlyingApp },
+                pressKeysAction: { key, _ in
+                    inTypingPhase.value = false
+                    pressedKeys.mutate { $0.append(key) }
+                    return true
+                },
+                postActionSleep: { _ in },
+                symbolicShortcut: { name in
+                    spotlightOpen.value = true
+                    return (true, "Triggered \(name)")
+                }
+            )
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: transport,
+                telemetry: telemetry,
+                actionGate: ActionGate(),
+                environment: env
+            )
+            var settings = session.commandExecutor.settings
+            settings.postEvents = false
+            session.commandExecutor.updateSettings(settings)
+            session.liveSpotlightLiveQueryForTesting = { identifyFocusedQuery, includeResultDigest in
+                allQueryFlags.mutate { $0.append((identifyFocusedQuery, includeResultDigest)) }
+                if inTypingPhase.value {
+                    inFlightQueryFlags.mutate { $0.append((identifyFocusedQuery, includeResultDigest)) }
+                }
+                guard spotlightOpen.value else { return DesktopSession.SpotlightWindowSnapshot() }
+                // Simulate transient 50ms AX timeout mid-typing (queryFocus == nil) whenever Gate 2
+                // polls while window 7042 remains visibly open; Gate 1 & Gate 3 see `.window(7042)`.
+                let focus: DesktopSession.SpotlightWindowSnapshot.QueryFocus? =
+                    (identifyFocusedQuery && !inTypingPhase.value) ? .window(7042) : nil
+                return DesktopSession.SpotlightWindowSnapshot(
+                    campoOverlayWindowIDs: [7042],
+                    queryFocus: focus
+                )
+            }
+            let expectedShortChunks = DesktopText.chunkUTF16("Microsoft Teams", maxUnitsPerChunk: 2).count
+            session.commandExecutor.delegates.onUnicodeChunkPosted = { chunk in
+                let count = postedChunks.mutate { arr -> Int in
+                    arr.append(chunk)
+                    return arr.count
+                }
+                // Enter Gate 2 phase after chunk 1 and exit immediately once the final chunk finishes
+                // so Gate 3 (before `press enter`) sees normal AX query focus again.
+                inTypingPhase.value = (count < expectedShortChunks)
+            }
+
+            session.submitTextPrompt("Open Microsoft Teams")
+            await assertEventually { await transport.sentTurns.count == 1 }
+
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\ntext Microsoft Teams\npress enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+
+            await assertEventually { await transport.sentTurns.count == 2 }
+            let deliveredText = String(utf16CodeUnits: postedChunks.value.flatMap { $0 }, count: postedChunks.value.flatMap { $0 }.count)
+            XCTAssertEqual(deliveredText, "Microsoft Teams", "Gate 2 must complete all 15 chars even when AX transiently returns nil mid-typing")
+            XCTAssertGreaterThanOrEqual(postedChunks.value.count, 7, "Short-text 2-char chunking must exercise >=7 Gate 2 checks")
+            XCTAssertEqual(pressedKeys.value, ["enter"], "Gate 3 commit must succeed after Gate 2 completes")
+            XCTAssertFalse(inFlightQueryFlags.value.isEmpty, "Gate 2 must have queried live Spotlight window visibility mid-typing")
+            XCTAssertTrue(
+                inFlightQueryFlags.value.allSatisfy { !$0.identifyFocusedQuery && !$0.includeResultDigest },
+                "Gate 2 in-flight checks must ONLY use lightweight CGWindowList (identifyFocusedQuery=false, includeResultDigest=false), got \(inFlightQueryFlags.value)"
+            )
+            let coldOpenDigestWalks = allQueryFlags.value.dropFirst().filter { $0.includeResultDigest }
+            XCTAssertTrue(
+                coldOpenDigestWalks.isEmpty,
+                "Cold-open Gate 1 / Gate 2 / Gate 3 must never run the 24-node AX resultDigest walk"
+            )
+            let events = try readJSONLEvents(from: telemetry)
+            let blocked = events.filter { ($0["name"] as? String) == "keyboard.target_guard_blocked" }
+            XCTAssertTrue(blocked.isEmpty, "Healthy Spotlight typing must emit zero target guard blocks")
+        }
+
+        // Subcase B (Negative Control 1): Spotlight windowID 7042 disappears mid-typing -> Gate 2 ABORTS immediately!
+        do {
+            let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-gate2-disappear-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+            let telemetry = TelemetryLogger(directory: tmpDir, enabledOverride: true, keepTextOverride: true)
+            let transport = FocusGuardMockTransport()
+            let activeWindowID = FocusGuardLockedBox<Int?>(nil)
+            let postedChunks = FocusGuardLockedBox<Int>(0)
+            let pressedKeys = FocusGuardLockedBox<[String]>([])
+
+            let env = DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { underlyingApp },
+                pressKeysAction: { key, _ in pressedKeys.mutate { $0.append(key) }; return true },
+                postActionSleep: { _ in },
+                symbolicShortcut: { name in
+                    activeWindowID.value = 7042
+                    return (true, "Triggered \(name)")
+                }
+            )
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: transport,
+                telemetry: telemetry,
+                actionGate: ActionGate(),
+                environment: env
+            )
+            var settings = session.commandExecutor.settings
+            settings.postEvents = false
+            session.commandExecutor.updateSettings(settings)
+            session.liveSpotlightLiveQueryForTesting = { identifyFocusedQuery, _ in
+                guard let wid = activeWindowID.value else { return DesktopSession.SpotlightWindowSnapshot() }
+                return DesktopSession.SpotlightWindowSnapshot(
+                    campoOverlayWindowIDs: [wid],
+                    queryFocus: identifyFocusedQuery ? .window(wid) : nil
+                )
+            }
+            session.commandExecutor.delegates.onUnicodeChunkPosted = { _ in
+                let n = postedChunks.mutate { v -> Int in v += 1; return v }
+                if n == 3 { activeWindowID.value = nil } // Spotlight closed after 6 chars!
+            }
+
+            session.submitTextPrompt("Open Microsoft Teams")
+            await assertEventually { await transport.sentTurns.count == 1 }
+
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\ntext Microsoft Teams\npress enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+
+            await assertEventually { await transport.sentTurns.count == 2 }
+            XCTAssertEqual(postedChunks.value, 3, "Gate 2 must abort immediately when verified Spotlight windowID disappears")
+            XCTAssertTrue(pressedKeys.value.isEmpty)
+            let events = try readJSONLEvents(from: telemetry)
+            let evt = events.first(where: { ($0["name"] as? String) == "keyboard.target_guard_blocked" && ($0["gate"] as? String) == "in_flight" })
+            XCTAssertEqual(evt?["reason"] as? String, KeyboardTargetBlockReason.spotlightNotQueryReady.rawValue)
+            XCTAssertEqual(evt?["delivery_state"] as? String, KeyboardDeliveryState.partiallyDelivered.rawValue)
+        }
+
+        // Subcase C (Negative Control 2): Spotlight swaps Window A (7042) -> Window B (7099) mid-typing
+        // with pure CGWindowList snapshot (`queryFocus == nil`) -> Gate 2 ABORTS immediately!
+        do {
+            let transport = FocusGuardMockTransport()
+            let activeWindowID = FocusGuardLockedBox<Int?>(nil)
+            let postedChunks = FocusGuardLockedBox<Int>(0)
+            let pressedKeys = FocusGuardLockedBox<[String]>([])
+
+            let env = DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { underlyingApp },
+                pressKeysAction: { key, _ in pressedKeys.mutate { $0.append(key) }; return true },
+                postActionSleep: { _ in },
+                symbolicShortcut: { name in
+                    activeWindowID.value = 7042
+                    return (true, "Triggered \(name)")
+                }
+            )
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: transport,
+                telemetry: TelemetryLogger(enabledOverride: false),
+                actionGate: ActionGate(),
+                environment: env
+            )
+            var settings = session.commandExecutor.settings
+            settings.postEvents = false
+            session.commandExecutor.updateSettings(settings)
+            session.liveSpotlightLiveQueryForTesting = { identifyFocusedQuery, _ in
+                guard let wid = activeWindowID.value else { return DesktopSession.SpotlightWindowSnapshot() }
+                return DesktopSession.SpotlightWindowSnapshot(
+                    campoOverlayWindowIDs: [wid],
+                    queryFocus: identifyFocusedQuery ? .window(wid) : nil
+                )
+            }
+            session.commandExecutor.delegates.onUnicodeChunkPosted = { _ in
+                let n = postedChunks.mutate { v -> Int in v += 1; return v }
+                if n == 3 { activeWindowID.value = 7099 } // Swapped to Window B!
+            }
+
+            session.submitTextPrompt("Open Microsoft Teams")
+            await assertEventually { await transport.sentTurns.count == 1 }
+
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\ntext Microsoft Teams\npress enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+
+            await assertEventually { await transport.sentTurns.count == 2 }
+            XCTAssertEqual(postedChunks.value, 3, "Gate 2 must abort immediately when Spotlight swaps from Window A to Window B")
+            XCTAssertTrue(pressedKeys.value.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testMultiRoundSpotlightContinuationPreservesSpotlightIntentWhileUninvitedSpotlightRemainsBlocked() async throws {
+        let frame = makeFocusGuardFrame(tagByte: 168)
+        let iina = AppIdentity(name: "IINA", bundleID: "com.colliderli.iina", pid: 9401)
+        let safari = AppIdentity(name: "Safari", bundleID: "com.apple.Safari", pid: 9402)
+        let campoPID: pid_t = 9901
+
+        // Subcase A: Round 1 opens Spotlight (`hotkey spotlight` + partial `text Microsoft Te` without Enter);
+        // Round 2 refines with `press cmd+a` + `text Microsoft Teams` + `press enter` while the SAME Spotlight
+        // window (7042) remains open over underlying IINA -> MUST preserve `.spotlightHotkey` intent and NOT
+        // fail with `sensitive_overlay_active`!
+        do {
+            let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-multiround-spot-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+            let telemetry = TelemetryLogger(directory: tmpDir, enabledOverride: true, keepTextOverride: true)
+            let transport = FocusGuardMockTransport()
+            let activeApp = FocusGuardLockedBox<AppIdentity>(iina)
+            let spotlightWindowID = FocusGuardLockedBox<Int?>(nil)
+            let typedTexts = FocusGuardLockedBox<[String]>([])
+            let pressedKeys = FocusGuardLockedBox<[String]>([])
+
+            let env = DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { activeApp.value },
+                textAction: { text in
+                    typedTexts.mutate { $0.append(text) }
+                    return (true, nil)
+                },
+                pressKeysAction: { key, _ in
+                    pressedKeys.mutate { $0.append(key) }
+                    if key == "enter" { spotlightWindowID.value = nil }
+                    return true
+                },
+                postActionSleep: { _ in },
+                symbolicShortcut: { name in
+                    spotlightWindowID.value = 7042
+                    return (true, "Triggered \(name)")
+                }
+            )
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: transport,
+                telemetry: telemetry,
+                actionGate: ActionGate(),
+                environment: env
+            )
+            // Realistic macOS 27.3 Campo physics: frontmostApplication is STILL IINA, while AX focused element
+            // belongs to `com.apple.campo` (which triggers `sensitive_overlay_active` if expected degrades to `.app(IINA)`!).
+            session.keyboardTargetGuardProbes = KeyboardTargetGuard.Probes(
+                observeTarget: {
+                    let app = activeApp.value
+                    let wid = spotlightWindowID.value
+                    let ax: KeyboardAXFocusContext = wid != nil
+                        ? KeyboardAXFocusContext(
+                            axAvailable: true,
+                            focusedElementPID: campoPID,
+                            focusedElementBundleID: "com.apple.campo",
+                            focusedElementAppName: "Siri",
+                            role: "AXTextField",
+                            isEditable: true
+                        )
+                        : KeyboardAXFocusContext(
+                            axAvailable: true,
+                            focusedElementPID: app.pid,
+                            focusedElementBundleID: app.bundleID,
+                            focusedElementAppName: app.name,
+                            role: "AXWindow",
+                            isEditable: false
+                        )
+                    return KeyboardTargetSnapshot(
+                        process: KeyboardProcessIdentity(pid: app.pid, bundleID: app.bundleID, appName: app.name),
+                        windowID: 4401,
+                        axContext: ax,
+                        spotlightState: wid != nil ? .queryReady : .closed,
+                        spotlightFocus: wid.map { .window($0) },
+                        focusGeneration: 1
+                    )
+                },
+                focusGeneration: { 1 },
+                isProcessAlive: { $0.pid > 0 },
+                isSecureInputActive: { false },
+                isComposerFocused: { false },
+                spotlightState: { spotlightWindowID.value != nil ? .queryReady : .closed },
+                spotlightFocus: { spotlightWindowID.value.map { .window($0) } },
+                spotlightWindowVisible: { expectedWID in spotlightWindowID.value == expectedWID }
+            )
+
+            session.submitTextPrompt("Open Microsoft Teams")
+            await assertEventually { await transport.sentTurns.count == 1 }
+
+            // Round 1: open Spotlight and type partial query without pressing Enter.
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\ntext Microsoft Te\n"))
+            session.dispatchEventForTesting(.responseDone)
+            await assertEventually { await transport.sentTurns.count == 2 }
+
+            XCTAssertEqual(session.expectedKeyboardTarget, .spotlight(intent: .spotlightHotkey))
+            XCTAssertEqual(session.spotlightOpenedByCurrentTurn?.verifiedFocus, .window(7042))
+
+            // Round 2: select all and retype `"Microsoft Teams"` + Enter into the SAME still-open Spotlight window!
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("press cmd+a\ntext Microsoft Teams\npress enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+            await assertEventually { await transport.sentTurns.count == 3 }
+
+            XCTAssertEqual(typedTexts.value, ["Microsoft Te", "Microsoft Teams"])
+            XCTAssertEqual(pressedKeys.value, ["cmd+a", "enter"])
+            // After Enter closed Spotlight, continuation clears `spotlightOpenedByCurrentTurn` automatically.
+            XCTAssertNil(session.spotlightOpenedByCurrentTurn)
+
+            let events = try readJSONLEvents(from: telemetry)
+            let blocked = events.filter { ($0["name"] as? String) == "keyboard.target_guard_blocked" }
+            XCTAssertTrue(blocked.isEmpty, "Multi-round retry inside our own Spotlight window must NOT emit sensitive_overlay_active")
+        }
+
+        // Subcase B (Negative Control 1): Uninvited Spotlight/Campo opened externally in a turn that NEVER
+        // pressed `hotkey spotlight` MUST still be blocked with `sensitive_overlay_active`!
+        do {
+            let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-uninvited-spot-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+            let telemetry = TelemetryLogger(directory: tmpDir, enabledOverride: true, keepTextOverride: true)
+            let transport = FocusGuardMockTransport()
+            let typedTexts = FocusGuardLockedBox<[String]>([])
+            let pressedKeys = FocusGuardLockedBox<[String]>([])
+
+            let env = DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { iina },
+                textAction: { text in
+                    typedTexts.mutate { $0.append(text) }
+                    return (true, nil)
+                },
+                pressKeysAction: { key, _ in
+                    pressedKeys.mutate { $0.append(key) }
+                    return true
+                },
+                postActionSleep: { _ in }
+            )
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: transport,
+                telemetry: telemetry,
+                actionGate: ActionGate(),
+                environment: env
+            )
+            session.keyboardTargetGuardProbes = KeyboardTargetGuard.Probes(
+                observeTarget: {
+                    KeyboardTargetSnapshot(
+                        process: KeyboardProcessIdentity(pid: iina.pid, bundleID: iina.bundleID, appName: iina.name),
+                        windowID: 4401,
+                        axContext: KeyboardAXFocusContext(
+                            axAvailable: true,
+                            focusedElementPID: campoPID,
+                            focusedElementBundleID: "com.apple.campo",
+                            focusedElementAppName: "Siri",
+                            role: "AXTextField",
+                            isEditable: true
+                        ),
+                        spotlightState: .queryReady,
+                        spotlightFocus: .window(8888),
+                        focusGeneration: 1
+                    )
+                },
+                focusGeneration: { 1 },
+                isProcessAlive: { $0.pid > 0 },
+                isSecureInputActive: { false },
+                isComposerFocused: { false },
+                spotlightState: { .queryReady },
+                spotlightFocus: { .window(8888) },
+                spotlightWindowVisible: { $0 == 8888 }
+            )
+
+            session.submitTextPrompt("Type into IINA")
+            await assertEventually { await transport.sentTurns.count == 1 }
+            XCTAssertNil(session.spotlightOpenedByCurrentTurn)
+
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("press cmd+a\ntext Microsoft Teams\npress enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+            await assertEventually { await transport.sentTurns.count == 2 }
+
+            XCTAssertTrue(typedTexts.value.isEmpty, "Uninvited external Spotlight must block `text` at Gate 1")
+            XCTAssertFalse(pressedKeys.value.contains("enter"), "Coupled Enter must be aborted when Gate 1 blocks uninvited Spotlight")
+            let events = try readJSONLEvents(from: telemetry)
+            let blockEvt = events.first(where: {
+                ($0["name"] as? String) == "keyboard.target_guard_blocked"
+                    && ($0["gate"] as? String) == "preflight"
+            })
+            XCTAssertEqual(blockEvt?["reason"] as? String, KeyboardTargetBlockReason.sensitiveOverlayActive.rawValue)
+            XCTAssertEqual(blockEvt?["expected_intent"] as? String, ExpectedKeyboardTarget.Intent.turnContext.rawValue)
+        }
+
+        // Subcase C (Negative Control 2): Target app switch mid-turn clears `spotlightOpenedByCurrentTurn`!
+        do {
+            let transport = FocusGuardMockTransport()
+            let activeApp = FocusGuardLockedBox<AppIdentity>(iina)
+            let spotlightOpen = FocusGuardLockedBox<Bool>(false)
+            let env = DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { activeApp.value },
+                postActionSleep: { _ in },
+                symbolicShortcut: { name in
+                    spotlightOpen.value = true
+                    return (true, "Triggered \(name)")
+                }
+            )
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: transport,
+                telemetry: TelemetryLogger(enabledOverride: false),
+                actionGate: ActionGate(),
+                environment: env
+            )
+            session.liveSpotlightLiveQueryForTesting = { identifyFocusedQuery, _ in
+                spotlightOpen.value
+                    ? DesktopSession.SpotlightWindowSnapshot(
+                        campoOverlayWindowIDs: [7042],
+                        queryFocus: identifyFocusedQuery ? .window(7042) : nil
+                    )
+                    : DesktopSession.SpotlightWindowSnapshot()
+            }
+
+            session.submitTextPrompt("Open Spotlight")
+            await assertEventually { await transport.sentTurns.count == 1 }
+
+            // Round 1 runs `hotkey spotlight` + `stop` (triggers `.spotlight` transition recheck) without
+            // eagerly polling at continuation; Round 2 `press cmd+a` lazily verifies & binds window 7042.
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\nstop\n"))
+            session.dispatchEventForTesting(.responseDone)
+            await assertEventually { await transport.sentTurns.count == 2 }
+            XCTAssertNotNil(session.spotlightOpenedByCurrentTurn)
+            XCTAssertTrue(session.refreshAgentOpenedSpotlightIfStillActive(epoch: session.turnEpoch))
+            XCTAssertEqual(session.spotlightOpenedByCurrentTurn?.verifiedFocus, .window(7042))
+
+            // Switching underlying app from IINA -> Safari invalidates and clears `spotlightOpenedByCurrentTurn`.
+            activeApp.value = safari
+            XCTAssertFalse(session.refreshAgentOpenedSpotlightIfStillActive(epoch: session.turnEpoch))
+            XCTAssertNil(session.spotlightOpenedByCurrentTurn)
+        }
+    }
 }

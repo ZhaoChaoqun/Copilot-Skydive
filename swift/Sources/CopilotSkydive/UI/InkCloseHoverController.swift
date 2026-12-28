@@ -51,9 +51,14 @@ public enum InkCloseTarget: Equatable, Sendable {
 
 public enum InkCloseHitTester {
     public static let closeButtonSize: CGFloat = 24
+    /// Transparent margin around the 24×24pt circular `×` button inside `InkClosePanel`
+    /// so SwiftUI's circular drop shadow and 1.08× hover scale never clip into a square box.
+    public static let closePanelPadding: CGFloat = 12
+    public static var closePanelSize: CGFloat { closeButtonSize + closePanelPadding * 2 }
     public static let hoverSlop: CGFloat = 16
     /// Spatial Union-Find clustering threshold (exact edge-to-edge gap in screen points)
-    /// for merging nearby ungrouped desktop `ink_*` strokes on the same display into one cluster.
+    /// for merging nearby ungrouped desktop shapes (`ink_*` strokes + vector shapes) on the
+    /// same display and attachment scope into one dismissible cluster.
     public static let inkClusterGap: CGFloat = 36
     /// Edge inset (screen points) keeping the 24×24pt `×` center clear of display/visibleFrame borders.
     public static let visibleEdgeInset: CGFloat = 22
@@ -68,7 +73,7 @@ public enum InkCloseHitTester {
         return "uuid:\(shape.id.uuidString.lowercased())"
     }
 
-    /// Returns `true` for ungrouped desktop `ink_*` pen strokes eligible for spatial Union-Find clustering.
+    /// Returns `true` for ungrouped desktop `ink_*` pen strokes.
     public static func isSpatialInkStroke(_ shape: DrawnShape) -> Bool {
         guard shape.kind == .pen, shape.canvasID == nil else { return false }
         if let g = shape.group?.trimmingCharacters(in: .whitespacesAndNewlines), !g.isEmpty {
@@ -81,10 +86,124 @@ public enum InkCloseHitTester {
         return sid.hasPrefix("ink_") && !sid.hasPrefix("ink_text_")
     }
 
+    /// Returns `true` for ANY ungrouped desktop drawn shape (`ink_*` strokes plus vector
+    /// `circle` / `line` / `polyline` / `rect` / `arrow` / `arc` shapes) eligible for unified
+    /// spatial Union-Find clustering (`inkClusterGap = 36pt`). Persistent named labels and
+    /// platters live in separate models and are never included.
+    public static func isSpatialClusterEligible(_ shape: DrawnShape) -> Bool {
+        guard shape.canvasID == nil else { return false }
+        if let g = shape.group?.trimmingCharacters(in: .whitespacesAndNewlines), !g.isEmpty {
+            return false
+        }
+        if let sid = shape.shapeID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           sid.hasPrefix("ink_text_") {
+            return false
+        }
+        return true
+    }
+
+    private enum ShapeGeometry {
+        case segments([CGPoint], closed: Bool)
+        case disk(center: CGPoint, radius: CGFloat)
+        case box(CGRect)
+    }
+
+    private static func sampledArcPoints(
+        center: CGPoint,
+        radius: CGFloat,
+        startDeg: Double,
+        endDeg: Double
+    ) -> [CGPoint] {
+        let samples = 16
+        let span = endDeg - startDeg
+        var pts: [CGPoint] = []
+        pts.reserveCapacity(samples + 1)
+        for i in 0...samples {
+            let deg = startDeg + span * (Double(i) / Double(samples))
+            let rad = deg * .pi / 180.0
+            pts.append(CGPoint(
+                x: center.x + radius * CGFloat(cos(rad)),
+                y: center.y + radius * CGFloat(sin(rad))
+            ))
+        }
+        return pts
+    }
+
+    private static func geometry(for shape: DrawnShape) -> ShapeGeometry {
+        switch shape.kind {
+        case .circle:
+            if let c = shape.center, let r = shape.radius {
+                return .disk(center: c, radius: max(0, r))
+            }
+            return .box(shape.screenBounds)
+        case .rect:
+            return .box(shape.rect ?? shape.screenBounds)
+        case .line, .arrow:
+            if let s = shape.startPoint, let e = shape.endPoint {
+                return .segments([s, e], closed: false)
+            }
+            if let pts = shape.points, !pts.isEmpty {
+                return .segments(pts, closed: false)
+            }
+            return .box(shape.screenBounds)
+        case .polyline, .pen:
+            if let pts = shape.points, !pts.isEmpty {
+                return .segments(pts, closed: shape.closed)
+            }
+            return .box(shape.screenBounds)
+        case .arc:
+            if let c = shape.center, let r = shape.radius {
+                return .segments(
+                    sampledArcPoints(
+                        center: c,
+                        radius: max(0, r),
+                        startDeg: shape.startAngle ?? 0.0,
+                        endDeg: shape.endAngle ?? 180.0
+                    ),
+                    closed: false
+                )
+            }
+            return .box(shape.screenBounds)
+        }
+    }
+
+    private static func forEachSegment(
+        in points: [CGPoint],
+        closed: Bool,
+        _ body: (CGPoint, CGPoint) -> Bool
+    ) -> Bool {
+        let count = points.count
+        guard count > 0 else { return false }
+        if count == 1 {
+            return body(points[0], points[0])
+        }
+        let segCount = (closed && count >= 3) ? count : (count - 1)
+        for i in 0..<segCount {
+            let p0 = points[i]
+            let p1 = points[(i + 1) % count]
+            if body(p0, p1) {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func rectsWithinGap(_ a: CGRect, _ b: CGRect, gap: CGFloat) -> Bool {
         let dx = max(0, max(a.minX - b.maxX, b.minX - a.maxX))
         let dy = max(0, max(a.minY - b.maxY, b.minY - a.maxY))
         return max(dx, dy) <= gap
+    }
+
+    private static func pointToRectDistanceSquared(_ p: CGPoint, _ rect: CGRect) -> CGFloat {
+        let dx = max(0, max(rect.minX - p.x, p.x - rect.maxX))
+        let dy = max(0, max(rect.minY - p.y, p.y - rect.maxY))
+        return dx * dx + dy * dy
+    }
+
+    private static func rectToRectDistanceSquared(_ a: CGRect, _ b: CGRect) -> CGFloat {
+        let dx = max(0, max(a.minX - b.maxX, b.minX - a.maxX))
+        let dy = max(0, max(a.minY - b.maxY, b.minY - a.maxY))
+        return dx * dx + dy * dy
     }
 
     private static func pointToSegmentDistanceSquared(_ p: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
@@ -130,63 +249,115 @@ public enum InkCloseHitTester {
         )
     }
 
-    /// Broad-phase AABB filter followed by exact polyline segment-to-segment distance when
-    /// stroke vertices are present, preventing long diagonal strokes from false-merging with
-    /// distant strokes inside their empty bounding-box corners.
-    private static func strokesWithinGap(
-        _ a: DrawnShape,
+    private static func segmentToRectDistanceSquared(
+        _ p0: CGPoint,
+        _ p1: CGPoint,
+        _ rect: CGRect
+    ) -> CGFloat {
+        if rect.contains(p0) || rect.contains(p1) {
+            return 0
+        }
+        let tl = CGPoint(x: rect.minX, y: rect.minY)
+        let tr = CGPoint(x: rect.maxX, y: rect.minY)
+        let br = CGPoint(x: rect.maxX, y: rect.maxY)
+        let bl = CGPoint(x: rect.minX, y: rect.maxY)
+        return min(
+            min(
+                segmentToSegmentDistanceSquared(p0, p1, tl, tr),
+                segmentToSegmentDistanceSquared(p0, p1, tr, br)
+            ),
+            min(
+                segmentToSegmentDistanceSquared(p0, p1, br, bl),
+                segmentToSegmentDistanceSquared(p0, p1, bl, tl)
+            )
+        )
+    }
+
+    /// Broad-phase AABB filter followed by exact primitive distance across mixed `pen` / `line` /
+    /// `arrow` / `polyline` / `arc` / `circle` / `rect` shapes, preventing long diagonal lines or
+    /// strokes from false-merging with distant shapes inside their empty bounding-box corners.
+    private static func shapesWithinGap(
+        _ geomA: ShapeGeometry,
         rectA: CGRect,
-        _ b: DrawnShape,
+        _ geomB: ShapeGeometry,
         rectB: CGRect,
         gap: CGFloat
     ) -> Bool {
         guard rectsWithinGap(rectA, rectB, gap: gap) else { return false }
-        guard let ptsA = a.points, !ptsA.isEmpty,
-              let ptsB = b.points, !ptsB.isEmpty else {
-            return true
-        }
         let thresholdSq = gap * gap
-        let segCountA = max(1, ptsA.count - 1)
-        let segCountB = max(1, ptsB.count - 1)
-        for i in 0..<segCountA {
-            let a0 = ptsA[i]
-            let a1 = (ptsA.count > 1) ? ptsA[i + 1] : a0
-            for j in 0..<segCountB {
-                let b0 = ptsB[j]
-                let b1 = (ptsB.count > 1) ? ptsB[j + 1] : b0
-                if segmentToSegmentDistanceSquared(a0, a1, b0, b1) <= thresholdSq {
-                    return true
+        switch (geomA, geomB) {
+        case (.segments(let ptsA, let closedA), .segments(let ptsB, let closedB)):
+            return forEachSegment(in: ptsA, closed: closedA) { a0, a1 in
+                forEachSegment(in: ptsB, closed: closedB) { b0, b1 in
+                    segmentToSegmentDistanceSquared(a0, a1, b0, b1) <= thresholdSq
                 }
             }
+        case (.disk(let c1, let r1), .disk(let c2, let r2)):
+            let limit = r1 + r2 + gap
+            let dx = c1.x - c2.x
+            let dy = c1.y - c2.y
+            return (dx * dx + dy * dy) <= limit * limit
+        case (.disk(let c, let r), .segments(let pts, let closed)),
+             (.segments(let pts, let closed), .disk(let c, let r)):
+            let limitSq = (r + gap) * (r + gap)
+            return forEachSegment(in: pts, closed: closed) { p0, p1 in
+                pointToSegmentDistanceSquared(c, p0, p1) <= limitSq
+            }
+        case (.disk(let c, let r), .box(let boxRect)),
+             (.box(let boxRect), .disk(let c, let r)):
+            let limitSq = (r + gap) * (r + gap)
+            return pointToRectDistanceSquared(c, boxRect) <= limitSq
+        case (.segments(let pts, let closed), .box(let boxRect)),
+             (.box(let boxRect), .segments(let pts, let closed)):
+            return forEachSegment(in: pts, closed: closed) { p0, p1 in
+                segmentToRectDistanceSquared(p0, p1, boxRect) <= thresholdSq
+            }
+        case (.box(let rA), .box(let rB)):
+            return rectToRectDistanceSquared(rA, rB) <= thresholdSq
         }
-        return false
     }
 
     private static func pointHitsShape(_ point: CGPoint, shape: DrawnShape, slop: CGFloat) -> Bool {
         guard shape.screenBounds.insetBy(dx: -slop, dy: -slop).contains(point) else {
             return false
         }
-        guard shape.kind == .pen, let pts = shape.points, !pts.isEmpty else {
-            return true
-        }
         let radius = slop + max(1.0, shape.lineWidth * 0.5)
         let radiusSq = radius * radius
-        if pts.count == 1 {
-            return pointToSegmentDistanceSquared(point, pts[0], pts[0]) <= radiusSq
-        }
-        for i in 0..<(pts.count - 1) {
-            if pointToSegmentDistanceSquared(point, pts[i], pts[i + 1]) <= radiusSq {
-                return true
+        switch geometry(for: shape) {
+        case .segments(let pts, let closed):
+            return forEachSegment(in: pts, closed: closed) { p0, p1 in
+                pointToSegmentDistanceSquared(point, p0, p1) <= radiusSq
             }
+        case .disk(let center, let r):
+            let limit = r + radius
+            let dx = point.x - center.x
+            let dy = point.y - center.y
+            return (dx * dx + dy * dy) <= limit * limit
+        case .box(let boxRect):
+            return boxRect.insetBy(dx: -slop, dy: -slop).contains(point)
         }
-        return false
+    }
+
+    private static func offsetBounds(
+        for memberShapes: [DrawnShape],
+        faceTrackingOffsets: [String: CGSize]
+    ) -> (union: CGRect, members: [CGRect]) {
+        let memberBounds: [CGRect] = memberShapes.map { shape in
+            let delta = shape.resolvedFaceAnchorID.flatMap { faceTrackingOffsets[$0] } ?? .zero
+            return shape.screenBounds.offsetBy(dx: delta.width, dy: delta.height)
+        }
+        let unionBounds = memberBounds.first.map { first in
+            memberBounds.dropFirst().reduce(first) { $0.union($1) }
+        } ?? .zero
+        return (union: unionBounds, members: memberBounds)
     }
 
     private static func resolveLiveActiveTarget(
         _ activeTarget: InkCloseTarget,
         shapes: [DrawnShape],
         labels: [FloatingLabel],
-        platters: [GlassPlatter]
+        platters: [GlassPlatter],
+        faceTrackingOffsets: [String: CGSize]
     ) -> InkCloseTarget? {
         switch activeTarget {
         case .platter(let id, _):
@@ -196,21 +367,32 @@ public enum InkCloseHitTester {
             guard labels.contains(where: { $0.id == id }) else { return nil }
             return activeTarget
         case .inkCluster(let key, _, _, _):
-            guard let live = buildIndexedInkClusters(from: shapes, gap: inkClusterGap)
-                .first(where: { $0.cluster.key == key })?.cluster else {
+            guard let live = buildIndexedSpatialClusters(from: shapes, gap: inkClusterGap)
+                .first(where: { $0.cluster.key == key }) else {
                 return nil
             }
+            let resolved = offsetBounds(for: live.memberShapes, faceTrackingOffsets: faceTrackingOffsets)
             return .inkCluster(
-                key: live.key,
-                shapeIDs: live.shapeIDs,
-                bounds: live.bounds,
-                strokeBounds: live.strokeBounds
+                key: live.cluster.key,
+                shapeIDs: live.cluster.shapeIDs,
+                bounds: resolved.union,
+                strokeBounds: resolved.members
             )
         case .shapeGroup(let key, _, _):
-            let members = shapes.filter { !isSpatialInkStroke($0) && clusterKey(for: $0) == key }
-            guard let first = members.first else { return nil }
-            let unionBounds = members.dropFirst().reduce(first.screenBounds) { $0.union($1.screenBounds) }
-            return .shapeGroup(key: key, shapeIDs: members.map(\.id), bounds: unionBounds)
+            let explicitMembers = shapes.filter { !isSpatialClusterEligible($0) && clusterKey(for: $0) == key }
+            if !explicitMembers.isEmpty {
+                let resolved = offsetBounds(for: explicitMembers, faceTrackingOffsets: faceTrackingOffsets)
+                return .shapeGroup(key: key, shapeIDs: explicitMembers.map(\.id), bounds: resolved.union)
+            }
+            if let singleton = buildIndexedSpatialClusters(from: shapes, gap: inkClusterGap).first(where: {
+                $0.memberShapes.count == 1
+                    && !isSpatialInkStroke($0.memberShapes[0])
+                    && clusterKey(for: $0.memberShapes[0]) == key
+            }) {
+                let resolved = offsetBounds(for: singleton.memberShapes, faceTrackingOffsets: faceTrackingOffsets)
+                return .shapeGroup(key: key, shapeIDs: singleton.cluster.shapeIDs, bounds: resolved.union)
+            }
+            return nil
         }
     }
 
@@ -238,19 +420,21 @@ public enum InkCloseHitTester {
         let maxZIndex: Int
     }
 
-    private static func buildIndexedInkClusters(
+    private static func buildIndexedSpatialClusters(
         from shapes: [DrawnShape],
         gap: CGFloat
     ) -> [IndexedInkCluster] {
         var originalIndices: [Int] = []
-        var inkShapes: [DrawnShape] = []
+        var eligibleShapes: [DrawnShape] = []
         var rects: [CGRect] = []
-        for (idx, shape) in shapes.enumerated() where isSpatialInkStroke(shape) {
+        var geometries: [ShapeGeometry] = []
+        for (idx, shape) in shapes.enumerated() where isSpatialClusterEligible(shape) {
             originalIndices.append(idx)
-            inkShapes.append(shape)
+            eligibleShapes.append(shape)
             rects.append(shape.screenBounds)
+            geometries.append(geometry(for: shape))
         }
-        let count = inkShapes.count
+        let count = eligibleShapes.count
         guard count > 0 else { return [] }
 
         var parent = Array(0..<count)
@@ -280,12 +464,14 @@ public enum InkCloseHitTester {
 
         if count > 1 {
             for i in 0..<(count - 1) {
-                let dispI = inkShapes[i].displayID
-                let shapeI = inkShapes[i]
+                let dispI = eligibleShapes[i].displayID
+                let pidI = eligibleShapes[i].attachedAppPID
+                let geomI = geometries[i]
                 let rectI = rects[i]
                 for j in (i + 1)..<count {
-                    guard inkShapes[j].displayID == dispI else { continue }
-                    if strokesWithinGap(shapeI, rectA: rectI, inkShapes[j], rectB: rects[j], gap: gap) {
+                    guard eligibleShapes[j].displayID == dispI,
+                          eligibleShapes[j].attachedAppPID == pidI else { continue }
+                    if shapesWithinGap(geomI, rectA: rectI, geometries[j], rectB: rects[j], gap: gap) {
                         unite(i, j)
                     }
                 }
@@ -308,13 +494,13 @@ public enum InkCloseHitTester {
         results.reserveCapacity(rootOrder.count)
         for root in rootOrder {
             guard let members = membersByRoot[root], let firstIdx = members.first else { continue }
-            let anchorShape = inkShapes[firstIdx]
+            let anchorShape = eligibleShapes[firstIdx]
             let anchorID = anchorShape.shapeID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 ?? anchorShape.id.uuidString.lowercased()
-            let memberShapes = members.map { inkShapes[$0] }
+            let memberShapes = members.map { eligibleShapes[$0] }
             let shapeIDs = memberShapes.map(\.id)
-            let strokeBounds = members.map { rects[$0] }
-            let unionBounds = strokeBounds.dropFirst().reduce(strokeBounds[0]) { $0.union($1) }
+            let memberBounds = members.map { rects[$0] }
+            let unionBounds = memberBounds.dropFirst().reduce(memberBounds[0]) { $0.union($1) }
             let maxZ = members.map { originalIndices[$0] }.max() ?? originalIndices[firstIdx]
             results.append(
                 IndexedInkCluster(
@@ -322,7 +508,7 @@ public enum InkCloseHitTester {
                         key: "ink_cluster:\(anchorID)",
                         shapeIDs: shapeIDs,
                         bounds: unionBounds,
-                        strokeBounds: strokeBounds,
+                        strokeBounds: memberBounds,
                         displayID: anchorShape.displayID
                     ),
                     memberShapes: memberShapes,
@@ -334,13 +520,14 @@ public enum InkCloseHitTester {
         return results
     }
 
-    /// Deterministically clusters ungrouped desktop `ink_*` shapes on the same display via Union-Find
-    /// over bounding rects expanded by `gap` (screen points), ordered by ascending top-most z-index.
+    /// Deterministically clusters ungrouped desktop shapes (`ink_*` strokes + vector shapes) on the
+    /// same display and attachment scope via Union-Find within `gap` (screen points), ordered by
+    /// ascending top-most z-index.
     public static func inkClusters(
         from shapes: [DrawnShape],
         gap: CGFloat = inkClusterGap
     ) -> [InkCluster] {
-        buildIndexedInkClusters(from: shapes, gap: gap).map(\.cluster)
+        buildIndexedSpatialClusters(from: shapes, gap: gap).map(\.cluster)
     }
 
     public static func estimatedLabelBounds(
@@ -447,7 +634,13 @@ public enum InkCloseHitTester {
                displayBounds: displayBounds,
                visibleBounds: visibleBounds
            ).contains(cursorCGPoint),
-           let liveActive = resolveLiveActiveTarget(active, shapes: shapes, labels: labels, platters: platters) {
+           let liveActive = resolveLiveActiveTarget(
+               active,
+               shapes: shapes,
+               labels: labels,
+               platters: platters,
+               faceTrackingOffsets: faceTrackingOffsets
+           ) {
             return liveActive
         }
 
@@ -493,29 +686,43 @@ public enum InkCloseHitTester {
             }
         }
 
-        // 4. Spatial `InkCluster`s (ungrouped desktop `ink_*` strokes) + explicit `.shapeGroup`s,
-        //    evaluated in descending top-most z-order using exact per-stroke segment geometry
-        //    (never empty union-box corners or unrevealed virtual closeRects).
+        // 4. Unified spatial clusters (ungrouped desktop `ink_*` strokes + vector `circle`/`line`/
+        //    `polyline`/`rect`/`arrow`/`arc` shapes) + explicit `.shapeGroup`s, evaluated in descending
+        //    top-most z-order using exact per-shape primitive geometry (never empty union-box corners
+        //    or unrevealed virtual closeRects).
         enum ShapeCandidate {
-            case ink(InkCluster, memberShapes: [DrawnShape], maxZ: Int)
+            case spatial(InkCluster, memberShapes: [DrawnShape], maxZ: Int)
             case group(key: String, shapeIDs: [UUID], bounds: CGRect, memberShapes: [DrawnShape], maxZ: Int)
 
             var maxZIndex: Int {
                 switch self {
-                case .ink(_, _, let z), .group(_, _, _, _, let z): return z
+                case .spatial(_, _, let z), .group(_, _, _, _, let z): return z
                 }
             }
         }
 
-        var candidates: [ShapeCandidate] = buildIndexedInkClusters(from: shapes, gap: inkClusterGap)
-            .map { .ink($0.cluster, memberShapes: $0.memberShapes, maxZ: $0.maxZIndex) }
+        var candidates: [ShapeCandidate] = buildIndexedSpatialClusters(from: shapes, gap: inkClusterGap)
+            .map { indexed -> ShapeCandidate in
+                if indexed.memberShapes.count == 1,
+                   let only = indexed.memberShapes.first,
+                   !isSpatialInkStroke(only) {
+                    return .group(
+                        key: clusterKey(for: only),
+                        shapeIDs: [only.id],
+                        bounds: indexed.cluster.bounds,
+                        memberShapes: indexed.memberShapes,
+                        maxZ: indexed.maxZIndex
+                    )
+                }
+                return .spatial(indexed.cluster, memberShapes: indexed.memberShapes, maxZ: indexed.maxZIndex)
+            }
 
         var groupOrder: [String] = []
         var groupedIDs: [String: [UUID]] = [:]
         var groupedBounds: [String: CGRect] = [:]
         var groupedMembers: [String: [DrawnShape]] = [:]
         var groupedMaxZ: [String: Int] = [:]
-        for (idx, shape) in shapes.enumerated() where !isSpatialInkStroke(shape) {
+        for (idx, shape) in shapes.enumerated() where !isSpatialClusterEligible(shape) {
             let key = clusterKey(for: shape)
             if groupedIDs[key] == nil {
                 groupOrder.append(key)
@@ -544,44 +751,32 @@ public enum InkCloseHitTester {
 
         for candidate in candidates {
             switch candidate {
-            case .ink(let cluster, let memberShapes, _):
+            case .spatial(let cluster, let memberShapes, _):
                 if memberShapes.contains(where: { shape in
                     let delta = shape.resolvedFaceAnchorID.flatMap { faceTrackingOffsets[$0] } ?? .zero
                     let adjustedCursor = CGPoint(x: cursorCGPoint.x - delta.width, y: cursorCGPoint.y - delta.height)
                     return pointHitsShape(adjustedCursor, shape: shape, slop: hoverSlop)
                 }) {
-                    let offsetMemberBounds: [CGRect] = memberShapes.map { shape in
-                        let delta = shape.resolvedFaceAnchorID.flatMap { faceTrackingOffsets[$0] } ?? .zero
-                        return shape.screenBounds.offsetBy(dx: delta.width, dy: delta.height)
-                    }
-                    let unionBounds = offsetMemberBounds.first.map { first in
-                        offsetMemberBounds.dropFirst().reduce(first) { $0.union($1) }
-                    } ?? cluster.bounds
+                    let resolved = offsetBounds(for: memberShapes, faceTrackingOffsets: faceTrackingOffsets)
                     return .inkCluster(
                         key: cluster.key,
                         shapeIDs: cluster.shapeIDs,
-                        bounds: unionBounds,
-                        strokeBounds: offsetMemberBounds
+                        bounds: resolved.union,
+                        strokeBounds: resolved.members
                     )
                 }
 
-            case .group(let key, let ids, let bounds, let memberShapes, _):
+            case .group(let key, let ids, _, let memberShapes, _):
                 if memberShapes.contains(where: { shape in
                     let delta = shape.resolvedFaceAnchorID.flatMap { faceTrackingOffsets[$0] } ?? .zero
                     let adjustedCursor = CGPoint(x: cursorCGPoint.x - delta.width, y: cursorCGPoint.y - delta.height)
                     return pointHitsShape(adjustedCursor, shape: shape, slop: hoverSlop)
                 }) {
-                    let offsetMemberBounds: [CGRect] = memberShapes.map { shape in
-                        let delta = shape.resolvedFaceAnchorID.flatMap { faceTrackingOffsets[$0] } ?? .zero
-                        return shape.screenBounds.offsetBy(dx: delta.width, dy: delta.height)
-                    }
-                    let unionBounds = offsetMemberBounds.first.map { first in
-                        offsetMemberBounds.dropFirst().reduce(first) { $0.union($1) }
-                    } ?? bounds
+                    let resolved = offsetBounds(for: memberShapes, faceTrackingOffsets: faceTrackingOffsets)
                     return .shapeGroup(
                         key: key,
                         shapeIDs: ids,
-                        bounds: unionBounds
+                        bounds: resolved.union
                     )
                 }
             }
@@ -601,7 +796,13 @@ private final class InkCloseHoverModel: ObservableObject {
     var targetDisplayID: CGDirectDisplayID = 0
 }
 
-/// Manages the lightweight 24×24pt interactive hover-close `×` panel (`InkClosePanel`),
+/// Non-opaque `NSHostingView` subclass ensuring AppKit never composites a faint rectangular
+/// window backing behind the circular 24×24pt `×` button.
+private final class TransparentInkCloseHostingView<Content: View>: NSHostingView<Content> {
+    override var isOpaque: Bool { false }
+}
+
+/// Manages the lightweight interactive hover-close `×` panel (`InkClosePanel`),
 /// its mouse-move monitors, delayed fade-out timer, and unidirectional dismissal callbacks.
 @MainActor
 internal final class InkCloseHoverController {
@@ -628,12 +829,13 @@ internal final class InkCloseHoverController {
         self.state = state
         self.geometry = geometry
 
+        let panelSize = InkCloseHitTester.closePanelSize
         let closePanel = InteractiveOverlayPanel(
             contentRect: NSRect(
                 x: 0,
                 y: 0,
-                width: InkCloseHitTester.closeButtonSize,
-                height: InkCloseHitTester.closeButtonSize
+                width: panelSize,
+                height: panelSize
             ),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
@@ -644,10 +846,13 @@ internal final class InkCloseHoverController {
             ignoresMouseEvents: false,
             movableByBackground: false
         )
+        closePanel.isOpaque = false
+        closePanel.backgroundColor = .clear
+        closePanel.hasShadow = false
         closePanel.level = resolveOverlayWindowLevel(level)
         self.panel = closePanel
 
-        let closeHost = NSHostingView(
+        let closeHost = TransparentInkCloseHostingView(
             rootView: InkCloseButtonView(
                 model: model,
                 onHoverButton: { [weak self] hovering in
@@ -663,6 +868,10 @@ internal final class InkCloseHoverController {
             )
         )
         DesktopCanvasPanelController.attach(hostingView: closeHost, to: panel)
+        closeHost.layer?.backgroundColor = nil
+        closeHost.layer?.isOpaque = false
+        closeHost.layer?.masksToBounds = false
+        closePanel.invalidateShadow()
         SkydiveOwnWindowRegistry.shared.setWindowNumbers([panel.windowNumber], for: ObjectIdentifier(self))
     }
 
@@ -789,7 +998,6 @@ internal final class InkCloseHoverController {
                         return shape.id.uuidString
                     }
             )
-            state.removeShapes(ids: uuidSet)
             if !canonicalIDs.isEmpty {
                 if let scoped = state.onShapeGroupDismissedOnDisplay {
                     scoped(canonicalIDs, effectiveDisplayID)
@@ -797,6 +1005,7 @@ internal final class InkCloseHoverController {
                     state.onShapeGroupDismissed?(canonicalIDs)
                 }
             }
+            state.removeShapes(ids: uuidSet)
         case .label(let id, _):
             _ = state.removeFloatingLabel(id: id, desktopOnly: true, displayID: effectiveDisplayID)
             if let scoped = state.onFloatingLabelDismissedOnDisplay {
@@ -900,12 +1109,12 @@ internal final class InkCloseHoverController {
                 visibleBounds: visibleBoundsCG
             )
             let centerAppKit = CGPoint(x: centerCG.x, y: primaryHeight - centerCG.y)
-            let sz = InkCloseHitTester.closeButtonSize
+            let panelSize = InkCloseHitTester.closePanelSize
             let frame = NSRect(
-                x: round(centerAppKit.x - sz * 0.5),
-                y: round(centerAppKit.y - sz * 0.5),
-                width: sz,
-                height: sz
+                x: round(centerAppKit.x - panelSize * 0.5),
+                y: round(centerAppKit.y - panelSize * 0.5),
+                width: panelSize,
+                height: panelSize
             )
             panel.setFrame(frame, display: true)
             if !panel.isVisible {
@@ -974,31 +1183,36 @@ private struct InkCloseButtonView: View {
 
     var body: some View {
         let palette = GlassPalette(colorScheme)
-        Button(action: onDismiss) {
-            ZStack {
-                Circle()
-                    .fill(
-                        palette.isDark
-                            ? Color(white: 0.16, opacity: hovering ? 0.96 : 0.84)
-                            : Color(white: 0.96, opacity: hovering ? 0.98 : 0.90)
-                    )
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(hovering ? palette.primaryText : palette.secondaryText)
+        ZStack {
+            Button(action: onDismiss) {
+                ZStack {
+                    Circle()
+                        .fill(
+                            palette.isDark
+                                ? Color(white: 0.16, opacity: hovering ? 0.96 : 0.84)
+                                : Color(white: 0.96, opacity: hovering ? 0.98 : 0.90)
+                        )
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(hovering ? palette.primaryText : palette.secondaryText)
+                }
+                .frame(width: InkCloseHitTester.closeButtonSize, height: InkCloseHitTester.closeButtonSize)
+                .overlay(
+                    Circle()
+                        .strokeBorder(palette.isDark ? Color.white.opacity(0.22) : Color.black.opacity(0.14), lineWidth: 0.8)
+                )
+                .contentShape(Circle())
+                .shadow(color: Color.black.opacity(0.22), radius: 4, x: 0, y: 1.5)
+                .scaleEffect(hovering ? 1.08 : 1.0)
             }
-            .frame(width: InkCloseHitTester.closeButtonSize, height: InkCloseHitTester.closeButtonSize)
-            .overlay(
-                Circle()
-                    .strokeBorder(palette.isDark ? Color.white.opacity(0.22) : Color.black.opacity(0.14), lineWidth: 0.8)
-            )
-            .shadow(color: Color.black.opacity(0.24), radius: 5, x: 0, y: 2)
-            .scaleEffect(hovering ? 1.08 : 1.0)
+            .buttonStyle(.plain)
+            .onHover { h in
+                withAnimation(.easeOut(duration: 0.12)) { hovering = h }
+                onHoverButton(h)
+            }
+            .help(model.target?.tooltip ?? "擦除此图形")
         }
-        .buttonStyle(.plain)
-        .onHover { h in
-            withAnimation(.easeOut(duration: 0.12)) { hovering = h }
-            onHoverButton(h)
-        }
-        .help(model.target?.tooltip ?? "擦除此图形")
+        .frame(width: InkCloseHitTester.closePanelSize, height: InkCloseHitTester.closePanelSize)
+        .background(Color.clear)
     }
 }
