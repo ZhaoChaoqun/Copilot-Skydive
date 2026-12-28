@@ -2063,13 +2063,22 @@ extension DesktopSession {
             let displayChanged = (drawingOverlay.activeDisplayID != capturedDisplayID)
                 || (inkLayer.activeDisplayID != capturedDisplayID)
                 || (canvasWindows.activeDisplayID != capturedDisplayID)
+                || (state.activeCapturedDisplayID != capturedDisplayID)
             drawingOverlay.setActiveDisplay(capturedDisplayID)
             inkLayer.setActiveDisplay(capturedDisplayID)
             canvasWindows.setActiveDisplay(capturedDisplayID)
             if displayChanged {
-                syncDrawingOverlayToAppState()
+                // Reconcile AppState arrays BEFORE publishing `activeCapturedDisplayID` so synchronous
+                // `$activeCapturedDisplayID` observers see fresh geometry/contrast/overlays for the new
+                // display, while deferring `overlayDidChange` and `syncFaceTrackingAnchors()` until
+                // `activeCapturedDisplayID` is committed so `visibleDesktop*` and `FaceAnchorTracker`
+                // read the new display's anchors in the new display's coordinate space.
+                state.withOverlayUpdates {
+                    reconcileDrawingOverlayProjectionIntoAppState()
+                    state.activeCapturedDisplayID = capturedDisplayID
+                }
+                syncFaceTrackingAnchors()
             }
-            state.activeCapturedDisplayID = capturedDisplayID
         }
 
         return finalFrame
@@ -2412,29 +2421,6 @@ extension DesktopSession {
         return "\(action.rawValue) at (\(x),\(y)) in picture px"
     }
 
-    internal func annotateOutboundJPEGIfNeeded(
-        for frame: CapturedFrame,
-        pointerScreenPoint: CGPoint?
-    ) -> Data {
-        guard config.pointerMarkerEnabled,
-              let ptrScreen = pointerScreenPoint,
-              Self.isPointWithinDisplayBounds(ptrScreen, geometry: frame.geometry) else {
-            return frame.jpegData
-        }
-        let imgPt = frame.geometry.toImage(
-            screenX: Double(ptrScreen.x),
-            screenY: Double(ptrScreen.y)
-        )
-        if let annotated = PointerMarkerAnnotator.annotate(
-            cgImage: frame.cgImage,
-            imagePoint: imgPt
-        ) {
-            lastOutboundAnnotatedJPEG = annotated
-            return annotated
-        }
-        return frame.jpegData
-    }
-
     /// Captures and records a mid-batch post-action screenshot when multi-frame debug capture
     /// (`batchScreenshotLimit > 1`) is enabled. Returns `nil` if cancelled or epoch advanced.
     internal func captureMidBatchPostStepScreenshotIfNeeded(
@@ -2491,10 +2477,8 @@ extension DesktopSession {
         }
         guard !Task.isCancelled, epoch == turnEpoch else { return nil }
 
-        let outboundJPEG = annotateOutboundJPEGIfNeeded(
-            for: postFrame,
-            pointerScreenPoint: pointerScreenPoint
-        )
+        _ = pointerScreenPoint
+        let outboundJPEG = postFrame.jpegData
         let postScreenshotName = telemetry.saveScreenshot(
             outboundJPEG,
             step: stepCount,

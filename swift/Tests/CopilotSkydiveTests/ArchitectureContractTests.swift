@@ -386,7 +386,8 @@ final class ArchitectureContractTests: XCTestCase {
         )
         session.syncDrawingOverlayToAppStateForTesting()
         XCTAssertEqual(state.activeCapturedDisplayID, display2ID)
-        XCTAssertEqual(state.drawnShapes.compactMap(\.shapeID), ["d2_keep"])
+        XCTAssertEqual(state.shapes(forDisplay: display2ID).compactMap(\.shapeID), ["d2_keep"])
+        XCTAssertEqual(state.shapes(forDisplay: display1ID).compactMap(\.shapeID), ["d1_survivor"])
 
         // Step 4: Switch BACK to Display 1 and confirm ZERO resurrection across all 4 dismissed items.
         activeFrameBox.value = frame1
@@ -410,7 +411,8 @@ final class ArchitectureContractTests: XCTestCase {
             state.glassPlatters.isEmpty,
             "Dismissed glass platter must never resurrect after Display 1 -> Display 2 -> Display 1"
         )
-        XCTAssertEqual(state.drawnShapes.compactMap(\.shapeID), ["d1_survivor"])
+        XCTAssertEqual(state.shapes(forDisplay: display1ID).compactMap(\.shapeID), ["d1_survivor"])
+        XCTAssertEqual(state.shapes(forDisplay: display2ID).compactMap(\.shapeID), ["d2_keep"])
         XCTAssertEqual(session.drawingOverlay.drawings(forDisplay: display1ID).map(\.id), ["d1_survivor"])
         XCTAssertTrue(session.inkLayer.strokes(forDisplay: display1ID).isEmpty)
         XCTAssertTrue(session.inkLayer.texts(forDisplay: display1ID).isEmpty)
@@ -744,7 +746,7 @@ final class ArchitectureContractTests: XCTestCase {
                         overlayDisplayID: session.drawingOverlay.activeDisplayID,
                         inkDisplayID: session.inkLayer.activeDisplayID,
                         screenBounds: session.commandExecutor.coordinateSpace.screenBounds,
-                        projectedShapeIDs: state.drawnShapes.compactMap(\.shapeID)
+                        projectedShapeIDs: state.shapes(forDisplay: newDisplayID).compactMap(\.shapeID)
                     )
                 )
             }

@@ -5,10 +5,11 @@ import SwiftUI
 
 internal struct GlassPlatterPanelView: View {
     @ObservedObject var state: AppState
-    let platterID: String
+    let platterKey: GlassPlatterSemanticKey
 
     var body: some View {
-        let platter = state.glassPlatters.first(where: { $0.id == platterID })
+        let platter = state.glassPlatters.first(where: { $0.semanticKey == platterKey })
+            ?? state.visibleDesktopPlatters.first(where: { $0.id == platterKey.id })
         let radius = platter?.cornerRadius ?? 22.0
         let nsTint: NSColor? = platter?.tint.map { t in
             let luma = 0.2126 * t.red + 0.7152 * t.green + 0.0722 * t.blue

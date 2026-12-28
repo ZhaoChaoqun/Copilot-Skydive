@@ -31,11 +31,49 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
         }
     }
 
+    public struct ReplacedPlatterInfo: Equatable, Sendable {
+        public let id: String
+        public let platterRect: CGRect
+        public let platterOwnerPID: pid_t?
+        public let otherPlatterRects: [CGRect]
+        public let target: Target
+    }
+
+    public static let defaultPlatterReplacementIoUThreshold: CGFloat = 0.30
+    public static let defaultPlatterReplacementContainmentThreshold: CGFloat = 0.85
+
+    /// Returns `true` when `incomingRect` substantially overlaps `existingRect` enough to constitute
+    /// a replacement answer card (`IoU >= 0.30`, or `>= 85%` containment of either platter), while
+    /// allowing side-by-side or lightly-overlapping distinct platters (`IoU < 0.30`) to coexist.
+    public static func shouldReplaceOverlappingPlatter(
+        existingRect: CGRect,
+        incomingRect: CGRect,
+        iouThreshold: CGFloat = defaultPlatterReplacementIoUThreshold,
+        containmentThreshold: CGFloat = defaultPlatterReplacementContainmentThreshold
+    ) -> Bool {
+        let intersection = existingRect.intersection(incomingRect)
+        guard !intersection.isNull, intersection.width > 0, intersection.height > 0 else {
+            return false
+        }
+        let interArea = intersection.width * intersection.height
+        let existingArea = existingRect.width * existingRect.height
+        let incomingArea = incomingRect.width * incomingRect.height
+        guard existingArea > 0, incomingArea > 0 else { return false }
+        let unionArea = existingArea + incomingArea - interArea
+        guard unionArea > 0 else { return false }
+        if (interArea / unionArea) >= iouThreshold {
+            return true
+        }
+        return (interArea / existingArea) >= containmentThreshold
+            || (interArea / incomingArea) >= containmentThreshold
+    }
+
     public typealias Drawing = DesktopDrawing
 
     private let lock = NSLock()
     private var _activeDisplayID: CGDirectDisplayID = 0
     private var nodesByTarget: [Target: [DesktopDrawingNode]] = [:]
+    private var coordinateSpacesByDisplay: [CGDirectDisplayID: DisplayCoordinateSpace] = [:]
     private var nextAutoID: Int = 1
     private var zCounter: Int = 1
     public var pictureSize: CGSize
@@ -59,6 +97,61 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
 
     public func currentActiveDisplayID() -> CGDirectDisplayID {
         lock.withLock { _activeDisplayID }
+    }
+
+    public func recordCoordinateSpace(_ space: DisplayCoordinateSpace, forDisplay displayID: CGDirectDisplayID) {
+        guard displayID != 0 else { return }
+        lock.withLock {
+            coordinateSpacesByDisplay[displayID] = space
+        }
+    }
+
+    public func coordinateSpace(forDisplay displayID: CGDirectDisplayID) -> DisplayCoordinateSpace? {
+        guard displayID != 0 else { return nil }
+        return lock.withLock {
+            coordinateSpacesByDisplay[displayID]
+        }
+    }
+
+    public func clearCoordinateSpaces() {
+        lock.withLock {
+            coordinateSpacesByDisplay.removeAll()
+        }
+    }
+
+    public func pruneCoordinateSpaces(keeping onlineDisplayIDs: Set<CGDirectDisplayID>) {
+        lock.withLock {
+            coordinateSpacesByDisplay = coordinateSpacesByDisplay.filter { onlineDisplayIDs.contains($0.key) }
+        }
+    }
+
+    private static func areOwnerPIDsCompatible(_ a: pid_t?, _ b: pid_t?) -> Bool {
+        guard let a, a > 0, let b, b > 0 else { return true }
+        return a == b
+    }
+
+    private static func labelFallsInsidePlatter(_ label: DesktopDrawing, platterRect: CGRect) -> Bool {
+        let expanded = platterRect.insetBy(dx: -4, dy: -4)
+        let labelRect = label.boundingRect
+        let origin = label.rect?.origin ?? label.points.first ?? labelRect.origin
+        let center = CGPoint(x: labelRect.midX, y: labelRect.midY)
+        return expanded.contains(origin) || expanded.contains(center)
+    }
+
+    private static func shouldCascadeDeleteLabel(
+        _ label: DesktopDrawing,
+        withRemovedPlatterRect platterRect: CGRect,
+        platterOwnerPID: pid_t?,
+        survivingPlatters: [(rect: CGRect, ownerPID: pid_t?)]
+    ) -> Bool {
+        guard label.kind == .label else { return false }
+        guard areOwnerPIDsCompatible(platterOwnerPID, label.ownerPID) else { return false }
+        guard labelFallsInsidePlatter(label, platterRect: platterRect) else { return false }
+        return !survivingPlatters.contains { other in
+            areOwnerPIDsCompatible(platterOwnerPID, other.ownerPID)
+                && areOwnerPIDsCompatible(label.ownerPID, other.ownerPID)
+                && labelFallsInsidePlatter(label, platterRect: other.rect)
+        }
     }
 
     private func resolveTargetLocked(_ target: Target) -> Target {
@@ -177,6 +270,23 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
         ownerPID: pid_t? = nil,
         validateInstalledFont: (String) -> Bool = DrawingLabelLayer.isInstalledFont
     ) throws -> String {
+        try applyAndReportReplacedPlatters(
+            command: command,
+            target: target,
+            ownerPID: ownerPID,
+            validateInstalledFont: validateInstalledFont
+        ).summary
+    }
+
+    /// Applies any drawing command and returns both the summary and any overlapping desktop platters
+    /// atomically replaced (along with their contained labels) when placing a new desktop `platter`.
+    @discardableResult
+    public func applyAndReportReplacedPlatters(
+        command: SkydiveAppEvent.Command,
+        target: Target = .desktop,
+        ownerPID: pid_t? = nil,
+        validateInstalledFont: (String) -> Bool = DrawingLabelLayer.isInstalledFont
+    ) throws -> (summary: String, replacedPlatters: [ReplacedPlatterInfo]) {
         if command.kind == .annotationsClear {
             let targetCanvas = command.placement?.canvasID?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -192,7 +302,7 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
                 .lowercased(),
                !rawID.isEmpty {
                 if removeDrawing(id: rawID, target: effectiveTarget) {
-                    return "Cleared annotation (id=\(rawID))."
+                    return ("Cleared annotation (id=\(rawID)).", [])
                 }
                 let scope: String
                 if case .canvas(let cid) = effectiveTarget {
@@ -200,7 +310,7 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
                 } else {
                     scope = "active desktop"
                 }
-                return "No annotation found with id '\(rawID)' on \(scope); nothing cleared."
+                return ("No annotation found with id '\(rawID)' on \(scope); nothing cleared.", [])
             }
             if let cid = targetCanvas, !cid.isEmpty {
                 clearAll(target: .canvas(cid))
@@ -211,7 +321,7 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
             } else {
                 clearAll()
             }
-            return "Cleared all annotations."
+            return ("Cleared all annotations.", [])
         }
 
         let resolvedTarget: Target = lock.withLock {
@@ -460,15 +570,78 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
             throw DesktopControlError.unknownDrawingCommand
         }
 
-        lock.withLock {
+        let replacedPlatters: [ReplacedPlatterInfo] = lock.withLock {
             let node = DesktopDrawingNode(drawing: drawing, zIndex: zCounter, createdAtMonotonic: ProcessInfo.processInfo.systemUptime)
             zCounter += 1
             var list = nodesByTarget[resolvedTarget, default: []]
+            var replaced: [ReplacedPlatterInfo] = []
+
+            if drawing.kind == .platter && resolvedTarget.isDesktopTarget, let incomingRect = drawing.rect {
+                let candidates = list.filter { existing in
+                    guard existing.drawing.kind == .platter else { return false }
+                    if existing.drawing.id == drawing.id {
+                        // Unconditional same-ID replacement in the display namespace: preserve contained
+                        // labels only for same-owner pure style upserts at the exact same rect; otherwise
+                        // (moved/resized or cross-PID takeover of the same ID) cascade old labels cleanly.
+                        let sameOwner = Self.areOwnerPIDsCompatible(existing.drawing.ownerPID, drawing.ownerPID)
+                        return !(sameOwner && existing.drawing.boundingRect.equalTo(incomingRect))
+                    }
+                    guard Self.areOwnerPIDsCompatible(existing.drawing.ownerPID, drawing.ownerPID) else {
+                        return false
+                    }
+                    return Self.shouldReplaceOverlappingPlatter(
+                        existingRect: existing.drawing.boundingRect,
+                        incomingRect: incomingRect
+                    )
+                }
+                if !candidates.isEmpty {
+                    let replacedIDs = Set(candidates.map(\.drawing.id))
+                    let survivingPlatters: [(rect: CGRect, ownerPID: pid_t?)] = list
+                        .filter { $0.drawing.kind == .platter && !replacedIDs.contains($0.drawing.id) }
+                        .map { (rect: $0.drawing.boundingRect, ownerPID: $0.drawing.ownerPID) }
+                    var removedLabelIDSet = Set<String>()
+
+                    for oldNode in candidates {
+                        let oldRect = oldNode.drawing.boundingRect
+                        let oldPID = oldNode.drawing.ownerPID
+                        for labelNode in list where labelNode.drawing.kind == .label {
+                            guard !removedLabelIDSet.contains(labelNode.drawing.id) else { continue }
+                            if Self.shouldCascadeDeleteLabel(
+                                labelNode.drawing,
+                                withRemovedPlatterRect: oldRect,
+                                platterOwnerPID: oldPID,
+                                survivingPlatters: survivingPlatters
+                            ) {
+                                removedLabelIDSet.insert(labelNode.drawing.id)
+                            }
+                        }
+                    }
+
+                    list.removeAll { existing in
+                        replacedIDs.contains(existing.drawing.id) || removedLabelIDSet.contains(existing.drawing.id)
+                    }
+                    replaced = candidates.map { oldNode in
+                        let oldPID = oldNode.drawing.ownerPID
+                        let compatibleOtherRects = survivingPlatters
+                            .filter { Self.areOwnerPIDsCompatible(oldPID, $0.ownerPID) }
+                            .map(\.rect)
+                        return ReplacedPlatterInfo(
+                            id: oldNode.drawing.id,
+                            platterRect: oldNode.drawing.boundingRect,
+                            platterOwnerPID: oldPID,
+                            otherPlatterRects: compatibleOtherRects,
+                            target: resolvedTarget
+                        )
+                    }
+                }
+            }
+
             list.removeAll { $0.drawing.id == drawing.id }
             list.append(node)
             nodesByTarget[resolvedTarget] = list
+            return replaced
         }
-        return "Drew \(drawing.kind.rawValue) (id=\(drawing.id))."
+        return ("Drew \(drawing.kind.rawValue) (id=\(drawing.id)).", replacedPlatters)
     }
 
     /// Plain left-click hit test: dismisses the topmost matching annotation and returns `true` (so caller reports `"Dismissed annotation."`).
@@ -625,10 +798,11 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
         }
     }
 
-    /// Updates the picture-space `rect` of a matching `.platter` drawing (case-insensitive ID),
-    /// searching the active desktop/display target first before falling back to other targets.
+    /// Updates the picture-space `rect` of a matching `.platter` drawing (case-insensitive ID).
+    /// When `target` is supplied, mutates strictly within that target without cross-display fallback;
+    /// otherwise searches the active desktop/display target first before falling back to other targets.
     @discardableResult
-    public func updatePlatterRect(id rawID: String, rect: CGRect) -> Bool {
+    public func updatePlatterRect(id rawID: String, rect: CGRect, target: Target? = nil) -> Bool {
         let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty,
               rect.origin.x.isFinite, rect.origin.y.isFinite,
@@ -646,6 +820,9 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
                 nodesByTarget[key] = list
                 return true
             }
+            if let explicitTarget = target {
+                return updateInTarget(resolveTargetLocked(explicitTarget))
+            }
             let activeTarget = resolveTargetLocked(.desktop)
             if updateInTarget(activeTarget) {
                 return true
@@ -659,10 +836,11 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
         }
     }
 
-    /// Updates the picture-space origin of a matching `.label` drawing (case-insensitive ID),
-    /// searching the active desktop/display target first before falling back to other targets.
+    /// Updates the picture-space origin of a matching `.label` drawing (case-insensitive ID).
+    /// When `target` is supplied, mutates strictly within that target without cross-display fallback;
+    /// otherwise searches the active desktop/display target first before falling back to other targets.
     @discardableResult
-    public func updateLabelOrigin(id rawID: String, origin: CGPoint) -> Bool {
+    public func updateLabelOrigin(id rawID: String, origin: CGPoint, target: Target? = nil) -> Bool {
         let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty, origin.x.isFinite, origin.y.isFinite else {
             return false
@@ -681,6 +859,9 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
                 }
                 nodesByTarget[key] = list
                 return true
+            }
+            if let explicitTarget = target {
+                return updateInTarget(resolveTargetLocked(explicitTarget))
             }
             let activeTarget = resolveTargetLocked(.desktop)
             if updateInTarget(activeTarget) {
@@ -713,41 +894,35 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
         }
         let platterRect = list[platterIndex].drawing.boundingRect
         let platterOwnerPID = list[platterIndex].drawing.ownerPID
-        let otherPlatterRects = list
+        let survivingPlatters: [(rect: CGRect, ownerPID: pid_t?)] = list
             .filter { $0.drawing.kind == .platter && $0.drawing.id != normalizedID }
-            .map { $0.drawing.boundingRect }
+            .map { (rect: $0.drawing.boundingRect, ownerPID: $0.drawing.ownerPID) }
+        let compatibleOtherPlatterRects = survivingPlatters
+            .filter { Self.areOwnerPIDsCompatible(platterOwnerPID, $0.ownerPID) }
+            .map(\.rect)
 
-        let expandedPlatter = platterRect.insetBy(dx: -4, dy: -4)
         var removedLabelIDs: [String] = []
         list.removeAll { node in
             if node.drawing.id == normalizedID && node.drawing.kind == .platter {
                 return true
             }
-            guard node.drawing.kind == .label else { return false }
-            if let pPID = platterOwnerPID, let lPID = node.drawing.ownerPID, pPID != lPID {
-                return false
+            if Self.shouldCascadeDeleteLabel(
+                node.drawing,
+                withRemovedPlatterRect: platterRect,
+                platterOwnerPID: platterOwnerPID,
+                survivingPlatters: survivingPlatters
+            ) {
+                removedLabelIDs.append(node.drawing.id)
+                return true
             }
-            let labelRect = node.drawing.boundingRect
-            let origin = node.drawing.rect?.origin ?? node.drawing.points.first ?? labelRect.origin
-            let center = CGPoint(x: labelRect.midX, y: labelRect.midY)
-            let insideRemoved = expandedPlatter.contains(origin) || expandedPlatter.contains(center)
-            guard insideRemoved else { return false }
-            let insideOther = otherPlatterRects.contains { other in
-                let expandedOther = other.insetBy(dx: -4, dy: -4)
-                return expandedOther.contains(origin) || expandedOther.contains(center)
-            }
-            if insideOther {
-                return false
-            }
-            removedLabelIDs.append(node.drawing.id)
-            return true
+            return false
         }
         if list.isEmpty {
             nodesByTarget.removeValue(forKey: key)
         } else {
             nodesByTarget[key] = list
         }
-        return (true, platterRect, platterOwnerPID, otherPlatterRects, key, removedLabelIDs)
+        return (true, platterRect, platterOwnerPID, compatibleOtherPlatterRects, key, removedLabelIDs)
     }
 
     /// Strictly target-scoped atomic removal of a `.platter` drawing and its unshared contained `.label` drawings.
@@ -811,6 +986,7 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
                 nodesByTarget.removeValue(forKey: resolved)
             } else {
                 nodesByTarget.removeAll()
+                coordinateSpacesByDisplay.removeAll()
             }
         }
     }

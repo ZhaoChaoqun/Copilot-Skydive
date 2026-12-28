@@ -100,8 +100,8 @@ public final class DesktopCanvasPanelController {
     private let inkCloseController: InkCloseHoverController
     private let narrationCapsuleController: NarrationCapsulePanelController
 
-    private var platterPanels: [String: InteractiveOverlayPanel] = [:]
-    private var platterMoveObservers: [String: NSObjectProtocol] = [:]
+    private var platterPanels: [GlassPlatterSemanticKey: InteractiveOverlayPanel] = [:]
+    private var platterMoveObservers: [GlassPlatterSemanticKey: NSObjectProtocol] = [:]
     private var canvasPanels: [String: (panel: InteractiveOverlayPanel, geometry: CanvasGeometryModel)] = [:]
     private var canvasMoveObservers: [String: NSObjectProtocol] = [:]
 
@@ -124,8 +124,17 @@ public final class DesktopCanvasPanelController {
         canvasPanels[id]?.panel
     }
 
-    internal func glassPlatterPanelForTesting(id: String) -> NSPanel? {
-        platterPanels[id]
+    internal func glassPlatterPanelForTesting(id: String, displayID: CGDirectDisplayID? = nil) -> NSPanel? {
+        let normalized = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let targetDisplay = normalizedDisplayID(displayID) {
+            return platterPanels[GlassPlatterSemanticKey(id: normalized, displayID: targetDisplay)]
+        }
+        if let activeDisplay = normalizedDisplayID(state.activeCapturedDisplayID),
+           let activeMatch = platterPanels[GlassPlatterSemanticKey(id: normalized, displayID: activeDisplay)] {
+            return activeMatch
+        }
+        return platterPanels[GlassPlatterSemanticKey(id: normalized, displayID: nil)]
+            ?? platterPanels.first(where: { $0.key.id == normalized })?.value
     }
 
     internal func dismissInkCloseTargetForTesting(_ target: InkCloseTarget) {
@@ -464,19 +473,20 @@ public final class DesktopCanvasPanelController {
             return
         }
         let visible = state.visibleDesktopPlatters
-        let visibleIDs = Set(visible.map(\.id))
+        let visibleKeys = Set(visible.map(\.semanticKey))
 
-        for (id, panel) in platterPanels where !visibleIDs.contains(id) {
+        for (key, panel) in platterPanels where !visibleKeys.contains(key) {
             panel.orderOut(nil)
-            if let obs = platterMoveObservers.removeValue(forKey: id) {
+            if let obs = platterMoveObservers.removeValue(forKey: key) {
                 NotificationCenter.default.removeObserver(obs)
             }
-            platterPanels.removeValue(forKey: id)
+            platterPanels.removeValue(forKey: key)
         }
 
         for platter in visible {
+            let platterKey = platter.semanticKey
             let targetFrame = cgRectToAppKit(platter.screenRect)
-            if let existing = platterPanels[platter.id] {
+            if let existing = platterPanels[platterKey] {
                 var needsShadowInvalidation = false
                 if abs(existing.frame.width - targetFrame.width) > 1.0
                     || abs(existing.frame.height - targetFrame.height) > 1.0
@@ -511,29 +521,33 @@ public final class DesktopCanvasPanelController {
                 Self.configureBasePanel(panel, ignoresMouseEvents: false, movableByBackground: true)
                 panel.hasShadow = true
                 panel.level = resolveOverlayWindowLevel(NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue - 2))
-                let platterID = platter.id
                 let host = NSHostingView(
                     rootView: GlassPlatterPanelView(
                         state: state,
-                        platterID: platterID
+                        platterKey: platterKey
                     )
                 )
                 Self.attach(hostingView: host, to: panel, clippedCornerRadius: platter.cornerRadius)
                 panel.invalidateShadow()
-                platterPanels[platterID] = panel
-                platterMoveObservers[platterID] = NotificationCenter.default.addObserver(
+                platterPanels[platterKey] = panel
+                platterMoveObservers[platterKey] = NotificationCenter.default.addObserver(
                     forName: NSWindow.didMoveNotification,
                     object: panel,
                     queue: .main
                 ) { [weak self] _ in
                     Task { @MainActor [weak self] in
                         guard let self,
-                              let movedPanel = self.platterPanels[platterID],
+                              let movedPanel = self.platterPanels[platterKey],
                               (NSEvent.pressedMouseButtons & 1) != 0 else { return }
                         self.inkCloseController.hideImmediately()
                         let newCG = self.appKitRectToCG(movedPanel.frame)
                         let desktopCG = self.appKitRectToCG(self.geometry.panelFrame)
-                        self.state.moveGlassPlatter(id: platterID, toScreenOrigin: newCG.origin, desktopBounds: desktopCG)
+                        self.state.moveGlassPlatter(
+                            id: platterKey.id,
+                            toScreenOrigin: newCG.origin,
+                            desktopBounds: desktopCG,
+                            displayID: platterKey.displayID ?? self.state.activeCapturedDisplayID
+                        )
                         self.syncOwnAuxiliaryWindows()
                     }
                 }

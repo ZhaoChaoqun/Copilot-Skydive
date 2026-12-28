@@ -251,6 +251,12 @@ public enum SFSymbolRichText {
     }
 }
 
+/// Normalizes a CoreGraphics display ID so `0` (legacy/untagged) and `nil` map identically to `nil`.
+public func normalizedDisplayID(_ raw: CGDirectDisplayID?) -> CGDirectDisplayID? {
+    guard let raw, raw != 0 else { return nil }
+    return raw
+}
+
 /// Origin layer of a projected `FloatingLabel`, distinguishing vector `label` drawings from `ink text1` replies
 /// without relying on string ID prefixes.
 public enum FloatingLabelSource: String, Codable, Equatable, Sendable {
@@ -259,14 +265,24 @@ public enum FloatingLabelSource: String, Codable, Equatable, Sendable {
 }
 
 /// Composite semantic identity for `FloatingLabel` reconciliation and SwiftUI view identity so
-/// same-ID `.drawing` and `.ink` labels never overwrite or collide with each other.
+/// same-ID `.drawing` and `.ink` labels or same-ID labels across distinct canvases/displays never collide.
 public struct FloatingLabelSemanticKey: Hashable, Sendable {
     public let source: FloatingLabelSource
     public let id: String
+    public let canvasID: String?
+    public let displayID: CGDirectDisplayID?
 
-    public init(source: FloatingLabelSource, id: String) {
+    public init(
+        source: FloatingLabelSource,
+        id: String,
+        canvasID: String? = nil,
+        displayID: CGDirectDisplayID? = nil
+    ) {
         self.source = source
-        self.id = id
+        self.id = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmedCanvas = canvasID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.canvasID = (trimmedCanvas?.isEmpty == false) ? trimmedCanvas : nil
+        self.displayID = self.canvasID == nil ? normalizedDisplayID(displayID) : nil
     }
 }
 
@@ -322,7 +338,9 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
     public var semanticKey: FloatingLabelSemanticKey {
         FloatingLabelSemanticKey(
             source: source,
-            id: id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            id: id,
+            canvasID: canvasID,
+            displayID: displayID
         )
     }
 
@@ -366,7 +384,7 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
         let trimmedCanvas = canvasID?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.canvasID = (trimmedCanvas?.isEmpty == false) ? trimmedCanvas : nil
         self.attachedAppPID = (attachedAppPID ?? 0) > 0 ? attachedAppPID : nil
-        self.displayID = (displayID ?? 0) != 0 ? displayID : nil
+        self.displayID = normalizedDisplayID(displayID)
         self.isStreaming = isStreaming
         self.source = source
         let trimmedName = persistentName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -409,6 +427,20 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
     }
 }
 
+/// Composite semantic identity for `GlassPlatter` reconciliation across canvases and displays.
+public struct GlassPlatterSemanticKey: Hashable, Sendable {
+    public let id: String
+    public let canvasID: String?
+    public let displayID: CGDirectDisplayID?
+
+    public init(id: String, canvasID: String? = nil, displayID: CGDirectDisplayID? = nil) {
+        self.id = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmedCanvas = canvasID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.canvasID = (trimmedCanvas?.isEmpty == false) ? trimmedCanvas : nil
+        self.displayID = self.canvasID == nil ? normalizedDisplayID(displayID) : nil
+    }
+}
+
 /// Interactive draggable Liquid Glass backing container (`platter x1 y1 x2 y2 [tint] [radius] [id] [canvas]`).
 public struct GlassPlatter: Identifiable, Equatable, Codable, Sendable {
     public let id: String
@@ -420,6 +452,10 @@ public struct GlassPlatter: Identifiable, Equatable, Codable, Sendable {
     public var attachedAppPID: pid_t?
     /// Optional CoreGraphics display ID (`nil` = untagged / primary display).
     public var displayID: CGDirectDisplayID?
+
+    public var semanticKey: GlassPlatterSemanticKey {
+        GlassPlatterSemanticKey(id: id, canvasID: canvasID, displayID: displayID)
+    }
 
     public init(
         id: String,
@@ -442,7 +478,7 @@ public struct GlassPlatter: Identifiable, Equatable, Codable, Sendable {
         let trimmedCanvas = canvasID?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.canvasID = (trimmedCanvas?.isEmpty == false) ? trimmedCanvas : nil
         self.attachedAppPID = (attachedAppPID ?? 0) > 0 ? attachedAppPID : nil
-        self.displayID = (displayID ?? 0) != 0 ? displayID : nil
+        self.displayID = normalizedDisplayID(displayID)
     }
 }
 
@@ -561,7 +597,7 @@ public struct DrawnShapeSemanticKey: Hashable, Sendable {
     public init(shapeID: String, canvasID: String?, displayID: CGDirectDisplayID?) {
         self.shapeID = shapeID
         self.canvasID = canvasID
-        self.displayID = displayID
+        self.displayID = normalizedDisplayID(displayID)
     }
 }
 
@@ -670,7 +706,7 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
         let trimmedCanvas = canvasID?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.canvasID = (trimmedCanvas?.isEmpty == false) ? trimmedCanvas : nil
         self.attachedAppPID = (attachedAppPID ?? 0) > 0 ? attachedAppPID : nil
-        self.displayID = (displayID ?? 0) != 0 ? displayID : nil
+        self.displayID = normalizedDisplayID(displayID)
         self.trackFace = trackFace
         let trimmedAnchor = faceAnchorID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.faceAnchorID = (trimmedAnchor?.isEmpty == false) ? trimmedAnchor : nil
@@ -850,11 +886,10 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
             }
             return cid
         }()
-        let normalizedDisplayID: CGDirectDisplayID? = (displayID ?? 0) != 0 ? displayID : nil
         return DrawnShapeSemanticKey(
             shapeID: normalizedShapeID,
             canvasID: normalizedCanvasID,
-            displayID: normalizedDisplayID
+            displayID: normalizedDisplayID(displayID)
         )
     }
 

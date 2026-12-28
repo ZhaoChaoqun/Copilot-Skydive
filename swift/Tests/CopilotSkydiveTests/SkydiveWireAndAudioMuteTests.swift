@@ -202,125 +202,11 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         )
     }
 
-    // MARK: - 1. EnvConfig Pointer Marker Default & Opt-In
+    // MARK: - 1. EnvConfig Default Backend
 
-    func testEnvConfigPointerMarkerDefaultAndOptOut() {
+    func testEnvConfigDefaultBackendIsResponsesDirect() {
         let defaults = EnvConfig(values: [:])
         XCTAssertEqual(defaults.backend, "responses-direct")
-        XCTAssertFalse(defaults.pointerMarkerEnabled)
-
-        XCTAssertTrue(EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "1"]).pointerMarkerEnabled)
-        XCTAssertTrue(EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "true"]).pointerMarkerEnabled)
-        XCTAssertFalse(EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]).pointerMarkerEnabled)
-        XCTAssertFalse(EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "false"]).pointerMarkerEnabled)
-    }
-
-    // MARK: - 2. PointerMarkerAnnotator Pixel-Level & Immutability Verification
-
-    func testPointerMarkerAnnotatorDrawsVividRedCrosshairAndWhiteHaloOnWhiteAndBlackImages() throws {
-        let targetPoint = CGPoint(x: 220, y: 140)
-
-        // 1. Solid white background (light UI)
-        let whiteImage = try makeSolidImage(width: 640, height: 400, r: 255, g: 255, b: 255)
-        let annotatedWhite = try XCTUnwrap(PointerMarkerAnnotator.annotate(cgImage: whiteImage, imagePoint: targetPoint))
-        XCTAssertGreaterThan(annotatedWhite.count, 100)
-        XCTAssertEqual(annotatedWhite[0], 0xFF)
-        XCTAssertEqual(annotatedWhite[1], 0xD8)
-
-        let decodedWhite = try decodeRGBABytes(fromJPEG: annotatedWhite)
-        XCTAssertEqual(decodedWhite.width, 640)
-        XCTAssertEqual(decodedWhite.height, 400)
-
-        let redOnWhite = countMatchingPixels(
-            in: decodedWhite,
-            around: Int(targetPoint.x),
-            centerY: Int(targetPoint.y),
-            radius: 26,
-            predicate: { r, g, b in r > 180 && g < 85 && b < 85 }
-        )
-        XCTAssertGreaterThan(redOnWhite, 80, "Expected vivid red crosshair pixels around (220,140) on white background")
-
-        // Verify non-inverted top-left Y orientation: mirror Y (400 - 140 = 260) must have 0 red pixels.
-        let redAtMirroredY = countMatchingPixels(
-            in: decodedWhite,
-            around: Int(targetPoint.x),
-            centerY: 400 - Int(targetPoint.y),
-            radius: 20,
-            predicate: { r, g, b in r > 180 && g < 85 && b < 85 }
-        )
-        XCTAssertEqual(redAtMirroredY, 0, "Crosshair must be drawn at top-left y=140, not inverted y=260")
-
-        // Far corner must remain white (unmodified).
-        let cornerWhite = pixelRGB(in: decodedWhite, x: 10, y: 10)
-        XCTAssertGreaterThan(cornerWhite.r, 240)
-        XCTAssertGreaterThan(cornerWhite.g, 240)
-        XCTAssertGreaterThan(cornerWhite.b, 240)
-
-        // 2. Solid black background (dark UI): must show BOTH vivid red reticle AND white outer halo!
-        let blackImage = try makeSolidImage(width: 640, height: 400, r: 0, g: 0, b: 0)
-        let annotatedBlack = try XCTUnwrap(PointerMarkerAnnotator.annotate(cgImage: blackImage, imagePoint: targetPoint))
-        let decodedBlack = try decodeRGBABytes(fromJPEG: annotatedBlack)
-
-        let redOnBlack = countMatchingPixels(
-            in: decodedBlack,
-            around: Int(targetPoint.x),
-            centerY: Int(targetPoint.y),
-            radius: 26,
-            predicate: { r, g, b in r > 180 && g < 85 && b < 85 }
-        )
-        let whiteHaloOnBlack = countMatchingPixels(
-            in: decodedBlack,
-            around: Int(targetPoint.x),
-            centerY: Int(targetPoint.y),
-            radius: 30,
-            predicate: { r, g, b in r > 200 && g > 200 && b > 200 }
-        )
-        XCTAssertGreaterThan(redOnBlack, 80, "Expected vivid red crosshair pixels on black background")
-        XCTAssertGreaterThan(whiteHaloOnBlack, 80, "Expected white contrast halo pixels around red crosshair on black background")
-
-        // Far corner remains black.
-        let cornerBlack = pixelRGB(in: decodedBlack, x: 10, y: 10)
-        XCTAssertLessThan(cornerBlack.r, 15)
-        XCTAssertLessThan(cornerBlack.g, 15)
-        XCTAssertLessThan(cornerBlack.b, 15)
-    }
-
-    func testPointerMarkerAnnotatorJPEGOverloadClampingFrameImmutabilityAndSpeed() throws {
-        // JPEG Data overload + safe clamping of out-of-bounds coordinates
-        let frame = try makeCapturedFrame(width: 640, height: 400, screenWidth: 1280, screenHeight: 800, r: 20, g: 20, b: 20)
-        let originalJPEGCopy = Data(frame.jpegData)
-
-        let clampedNeg = try XCTUnwrap(PointerMarkerAnnotator.annotate(jpegData: frame.jpegData, imagePoint: CGPoint(x: -50, y: -25)))
-        let clampedFar = try XCTUnwrap(PointerMarkerAnnotator.annotate(jpegData: frame.jpegData, imagePoint: CGPoint(x: 9999, y: 9999)))
-        XCTAssertEqual(clampedNeg[0], 0xFF)
-        XCTAssertEqual(clampedNeg[1], 0xD8)
-        XCTAssertEqual(clampedFar[0], 0xFF)
-        XCTAssertEqual(clampedFar[1], 0xD8)
-
-        // Frame overload maps screen (640, 400) -> image (320, 200) and NEVER mutates frame.jpegData.
-        let annotatedFrameJPEG = try XCTUnwrap(PointerMarkerAnnotator.annotate(frame: frame, screenPoint: CGPoint(x: 640, y: 400)))
-        XCTAssertEqual(frame.jpegData, originalJPEGCopy, "PointerMarkerAnnotator must NEVER mutate frame.jpegData")
-        XCTAssertNotEqual(annotatedFrameJPEG, frame.jpegData)
-        XCTAssertEqual(PointerMarkerAnnotator.markerHint(screenPoint: CGPoint(x: 640, y: 400)), "red_crosshair_at_(640,400)")
-
-        let decoded = try decodeRGBABytes(fromJPEG: annotatedFrameJPEG)
-        let redAtProjectedCenter = countMatchingPixels(
-            in: decoded,
-            around: 320,
-            centerY: 200,
-            radius: 24,
-            predicate: { r, g, b in r > 180 && g < 85 && b < 85 }
-        )
-        XCTAssertGreaterThan(redAtProjectedCenter, 80)
-
-        // Speed check on a 640x400 image (warm + timed loop)
-        _ = PointerMarkerAnnotator.annotate(cgImage: frame.cgImage, imagePoint: CGPoint(x: 320, y: 200))
-        let start = CFAbsoluteTimeGetCurrent()
-        for _ in 0..<10 {
-            _ = PointerMarkerAnnotator.annotate(cgImage: frame.cgImage, imagePoint: CGPoint(x: 320, y: 200))
-        }
-        let avgMs = ((CFAbsoluteTimeGetCurrent() - start) * 1000.0) / 10.0
-        XCTAssertLessThan(avgMs, 40.0, "PointerMarkerAnnotator average latency (\(avgMs)ms) should stay fast")
     }
 
     // MARK: - 3. ReplyStreamParser Streaming, Reset, Code Fences & Incremental Polylines
@@ -685,17 +571,11 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let continuation = await transport.userTexts[1]
         let outboundJPEG = try XCTUnwrap(continuation.attachedJPEG)
         XCTAssertEqual(postFrame.jpegData, postOriginalBytes, "DesktopSession must NEVER mutate stored frame JPEG")
-        XCTAssertNotEqual(outboundJPEG, postOriginalBytes)
-
-        let decoded = try decodeRGBABytes(fromJPEG: outboundJPEG)
-        let redPixels = countMatchingPixels(
-            in: decoded,
-            around: 220,
-            centerY: 140,
-            radius: 26,
-            predicate: { r, g, b in r > 180 && g < 85 && b < 85 }
+        XCTAssertEqual(outboundJPEG, postOriginalBytes, "PointerMarkerAnnotator removed (#121): outbound JPEG must remain raw and unannotated")
+        XCTAssertTrue(
+            continuation.text.contains("Last pointer: click at (220,140) in picture px"),
+            "Expected picture-pixel pointer hint in continuation header, got:\n\(continuation.text)"
         )
-        XCTAssertGreaterThan(redPixels, 80, "Expected red crosshair at projected image (220,140)")
     }
 
     @MainActor
@@ -988,7 +868,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let rawOriginalBytes = Data(postFrame.jpegData)
         let transport = RecordingMockTransport()
         let cfg = EnvConfig(values: [:])
-        XCTAssertFalse(cfg.pointerMarkerEnabled)
 
         let session = DesktopSession(
             state: AppState(),
@@ -1019,7 +898,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
         let cont1 = await transport.userTexts[1]
         XCTAssertEqual(cont1.attachedJPEG, rawOriginalBytes, "Default pointerMarkerEnabled=false must send raw unannotated JPEG")
-        XCTAssertNil(session.lastOutboundAnnotatedJPEG)
         XCTAssertTrue(
             cont1.text.contains("Last pointer: click at (220,140) in picture px"),
             "Expected exact picture-pixel hint in continuation header, got:\n\(cont1.text)"
@@ -1090,7 +968,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let captureCount = SharedLockedBox<Int>(0)
         let transport = RecordingMockTransport()
         let cfg = EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "1"])
-        XCTAssertTrue(cfg.pointerMarkerEnabled)
 
         let session = DesktopSession(
             state: AppState(),
@@ -1114,7 +991,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let initialSent = await waitUntil { await transport.userTexts.count == 1 }
         XCTAssertTrue(initialSent)
 
-        // Batch 1: pointer click with SKYDIVE_POINTER_MARKER=1 annotates JPEG AND must still record SleepScreenSnapshot.
+        // Batch 1: pointer click keeps raw unannotated JPEG (even if legacy env var is set) AND records SleepScreenSnapshot.
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("move 220,140\nclick\n"))
         session.dispatchEventForTesting(.responseDone)
@@ -1122,17 +999,8 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(cont1Sent)
 
         let cont1 = await transport.userTexts[1]
-        let annotatedJPEG = try XCTUnwrap(cont1.attachedJPEG)
-        XCTAssertNotEqual(annotatedJPEG, postClickOriginalBytes, "SKYDIVE_POINTER_MARKER=1 must annotate outbound JPEG")
-        let decoded = try decodeRGBABytes(fromJPEG: annotatedJPEG)
-        let redPixels = countMatchingPixels(
-            in: decoded,
-            around: 220,
-            centerY: 140,
-            radius: 26,
-            predicate: { r, g, b in r > 180 && g < 85 && b < 85 }
-        )
-        XCTAssertGreaterThan(redPixels, 80, "Opt-in pointer marker must render red crosshair at (220,140)")
+        let outboundJPEG = try XCTUnwrap(cont1.attachedJPEG)
+        XCTAssertEqual(outboundJPEG, postClickOriginalBytes, "PointerMarkerAnnotator removed (#121): outbound JPEG must remain unannotated")
         XCTAssertTrue(cont1.text.contains("Last pointer: click at (220,140) in picture px"))
 
         // Batch 2: sleep-only batch on unchanged screen MUST deduplicate even though Batch 1 JPEG was annotated!
@@ -1204,7 +1072,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(cont1Sent)
         XCTAssertNotNil(session.lastPointerScreenPoint)
         let cont1JPEG = await transport.userTexts[1].attachedJPEG
-        XCTAssertNotEqual(cont1JPEG, rawOriginalBytes)
+        XCTAssertEqual(cont1JPEG, rawOriginalBytes)
+        let cont1Text = await transport.userTexts[1].text
+        XCTAssertTrue(cont1Text.contains("Last pointer: click at (220,140) in picture px"))
 
         // Turn 2: pure keyboard `hold cmd` + `release` must NOT mark pointer batch or draw stale crosshair.
         session.dispatchEventForTesting(.responseCreated)
@@ -1331,10 +1201,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(display1Rect.contains(ptrOnDisplay1))
         XCTAssertFalse(display2Rect.contains(ptrOnDisplay1))
 
-        // Direct guard check: even with an explicit pointer screen point and `SKYDIVE_POINTER_MARKER=1`,
-        // an out-of-bounds pointer on Display 1 must never be clamped onto Display 2's edge.
-        let unannotatedDisplay2 = session.annotateOutboundJPEGIfNeeded(for: frame2, pointerScreenPoint: ptrOnDisplay1)
-        XCTAssertEqual(unannotatedDisplay2, frame2OriginalBytes, "Out-of-bounds pointer must not draw a clamped edge crosshair")
+        // Direct guard check: an out-of-bounds pointer on Display 1 must never produce a clamped Display 2 hint
+        // and Display 2's raw JPEG stays unmutated.
+        XCTAssertEqual(frame2.jpegData, frame2OriginalBytes)
         XCTAssertNil(
             DesktopSession.formatLastPointerHint(
                 action: .click,
@@ -1386,7 +1255,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertNil(toolCalls[3]["screen_y"], "Thumbnail peek click must NOT log previous physical cursor screen_y")
 
         // Turn 2: committing a real move inside Display 2's main view DOES emit Display 2 picture-pixel hint
-        // and draws the opt-in crosshair at (640,360).
+        // while keeping outbound JPEG raw and unannotated (#121).
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("move 640,360\n"))
         session.dispatchEventForTesting(.responseDone)
@@ -1408,7 +1277,7 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             radius: 26,
             predicate: { r, g, b in r > 180 && g < 85 && b < 85 }
         )
-        XCTAssertGreaterThan(commitRedPixels, 80, "Opt-in crosshair must render on Display 2 after real pointer commit")
+        XCTAssertEqual(commitRedPixels, 0, "PointerMarkerAnnotator removed (#121): Display 2 JPEG must contain zero red crosshair pixels")
     }
 
     @MainActor

@@ -507,9 +507,11 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     /// Pure state machine for SCStream 32×20 motion-stabilized early capture.
     /// Evaluates successive 32×20 luma thumbnails via local `max-block diff` (`4×4` tiles):
     /// - When frame `sequence` is provided (live 15 fps `SCStream`), repeated polls of the exact same
-    ///   `sequence` do NOT count as new stable frames; stabilization requires either `requiredStableFrames`
-    ///   new distinct sequences below `settleThreshold`, or a full no-damage quiet window (`noDamageQuietMs`,
-    ///   default `95ms`) after `sawMotion || elapsedMs >= minFloorMs`.
+    ///   `sequence` do NOT count as new stable frames.
+    /// - Fast `requiredStableFrames` (default `1` distinct quiet sequence) early exit triggers ONLY
+    ///   after actual visual motion was observed (`sawMotion == true`) and then settled.
+    /// - When `sawMotion == false`, stabilization requires the full quiet window (`max(minFloorMs, noDamageQuietMs)`,
+    ///   default `95ms`) so a stray low-diff frame at ~32ms before an action renders never cuts capture short.
     /// - When `sequence` is `nil` (unsequenced test double), each poll counts as an independent frame.
     public struct MotionStabilizationDetector: Sendable {
         public static let defaultPollIntervalMs: Double = 16.0
@@ -518,7 +520,10 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         public static let defaultNoDamageQuietMs: Double = 95.0
         public static let defaultMotionThreshold: Double = 4.0
         public static let defaultSettleThreshold: Double = 3.0
-        public static let defaultRequiredStableFrames: Int = 2
+        /// Calibrated for live 15 fps `SCStream` (~66.7ms/frame): requiring 1 distinct quiet
+        /// sequence after `sawMotion == true` allows genuine early settle within `defaultMaxWaitMs`
+        /// (120ms), whereas 2 sequences (~133ms) always hit the cap.
+        public static let defaultRequiredStableFrames: Int = 1
 
         public enum StepResult: Equatable, Sendable {
             case keepWaiting
@@ -536,7 +541,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         private let baselineThumb: [UInt8]
         private var previousThumb: [UInt8]
         private var lastSequence: UInt64?
-        private var lastSequenceChangeElapsedMs: Double = 0.0
+        private var lastNonQuietElapsedMs: Double = 0.0
         public private(set) var sawMotion: Bool = false
         public private(set) var consecutiveStableFrames: Int = 0
         public private(set) var lastMaxBlockMAD: Double = 0.0
@@ -571,7 +576,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             }
             previousThumb = currentThumb
             lastSequence = sequence
-            lastSequenceChangeElapsedMs = 0.0
+            lastNonQuietElapsedMs = 0.0
         }
 
         public mutating func observe(
@@ -579,11 +584,13 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             currentThumb: [UInt8],
             sequence: UInt64? = nil
         ) -> StepResult {
+            let staticQuietFloorMs = max(minFloorMs, noDamageQuietMs)
+
             // Live 15 fps SCStream mode: ignore repeated polls of the exact same sequence buffer
             // until either a new distinct sequence arrives or a full no-damage quiet window elapses.
             if let seq = sequence, let prevSeq = lastSequence, seq == prevSeq {
-                if (sawMotion || elapsedMs >= minFloorMs),
-                   (elapsedMs - lastSequenceChangeElapsedMs) >= noDamageQuietMs {
+                let requiredQuiet = sawMotion ? noDamageQuietMs : staticQuietFloorMs
+                if (elapsedMs - lastNonQuietElapsedMs) >= requiredQuiet {
                     lastMaxBlockMAD = 0.0
                     return .stabilizedEarly
                 }
@@ -603,14 +610,22 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
                 consecutiveStableFrames += 1
             } else {
                 consecutiveStableFrames = 0
+                lastNonQuietElapsedMs = elapsedMs
             }
             previousThumb = currentThumb
             if let seq = sequence {
                 lastSequence = seq
-                lastSequenceChangeElapsedMs = elapsedMs
             }
 
-            if consecutiveStableFrames >= requiredStableFrames && (sawMotion || elapsedMs >= minFloorMs) {
+            // Fast 1-frame settle requires observed visual motion; without motion, enforce the
+            // full quiet window since the last non-quiet frame so neither stray quiet frames nor
+            // intermediate repaints (settleThreshold <= MAD < motionThreshold) cut capture short.
+            if sawMotion && consecutiveStableFrames >= requiredStableFrames {
+                return .stabilizedEarly
+            }
+            if !sawMotion
+                && consecutiveStableFrames >= requiredStableFrames
+                && (elapsedMs - lastNonQuietElapsedMs) >= staticQuietFloorMs {
                 return .stabilizedEarly
             }
             if elapsedMs >= maxWaitMs {
@@ -961,125 +976,6 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             )
         }
         return fullFrame
-    }
-
-    /// Captures a frame and renders the red crosshair directly on the resized `CGImage` before
-    /// encoding JPEG ONCE (zero JPEG encode -> decode -> re-encode round-trip).
-    /// Returns both the clean `CapturedFrame` (with unmutated `cgImage`) and the annotated JPEG bytes.
-    public func captureAnnotatedFrame(
-        screenPoint: CGPoint,
-        fresh: Bool = true,
-        maxWidth: Int? = nil,
-        mode: CaptureQualityMode = .standard,
-        jpegQuality: CGFloat? = nil
-    ) async throws -> (frame: CapturedFrame, annotatedJPEG: Data) {
-        let (displayID, bounds) = activeDisplayBounds()
-        let targetW = max(320, maxWidth ?? mode.maxWidth)
-        let effectiveQuality: CGFloat = jpegQuality ?? max(mode.jpegQuality, 0.78)
-        let backingScale = Self.backingScaleFactor(for: displayID)
-
-        if !fresh {
-            await requestStream(for: displayID)?.value
-            let (pb, ts, tsMono, dispMatch, ringWidth, filterIsCurrent) = lock.withLock {
-                (latestPixelBuffer, latestTimestamp, latestTimestampMonotonic, streamDisplayID == displayID, streamPixelWidth, streamFilterIsCurrent)
-            }
-            let minRequiredWidth = min(targetW, max(1, Int(round(bounds.width * backingScale))))
-            if dispMatch, filterIsCurrent, ringWidth >= minRequiredWidth, let pb, (CFAbsoluteTimeGetCurrent() - ts) < 0.45,
-               let rawCG = makeCGImage(from: pb) {
-                return try buildAnnotatedFrameSinglePass(
-                    rawImage: rawCG,
-                    displayID: displayID,
-                    bounds: bounds,
-                    backingScale: backingScale,
-                    maxWidth: targetW,
-                    jpegQuality: effectiveQuality,
-                    screenPoint: screenPoint,
-                    capturedAtMonotonic: tsMono > 0 ? tsMono : ProcessInfo.processInfo.systemUptime
-                )
-            }
-        }
-
-        let captureStartedMonotonic = ProcessInfo.processInfo.systemUptime
-        let rawCG = try await captureRawScreenshot(
-            displayID: displayID,
-            backingScale: backingScale,
-            targetWidth: targetW,
-            captureNativeResolution: false
-        )
-        return try buildAnnotatedFrameSinglePass(
-            rawImage: rawCG,
-            displayID: displayID,
-            bounds: bounds,
-            backingScale: backingScale,
-            maxWidth: targetW,
-            jpegQuality: effectiveQuality,
-            screenPoint: screenPoint,
-            capturedAtMonotonic: captureStartedMonotonic
-        )
-    }
-
-    /// Fused single-encode helper usable both live and in offline tests:
-    /// scales `rawImage` (if needed), computes the luma thumbnail, draws the red crosshair directly
-    /// onto an outbound copy of the `CGImage`, and encodes JPEG ONCE (leaving `frame.cgImage` unmutated).
-    public func buildAnnotatedFrameSinglePass(
-        rawImage: CGImage,
-        displayID: CGDirectDisplayID,
-        bounds: CGRect,
-        backingScale: Double = 1.0,
-        maxWidth: Int = ScreenCaptureManager.defaultMaxWidth,
-        jpegQuality: CGFloat = 0.78,
-        screenPoint: CGPoint,
-        captureWindowContext: Bool = true,
-        capturedAtMonotonic: CFAbsoluteTime = ProcessInfo.processInfo.systemUptime
-    ) throws -> (frame: CapturedFrame, annotatedJPEG: Data) {
-        let finalImg: CGImage
-        if rawImage.width > maxWidth {
-            let newH = max(1, Int(round(Double(rawImage.height) * Double(maxWidth) / Double(rawImage.width))))
-            finalImg = resizeCGImage(rawImage, width: maxWidth, height: newH) ?? rawImage
-        } else {
-            finalImg = rawImage
-        }
-
-        let thumb = makeLumaThumbnail(finalImg, w: 32, h: 20)
-        let geo = DisplayGeometry(
-            displayID: displayID,
-            originX: bounds.origin.x,
-            originY: bounds.origin.y,
-            screenWidth: bounds.size.width,
-            screenHeight: bounds.size.height,
-            imageWidth: finalImg.width,
-            imageHeight: finalImg.height,
-            backingScaleFactor: backingScale
-        )
-        let imagePoint = geo.toImage(
-            screenX: Double(screenPoint.x),
-            screenY: Double(screenPoint.y)
-        )
-        guard let annotatedJPEG = PointerMarkerAnnotator.annotateAndEncodeSinglePass(
-            cgImage: finalImg,
-            imagePoint: imagePoint,
-            maxWidth: nil,
-            jpegQuality: jpegQuality
-        ) else {
-            throw NSError(domain: "CopilotSkydive.Capture", code: -4, userInfo: [
-                NSLocalizedDescriptionKey: "Single-pass crosshair JPEG encoding failed"
-            ])
-        }
-
-        let winSnap = captureWindowContext ? ActionGate.captureActiveWindowSnapshot() : nil
-        let frame = CapturedFrame(
-            cgImage: finalImg,
-            jpegData: annotatedJPEG,
-            geometry: geo,
-            thumbnail: thumb,
-            capturedAt: CFAbsoluteTimeGetCurrent(),
-            capturedAtMonotonic: capturedAtMonotonic,
-            frameGeneration: captureWindowContext ? ActionGate.shared.currentGeneration : 0,
-            activeWindowID: winSnap?.windowID,
-            activeAppPID: winSnap?.pid,
-            windowFrame: winSnap?.frame
-        )
-        return (frame, annotatedJPEG)
     }
 
     private func resolveContentFilter(for displayID: CGDirectDisplayID) async throws -> (entry: CachedDisplayFilter, fromCache: Bool) {
@@ -1539,8 +1435,9 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     }
 
     /// Observes the live persistent `SCStream` 32×20 luma ring buffer for `targetDisplayID` until
-    /// local `max-block diff` stabilizes across 2 consecutive distinct frames or a full no-damage
-    /// quiet window (capped at 120ms). Uses monotonic `systemUptime` for elapsed tracking.
+    /// local `max-block diff` stabilizes across `defaultRequiredStableFrames` (1) distinct quiet
+    /// sequence or a full no-damage quiet window (capped at 120ms). Uses monotonic `systemUptime`
+    /// for elapsed tracking.
     /// Returns `.unavailable` immediately when `SCStream` is not running, stale, or on another display.
     public func waitForMotionStabilization(
         targetDisplayID: CGDirectDisplayID? = nil,
