@@ -483,7 +483,7 @@ public final class CommandExecutor: @unchecked Sendable {
                     },
                     emitStep: { waypoint in
                         if let btn = heldButton {
-                            VirtualInput.postMouseDrag(
+                            try VirtualInput.postMouseDrag(
                                 to: waypoint,
                                 button: btn,
                                 flags: heldFlags,
@@ -491,7 +491,7 @@ public final class CommandExecutor: @unchecked Sendable {
                                 physicalMonitor: self.physicalMonitor
                             )
                         } else {
-                            VirtualInput.warpAndMoveCursor(
+                            try VirtualInput.warpAndMoveCursor(
                                 to: waypoint,
                                 flags: heldFlags,
                                 postEvents: postEvents,
@@ -517,6 +517,9 @@ public final class CommandExecutor: @unchecked Sendable {
             }
         }
 
+        if case .failure(.userInputConflict) = execResult {
+            _ = releaseAllHeldInputs()
+        }
         let (steps, duration, cancelled) = try execResult.get()
         if cancelled {
             _ = releaseAllHeldInputs()
@@ -581,7 +584,7 @@ public final class CommandExecutor: @unchecked Sendable {
             do {
                 try ExecutionPermit.checkDispatch(commit: requiresBarrier)
                 if postEvents {
-                    VirtualInput.warpAndMoveCursor(
+                    try VirtualInput.warpAndMoveCursor(
                         to: screenPoint,
                         flags: flags,
                         postEvents: true,
@@ -664,9 +667,11 @@ public final class CommandExecutor: @unchecked Sendable {
         let res = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
             do {
                 if postEvents {
-                    let ev = VirtualInput.makeScrollEvent(dy: dy, dx: dx)
+                    guard let ev = VirtualInput.makeScrollEvent(dy: dy, dx: dx) else {
+                        throw DesktopControlError.cannotCreateMouseEvent
+                    }
                     try ExecutionPermit.post(commit: false) {
-                        ev?.post(tap: .cghidEventTap)
+                        ev.post(tap: .cghidEventTap)
                     }
                 } else {
                     try ExecutionPermit.post(commit: false) {}

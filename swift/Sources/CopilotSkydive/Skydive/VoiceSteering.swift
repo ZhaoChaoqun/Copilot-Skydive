@@ -321,7 +321,7 @@ final class ExecutionPermit: @unchecked Sendable {
     func removeBlocker(_ blocker: ExecutionBlocker) {
         let suspended = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
             guard blockers.remove(blocker) != nil else { return [] }
-            guard lifecycle == .active, blockers.isEmpty else { return [] }
+            guard lifecycle == .active else { return [] }
             defer { waiters.removeAll() }
             return Array(waiters.values)
         }
@@ -353,17 +353,22 @@ final class ExecutionPermit: @unchecked Sendable {
         for waiter in suspended { waiter.resume() }
     }
 
-    /// Suspends asynchronously on MainActor without blocking any worker queue.
-    /// Responds immediately to task cancellation and rechecks after wakeup in case
-    /// another blocker won the race.
+    /// Suspends asynchronously on MainActor without blocking any worker queue until
+    /// dispatches with `commit` are no longer blocked, or the permit yields/revokes/cancels.
     @MainActor
-    func waitForCommit() async -> Bool {
-        while isHeld && !Task.isCancelled {
+    func waitForDispatch(commit: Bool) async -> Bool {
+        while !Task.isCancelled {
+            let shouldPark = lock.withLock {
+                lifecycle == .active && blocksDispatchLocked(commit: commit)
+            }
+            guard shouldPark else { break }
             let waiterID = UUID()
             await withTaskCancellationHandler {
                 await withCheckedContinuation { continuation in
                     let parked = lock.withLock {
-                        guard lifecycle == .active, !blockers.isEmpty, !Task.isCancelled else { return false }
+                        guard lifecycle == .active,
+                              blocksDispatchLocked(commit: commit),
+                              !Task.isCancelled else { return false }
                         waiters[waiterID] = continuation
                         return true
                     }
@@ -374,7 +379,15 @@ final class ExecutionPermit: @unchecked Sendable {
                 cancelled?.resume()
             }
         }
-        return !Task.isCancelled && lock.withLock { lifecycle == .active && blockers.isEmpty }
+        return !Task.isCancelled && lock.withLock {
+            lifecycle == .active && !blocksDispatchLocked(commit: commit)
+        }
+    }
+
+    /// Convenience forwarder awaiting commit-barrier clearance (`commit: true`).
+    @MainActor
+    func waitForCommit() async -> Bool {
+        await waitForDispatch(commit: true)
     }
 
     /// Pre-flight non-blocking check before multi-step setup or cursor warp.

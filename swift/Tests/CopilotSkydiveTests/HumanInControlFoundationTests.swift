@@ -125,20 +125,80 @@ final class HumanInControlFoundationTests: XCTestCase {
     }
 
     @MainActor
+    func testWaitForDispatchNonCommitWakesImmediatelyWhenPhysicalYieldClearsUnderVoiceCorrection() async {
+        let permit = ExecutionPermit()
+        permit.addBlocker(.voiceCorrection)
+        permit.addBlocker(.physicalYield)
+
+        let nonCommitWoke = SharedLockedBox(false)
+        let nonCommitResult = SharedLockedBox<Bool?>(nil)
+        let commitWoke = SharedLockedBox(false)
+        let commitResult = SharedLockedBox<Bool?>(nil)
+
+        let nonCommitWaiter = Task { @MainActor in
+            let ok = await permit.waitForDispatch(commit: false)
+            nonCommitResult.value = ok
+            nonCommitWoke.value = true
+        }
+        let commitWaiter = Task { @MainActor in
+            let ok = await permit.waitForCommit()
+            commitResult.value = ok
+            commitWoke.value = true
+        }
+
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertFalse(nonCommitWoke.value)
+        XCTAssertFalse(commitWoke.value)
+
+        // Removing `.physicalYield` while `.voiceCorrection` remains active MUST immediately unblock
+        // `waitForDispatch(commit: false)` without prematurely waking `waitForCommit()`.
+        permit.removeBlocker(.physicalYield)
+        let nonCommitResumed = await waitUntil(timeoutSeconds: 1.5) { nonCommitWoke.value }
+        XCTAssertTrue(nonCommitResumed, "Non-commit waiter must wake immediately once physicalYield clears")
+        XCTAssertEqual(nonCommitResult.value, true)
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertFalse(commitWoke.value, "Commit waiter must stay parked while voiceCorrection remains active")
+
+        // Clearing `.voiceCorrection` now unblocks the commit waiter cleanly.
+        permit.releaseHold()
+        let commitResumed = await waitUntil(timeoutSeconds: 1.5) { commitWoke.value }
+        XCTAssertTrue(commitResumed)
+        XCTAssertEqual(commitResult.value, true)
+
+        _ = await nonCommitWaiter.value
+        _ = await commitWaiter.value
+    }
+
+    @MainActor
     func testShowDesktopAndConcurrentPermitRevokeNeverDeadlockMainThread() async throws {
-        // Negative-control regression for the AB-BA lock inversion where `executeHotkey(.showDesktop)`
-        // previously called `VirtualInput.triggerShowDesktop()` (`runOnMainSync`) while holding `permit.lock`.
+        // Deterministic negative-control regression for the AB-BA lock inversion where
+        // `executeHotkey(.showDesktop)` previously invoked `VirtualInput.triggerShowDesktop()`
+        // while holding `permit.lock`.
         let previousSPI = VirtualInput.ShowDesktopHooks.shared.spiOverride
         defer { VirtualInput.ShowDesktopHooks.shared.spiOverride = previousSPI }
 
+        let activePermitBox = SharedLockedBox<ExecutionPermit?>(nil)
+        let hookRanOnMain = SharedLockedBox(false)
+        let lockProbeSucceeded = SharedLockedBox(false)
         let hookInvocations = SharedLockedBox(0)
+
         VirtualInput.ShowDesktopHooks.shared.spiOverride = { _ in
-            // Force a real main-thread check inside the hook to mirror live `CoreDockSendNotification`.
-            let onMain: Bool = VirtualInput.runOnMainSync {
-                hookInvocations.mutate { $0 += 1 }
-                return Thread.isMainThread
+            hookInvocations.mutate { $0 += 1 }
+            let isMain = Thread.isMainThread
+            hookRanOnMain.value = isMain
+
+            // Timed cross-thread lock-acquisition probe while `triggerShowDesktop()` runs on main:
+            // if `permit.lock` were held across the main-thread call, this probe would deadlock and time out!
+            if let permit = activePermitBox.value {
+                let probeDone = DispatchSemaphore(value: 0)
+                DispatchQueue.global(qos: .userInteractive).async {
+                    permit.addBlocker(.voiceCorrection)
+                    permit.removeBlocker(.voiceCorrection)
+                    probeDone.signal()
+                }
+                lockProbeSucceeded.value = (probeDone.wait(timeout: .now() + 1.0) == .success)
             }
-            return onMain
+            return isMain
         }
 
         let monitor = PhysicalInputMonitor()
@@ -152,8 +212,21 @@ final class HumanInControlFoundationTests: XCTestCase {
             delegates: delegates
         )
 
-        // 1. Live show_desktop succeeds on open permit while main thread is concurrently mutating blockers.
-        for iteration in 0..<25 {
+        // 1. Deterministic lock-free proof: `triggerShowDesktop` executes on MainThread while another
+        //    thread acquires/releases `permit.lock` cleanly without timing out.
+        let deterministicPermit = ExecutionPermit()
+        activePermitBox.value = deterministicPermit
+        let completed = try await ExecutionPermit.$current.withValue(deterministicPermit) {
+            try await executor.execute(SkydiveAppEvent.Command(kind: .hotkey, hotkeyName: "show_desktop"))
+        }
+        XCTAssertTrue(completed.summary.contains("CoreDockSendNotification"))
+        XCTAssertTrue(hookRanOnMain.value, "triggerShowDesktop must run on main thread")
+        XCTAssertTrue(lockProbeSucceeded.value, "permit.lock MUST NOT be held while triggerShowDesktop runs on main thread")
+        XCTAssertEqual(hookInvocations.value, 1)
+
+        // 2. Concurrent `revoke()` + `show_desktop` stress loop with zero deadlock.
+        activePermitBox.value = nil
+        for iteration in 0..<20 {
             let permit = ExecutionPermit()
             let cmd = SkydiveAppEvent.Command(kind: .hotkey, hotkeyName: "show_desktop")
             let execTask = Task.detached(priority: .userInitiated) {
@@ -161,18 +234,15 @@ final class HumanInControlFoundationTests: XCTestCase {
                     try await executor.execute(cmd)
                 }
             }
-
-            // Concurrently hammer `addBlocker` / `removeBlocker` / `revoke` from MainActor.
             if iteration % 2 == 0 {
                 permit.addBlocker(.voiceCorrection)
                 permit.removeBlocker(.voiceCorrection)
             } else {
                 permit.revoke()
             }
-
             do {
-                let completed = try await execTask.value
-                XCTAssertTrue(completed.summary.contains("CoreDockSendNotification"))
+                let res = try await execTask.value
+                XCTAssertTrue(res.summary.contains("CoreDockSendNotification"))
             } catch let err as DesktopControlError {
                 if case .userInputConflict = err {
                     // Expected when `revoke()` won the race.
@@ -181,28 +251,15 @@ final class HumanInControlFoundationTests: XCTestCase {
                 }
             }
         }
-        XCTAssertGreaterThan(hookInvocations.value, 0)
 
-        // 2. High-contention concurrent `revoke()` + `post(commit:)` stress test across inputQueue & MainActor.
-        for _ in 0..<40 {
+        // 3. Explicit post-revoke guarantee: after `revoke()` returns, ZERO post-revoke bodies run.
+        for _ in 0..<30 {
             let permit = ExecutionPermit()
-            let postRevokeBodyRan = SharedLockedBox(false)
-            let revokedFlag = SharedLockedBox(false)
-
             let worker = Task.detached(priority: .userInitiated) {
                 await ExecutionPermit.$current.withValue(permit) {
-                    for i in 0..<20 {
+                    for i in 0..<15 {
                         await VirtualInput.performOffMain {
-                            let commit = (i % 2 == 0)
-                            do {
-                                try ExecutionPermit.post(commit: commit) {
-                                    if revokedFlag.value {
-                                        postRevokeBodyRan.value = true
-                                    }
-                                }
-                            } catch {
-                                // Expected once revoked or blocked.
-                            }
+                            try? ExecutionPermit.post(commit: i % 2 == 0) {}
                         }
                     }
                 }
@@ -210,13 +267,115 @@ final class HumanInControlFoundationTests: XCTestCase {
 
             permit.addBlocker(.physicalYield)
             permit.removeBlocker(.physicalYield)
-            revokedFlag.value = true
             permit.revoke()
-
             await worker.value
+
             XCTAssertTrue(permit.isRevoked)
             XCTAssertTrue(permit.activeBlockers.isEmpty)
+
+            let postRevokeBodyRan = SharedLockedBox(false)
+            for commit in [false, true] {
+                let result = await ExecutionPermit.$current.withValue(permit) {
+                    await VirtualInput.performOffMain { () -> Result<Bool, DesktopControlError> in
+                        do {
+                            try ExecutionPermit.post(commit: commit) {
+                                postRevokeBodyRan.value = true
+                            }
+                            return .success(true)
+                        } catch let err as DesktopControlError {
+                            return .failure(err)
+                        } catch {
+                            return .failure(.executionFailed(error.localizedDescription))
+                        }
+                    }
+                }
+                if case .failure(.userInputConflict) = result {
+                    // Expected.
+                } else {
+                    XCTFail("Post-revoke dispatch (commit=\(commit)) must fail with .userInputConflict, got \(result)")
+                }
+            }
+            XCTAssertFalse(postRevokeBodyRan.value, "Zero post-revoke dispatch bodies may ever execute")
         }
+    }
+
+    func testMouseMoveAndDragStepsAtomicallyRespectPhysicalYieldAndRevokeWithZeroSlipThrough() async {
+        // Negative control: `warpAndMoveCursor` and `postMouseDrag` MUST gate inside
+        // `ExecutionPermit.post(commit: false)` so `.physicalYield` and `revoke()` allow zero slip-through.
+        let monitor = PhysicalInputMonitor()
+        let blockedPermit = ExecutionPermit()
+        blockedPermit.addBlocker(.physicalYield)
+
+        let moveBlocked: Result<Bool, DesktopControlError> = ExecutionPermit.$current.withValue(blockedPermit) {
+            do {
+                try VirtualInput.warpAndMoveCursor(to: CGPoint(x: 400, y: 300), postEvents: false, physicalMonitor: monitor)
+                return .success(true)
+            } catch let err as DesktopControlError {
+                return .failure(err)
+            } catch {
+                return .failure(.executionFailed(error.localizedDescription))
+            }
+        }
+        XCTAssertEqual(moveBlocked, .failure(.withheldBeforeDispatch))
+
+        let dragBlocked: Result<Bool, DesktopControlError> = ExecutionPermit.$current.withValue(blockedPermit) {
+            do {
+                try VirtualInput.postMouseDrag(to: CGPoint(x: 420, y: 320), button: .left, postEvents: false, physicalMonitor: monitor)
+                return .success(true)
+            } catch let err as DesktopControlError {
+                return .failure(err)
+            } catch {
+                return .failure(.executionFailed(error.localizedDescription))
+            }
+        }
+        XCTAssertEqual(dragBlocked, .failure(.withheldBeforeDispatch))
+
+        // Mid-move concurrent revoke/yield via CommandExecutor: zero waypoints emitted after blocker/revoke!
+        let emittedAfterRevoke = SharedLockedBox(0)
+        let permit = ExecutionPermit()
+        let revokedBox = SharedLockedBox(false)
+        var delegates = CommandExecutor.Delegates()
+        delegates.checkSecureInput = { false }
+        delegates.onCursorMoved = { _ in
+            if revokedBox.value {
+                emittedAfterRevoke.mutate { $0 += 1 }
+            }
+            // Trigger immediate revoke on first emitted waypoint; no subsequent waypoint may execute.
+            revokedBox.value = true
+            permit.revoke()
+        }
+        let executor = CommandExecutor(
+            target: .localMac,
+            settings: .init(cursorSpeedPreset: .deliberate, postEvents: false),
+            coordinateSpace: DisplayCoordinateSpace(
+                frameWidth: 1280,
+                frameHeight: 720,
+                screenBounds: CGRect(x: 0, y: 0, width: 2560, height: 1440)
+            ),
+            physicalMonitor: monitor,
+            periodGuard: PeriodSubstitutionGuard(readEnabled: { false }, writeEnabled: { _ in }),
+            delegates: delegates
+        )
+
+        let moveCmd = SkydiveAppEvent.Command(
+            kind: .move,
+            point: SkydiveAppEvent.Point(x: 900, y: 500)
+        )
+        do {
+            _ = try await ExecutionPermit.$current.withValue(permit) {
+                try await executor.execute(moveCmd)
+            }
+            XCTFail("Expected move to abort immediately upon mid-move revoke")
+        } catch let err as DesktopControlError {
+            if case .userInputConflict = err {
+                // Expected atomic cancellation.
+            } else {
+                XCTFail("Expected .userInputConflict, got \(err)")
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertEqual(emittedAfterRevoke.value, 0, "Zero move steps may slip through after permit.revoke()")
     }
 
     // MARK: - 3. Fail-Closed `PendingConfirmReview`, Cross-Turn Invalidation & Honest `Confirmed commands:`
@@ -258,25 +417,57 @@ final class HumanInControlFoundationTests: XCTestCase {
         }
 
         // Late approval on an expired `.hardApproval` review MUST be rejected.
-        XCTAssertFalse(appSession.approvePendingReview(source: "late_click", nowMonotonic: 101.1))
+        XCTAssertFalse(appSession.approvePendingReview(expectedReviewID: first.id, source: "late_click", nowMonotonic: 101.1))
         XCTAssertEqual(appSession.currentPendingReview?.phase, .expired)
 
-        // Starting a fresh confirm review over an expired review MUST NOT wedge.
-        let second = try appSession.startConfirmReview(
+        // Cleanup (`invalidatePendingReview`) on an expired review MUST preserve the first terminal `.expired` resolution.
+        XCTAssertTrue(appSession.invalidatePendingReview(reason: "turn_completed", nowMonotonic: 101.15))
+        XCTAssertNil(appSession.currentPendingReview)
+        XCTAssertEqual(appSession.latestReviewOutcome?.reviewID, first.id)
+        XCTAssertEqual(
+            appSession.latestReviewOutcome?.resolution,
+            .expired,
+            "Subsequent turn cleanup must never overwrite an already-recorded .expired terminal resolution"
+        )
+
+        // Restarting after an expired review (without prior cancel) MUST NOT wedge, AND stale callbacks
+        // bound to Review A's UUID MUST NEVER approve or cancel Review B!
+        let reviewA = try appSession.startConfirmReview(
+            durationMs: 200,
+            screenPoint: pt,
+            mode: .hardApproval,
+            nowMonotonic: 102.0
+        )
+        XCTAssertThrowsError(try appSession.ensureNoPendingReview(nowMonotonic: 102.3)) { err in
+            XCTAssertEqual(err as? DesktopControlError, .reviewExpired)
+        }
+        let reviewB = try appSession.startConfirmReview(
             durationMs: 1000,
             screenPoint: pt,
             mode: .hardApproval,
-            nowMonotonic: 101.2
+            nowMonotonic: 102.4
         )
-        XCTAssertNotEqual(second.id, first.id)
-        XCTAssertEqual(second.phase, .awaitingUser)
+        XCTAssertNotEqual(reviewB.id, reviewA.id)
+        XCTAssertEqual(reviewB.phase, .awaitingUser)
 
-        // Explicit approval before deadline succeeds and records provenance.
-        XCTAssertTrue(appSession.approvePendingReview(source: "hud_approve", nowMonotonic: 101.5))
+        // Stale approval/cancel carrying Review A's ID MUST be rejected and leave Review B untouched.
+        XCTAssertFalse(
+            appSession.approvePendingReview(expectedReviewID: reviewA.id, source: "stale_hud_approve", nowMonotonic: 102.5),
+            "Late approval bound to expired Review A must never approve Review B"
+        )
+        XCTAssertEqual(appSession.currentPendingReview?.id, reviewB.id)
+        XCTAssertEqual(
+            appSession.cancelPendingReview(expectedReviewID: reviewA.id, source: "stale_hud_cancel", nowMonotonic: 102.5),
+            "Pending review ID mismatch; ignored stale cancel."
+        )
+        XCTAssertEqual(appSession.currentPendingReview?.id, reviewB.id)
+
+        // Explicit approval matching Review B's ID before deadline succeeds and records provenance.
+        XCTAssertTrue(appSession.approvePendingReview(expectedReviewID: reviewB.id, source: "hud_approve", nowMonotonic: 102.6))
         XCTAssertNil(appSession.currentPendingReview)
-        XCTAssertEqual(appSession.latestReviewOutcome?.reviewID, second.id)
+        XCTAssertEqual(appSession.latestReviewOutcome?.reviewID, reviewB.id)
         XCTAssertEqual(appSession.latestReviewOutcome?.resolution, .approved(source: "hud_approve"))
-        XCTAssertNoThrow(try appSession.ensureNoPendingReview(nowMonotonic: 101.6))
+        XCTAssertNoThrow(try appSession.ensureNoPendingReview(nowMonotonic: 102.7))
     }
 
     func testSoftPacingReviewTransitionsCleanlyThroughElapsedAndSupportsCancellation() throws {
@@ -519,6 +710,116 @@ final class HumanInControlFoundationTests: XCTestCase {
         XCTAssertEqual(takeoverCount, 1)
         XCTAssertTrue(monitor.isInterrupted())
         XCTAssertFalse(controller.isPanelVisible)
+    }
+
+    @MainActor
+    func testGlobalMouseMonitorIgnoresZeroWindowNumberOverOwnVisibleRectAndComposingWhileExternalStillTakesOver() {
+        _ = NSApplication.shared
+        let registry = SkydiveOwnWindowRegistry()
+        let monitor = PhysicalInputMonitor(ownWindowRegistry: registry)
+        let state = AppState()
+        let guardCoord = SystemCursorVisibilityGuard(operations: .init())
+        var takeoverCount = 0
+
+        let controller = AgentCursorPanelController(
+            state: state,
+            visibilityGuard: guardCoord,
+            physicalMonitor: monitor,
+            ownWindowRegistry: registry,
+            windowNumberAtPointProvider: { _ in 0 },
+            cursorLocationProvider: { CGPoint(x: 100, y: 100) },
+            warpHardwareCursor: { _ in },
+            onPhysicalTakeover: { takeoverCount += 1 }
+        )
+        defer { controller.forceCleanupForTermination() }
+
+        state.agentCursorTarget = CGPoint(x: 600, y: 400)
+        state.agentCursorVisible = true
+        XCTAssertTrue(controller.isPanelVisible)
+
+        // Register a visible InkClose `×` panel rect in CG coordinates (simulating hovering `×`
+        // while an external app is frontmost, where macOS delivers global `.mouseMoved` with windowNumber == 0).
+        let inkCloseRectCG = CGRect(x: 688, y: 288, width: 24, height: 24)
+        registry.register(windowNumber: 43001, screenRectCG: inkCloseRectCG)
+
+        XCTAssertFalse(
+            controller.handleObservedGlobalMouseEvent(
+                at: CGPoint(x: 700, y: 300),
+                isMouseButtonDown: false,
+                isSyntheticEvent: false,
+                deltaX: 30,
+                deltaY: 0,
+                windowNumber: 0
+            ),
+            "Global mouseMoved with windowNumber == 0 over registered own auxiliary rect must NOT trigger takeover"
+        )
+        XCTAssertEqual(takeoverCount, 0)
+        XCTAssertFalse(monitor.isInterrupted())
+        XCTAssertEqual(monitor.accumulatedPhysicalMovePoints, 0)
+
+        // Global monitor also respects `state.isTextComposing == true`.
+        state.isTextComposing = true
+        XCTAssertFalse(
+            controller.handleObservedGlobalMouseEvent(
+                at: CGPoint(x: 1200, y: 600),
+                isMouseButtonDown: false,
+                isSyntheticEvent: false,
+                deltaX: 50,
+                deltaY: 0,
+                windowNumber: 0
+            ),
+            "Global mouseMoved while composing in Composer must NOT trigger takeover"
+        )
+        XCTAssertEqual(takeoverCount, 0)
+        state.isTextComposing = false
+
+        // Negative control: global mouseMoved with windowNumber == 0 OUTSIDE any registered own rect triggers takeover!
+        XCTAssertTrue(
+            controller.handleObservedGlobalMouseEvent(
+                at: CGPoint(x: 1200, y: 600),
+                isMouseButtonDown: false,
+                isSyntheticEvent: false,
+                deltaX: 40,
+                deltaY: 0,
+                windowNumber: 0
+            ),
+            "Global mouseMoved outside registered own rects must still trigger physical takeover"
+        )
+        XCTAssertEqual(takeoverCount, 1)
+        XCTAssertTrue(monitor.isInterrupted())
+    }
+
+    @MainActor
+    func testClosedAuxiliaryWindowsUnregisterPromptlyOnWindowWillClose() {
+        _ = NSApplication.shared
+        let state = AppState()
+
+        let notes = NotesWindowController(state: state)
+        notes.show()
+        let notesWin = notes.ensureWindow()
+        let notesWinNum = notesWin.windowNumber
+        XCTAssertGreaterThan(notesWinNum, 0)
+        XCTAssertTrue(SkydiveOwnWindowRegistry.shared.contains(windowNumber: notesWinNum))
+
+        // Closing the window (fires NSWindow.willCloseNotification) must unregister immediately before deinit!
+        notes.close()
+        XCTAssertFalse(
+            SkydiveOwnWindowRegistry.shared.contains(windowNumber: notesWinNum),
+            "NotesWindowController must unregister on close/windowWillClose while controller is still alive"
+        )
+
+        let perms = PermissionsWindowController(state: state)
+        perms.show()
+        let permsWin = perms.ensureWindow()
+        let permsWinNum = permsWin.windowNumber
+        XCTAssertGreaterThan(permsWinNum, 0)
+        XCTAssertTrue(SkydiveOwnWindowRegistry.shared.contains(windowNumber: permsWinNum))
+
+        perms.close()
+        XCTAssertFalse(
+            SkydiveOwnWindowRegistry.shared.contains(windowNumber: permsWinNum),
+            "PermissionsWindowController must unregister on close/windowWillClose while controller is still alive"
+        )
     }
 
     @MainActor

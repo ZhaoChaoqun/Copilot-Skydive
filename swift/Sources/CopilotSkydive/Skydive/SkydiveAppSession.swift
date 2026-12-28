@@ -253,17 +253,14 @@ public final class SkydiveAppSession: @unchecked Sendable {
                     throw DesktopControlError.reviewPending
                 }
                 // Stale/expired/elapsed prior review must not wedge a fresh confirm request.
-                if lastReviewOutcome?.reviewID != existing.id {
-                    let priorResolution: ActionReviewResolution = (existing.mode == .hardApproval)
-                        ? .expired
-                        : .approved(source: "soft_pacing_elapsed")
-                    lastReviewOutcome = ActionReviewOutcome(
-                        reviewID: existing.id,
-                        mode: existing.mode,
-                        resolution: priorResolution,
-                        resolvedAtMonotonic: nowMonotonic
-                    )
-                }
+                let priorResolution: ActionReviewResolution = (existing.mode == .hardApproval)
+                    ? .expired
+                    : .approved(source: "soft_pacing_elapsed")
+                recordTerminalOutcomeIfUnrecordedLocked(
+                    review: existing,
+                    resolution: priorResolution,
+                    at: nowMonotonic
+                )
                 pendingReview = nil
             }
             let review = PendingConfirmReview(
@@ -291,11 +288,10 @@ public final class SkydiveAppSession: @unchecked Sendable {
                 case .hardApproval:
                     review.phase = .expired
                     pendingReview = review
-                    lastReviewOutcome = ActionReviewOutcome(
-                        reviewID: review.id,
-                        mode: .hardApproval,
+                    recordTerminalOutcomeIfUnrecordedLocked(
+                        review: review,
                         resolution: .expired,
-                        resolvedAtMonotonic: nowMonotonic
+                        at: nowMonotonic
                     )
                 case .softPacing:
                     review.phase = .elapsed
@@ -318,14 +314,11 @@ public final class SkydiveAppSession: @unchecked Sendable {
                 if review.phase == .expired || review.isPastDeadline(at: nowMonotonic) {
                     review.phase = .expired
                     pendingReview = review
-                    if lastReviewOutcome?.reviewID != review.id {
-                        lastReviewOutcome = ActionReviewOutcome(
-                            reviewID: review.id,
-                            mode: .hardApproval,
-                            resolution: .expired,
-                            resolvedAtMonotonic: nowMonotonic
-                        )
-                    }
+                    recordTerminalOutcomeIfUnrecordedLocked(
+                        review: review,
+                        resolution: .expired,
+                        at: nowMonotonic
+                    )
                     throw DesktopControlError.reviewExpired
                 }
                 throw DesktopControlError.reviewPending
@@ -333,11 +326,10 @@ public final class SkydiveAppSession: @unchecked Sendable {
             case .softPacing:
                 if review.phase == .elapsed || review.isPastDeadline(at: nowMonotonic) {
                     pendingReview = nil
-                    lastReviewOutcome = ActionReviewOutcome(
-                        reviewID: review.id,
-                        mode: .softPacing,
+                    recordTerminalOutcomeIfUnrecordedLocked(
+                        review: review,
                         resolution: .approved(source: "soft_pacing_elapsed"),
-                        resolvedAtMonotonic: nowMonotonic
+                        at: nowMonotonic
                     )
                     return
                 }
@@ -347,41 +339,45 @@ public final class SkydiveAppSession: @unchecked Sendable {
     }
 
     /// Explicitly approves the pending review (e.g. user clicked Approve or pressed Tab).
+    /// When `expectedReviewID` is provided, rejects mismatched stale callbacks under the lock.
     /// Fail-closed for expired `.hardApproval` reviews: returns `false` once expired.
     @discardableResult
     public func approvePendingReview(
+        expectedReviewID: UUID? = nil,
         source: String = "user",
         nowMonotonic: Double = ProcessInfo.processInfo.systemUptime
     ) -> Bool {
         lock.withLock {
             guard var review = pendingReview else { return false }
+            if let expectedReviewID, review.id != expectedReviewID {
+                return false
+            }
             if review.mode == .hardApproval && (review.phase == .expired || review.isPastDeadline(at: nowMonotonic)) {
                 review.phase = .expired
                 pendingReview = review
-                if lastReviewOutcome?.reviewID != review.id {
-                    lastReviewOutcome = ActionReviewOutcome(
-                        reviewID: review.id,
-                        mode: .hardApproval,
-                        resolution: .expired,
-                        resolvedAtMonotonic: nowMonotonic
-                    )
-                }
+                recordTerminalOutcomeIfUnrecordedLocked(
+                    review: review,
+                    resolution: .expired,
+                    at: nowMonotonic
+                )
                 return false
             }
             pendingReview = nil
-            lastReviewOutcome = ActionReviewOutcome(
-                reviewID: review.id,
-                mode: review.mode,
+            recordTerminalOutcomeIfUnrecordedLocked(
+                review: review,
                 resolution: .approved(source: source),
-                resolvedAtMonotonic: nowMonotonic
+                at: nowMonotonic
             )
             return true
         }
     }
 
     /// Cancels the pending review via `confirm cancel` or explicit user cancellation.
+    /// When `expectedReviewID` is provided, rejects mismatched stale callbacks under the lock.
+    /// Preserves any already-recorded terminal resolution (e.g., `.expired`) rather than overwriting it.
     @discardableResult
     public func cancelPendingReview(
+        expectedReviewID: UUID? = nil,
         source: String = "command",
         nowMonotonic: Double = ProcessInfo.processInfo.systemUptime
     ) -> String {
@@ -389,12 +385,17 @@ public final class SkydiveAppSession: @unchecked Sendable {
             guard let review = pendingReview else {
                 return "No pending review to cancel."
             }
+            if let expectedReviewID, review.id != expectedReviewID {
+                return "Pending review ID mismatch; ignored stale cancel."
+            }
             pendingReview = nil
-            lastReviewOutcome = ActionReviewOutcome(
-                reviewID: review.id,
-                mode: review.mode,
-                resolution: .cancelled(source: source),
-                resolvedAtMonotonic: nowMonotonic
+            let resolution: ActionReviewResolution = (
+                review.mode == .hardApproval && (review.phase == .expired || review.isPastDeadline(at: nowMonotonic))
+            ) ? .expired : .cancelled(source: source)
+            recordTerminalOutcomeIfUnrecordedLocked(
+                review: review,
+                resolution: resolution,
+                at: nowMonotonic
             )
             return "Cancelled pending review."
         }
@@ -402,6 +403,7 @@ public final class SkydiveAppSession: @unchecked Sendable {
 
     /// Invalidates any leftover pending review across turn boundaries (normal completion,
     /// turn failure, silent turn swap, interruption, or steering redirect).
+    /// Preserves any already-recorded terminal resolution (e.g., `.expired`) rather than overwriting it.
     @discardableResult
     public func invalidatePendingReview(
         reason: String,
@@ -410,14 +412,30 @@ public final class SkydiveAppSession: @unchecked Sendable {
         lock.withLock {
             guard let review = pendingReview else { return false }
             pendingReview = nil
-            lastReviewOutcome = ActionReviewOutcome(
-                reviewID: review.id,
-                mode: review.mode,
-                resolution: .invalidated(reason: reason),
-                resolvedAtMonotonic: nowMonotonic
+            let resolution: ActionReviewResolution = (
+                review.mode == .hardApproval && (review.phase == .expired || review.isPastDeadline(at: nowMonotonic))
+            ) ? .expired : .invalidated(reason: reason)
+            recordTerminalOutcomeIfUnrecordedLocked(
+                review: review,
+                resolution: resolution,
+                at: nowMonotonic
             )
             return true
         }
+    }
+
+    private func recordTerminalOutcomeIfUnrecordedLocked(
+        review: PendingConfirmReview,
+        resolution: ActionReviewResolution,
+        at nowMonotonic: Double
+    ) {
+        guard lastReviewOutcome?.reviewID != review.id else { return }
+        lastReviewOutcome = ActionReviewOutcome(
+            reviewID: review.id,
+            mode: review.mode,
+            resolution: resolution,
+            resolvedAtMonotonic: nowMonotonic
+        )
     }
 
     // MARK: - Inspection & Picture State

@@ -23,6 +23,7 @@ public final class NotesWindowController {
     public let vfsMemory: VFSMemoryStore
     private var window: NSWindow?
     private var hostingView: NSHostingView<NotesWindowView>?
+    private var willCloseObserver: NSObjectProtocol?
 
     internal var hostingViewSizingOptions: NSHostingSizingOptions? { hostingView?.sizingOptions }
     internal var windowAppearanceName: NSAppearance.Name? { window?.appearance?.name }
@@ -70,22 +71,45 @@ public final class NotesWindowController {
         win.center()
         hostingView = hosting
         window = win
-        SkydiveOwnWindowRegistry.shared.setWindowNumbers([win.windowNumber], for: ObjectIdentifier(self))
+        if let oldObs = willCloseObserver {
+            NotificationCenter.default.removeObserver(oldObs)
+        }
+        let ownerID = ObjectIdentifier(self)
+        willCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: win,
+            queue: .main
+        ) { _ in
+            SkydiveOwnWindowRegistry.shared.unregisterAll(for: ownerID)
+        }
+        SkydiveOwnWindowRegistry.shared.setWindows(
+            [.init(windowNumber: win.windowNumber, screenRectCG: win.isVisible ? appKitRectToCG(win.frame) : nil)],
+            for: ownerID
+        )
         return win
     }
 
     public func show() {
         let win = ensureWindow()
-        SkydiveOwnWindowRegistry.shared.setWindowNumbers([win.windowNumber], for: ObjectIdentifier(self))
         Task { @MainActor [weak self] in
             await self?.refreshMemoryFromDisk()
         }
         orderOverlayPanelKeyOrBack(win, activateApp: true)
+        SkydiveOwnWindowRegistry.shared.setWindows(
+            [.init(windowNumber: win.windowNumber, screenRectCG: win.isVisible ? appKitRectToCG(win.frame) : nil)],
+            for: ObjectIdentifier(self)
+        )
     }
 
-    public func close() { window?.close() }
+    public func close() {
+        SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
+        window?.close()
+    }
 
     deinit {
+        if let obs = willCloseObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
         SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
         let winRef = window
         if Thread.isMainThread {
@@ -582,6 +606,7 @@ public final class PermissionsWindowController {
     private let state: AppState
     private var window: NSWindow?
     private var hostingView: NSHostingView<PermissionsWindowView>?
+    private var willCloseObserver: NSObjectProtocol?
 
     internal var hostingViewSizingOptions: NSHostingSizingOptions? { hostingView?.sizingOptions }
     internal var windowAppearanceName: NSAppearance.Name? { window?.appearance?.name }
@@ -610,20 +635,43 @@ public final class PermissionsWindowController {
         win.center()
         hostingView = hosting
         window = win
-        SkydiveOwnWindowRegistry.shared.setWindowNumbers([win.windowNumber], for: ObjectIdentifier(self))
+        if let oldObs = willCloseObserver {
+            NotificationCenter.default.removeObserver(oldObs)
+        }
+        let ownerID = ObjectIdentifier(self)
+        willCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: win,
+            queue: .main
+        ) { _ in
+            SkydiveOwnWindowRegistry.shared.unregisterAll(for: ownerID)
+        }
+        SkydiveOwnWindowRegistry.shared.setWindows(
+            [.init(windowNumber: win.windowNumber, screenRectCG: win.isVisible ? appKitRectToCG(win.frame) : nil)],
+            for: ownerID
+        )
         return win
     }
 
     public func show() {
         state.refreshPermissions()
         let win = ensureWindow()
-        SkydiveOwnWindowRegistry.shared.setWindowNumbers([win.windowNumber], for: ObjectIdentifier(self))
         orderOverlayPanelKeyOrBack(win, activateApp: true)
+        SkydiveOwnWindowRegistry.shared.setWindows(
+            [.init(windowNumber: win.windowNumber, screenRectCG: win.isVisible ? appKitRectToCG(win.frame) : nil)],
+            for: ObjectIdentifier(self)
+        )
     }
 
-    public func close() { window?.close() }
+    public func close() {
+        SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
+        window?.close()
+    }
 
     deinit {
+        if let obs = willCloseObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
         SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
         let winRef = window
         if Thread.isMainThread {

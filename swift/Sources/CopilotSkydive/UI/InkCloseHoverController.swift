@@ -667,6 +667,14 @@ internal final class InkCloseHoverController {
         }
     }
 
+    private func syncOwnAuxiliaryWindow() {
+        let rectCG: CGRect? = panel.isVisible ? appKitRectToCG(panel.frame) : nil
+        SkydiveOwnWindowRegistry.shared.setWindows(
+            [.init(windowNumber: panel.windowNumber, screenRectCG: rectCG)],
+            for: ObjectIdentifier(self)
+        )
+    }
+
     internal func hideImmediately() {
         hideTask?.cancel()
         hideTask = nil
@@ -676,6 +684,7 @@ internal final class InkCloseHoverController {
             panel.orderOut(nil)
             panel.alphaValue = 1.0
         }
+        syncOwnAuxiliaryWindow()
     }
 
     internal func dismiss(_ target: InkCloseTarget) {
@@ -808,6 +817,7 @@ internal final class InkCloseHoverController {
             } else if panel.alphaValue < 0.99 {
                 panel.alphaValue = 1.0
             }
+            syncOwnAuxiliaryWindow()
         } else if panel.isVisible && hideTask == nil {
             scheduleHide()
         }
@@ -837,6 +847,7 @@ internal final class InkCloseHoverController {
                     self.panel.orderOut(nil)
                     self.panel.alphaValue = 1.0
                     self.model.target = nil
+                    self.syncOwnAuxiliaryWindow()
                 }
             })
         }

@@ -2836,11 +2836,11 @@ public final class DesktopSession {
 
         if permit.blocksDispatch(commit: requiresCommit) {
             let baseline = holdFocusBaseline ?? focusBaseline ?? captureFocusSnapshot()
-            guard await permit.waitForCommit(), !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering else {
+            guard await permit.waitForDispatch(commit: requiresCommit), !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering else {
                 return false
             }
-            let drifted = focusDriftedDuringVoiceHold || !focusMatches(baseline)
-            focusDriftedDuringVoiceHold = false
+            let drifted = (requiresCommit && focusDriftedDuringVoiceHold) || !focusMatches(baseline)
+            if requiresCommit { focusDriftedDuringVoiceHold = false }
             guard !drifted else {
                 abortForFocusChangedDuringSpeech(currentCommand: command)
                 return false
@@ -5287,15 +5287,16 @@ public final class DesktopSession {
                         return
                     }
                     let retryBaseline = holdFocusBaseline ?? preDispatchFocus
-                    guard await executionPermit.waitForCommit(),
+                    let requiresCommit = VoiceCommitRisk.requiresBarrier(cmd, activeModifierFlags: commandExecutor.state.activeModifierFlags)
+                    guard await executionPermit.waitForDispatch(commit: requiresCommit),
                           !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !executionPermit.isRevoked else {
                         if epoch == turnEpoch && yieldingToSteering {
                             recordCancelledCommands([cmd])
                         }
                         return
                     }
-                    let drifted = focusDriftedDuringVoiceHold || !focusMatches(retryBaseline)
-                    focusDriftedDuringVoiceHold = false
+                    let drifted = (requiresCommit && focusDriftedDuringVoiceHold) || !focusMatches(retryBaseline)
+                    if requiresCommit { focusDriftedDuringVoiceHold = false }
                     guard !drifted else {
                         abortForFocusChangedDuringSpeech(currentCommand: cmd)
                         return

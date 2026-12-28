@@ -56,40 +56,55 @@ public final class DoubleEscapeDetector: @unchecked Sendable {
     }
 }
 
-/// Thread-safe registry of Copilot Skydive's own interactive auxiliary window numbers
-/// (`ComposerPanel`, `InkCloseHoverController`, `NarrationCapsulePanel`, floating canvases,
-/// glass platters, auxiliary windows, and future `ConfirmReviewHUD`).
+/// Thread-safe registry of Copilot Skydive's own interactive auxiliary window numbers and visible
+/// screen bounds (`ComposerPanel`, `InkCloseHoverController`, `NarrationCapsulePanel`, floating
+/// canvases, glass platters, auxiliary windows, and future `ConfirmReviewHUD`).
 ///
-/// Checked by `PhysicalInputMonitor` and `AgentCursorPanelController` so clicking or moving
-/// over our own auxiliary UI never triggers a false physical takeover that kills an active turn.
+/// Checked by `PhysicalInputMonitor` and `AgentCursorPanelController` so clicking or hovering
+/// over our own auxiliary UI (including global `.mouseMoved` events delivered with `windowNumber == 0`
+/// while another app is frontmost) never triggers a false physical takeover.
 public final class SkydiveOwnWindowRegistry: @unchecked Sendable {
+    public struct RegisteredWindowEntry: Equatable, Sendable {
+        public let windowNumber: Int
+        public let screenRectCG: CGRect?
+
+        public init(windowNumber: Int, screenRectCG: CGRect? = nil) {
+            self.windowNumber = windowNumber
+            self.screenRectCG = screenRectCG
+        }
+    }
+
     public static let shared = SkydiveOwnWindowRegistry()
 
     private let lock = NSLock()
-    private var standaloneWindowNumbers: Set<Int> = []
-    private var windowNumbersByOwner: [ObjectIdentifier: Set<Int>] = [:]
-    private var cachedAllWindowNumbers: Set<Int> = []
+    private var standaloneEntries: [Int: CGRect?] = [:]
+    private var entriesByOwner: [ObjectIdentifier: [Int: CGRect?]] = [:]
+    private var cachedWindowNumbers: Set<Int> = []
+    private var cachedVisibleRectsCG: [CGRect] = []
 
     public init() {}
 
-    public func register(windowNumber: Int) {
+    public func register(windowNumber: Int, screenRectCG: CGRect? = nil) {
         guard windowNumber > 0 else { return }
+        let normalizedRect = Self.validRect(screenRectCG)
         lock.withLock {
-            if standaloneWindowNumbers.insert(windowNumber).inserted {
-                cachedAllWindowNumbers.insert(windowNumber)
+            if let existing = standaloneEntries[windowNumber], existing == normalizedRect {
+                return
             }
+            standaloneEntries[windowNumber] = normalizedRect
+            rebuildCacheLocked()
         }
     }
 
     public func unregister(windowNumber: Int) {
         guard windowNumber > 0 else { return }
         lock.withLock {
-            var changed = standaloneWindowNumbers.remove(windowNumber) != nil
-            for key in Array(windowNumbersByOwner.keys) {
-                if windowNumbersByOwner[key]?.remove(windowNumber) != nil {
+            var changed = standaloneEntries.removeValue(forKey: windowNumber) != nil
+            for key in Array(entriesByOwner.keys) {
+                if entriesByOwner[key]?.removeValue(forKey: windowNumber) != nil {
                     changed = true
-                    if windowNumbersByOwner[key]?.isEmpty == true {
-                        windowNumbersByOwner.removeValue(forKey: key)
+                    if entriesByOwner[key]?.isEmpty == true {
+                        entriesByOwner.removeValue(forKey: key)
                     }
                 }
             }
@@ -99,49 +114,100 @@ public final class SkydiveOwnWindowRegistry: @unchecked Sendable {
         }
     }
 
-    /// Atomically replaces the registered window numbers for `owner`.
-    /// Passing an empty set unregisters all window numbers previously owned by `owner`.
-    public func setWindowNumbers(_ numbers: Set<Int>, for owner: ObjectIdentifier) {
-        let valid = Set(numbers.filter { $0 > 0 })
+    /// Atomically replaces the registered window entries (window numbers + optional visible CG rects)
+    /// for `owner`. Passing an empty array unregisters all windows previously owned by `owner`.
+    public func setWindows(_ entries: [RegisteredWindowEntry], for owner: ObjectIdentifier) {
+        var map: [Int: CGRect?] = [:]
+        for entry in entries where entry.windowNumber > 0 {
+            map[entry.windowNumber] = Self.validRect(entry.screenRectCG)
+        }
         lock.withLock {
-            let previous = windowNumbersByOwner[owner] ?? []
-            guard previous != valid else { return }
-            if valid.isEmpty {
-                windowNumbersByOwner.removeValue(forKey: owner)
+            let previous = entriesByOwner[owner] ?? [:]
+            guard previous != map else { return }
+            if map.isEmpty {
+                entriesByOwner.removeValue(forKey: owner)
             } else {
-                windowNumbersByOwner[owner] = valid
+                entriesByOwner[owner] = map
             }
             rebuildCacheLocked()
         }
     }
 
+    /// Atomically replaces the registered window numbers for `owner` without screen rects.
+    /// Passing an empty set unregisters all window numbers previously owned by `owner`.
+    public func setWindowNumbers(_ numbers: Set<Int>, for owner: ObjectIdentifier) {
+        setWindows(numbers.map { RegisteredWindowEntry(windowNumber: $0) }, for: owner)
+    }
+
     public func unregisterAll(for owner: ObjectIdentifier) {
-        setWindowNumbers([], for: owner)
+        setWindows([], for: owner)
     }
 
     public func contains(windowNumber: Int) -> Bool {
         guard windowNumber > 0 else { return false }
-        return lock.withLock { cachedAllWindowNumbers.contains(windowNumber) }
+        return lock.withLock { cachedWindowNumbers.contains(windowNumber) }
+    }
+
+    /// Returns `true` when `cgPoint` falls inside any registered visible own-app interactive panel rect.
+    public func contains(cgPoint: CGPoint) -> Bool {
+        lock.withLock {
+            cachedVisibleRectsCG.contains { $0.contains(cgPoint) }
+        }
+    }
+
+    /// Returns `true` when an event targets a registered own-app interactive window either by
+    /// positive `windowNumber` match or (when `windowNumber` is `nil` or `<= 0`, as on macOS global
+    /// mouse-moved monitors while another app is frontmost) by visible CG screen rect hit-test.
+    public func isOwnWindowEvent(windowNumber: Int?, at cgPoint: CGPoint) -> Bool {
+        lock.withLock {
+            if let num = windowNumber, num > 0 {
+                return cachedWindowNumbers.contains(num)
+            }
+            return cachedVisibleRectsCG.contains { $0.contains(cgPoint) }
+        }
     }
 
     public var registeredWindowNumbers: Set<Int> {
-        lock.withLock { cachedAllWindowNumbers }
+        lock.withLock { cachedWindowNumbers }
+    }
+
+    public var visibleWindowRectsCG: [CGRect] {
+        lock.withLock { cachedVisibleRectsCG }
     }
 
     public func reset() {
         lock.withLock {
-            standaloneWindowNumbers.removeAll()
-            windowNumbersByOwner.removeAll()
-            cachedAllWindowNumbers.removeAll()
+            standaloneEntries.removeAll()
+            entriesByOwner.removeAll()
+            cachedWindowNumbers.removeAll()
+            cachedVisibleRectsCG.removeAll()
         }
     }
 
-    private func rebuildCacheLocked() {
-        var merged = standaloneWindowNumbers
-        for set in windowNumbersByOwner.values {
-            merged.formUnion(set)
+    private static func validRect(_ rect: CGRect?) -> CGRect? {
+        guard let rect, !rect.isNull, !rect.isEmpty,
+              rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.size.width.isFinite, rect.size.height.isFinite else {
+            return nil
         }
-        cachedAllWindowNumbers = merged
+        return rect
+    }
+
+    private func rebuildCacheLocked() {
+        var numbers = Set<Int>()
+        var rects: [CGRect] = []
+        for (num, rect) in standaloneEntries {
+            numbers.insert(num)
+            if let rect { rects.append(rect) }
+        }
+        for map in entriesByOwner.values {
+            for (num, rect) in map {
+                numbers.insert(num)
+                if let rect { rects.append(rect) }
+            }
+        }
+        cachedWindowNumbers = numbers
+        cachedVisibleRectsCG = rects
     }
 }
 
@@ -290,7 +356,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         targetWindowNumber: Int? = nil
     ) -> Bool {
         if isSyntheticEvent { return false }
-        if let windowNumber = targetWindowNumber, ownWindowRegistry.contains(windowNumber: windowNumber) {
+        if ownWindowRegistry.isOwnWindowEvent(windowNumber: targetWindowNumber, at: point) {
             return false
         }
         var callback: (@Sendable () -> Void)?

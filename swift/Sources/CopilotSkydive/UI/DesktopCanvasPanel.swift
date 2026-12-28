@@ -519,6 +519,7 @@ public final class DesktopCanvasPanelController {
                         let newCG = self.appKitRectToCG(movedPanel.frame)
                         let desktopCG = self.appKitRectToCG(self.geometry.panelFrame)
                         self.state.moveGlassPlatter(id: platterID, toScreenOrigin: newCG.origin, desktopBounds: desktopCG)
+                        self.syncOwnAuxiliaryWindows()
                     }
                 }
                 applyOverlaySharingType(to: panel)
@@ -532,14 +533,16 @@ public final class DesktopCanvasPanelController {
             SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
             return
         }
-        var numbers = Set<Int>()
+        var entries: [SkydiveOwnWindowRegistry.RegisteredWindowEntry] = []
         for panel in platterPanels.values where panel.windowNumber > 0 {
-            numbers.insert(panel.windowNumber)
+            let rectCG: CGRect? = panel.isVisible ? appKitRectToCG(panel.frame) : nil
+            entries.append(.init(windowNumber: panel.windowNumber, screenRectCG: rectCG))
         }
         for entry in canvasPanels.values where entry.panel.windowNumber > 0 {
-            numbers.insert(entry.panel.windowNumber)
+            let rectCG: CGRect? = entry.panel.isVisible ? appKitRectToCG(entry.panel.frame) : nil
+            entries.append(.init(windowNumber: entry.panel.windowNumber, screenRectCG: rectCG))
         }
-        SkydiveOwnWindowRegistry.shared.setWindowNumbers(numbers, for: ObjectIdentifier(self))
+        SkydiveOwnWindowRegistry.shared.setWindows(entries, for: ObjectIdentifier(self))
     }
 
     private func syncCaptureWindows() {
@@ -636,6 +639,7 @@ public final class DesktopCanvasPanelController {
                         let ph = NSScreen.screens.first?.frame.height ?? (NSScreen.main?.frame.height ?? 900)
                         entry.geometry.update(panelFrame: entry.panel.frame, primaryScreenHeight: ph)
                         self.state.moveFloatingCanvas(id: boardID, toScreenRect: self.appKitRectToCG(entry.panel.frame))
+                        self.syncOwnAuxiliaryWindows()
                     }
                 }
                 applyOverlaySharingType(to: panel)

@@ -837,3 +837,15 @@ public func cgPointToAppKit(_ pt: CGPoint) -> NSPoint {
     return NSPoint(x: pt.x, y: primaryHeight - pt.y)
 }
 
+/// Converts an AppKit bottom-left screen rect into CoreGraphics top-left global coordinates.
+@MainActor
+internal func appKitRectToCG(_ rect: CGRect) -> CGRect {
+    let primaryHeight = NSScreen.screens.first?.frame.height ?? (NSScreen.main?.frame.height ?? 900)
+    return CGRect(
+        x: rect.minX,
+        y: primaryHeight - rect.maxY,
+        width: rect.width,
+        height: rect.height
+    )
+}
+

@@ -247,15 +247,36 @@ public enum VirtualInput {
         flags: CGEventFlags = [],
         postEvents: Bool = true,
         physicalMonitor: PhysicalInputMonitor = .shared
-    ) {
-        guard postEvents else { return }
+    ) throws {
+        var interrupted = false
+        if !postEvents {
+            try ExecutionPermit.post(commit: false) {
+                if physicalMonitor.isInterrupted() {
+                    interrupted = true
+                }
+            }
+            if interrupted {
+                throw DesktopControlError.userInputConflict("Pointer move interrupted.")
+            }
+            return
+        }
         disableLocalEventsSuppressionIfLive()
-        physicalMonitor.recordProgrammaticWarp(to: point)
-        CGWarpMouseCursorPosition(point)
-        if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
+        let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)
+        if let move {
             tagSyntheticEvent(move)
             if !flags.isEmpty { move.flags = flags }
-            move.post(tap: .cghidEventTap)
+        }
+        try ExecutionPermit.post(commit: false) {
+            if physicalMonitor.isInterrupted() {
+                interrupted = true
+                return
+            }
+            physicalMonitor.recordProgrammaticWarp(to: point)
+            CGWarpMouseCursorPosition(point)
+            move?.post(tap: .cghidEventTap)
+        }
+        if interrupted {
+            throw DesktopControlError.userInputConflict("Pointer move interrupted.")
         }
     }
 
@@ -265,8 +286,19 @@ public enum VirtualInput {
         flags: CGEventFlags = [],
         postEvents: Bool = true,
         physicalMonitor: PhysicalInputMonitor = .shared
-    ) {
-        guard postEvents else { return }
+    ) throws {
+        var interrupted = false
+        if !postEvents {
+            try ExecutionPermit.post(commit: false) {
+                if physicalMonitor.isInterrupted() {
+                    interrupted = true
+                }
+            }
+            if interrupted {
+                throw DesktopControlError.userInputConflict("Pointer drag interrupted.")
+            }
+            return
+        }
         let (dragType, cgBtn): (CGEventType, CGMouseButton) = {
             switch button {
             case .left: return (.leftMouseDragged, .left)
@@ -275,12 +307,22 @@ public enum VirtualInput {
             }
         }()
         disableLocalEventsSuppressionIfLive()
-        physicalMonitor.recordProgrammaticWarp(to: point)
-        CGWarpMouseCursorPosition(point)
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: dragType, mouseCursorPosition: point, mouseButton: cgBtn) {
+        let ev = CGEvent(mouseEventSource: nil, mouseType: dragType, mouseCursorPosition: point, mouseButton: cgBtn)
+        if let ev {
             tagSyntheticEvent(ev)
             if !flags.isEmpty { ev.flags = flags }
-            ev.post(tap: .cghidEventTap)
+        }
+        try ExecutionPermit.post(commit: false) {
+            if physicalMonitor.isInterrupted() {
+                interrupted = true
+                return
+            }
+            physicalMonitor.recordProgrammaticWarp(to: point)
+            CGWarpMouseCursorPosition(point)
+            ev?.post(tap: .cghidEventTap)
+        }
+        if interrupted {
+            throw DesktopControlError.userInputConflict("Pointer drag interrupted.")
         }
     }
 

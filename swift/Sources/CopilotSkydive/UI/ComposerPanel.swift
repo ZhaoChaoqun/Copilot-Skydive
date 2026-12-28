@@ -1098,8 +1098,19 @@ public final class ComposerPanelController {
     }
 
     private func syncOwnAuxiliaryWindows() {
-        SkydiveOwnWindowRegistry.shared.setWindowNumbers(
-            [panel.windowNumber, statusControlsPanel.windowNumber],
+        let primaryHeight = NSScreen.screens.first?.frame.height
+            ?? CGDisplayBounds(CGMainDisplayID()).height
+        let mainRectCG: CGRect? = panel.isVisible
+            ? Self.visibleContentRectCG(panelFrame: panel.frame, primaryScreenHeight: primaryHeight)
+            : nil
+        let controlsRectCG: CGRect? = statusControlsPanel.isVisible
+            ? appKitRectToCG(statusControlsPanel.frame)
+            : nil
+        SkydiveOwnWindowRegistry.shared.setWindows(
+            [
+                .init(windowNumber: panel.windowNumber, screenRectCG: mainRectCG),
+                .init(windowNumber: statusControlsPanel.windowNumber, screenRectCG: controlsRectCG),
+            ],
             for: ObjectIdentifier(self)
         )
     }
@@ -1820,6 +1831,7 @@ public final class ComposerPanelController {
             if statusPillPanel.isVisible {
                 statusPillPanel.orderOut(nil)
             }
+            syncOwnAuxiliaryWindows()
             return
         }
 
@@ -1880,6 +1892,7 @@ public final class ComposerPanelController {
         if statusPillPanel.windowNumber > 0 {
             statusControlsPanel.order(.above, relativeTo: statusPillPanel.windowNumber)
         }
+        syncOwnAuxiliaryWindows()
     }
 
     private func syncComposerScreenRect(
