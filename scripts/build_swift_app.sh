@@ -135,6 +135,19 @@ else
     echo "Note: Silero VAD CoreML model not cached at $SILERO_VAD_SRC (run scripts/fetch_silero_vad_model.sh to enable neural local VAD)."
 fi
 
+# 2d. Bundle cached CAM++ v2 CoreML speaker embedding models when present (kept outside git)
+SPEAKER_MODELS_ROOT="${SKYDIVE_SPEAKER_EMBEDDING_MODELS_DIR:-${SKYDIVE_MODELS_DIR:-$HOME/.copilot-skydive/models}}"
+CAMPPLUS_PREP_SRC="${SPEAKER_MODELS_ROOT}/CamPlusPreprocessor_v2.mlmodelc"
+CAMPPLUS_EMBED_SRC="${SPEAKER_MODELS_ROOT}/CamPlusPlus_v2.mlmodelc"
+if [[ -d "$CAMPPLUS_PREP_SRC" && -f "$CAMPPLUS_PREP_SRC/coremldata.bin" && -f "$CAMPPLUS_PREP_SRC/weights/weight.bin" \
+   && -d "$CAMPPLUS_EMBED_SRC" && -f "$CAMPPLUS_EMBED_SRC/coremldata.bin" && -f "$CAMPPLUS_EMBED_SRC/weights/weight.bin" ]]; then
+    echo "Bundling CAM++ v2 CoreML speaker embedding models -> $RES_DIR"
+    cp -R "$CAMPPLUS_PREP_SRC" "$RES_DIR/CamPlusPreprocessor_v2.mlmodelc"
+    cp -R "$CAMPPLUS_EMBED_SRC" "$RES_DIR/CamPlusPlus_v2.mlmodelc"
+else
+    echo "Note: CAM++ v2 CoreML models not cached under $SPEAKER_MODELS_ROOT (run scripts/fetch_speaker_embedding_model.sh to enable on-device speaker embeddings)."
+fi
+
 # 3. Info.plist with TCC usage descriptions, Dock icon support & project .env hint
 cat > "$CONTENTS/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
