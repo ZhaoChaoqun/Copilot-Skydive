@@ -104,6 +104,7 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
     private let onPassThroughKeyDown: (@MainActor (_ keyCode: CGKeyCode, _ flags: CGEventFlags, _ isAutoRepeat: Bool, _ isSynthetic: Bool, _ timestamp: CFAbsoluteTime) -> Void)?
     private let onTrigger: @MainActor (UInt32) -> Void
     private let lock = NSLock()
+    private var keyDownInterceptor: (@Sendable (_ keyCode: CGKeyCode, _ flags: CGEventFlags, _ isAutoRepeat: Bool, _ isSynthetic: Bool) -> Bool)?
     private var isActive = false
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -121,14 +122,23 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         bindings: [GlobalHotKeyMatcher.Binding],
         hotKeySignature: OSType = 0x534B5944,
         deduplicator: GlobalHotKeyDeduplicator = GlobalHotKeyDeduplicator(),
+        keyDownInterceptor: (@Sendable (_ keyCode: CGKeyCode, _ flags: CGEventFlags, _ isAutoRepeat: Bool, _ isSynthetic: Bool) -> Bool)? = nil,
         onPassThroughKeyDown: (@MainActor (_ keyCode: CGKeyCode, _ flags: CGEventFlags, _ isAutoRepeat: Bool, _ isSynthetic: Bool, _ timestamp: CFAbsoluteTime) -> Void)? = nil,
         onTrigger: @escaping @MainActor (UInt32) -> Void
     ) {
         self.matcher = GlobalHotKeyMatcher(bindings: bindings)
         self.hotKeySignature = hotKeySignature
         self.deduplicator = deduplicator
+        self.keyDownInterceptor = keyDownInterceptor
         self.onPassThroughKeyDown = onPassThroughKeyDown
         self.onTrigger = onTrigger
+    }
+
+    /// Sets or clears a synchronous keyDown interceptor evaluated before passthrough / Double-Escape.
+    public func setKeyDownInterceptor(
+        _ interceptor: (@Sendable (_ keyCode: CGKeyCode, _ flags: CGEventFlags, _ isAutoRepeat: Bool, _ isSynthetic: Bool) -> Bool)?
+    ) {
+        lock.withLock { keyDownInterceptor = interceptor }
     }
 
     deinit { stop() }
@@ -198,10 +208,14 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
             let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
             switch mgr.matcher.match(keyCode: code, flags: event.flags, isAutoRepeat: isRepeat) {
             case .passThrough:
-                if !isRepeat, mgr.onPassThroughKeyDown != nil, mgr.lock.withLock({ mgr.isActive }) {
+                let isSynthetic = event.getIntegerValueField(.eventSourceUserData) == VirtualInput.syntheticEventUserData
+                let (active, interceptor) = mgr.lock.withLock { (mgr.isActive, mgr.keyDownInterceptor) }
+                if active, let interceptor, interceptor(CGKeyCode(code), event.flags, isRepeat, isSynthetic) {
+                    return nil
+                }
+                if !isRepeat, mgr.onPassThroughKeyDown != nil, active {
                     let keyCode = CGKeyCode(code)
                     let flags = event.flags
-                    let isSynthetic = event.getIntegerValueField(.eventSourceUserData) == VirtualInput.syntheticEventUserData
                     let now = CFAbsoluteTimeGetCurrent()
                     DispatchQueue.main.async { [weak mgr] in
                         mgr?.deliverPassThroughKeyDown(

@@ -87,6 +87,7 @@ public enum SkydiveSystemPrompt {
         public let activeTaskSummary: String?
         public let displayChangeNotice: String?
         public let pendingReviewSummary: String?
+        public let actionReviewStatus: String?
         public let dismissedAnnotationNotice: Bool
         public let userClearedDesktopAnnotationsNotice: String?
         public let pictureWidth: Int?
@@ -114,6 +115,7 @@ public enum SkydiveSystemPrompt {
             activeTaskSummary: String? = nil,
             displayChangeNotice: String? = nil,
             pendingReviewSummary: String? = nil,
+            actionReviewStatus: String? = nil,
             dismissedAnnotationNotice: Bool = false,
             userClearedDesktopAnnotationsNotice: String? = nil,
             pictureWidth: Int? = nil,
@@ -140,6 +142,7 @@ public enum SkydiveSystemPrompt {
             self.activeTaskSummary = activeTaskSummary
             self.displayChangeNotice = displayChangeNotice
             self.pendingReviewSummary = pendingReviewSummary
+            self.actionReviewStatus = actionReviewStatus
             self.dismissedAnnotationNotice = dismissedAnnotationNotice
             self.userClearedDesktopAnnotationsNotice = userClearedDesktopAnnotationsNotice
             self.pictureWidth = pictureWidth
@@ -338,7 +341,7 @@ public enum SkydiveSystemPrompt {
             - text LITERAL (Unicode <=4096 UTF-16)
             - hotkey NAME (enabled: \(config.symbolicHotkeysEnabled ? "yes" : "no"); 34 names: \(allHotkeys))
             Control (6):
-            - sleep [MS] [hard] | confirm MS X,Y (local Mac) | confirm cancel (confirm.cancel) | inspect (fresh AX diff, no args) | stop (end run) | hangup
+            - sleep [MS] [hard] | confirm MS X,Y (local Mac soft review ring; never auto-clicks on expiry) | confirm cancel (confirm.cancel; cancels only, never approves) | inspect (fresh AX diff, no args) | stop (end run) | hangup
             Annotations (10, options: [COLOR] [fill C] [stroke C] [width N] [id NAME]):
             - box X1,Y1,X2,Y2 | rect X1,Y1,X2,Y2 | fill X1,Y1,X2,Y2 | line X1,Y1,X2,Y2 | circle CX,CY,R | arc CX,CY,R,START,END | polyline X1,Y1 X2,Y2 ...
             - platter X1,Y1,X2,Y2 [tint COLOR] [radius N] [id NAME]
@@ -462,6 +465,10 @@ public enum SkydiveSystemPrompt {
 
         if let review = state.pendingReviewSummary, !review.isEmpty {
             lines.append("Review: \(review)")
+        }
+
+        if let actionReview = state.actionReviewStatus, !actionReview.isEmpty {
+            lines.append("[Action review] \(actionReview)")
         }
 
         if let task = state.activeTaskSummary, !task.isEmpty {

@@ -712,8 +712,17 @@ public final class MenuBarController: NSObject {
             )
         ]
 
+        let reviewKeyInterceptor = state.reviewKeyInterceptor
         let manager = GlobalHotKeyManager(
             bindings: bindings,
+            keyDownInterceptor: { keyCode, flags, isAutoRepeat, isSynthetic in
+                reviewKeyInterceptor.handleKeyDown(
+                    keyCode: keyCode,
+                    flags: flags,
+                    isAutoRepeat: isAutoRepeat,
+                    isSynthetic: isSynthetic
+                )
+            },
             onPassThroughKeyDown: { [weak self] keyCode, flags, isAutoRepeat, isSynthetic, timestamp in
                 self?.handleObservedKeyDown(
                     keyCode: keyCode,
@@ -797,6 +806,18 @@ public final class MenuBarController: NSObject {
         timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     ) -> Bool {
         guard !isSynthetic else { return false }
+        if state.reviewKeyInterceptor.handleKeyDown(
+            keyCode: keyCode,
+            flags: flags,
+            isAutoRepeat: isAutoRepeat,
+            isSynthetic: isSynthetic
+        ) {
+            shortcutDoubleEscapeDetector.reset()
+            if keyCode == DoubleEscapeDetector.escapeKeyCode {
+                lastSuppressedEscapeTimestamp = timestamp
+            }
+            return true
+        }
         if state.isTextComposing {
             shortcutDoubleEscapeDetector.reset()
             if keyCode == DoubleEscapeDetector.escapeKeyCode {

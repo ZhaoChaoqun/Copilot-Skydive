@@ -750,6 +750,25 @@ public struct EnvConfig: Sendable {
     public var voiceHotkey: VoiceHotkeySpec { VoiceHotkeySpec.parse(self["SKYDIVE_VOICE_HOTKEY"]) }
     public var voiceHotkeyDisplayLabel: String { voiceHotkey.displayLabel }
 
+    /// Opt-in Enterprise Guardrail mode (`SKYDIVE_ENTERPRISE_GUARDRAIL`, default `false`).
+    /// Standard mode (`false`) applies zero local confirmation interception on normal demos/2048/drawing.
+    /// When explicitly enabled (`1`/`true`/`yes`/`on`/`enabled`), verified high-confidence irreversible
+    /// actions are upgraded into a fail-closed local `.hardApproval` confirmation gate.
+    public var enterpriseGuardrailEnabled: Bool {
+        guard let raw = self["SKYDIVE_ENTERPRISE_GUARDRAIL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+              !raw.isEmpty else {
+            return false
+        }
+        switch raw {
+        case "1", "true", "yes", "on", "enabled":
+            return true
+        default:
+            return false
+        }
+    }
+
     /// Extract the Azure resource prefix (e.g. `https://myres.openai.azure.com/` -> `myres`)
     public var azureResourceHostPrefix: String? {
         guard let ep = azureEndpoint else { return nil }
