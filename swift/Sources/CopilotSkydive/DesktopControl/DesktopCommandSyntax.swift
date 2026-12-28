@@ -152,10 +152,7 @@ public enum DesktopCommandSyntax {
             case "label":
                 return .command(try parseLabel(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
             case "clear", "annotations.clear":
-                guard rest.trimmingCharacters(in: .whitespaces).isEmpty else {
-                    throw DesktopControlError.clearTakesNoArguments
-                }
-                return .command(SkydiveAppEvent.Command(kind: .annotationsClear, rawLine: trimmed))
+                return .command(try parseClear(rest: rest, rawLine: trimmed))
             case "canvas":
                 return .command(try parseCanvas(rest: rest, rawLine: trimmed, pictureBounds: pictureBounds))
             case "canvas.list":
@@ -316,7 +313,7 @@ public enum DesktopCommandSyntax {
             return boundary == .cjkSentenceEnding ? cmd : nil
 
         case .annotationsClear:
-            if head == "annotations.clear" {
+            if head == "annotations.clear" || cmd.placement?.id != nil {
                 return cmd
             }
             return boundary == .cjkSentenceEnding ? cmd : nil
@@ -714,7 +711,15 @@ public enum DesktopCommandSyntax {
         return SkydiveAppEvent.Command(
             kind: kind,
             rawLine: rawLine,
-            placement: SkydiveAppEvent.Placement(id: opts.id, canvasID: opts.canvasID, x1: x1, y1: y1, x2: x2, y2: y2),
+            placement: SkydiveAppEvent.Placement(
+                id: opts.id,
+                canvasID: opts.canvasID,
+                x1: x1,
+                y1: y1,
+                x2: x2,
+                y2: y2,
+                trackFace: opts.trackFace
+            ),
             style: SkydiveAppEvent.Style(
                 color: opts.color,
                 fillColor: opts.fillColor ?? (kind == .fill ? opts.color : nil),
@@ -747,7 +752,15 @@ public enum DesktopCommandSyntax {
         return SkydiveAppEvent.Command(
             kind: .line,
             rawLine: rawLine,
-            placement: SkydiveAppEvent.Placement(id: opts.id, canvasID: opts.canvasID, x1: x1, y1: y1, x2: x2, y2: y2),
+            placement: SkydiveAppEvent.Placement(
+                id: opts.id,
+                canvasID: opts.canvasID,
+                x1: x1,
+                y1: y1,
+                x2: x2,
+                y2: y2,
+                trackFace: opts.trackFace
+            ),
             style: SkydiveAppEvent.Style(color: opts.color, strokeColor: opts.strokeColor, width: opts.width)
         )
     }
@@ -775,7 +788,14 @@ public enum DesktopCommandSyntax {
         return SkydiveAppEvent.Command(
             kind: .circle,
             rawLine: rawLine,
-            placement: SkydiveAppEvent.Placement(id: opts.id, canvasID: opts.canvasID, centerX: cx, centerY: cy, radius: r),
+            placement: SkydiveAppEvent.Placement(
+                id: opts.id,
+                canvasID: opts.canvasID,
+                centerX: cx,
+                centerY: cy,
+                radius: r,
+                trackFace: opts.trackFace
+            ),
             style: SkydiveAppEvent.Style(color: opts.color, fillColor: opts.fillColor, strokeColor: opts.strokeColor, width: opts.width)
         )
     }
@@ -810,7 +830,8 @@ public enum DesktopCommandSyntax {
                 centerY: cy,
                 radius: r,
                 startAngle: startDeg,
-                endAngle: endDeg
+                endAngle: endDeg,
+                trackFace: opts.trackFace
             ),
             style: SkydiveAppEvent.Style(color: opts.color, strokeColor: opts.strokeColor, width: opts.width)
         )
@@ -839,7 +860,7 @@ public enum DesktopCommandSyntax {
             kind: .polyline,
             rawLine: rawLine,
             points: pts,
-            placement: SkydiveAppEvent.Placement(id: opts.id, canvasID: opts.canvasID),
+            placement: SkydiveAppEvent.Placement(id: opts.id, canvasID: opts.canvasID, trackFace: opts.trackFace),
             style: SkydiveAppEvent.Style(color: opts.color, strokeColor: opts.strokeColor, width: opts.width)
         )
     }
@@ -938,6 +959,7 @@ public enum DesktopCommandSyntax {
         var emphasized = false
         var id: String? = nil
         var canvasID: String? = nil
+        var trackFace = false
 
         var i = 1
         while i < tokens.count {
@@ -981,6 +1003,9 @@ public enum DesktopCommandSyntax {
                 }
                 canvasID = tokens[i + 1]
                 i += 2
+            case "track=face":
+                trackFace = true
+                i += 1
             default:
                 if color == nil && isValidColor(tok) {
                     color = tok
@@ -995,7 +1020,7 @@ public enum DesktopCommandSyntax {
             kind: .label,
             rawLine: rawLine,
             point: pt,
-            placement: SkydiveAppEvent.Placement(id: id, canvasID: canvasID),
+            placement: SkydiveAppEvent.Placement(id: id, canvasID: canvasID, trackFace: trackFace),
             style: SkydiveAppEvent.Style(
                 color: color,
                 textStyle: textStyle,
@@ -1004,6 +1029,51 @@ public enum DesktopCommandSyntax {
                 emphasized: emphasized
             ),
             text: textPayload
+        )
+    }
+
+    private static func parseClear(
+        rest: String,
+        rawLine: String
+    ) throws -> SkydiveAppEvent.Command {
+        let trimmed = rest.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else {
+            return SkydiveAppEvent.Command(kind: .annotationsClear, rawLine: rawLine)
+        }
+        let tokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        let first = tokens[0].lowercased()
+        if first != "id" && first != "canvas" {
+            throw DesktopControlError.clearTakesNoArguments
+        }
+        var targetID: String? = nil
+        var targetCanvasID: String? = nil
+        var idx = 0
+        while idx < tokens.count {
+            let key = tokens[idx].lowercased()
+            switch key {
+            case "id":
+                guard targetID == nil, idx + 1 < tokens.count, isValidDrawingID(tokens[idx + 1]) else {
+                    throw DesktopControlError.invalidCommandArgument("Use clear or clear id NAME [canvas CID].")
+                }
+                targetID = tokens[idx + 1].lowercased()
+                idx += 2
+            case "canvas":
+                guard targetCanvasID == nil, idx + 1 < tokens.count, isValidDrawingID(tokens[idx + 1]) else {
+                    throw DesktopControlError.invalidCommandArgument("Use clear or clear id NAME [canvas CID].")
+                }
+                targetCanvasID = tokens[idx + 1].lowercased()
+                idx += 2
+            default:
+                throw DesktopControlError.invalidCommandArgument("Use clear or clear id NAME [canvas CID].")
+            }
+        }
+        guard let targetID else {
+            throw DesktopControlError.invalidCommandArgument("Use clear or clear id NAME [canvas CID].")
+        }
+        return SkydiveAppEvent.Command(
+            kind: .annotationsClear,
+            rawLine: rawLine,
+            placement: SkydiveAppEvent.Placement(id: targetID, canvasID: targetCanvasID)
         )
     }
 
@@ -1022,6 +1092,24 @@ public enum DesktopCommandSyntax {
                 throw DesktopControlError.invalidCommandArgument("canvas list takes no arguments.")
             }
             return SkydiveAppEvent.Command(kind: .canvasList, rawLine: rawLine)
+        }
+
+        // Selective per-drawing canvas clear alias: `canvas <CID> clear id <NAME>`
+        // (Preserves `canvas clear id <CID>` as full-canvas clear since `tokens[0] == "clear"`.)
+        if tokens.count == 4,
+           SkydiveAppEvent.CanvasOperation(rawValue: first) == nil,
+           isValidDrawingID(tokens[0]),
+           tokens[1].lowercased() == "clear",
+           tokens[2].lowercased() == "id",
+           isValidDrawingID(tokens[3]) {
+            return SkydiveAppEvent.Command(
+                kind: .annotationsClear,
+                rawLine: rawLine,
+                placement: SkydiveAppEvent.Placement(
+                    id: tokens[3].lowercased(),
+                    canvasID: tokens[0].lowercased()
+                )
+            )
         }
 
         let op: SkydiveAppEvent.CanvasOperation
@@ -1123,20 +1211,37 @@ public enum DesktopCommandSyntax {
     private static func parseInkText1Header(
         _ header: String,
         pictureBounds: PictureBounds?
-    ) throws -> (color: String?, size: Double?, point: SkydiveAppEvent.Point) {
+    ) throws -> (color: String?, size: Double?, point: SkydiveAppEvent.Point, id: String?, trackFace: Bool) {
         let tokens = header.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         var color: String? = nil
         var size: Double? = nil
         var points: [SkydiveAppEvent.Point] = []
+        var id: String? = nil
+        var trackFace = false
 
-        for tok in tokens {
-            if let pt = parsePoint(tok) {
+        var i = 0
+        while i < tokens.count {
+            let tok = tokens[i]
+            let lower = tok.lowercased()
+            if lower == "id" {
+                guard id == nil, i + 1 < tokens.count, isValidDrawingID(tokens[i + 1]) else {
+                    throw DesktopControlError.invalidText1Syntax
+                }
+                id = tokens[i + 1].lowercased()
+                i += 2
+            } else if lower == "track=face" {
+                trackFace = true
+                i += 1
+            } else if let pt = parsePoint(tok) {
                 guard pt.isAbsolute else { throw DesktopControlError.startWithAbsolutePoint }
                 points.append(pt)
+                i += 1
             } else if let sz = parseFiniteDouble(tok), sz > 0.0 {
                 size = sz
+                i += 1
             } else if isValidColor(tok) {
                 color = tok
+                i += 1
             } else {
                 throw DesktopControlError.invalidText1Syntax
             }
@@ -1148,7 +1253,7 @@ public enum DesktopCommandSyntax {
         if let bounds = pictureBounds, !bounds.contains(x: points[0].x, y: points[0].y) {
             throw DesktopControlError.absoluteCoordinatesOutOfPicture
         }
-        return (color: color, size: size, point: points[0])
+        return (color: color, size: size, point: points[0], id: id, trackFace: trackFace)
     }
 
     /// Unescapes `\n` into a real newline and `\\` into a literal backslash in a single left-to-right scan,
@@ -1210,7 +1315,9 @@ public enum DesktopCommandSyntax {
             color: parsedHeader.color,
             size: parsedHeader.size,
             points: [parsedHeader.point],
-            text: textPayload
+            text: textPayload,
+            id: parsedHeader.id,
+            trackFace: parsedHeader.trackFace
         )
         return SkydiveAppEvent.Command(kind: .ink, rawLine: rawLine, ink: ink)
     }
@@ -1480,20 +1587,35 @@ public enum DesktopCommandSyntax {
         var color: String? = nil
         var size: Double? = nil
         var speed: Double? = nil
+        var id: String? = nil
+        var trackFace = false
         var points: [SkydiveAppEvent.Point] = []
 
-        for tok in tokens[startIndex...] {
-            if tok.hasPrefix("@") {
+        var tokIdx = startIndex
+        while tokIdx < tokens.count {
+            let tok = tokens[tokIdx]
+            let lower = tok.lowercased()
+            if tool.isPen && lower == "track=face" {
+                trackFace = true
+                tokIdx += 1
+            } else if tool.isPen && lower == "id", tokIdx + 1 < tokens.count, isValidDrawingID(tokens[tokIdx + 1]) {
+                id = tokens[tokIdx + 1].lowercased()
+                tokIdx += 2
+            } else if tok.hasPrefix("@") {
                 speed = try parseInkSpeed(tok)
+                tokIdx += 1
             } else if let pt = parsePoint(tok) {
                 points.append(pt)
+                tokIdx += 1
             } else if let sz = parseFiniteDouble(tok), sz > 0.0 {
                 size = sz
+                tokIdx += 1
             } else if isValidColor(tok) {
                 if tool == .eraser {
                     throw DesktopControlError.unexpectedInkColor
                 }
                 color = tok
+                tokIdx += 1
             } else {
                 throw DesktopControlError.unexpectedInkColor
             }
@@ -1520,7 +1642,9 @@ public enum DesktopCommandSyntax {
                 color: color,
                 size: size,
                 speed: speed,
-                points: points
+                points: points,
+                id: id,
+                trackFace: trackFace
             )
         )
     }
@@ -1557,8 +1681,23 @@ public enum DesktopCommandSyntax {
         if retiredLegacyVerbs.contains(lowerKind) {
             throw DesktopControlError.unsupportedCommand(lowerKind)
         }
-        guard let kind = SkydiveAppEvent.Command.Kind(rawValue: lowerKind) else {
+        let kind: SkydiveAppEvent.Command.Kind
+        if lowerKind == "clear" {
+            kind = .annotationsClear
+        } else if let parsedKind = SkydiveAppEvent.Command.Kind(rawValue: lowerKind) {
+            kind = parsedKind
+        } else {
             throw DesktopControlError.unsupportedCommand(lowerKind)
+        }
+
+        func boolTrackFace() -> Bool {
+            if let flag = obj["track_face"] as? Bool { return flag }
+            if let flag = obj["trackFace"] as? Bool { return flag }
+            if let trackStr = obj["track"] as? String,
+               trackStr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "face" {
+                return true
+            }
+            return false
         }
 
         func doubleVal(_ keys: String...) -> Double? {
@@ -1740,7 +1879,15 @@ public enum DesktopCommandSyntax {
             if let id, !isValidDrawingID(id) { throw DesktopControlError.drawingSyntax(kind: kind.rawValue) }
             return SkydiveAppEvent.Command(
                 kind: kind,
-                placement: SkydiveAppEvent.Placement(id: id, canvasID: obj["canvas"] as? String, x1: x1, y1: y1, x2: x2, y2: y2),
+                placement: SkydiveAppEvent.Placement(
+                    id: id,
+                    canvasID: obj["canvas"] as? String,
+                    x1: x1,
+                    y1: y1,
+                    x2: x2,
+                    y2: y2,
+                    trackFace: boolTrackFace()
+                ),
                 style: SkydiveAppEvent.Style(
                     color: obj["color"] as? String,
                     fillColor: (obj["fill"] as? String) ?? (kind == .fill ? (obj["color"] as? String) : nil),
@@ -1760,7 +1907,14 @@ public enum DesktopCommandSyntax {
             }
             return SkydiveAppEvent.Command(
                 kind: .circle,
-                placement: SkydiveAppEvent.Placement(id: obj["id"] as? String, canvasID: obj["canvas"] as? String, centerX: cx, centerY: cy, radius: r),
+                placement: SkydiveAppEvent.Placement(
+                    id: obj["id"] as? String,
+                    canvasID: obj["canvas"] as? String,
+                    centerX: cx,
+                    centerY: cy,
+                    radius: r,
+                    trackFace: boolTrackFace()
+                ),
                 style: SkydiveAppEvent.Style(color: obj["color"] as? String, fillColor: obj["fill"] as? String, strokeColor: obj["stroke"] as? String, width: doubleVal("width"))
             )
 
@@ -1775,7 +1929,16 @@ public enum DesktopCommandSyntax {
             }
             return SkydiveAppEvent.Command(
                 kind: .arc,
-                placement: SkydiveAppEvent.Placement(id: obj["id"] as? String, canvasID: obj["canvas"] as? String, centerX: cx, centerY: cy, radius: r, startAngle: s, endAngle: e),
+                placement: SkydiveAppEvent.Placement(
+                    id: obj["id"] as? String,
+                    canvasID: obj["canvas"] as? String,
+                    centerX: cx,
+                    centerY: cy,
+                    radius: r,
+                    startAngle: s,
+                    endAngle: e,
+                    trackFace: boolTrackFace()
+                ),
                 style: SkydiveAppEvent.Style(color: obj["color"] as? String, strokeColor: obj["stroke"] as? String, width: doubleVal("width"))
             )
 
@@ -1788,7 +1951,11 @@ public enum DesktopCommandSyntax {
             return SkydiveAppEvent.Command(
                 kind: .polyline,
                 points: pts,
-                placement: SkydiveAppEvent.Placement(id: obj["id"] as? String, canvasID: obj["canvas"] as? String),
+                placement: SkydiveAppEvent.Placement(
+                    id: obj["id"] as? String,
+                    canvasID: obj["canvas"] as? String,
+                    trackFace: boolTrackFace()
+                ),
                 style: SkydiveAppEvent.Style(color: obj["color"] as? String, strokeColor: obj["stroke"] as? String, width: doubleVal("width"))
             )
 
@@ -1802,7 +1969,11 @@ public enum DesktopCommandSyntax {
             return SkydiveAppEvent.Command(
                 kind: .label,
                 point: pt,
-                placement: SkydiveAppEvent.Placement(id: obj["id"] as? String, canvasID: obj["canvas"] as? String),
+                placement: SkydiveAppEvent.Placement(
+                    id: obj["id"] as? String,
+                    canvasID: obj["canvas"] as? String,
+                    trackFace: boolTrackFace()
+                ),
                 style: SkydiveAppEvent.Style(
                     color: obj["color"] as? String,
                     textStyle: LabelFontStyle.parse((obj["text_style"] as? String) ?? (obj["style"] as? String)),
@@ -1814,6 +1985,33 @@ public enum DesktopCommandSyntax {
             )
 
         case .annotationsClear:
+            let rawID = (obj["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawCanvas = ((obj["canvas"] as? String) ?? (obj["canvas_id"] as? String) ?? (obj["canvasID"] as? String))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedID: String?
+            if let rawID, !rawID.isEmpty {
+                guard isValidDrawingID(rawID) else {
+                    throw DesktopControlError.invalidCommandArgument("Use clear or clear id NAME [canvas CID].")
+                }
+                normalizedID = rawID.lowercased()
+            } else {
+                normalizedID = nil
+            }
+            let normalizedCanvas: String?
+            if let rawCanvas, !rawCanvas.isEmpty {
+                guard isValidDrawingID(rawCanvas) else {
+                    throw DesktopControlError.invalidCommandArgument("Use clear or clear id NAME [canvas CID].")
+                }
+                normalizedCanvas = rawCanvas.lowercased()
+            } else {
+                normalizedCanvas = nil
+            }
+            if normalizedID != nil || normalizedCanvas != nil {
+                return SkydiveAppEvent.Command(
+                    kind: .annotationsClear,
+                    placement: SkydiveAppEvent.Placement(id: normalizedID, canvasID: normalizedCanvas)
+                )
+            }
             return SkydiveAppEvent.Command(kind: .annotationsClear)
 
         case .canvas:
@@ -1860,6 +2058,10 @@ public enum DesktopCommandSyntax {
             let gestureStr = (obj["gesture"] as? String) ?? (obj["phase"] as? String) ?? "stroke"
             let gesture = SkydiveAppEvent.Ink.Gesture(rawValue: gestureStr.lowercased()) ?? .stroke
             let pts = ((obj["points"] as? [[String: Any]]) ?? []).compactMap(pointFromDict)
+            let rawID = (obj["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let rawID, !rawID.isEmpty, !isValidDrawingID(rawID) {
+                throw DesktopControlError.invalidText1Syntax
+            }
             let ink = SkydiveAppEvent.Ink(
                 tool: tool,
                 gesture: gesture,
@@ -1868,7 +2070,9 @@ public enum DesktopCommandSyntax {
                 speed: doubleVal("speed"),
                 points: pts,
                 text: obj["text"] as? String,
-                instant: (obj["instant"] as? Bool) ?? false
+                instant: (obj["instant"] as? Bool) ?? false,
+                id: rawID,
+                trackFace: boolTrackFace()
             )
             return SkydiveAppEvent.Command(kind: .ink, ink: ink)
 
@@ -1892,12 +2096,24 @@ public enum DesktopCommandSyntax {
         public let size: Double?
         public let point: SkydiveAppEvent.Point
         public let text: String
+        public let id: String?
+        public let trackFace: Bool
 
-        public init(color: String?, size: Double?, point: SkydiveAppEvent.Point, text: String) {
+        public init(
+            color: String?,
+            size: Double?,
+            point: SkydiveAppEvent.Point,
+            text: String,
+            id: String? = nil,
+            trackFace: Bool = false
+        ) {
             self.color = color
             self.size = size
             self.point = point
             self.text = text
+            let trimmedID = id?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            self.id = (trimmedID?.isEmpty == false) ? trimmedID : nil
+            self.trackFace = trackFace
         }
     }
 
@@ -1960,7 +2176,9 @@ public enum DesktopCommandSyntax {
             color: parsed.color,
             size: parsed.size,
             point: parsed.point,
-            text: textPayload
+            text: textPayload,
+            id: parsed.id,
+            trackFace: parsed.trackFace
         )
     }
 
@@ -2732,6 +2950,7 @@ public enum DesktopCommandSyntax {
         var width: Double?
         var id: String?
         var canvasID: String?
+        var trackFace: Bool = false
     }
 
     private static func parseShapeOptions(
@@ -2775,6 +2994,9 @@ public enum DesktopCommandSyntax {
                 }
                 opts.canvasID = tokens[i + 1]
                 i += 2
+            case "track=face":
+                opts.trackFace = true
+                i += 1
             default:
                 if opts.color == nil && isValidColor(tok) {
                     opts.color = tok

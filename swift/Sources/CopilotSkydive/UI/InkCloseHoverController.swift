@@ -347,7 +347,8 @@ public enum InkCloseHitTester {
         for label: FloatingLabel,
         displayBounds: CGRect,
         visibleBounds: CGRect? = nil,
-        platterLocalRects: [CGRect] = []
+        platterLocalRects: [CGRect] = [],
+        faceTrackingOffsets: [String: CGSize] = [:]
     ) -> CGRect {
         let visibleLocalRect: CGRect? = visibleBounds.map { vb in
             CGRect(
@@ -365,7 +366,11 @@ public enum InkCloseHitTester {
             topInset: 0,
             platterLocalRects: platterLocalRects
         )
-        return layout.estimatedRect.offsetBy(dx: displayBounds.minX, dy: displayBounds.minY)
+        let faceDelta: CGSize = label.resolvedFaceAnchorID.flatMap { faceTrackingOffsets[$0] } ?? .zero
+        return layout.estimatedRect.offsetBy(
+            dx: displayBounds.minX + faceDelta.width,
+            dy: displayBounds.minY + faceDelta.height
+        )
     }
 
     public static func closeButtonCenterCG(
@@ -431,7 +436,8 @@ public enum InkCloseHitTester {
         displayBounds: CGRect,
         visibleBounds: CGRect? = nil,
         platterLocalRects: [CGRect] = [],
-        activeTarget: InkCloseTarget? = nil
+        activeTarget: InkCloseTarget? = nil,
+        faceTrackingOffsets: [String: CGSize] = [:]
     ) -> InkCloseTarget? {
         // 0. If the user is moving onto an already-visible `×` button (`activeTarget.closeRect`),
         //    keep that target pinned first so a higher z-order stroke/dot can never steal the close click.
@@ -464,7 +470,8 @@ public enum InkCloseHitTester {
                 for: label,
                 displayBounds: displayBounds,
                 visibleBounds: visibleBounds,
-                platterLocalRects: effectivePlatterLocalRects
+                platterLocalRects: effectivePlatterLocalRects,
+                faceTrackingOffsets: faceTrackingOffsets
             )
             if bounds.insetBy(dx: -hoverSlop, dy: -hoverSlop).contains(cursorCGPoint) {
                 if let owner = enclosingPlatter(
@@ -538,18 +545,32 @@ public enum InkCloseHitTester {
         for candidate in candidates {
             switch candidate {
             case .ink(let cluster, let memberShapes, _):
-                if memberShapes.contains(where: { pointHitsShape(cursorCGPoint, shape: $0, slop: hoverSlop) }) {
+                if memberShapes.contains(where: { shape in
+                    let delta = shape.resolvedFaceAnchorID.flatMap { faceTrackingOffsets[$0] } ?? .zero
+                    let adjustedCursor = CGPoint(x: cursorCGPoint.x - delta.width, y: cursorCGPoint.y - delta.height)
+                    return pointHitsShape(adjustedCursor, shape: shape, slop: hoverSlop)
+                }) {
+                    let firstDelta = memberShapes.first?.resolvedFaceAnchorID.flatMap { faceTrackingOffsets[$0] } ?? .zero
                     return .inkCluster(
                         key: cluster.key,
                         shapeIDs: cluster.shapeIDs,
-                        bounds: cluster.bounds,
-                        strokeBounds: cluster.strokeBounds
+                        bounds: cluster.bounds.offsetBy(dx: firstDelta.width, dy: firstDelta.height),
+                        strokeBounds: cluster.strokeBounds.map { $0.offsetBy(dx: firstDelta.width, dy: firstDelta.height) }
                     )
                 }
 
             case .group(let key, let ids, let bounds, let memberShapes, _):
-                if memberShapes.contains(where: { pointHitsShape(cursorCGPoint, shape: $0, slop: hoverSlop) }) {
-                    return .shapeGroup(key: key, shapeIDs: ids, bounds: bounds)
+                if memberShapes.contains(where: { shape in
+                    let delta = shape.resolvedFaceAnchorID.flatMap { faceTrackingOffsets[$0] } ?? .zero
+                    let adjustedCursor = CGPoint(x: cursorCGPoint.x - delta.width, y: cursorCGPoint.y - delta.height)
+                    return pointHitsShape(adjustedCursor, shape: shape, slop: hoverSlop)
+                }) {
+                    let firstDelta = memberShapes.first?.resolvedFaceAnchorID.flatMap { faceTrackingOffsets[$0] } ?? .zero
+                    return .shapeGroup(
+                        key: key,
+                        shapeIDs: ids,
+                        bounds: bounds.offsetBy(dx: firstDelta.width, dy: firstDelta.height)
+                    )
                 }
             }
         }
@@ -787,7 +808,8 @@ internal final class InkCloseHoverController {
             displayBounds: screenBoundsCG,
             visibleBounds: visibleBoundsCG,
             platterLocalRects: platterLocalRects,
-            activeTarget: panel.isVisible ? model.target : nil
+            activeTarget: panel.isVisible ? model.target : nil,
+            faceTrackingOffsets: state.faceTrackingOffsets
         ) {
             hideTask?.cancel()
             hideTask = nil

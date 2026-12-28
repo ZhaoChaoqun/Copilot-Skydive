@@ -33,6 +33,8 @@ public struct DesktopDrawing: Equatable, Identifiable, Sendable {
     public var cornerRadius: CGFloat
     public var text: String?
     public var textStyle: DesktopDrawingTextStyle?
+    public var trackFace: Bool
+    public var ownerPID: pid_t?
 
     public init(
         id: String,
@@ -52,7 +54,9 @@ public struct DesktopDrawing: Equatable, Identifiable, Sendable {
         lineWidth: CGFloat = 3.0,
         cornerRadius: CGFloat = 14.0,
         text: String? = nil,
-        textStyle: DesktopDrawingTextStyle? = nil
+        textStyle: DesktopDrawingTextStyle? = nil,
+        trackFace: Bool = false,
+        ownerPID: pid_t? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -72,6 +76,8 @@ public struct DesktopDrawing: Equatable, Identifiable, Sendable {
         self.cornerRadius = cornerRadius
         self.text = text
         self.textStyle = textStyle
+        self.trackFace = trackFace
+        self.ownerPID = (ownerPID ?? 0) > 0 ? ownerPID : nil
     }
 
     /// Bounding rectangle in picture / display coordinates for hit-testing and obstacle avoidance.

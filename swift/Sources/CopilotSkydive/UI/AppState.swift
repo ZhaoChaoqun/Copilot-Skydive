@@ -119,6 +119,17 @@ public final class AppState: ObservableObject {
     /// anchored beneath the 6-petal Blossom (`Listening` / `Muted` / concise real task phrase).
     public let blossomStatus = BlossomStatusPillModel()
 
+    /// Dedicated lightweight leaf observable for 30Hz live face-tracking screen-point offsets
+    /// (`anchorID -> CGSize`), isolating 30fps SwiftUI `.offset` updates from top-level `AppState`.
+    public let faceTrackingModel = FaceTrackingOffsetModel()
+
+    /// Live 30Hz face-tracking offsets (`anchorID -> screen-point CGSize`) backed by the leaf
+    /// `faceTrackingModel` observable so 30fps updates emit zero top-level `AppState.objectWillChange`.
+    public var faceTrackingOffsets: [String: CGSize] {
+        get { faceTrackingModel.offsets }
+        set { _ = faceTrackingModel.setOffsets(newValue) }
+    }
+
     /// Backward-compatible accessors forwarding to `audioMeter` without invalidating top-level `AppState`.
     public var audioRMS: Float {
         get { audioMeter.audioRMS }
@@ -706,7 +717,10 @@ public final class AppState: ObservableObject {
         referenceSize: CGSize? = nil,
         displayID: CGDirectDisplayID? = nil,
         isStreaming: Bool = false,
-        source: FloatingLabelSource = .drawing
+        source: FloatingLabelSource = .drawing,
+        persistentName: String? = nil,
+        trackFace: Bool = false,
+        faceAnchorID: String? = nil
     ) -> FloatingLabel? {
         let normalizedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalizedID.isEmpty else { return nil }
@@ -762,7 +776,10 @@ public final class AppState: ObservableObject {
             attachedAppPID: attachedAppPID,
             displayID: displayID,
             isStreaming: isStreaming,
-            source: source
+            source: source,
+            persistentName: persistentName,
+            trackFace: trackFace,
+            faceAnchorID: faceAnchorID
         )
     }
 
@@ -1295,6 +1312,7 @@ public final class AppState: ObservableObject {
         clearShapesOnly()
         clearFloatingLabels()
         clearGlassPlatters()
+        faceTrackingModel.clear()
         inkBackgroundOn = false
         inkBackgroundColor = nil
         inkBackgroundCanvasID = nil
@@ -1309,6 +1327,7 @@ public final class AppState: ObservableObject {
             removeShapes(ids: desktopShapeIDs)
             floatingLabels.removeAll { $0.canvasID == nil }
             glassPlatters.removeAll { $0.canvasID == nil }
+            faceTrackingModel.clear()
             if inkBackgroundCanvasID == nil {
                 inkBackgroundOn = false
                 inkBackgroundColor = nil

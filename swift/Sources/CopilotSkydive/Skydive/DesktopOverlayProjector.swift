@@ -20,6 +20,7 @@ extension DesktopSession {
             } else {
                 _ = self.drawingOverlay.removeDrawing(id: labelID)
             }
+            self.syncFaceTrackingAnchors()
         }
 
         state.onShapeGroupDismissed = { [weak self] shapeIDs in
@@ -184,23 +185,155 @@ extension DesktopSession {
 
     internal func handleDrawingCommand(_ command: SkydiveAppEvent.Command) throws -> String {
         try Task.checkCancellation()
-        let target: DesktopDrawingOverlay.Target = {
-            if let cid = command.placement?.canvasID, !cid.isEmpty {
-                return .canvas(cid.lowercased())
+        let targetCanvasID: String? = {
+            guard let raw = command.placement?.canvasID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !raw.isEmpty else {
+                return nil
             }
-            return .desktop
+            return raw
         }()
-        let summary = try drawingOverlay.apply(command: command, target: target)
-        if command.kind == .annotationsClear && target == .desktop {
+        let target: DesktopDrawingOverlay.Target = targetCanvasID.map { .canvas($0) } ?? .desktop
+
+        if command.kind == .annotationsClear {
+            // Selective per-ID clear: `clear id <NAME> [canvas <CID>]` or `canvas <CID> clear id <NAME>`.
+            // Strictly target-scoped: never falls back to cross-target deletion or full clear, and NEVER calls `inkLayer.reset()`.
+            if let selectiveID = command.placement?.id?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !selectiveID.isEmpty {
+                var removedAny = false
+
+                if drawingOverlay.drawingKind(id: selectiveID, target: target) == .platter {
+                    let result = drawingOverlay.removePlatterAndContainedLabels(id: selectiveID, target: target)
+                    if result.removed {
+                        removedAny = true
+                        if let platterRect = result.platterRect {
+                            removeInkTextsEnclosedByPlatter(
+                                platterRect: platterRect,
+                                otherPlatterRects: result.otherPlatterRects,
+                                target: result.target ?? target
+                            )
+                        }
+                    }
+                } else {
+                    if drawingOverlay.removeDrawing(id: selectiveID, target: target) {
+                        removedAny = true
+                    }
+                    let removedInkTexts: [InkText]
+                    let removedInkStrokes: [InkStroke]
+                    if let cid = targetCanvasID {
+                        removedInkTexts = inkLayer.removeText(named: selectiveID, canvasID: cid)
+                        removedInkStrokes = inkLayer.removeStrokes(named: selectiveID, canvasID: cid)
+                    } else {
+                        let activePID = resolveDesktopAttachmentPID()
+                        let dispID = currentEffectiveDisplayID()
+                        removedInkTexts = inkLayer.removeText(
+                            named: selectiveID,
+                            forDisplay: dispID,
+                            canvasID: nil,
+                            ownerPID: activePID
+                        )
+                        removedInkStrokes = inkLayer.removeStrokes(
+                            named: selectiveID,
+                            forDisplay: dispID,
+                            canvasID: nil,
+                            ownerPID: activePID
+                        )
+                    }
+                    if !removedInkTexts.isEmpty || !removedInkStrokes.isEmpty {
+                        removedAny = true
+                        for entry in removedInkTexts {
+                            resolvedInkTextContrastByID.removeValue(forKey: entry.id)
+                            inkTextAttachedPIDByID.removeValue(forKey: entry.id)
+                            if replyState.activeStreamingInkText?.id == entry.id {
+                                replyState.activeStreamingInkText = nil
+                                replyState.dismissedStreamingText1 = true
+                            }
+                        }
+                    }
+                }
+
+                if removedAny {
+                    syncDrawingOverlayToAppState()
+                    return "Cleared annotation (id=\(selectiveID))."
+                }
+                if let cid = targetCanvasID {
+                    return "No annotation found with id '\(selectiveID)' on canvas '\(cid)'; nothing cleared."
+                }
+                return "No annotation found with id '\(selectiveID)' on active desktop; nothing cleared."
+            }
+
+            // Full canvas clear via JSON `{"command":"clear","canvas":"..."}` (without `id`).
+            if let cid = targetCanvasID {
+                let removedTextIDs = clearCanonicalCanvasContents(canvasIDs: [cid])
+                cleanupClearedCanvasTextCaches(removedTextIDs)
+                syncDrawingOverlayToAppState()
+                return "Cleared all annotations on canvas '\(cid)'."
+            }
+
+            // Bare `clear` / `annotations.clear`: explicit full clear of active desktop annotations + ink.
+            let summary = try drawingOverlay.apply(command: command, target: target)
             inkLayer.reset()
             state.requestNarrationInterrupt(.clearCommand)
             resolvedInkTextContrastByID.removeAll()
             inkTextAttachedPIDByID.removeAll()
             replyState.activeStreamingInkText = nil
             replyState.dismissedStreamingText1 = false
+            syncDrawingOverlayToAppState()
+            return summary
         }
+
+        let ownerPID: pid_t? = target.isDesktopTarget ? resolveDesktopAttachmentPID() : nil
+        let summary = try drawingOverlay.apply(command: command, target: target, ownerPID: ownerPID)
         syncDrawingOverlayToAppState()
         return summary
+    }
+
+    private func removeInkTextsEnclosedByPlatter(
+        platterRect: CGRect,
+        otherPlatterRects: [CGRect],
+        target: DesktopDrawingOverlay.Target
+    ) {
+        let expandedPlatter = platterRect.insetBy(dx: -4, dy: -4)
+        let pictureSize = inkLayer.pictureSize
+        let removedInkTexts: [InkText]
+        switch target {
+        case .desktop, .display:
+            let targetDisplayID: CGDirectDisplayID = {
+                if case .display(let id) = target { return id }
+                return currentEffectiveDisplayID()
+            }()
+            removedInkTexts = inkLayer.clearTexts(forDisplay: targetDisplayID, allDisplays: false) { entry in
+                guard entry.targetCanvasID == nil else { return true }
+                let bounds = entry.estimatedPictureBounds(in: pictureSize)
+                let center = CGPoint(x: bounds.midX, y: bounds.midY)
+                let insideRemoved = expandedPlatter.contains(entry.anchor) || expandedPlatter.contains(center)
+                guard insideRemoved else { return true }
+                return otherPlatterRects.contains { other in
+                    let expandedOther = other.insetBy(dx: -4, dy: -4)
+                    return expandedOther.contains(entry.anchor) || expandedOther.contains(center)
+                }
+            }
+        case .canvas(let cid):
+            let key = cid.lowercased()
+            removedInkTexts = inkLayer.clearTexts(allDisplays: true) { entry in
+                guard entry.targetCanvasID?.lowercased() == key else { return true }
+                let bounds = entry.estimatedPictureBounds(in: pictureSize)
+                let center = CGPoint(x: bounds.midX, y: bounds.midY)
+                let insideRemoved = expandedPlatter.contains(entry.anchor) || expandedPlatter.contains(center)
+                guard insideRemoved else { return true }
+                return otherPlatterRects.contains { other in
+                    let expandedOther = other.insetBy(dx: -4, dy: -4)
+                    return expandedOther.contains(entry.anchor) || expandedOther.contains(center)
+                }
+            }
+        }
+        for entry in removedInkTexts {
+            resolvedInkTextContrastByID.removeValue(forKey: entry.id)
+            inkTextAttachedPIDByID.removeValue(forKey: entry.id)
+            if replyState.activeStreamingInkText?.id == entry.id {
+                replyState.activeStreamingInkText = nil
+                replyState.dismissedStreamingText1 = true
+            }
+        }
     }
 
     internal nonisolated func currentEffectiveDisplayID() -> CGDirectDisplayID {
@@ -392,14 +525,23 @@ extension DesktopSession {
             }
             : nil
         let streamingID = consumeFinalizingStreamingInkTextID()
+        let ownerPID: pid_t? = (targetCanvasID == nil) ? resolveDesktopAttachmentPID() : nil
         defer { syncInkLayerToAppState() }
         if ink.tool == .text1, let streamingID {
             return try inkLayer.finalizeStreamingText1(
-                id: streamingID, command: ink, canvasFrames: canvasFrames, targetCanvasID: targetCanvasID
+                id: streamingID,
+                command: ink,
+                canvasFrames: canvasFrames,
+                targetCanvasID: targetCanvasID,
+                ownerPID: ownerPID
             )
         }
         return try inkLayer.execute(
-            ink, canvasFrames: canvasFrames, targetCanvasID: targetCanvasID, resolvePasteCanvasID: resolvePasteCanvasID
+            ink,
+            canvasFrames: canvasFrames,
+            targetCanvasID: targetCanvasID,
+            ownerPID: ownerPID,
+            resolvePasteCanvasID: resolvePasteCanvasID
         )
     }
 
@@ -419,6 +561,7 @@ extension DesktopSession {
                 focusedCanvas: focusedCanvas
             )?.id.lowercased()
             : nil
+        let ownerPID: pid_t? = (targetCanvasID == nil) ? resolveDesktopAttachmentPID() : nil
         do {
             _ = try inkLayer.beginOrUpdateStreamingText1(
                 id: id,
@@ -427,7 +570,10 @@ extension DesktopSession {
                 color: preview.color,
                 size: preview.size,
                 canvasFrames: canvasFrames,
-                targetCanvasID: targetCanvasID
+                targetCanvasID: targetCanvasID,
+                name: preview.id,
+                ownerPID: ownerPID,
+                trackFace: preview.trackFace
             )
             syncInkLayerToAppState()
             return true
@@ -619,6 +765,8 @@ extension DesktopSession {
             }
 
             for d in drawings {
+                let shapeAttachedPID: pid_t? = (canvasID == nil && d.trackFace) ? d.ownerPID : nil
+                let shapeFaceAnchorID: String? = (canvasID == nil && d.trackFace) ? d.id : nil
                 switch d.kind {
                 case .box, .rect, .fill:
                     if let r = d.rect {
@@ -642,7 +790,10 @@ extension DesktopSession {
                             rect: screenRect,
                             shapeID: d.id,
                             canvasID: canvasID,
-                            displayID: targetDisplayID
+                            attachedAppPID: shapeAttachedPID,
+                            displayID: targetDisplayID,
+                            trackFace: canvasID == nil && d.trackFace,
+                            faceAnchorID: shapeFaceAnchorID
                         ))
                     }
 
@@ -658,7 +809,10 @@ extension DesktopSession {
                             endPoint: picturePointToScreen(end, in: space),
                             shapeID: d.id,
                             canvasID: canvasID,
-                            displayID: targetDisplayID
+                            attachedAppPID: shapeAttachedPID,
+                            displayID: targetDisplayID,
+                            trackFace: canvasID == nil && d.trackFace,
+                            faceAnchorID: shapeFaceAnchorID
                         ))
                     }
 
@@ -676,7 +830,10 @@ extension DesktopSession {
                             radius: r * scaleX,
                             shapeID: d.id,
                             canvasID: canvasID,
-                            displayID: targetDisplayID
+                            attachedAppPID: shapeAttachedPID,
+                            displayID: targetDisplayID,
+                            trackFace: canvasID == nil && d.trackFace,
+                            faceAnchorID: shapeFaceAnchorID
                         ))
                     }
 
@@ -692,7 +849,10 @@ extension DesktopSession {
                             endAngle: d.endAngle,
                             shapeID: d.id,
                             canvasID: canvasID,
-                            displayID: targetDisplayID
+                            attachedAppPID: shapeAttachedPID,
+                            displayID: targetDisplayID,
+                            trackFace: canvasID == nil && d.trackFace,
+                            faceAnchorID: shapeFaceAnchorID
                         ))
                     }
 
@@ -705,7 +865,10 @@ extension DesktopSession {
                             points: d.points.map { picturePointToScreen($0, in: space) },
                             shapeID: d.id,
                             canvasID: canvasID,
-                            displayID: targetDisplayID
+                            attachedAppPID: shapeAttachedPID,
+                            displayID: targetDisplayID,
+                            trackFace: canvasID == nil && d.trackFace,
+                            faceAnchorID: shapeFaceAnchorID
                         ))
                     }
 
@@ -760,8 +923,11 @@ extension DesktopSession {
                             backing: .off,
                             anchorTopLeft: true,
                             canvasID: canvasID,
+                            attachedAppPID: (canvasID == nil && d.trackFace) ? d.ownerPID : nil,
                             displayID: targetDisplayID,
-                            source: .drawing
+                            source: .drawing,
+                            trackFace: canvasID == nil && d.trackFace,
+                            faceAnchorID: (canvasID == nil && d.trackFace) ? d.id : nil
                         ) {
                             desiredLabels.append(projected)
                         }
@@ -786,6 +952,7 @@ extension DesktopSession {
             state.reconcileFloatingLabels(drawing.labels + ink.labels)
             state.reconcileGlassPlatters(drawing.platters)
         }
+        syncFaceTrackingAnchors()
     }
 
     internal func syncCanvasWindowsToAppState() {
@@ -852,11 +1019,15 @@ extension DesktopSession {
         return front.pid
     }
 
-    /// Clears stale desktop-scoped `ink text1` entries across all displays while preserving
-    /// non-text ink strokes and `ink text1` entries anchored inside open floating canvases.
+    /// Clears stale ephemeral desktop-scoped `ink text1` entries (`.turnReply`) across all displays
+    /// while preserving explicitly named persistent pills (`.persistent`), non-text ink strokes, and
+    /// `ink text1` entries anchored inside open floating canvases.
     internal func clearDesktopInkTexts() {
         let activeCanvasIDs = Set(canvasWindows.listCanvases().map { $0.id.lowercased() })
         let removed = inkLayer.clearTexts(allDisplays: true) { entry in
+            if entry.persistence == .persistent {
+                return true
+            }
             guard let cid = entry.targetCanvasID?.lowercased() else { return false }
             return activeCanvasIDs.contains(cid)
         }
@@ -899,6 +1070,7 @@ extension DesktopSession {
         for stroke in liveStrokes where !stroke.points.isEmpty {
             let idKey = "ink_\(stroke.id.uuidString.prefix(8).lowercased())"
             let targetCanvas = stroke.targetCanvasID.flatMap { canvasesByID[$0.lowercased()] }
+            let isDesktopTracked = (targetCanvas == nil && stroke.trackFace)
             desiredStrokes.append(DrawnShape(
                 kind: .pen,
                 color: DrawnShapeColor.parse(stroke.color),
@@ -906,7 +1078,10 @@ extension DesktopSession {
                 points: stroke.points.map { picturePointToScreen($0, in: space) },
                 shapeID: idKey,
                 canvasID: targetCanvas?.id,
-                displayID: (targetCanvas == nil && activeDisplayID != 0) ? activeDisplayID : nil
+                attachedAppPID: isDesktopTracked ? stroke.ownerPID : nil,
+                displayID: (targetCanvas == nil && activeDisplayID != 0) ? activeDisplayID : nil,
+                trackFace: isDesktopTracked,
+                faceAnchorID: isDesktopTracked ? idKey : nil
             ))
         }
 
@@ -923,7 +1098,7 @@ extension DesktopSession {
         var desiredLabels: [FloatingLabel] = []
         desiredLabels.reserveCapacity(liveTexts.count)
         for entry in liveTexts {
-            let idKey = "ink_text_\(entry.id.uuidString.prefix(8).lowercased())"
+            let idKey = entry.syncID
             let targetCanvas = entry.targetCanvasID.flatMap { canvasesByID[$0.lowercased()] }
             let normX: Double
             let normY: Double
@@ -952,9 +1127,12 @@ extension DesktopSession {
                 }
                 resolvedContrast = computed
             }
+            // Prefer the entity-pinned `entry.ownerPID` so display round-trips never re-bind to a different app.
             let resolvedAttachedPID: pid_t?
             if targetCanvas != nil {
                 resolvedAttachedPID = nil
+            } else if let pinned = entry.ownerPID {
+                resolvedAttachedPID = pinned
             } else if let cachedPID = inkTextAttachedPIDByID[entry.id] {
                 resolvedAttachedPID = cachedPID
             } else {
@@ -964,6 +1142,7 @@ extension DesktopSession {
                 }
                 resolvedAttachedPID = pid
             }
+            let isDesktopTracked = (targetCanvas == nil && entry.trackFace)
             if let projected = AppState.makeProjectedFloatingLabel(
                 id: idKey,
                 text: entry.text,
@@ -981,13 +1160,181 @@ extension DesktopSession {
                 attachedAppPID: resolvedAttachedPID,
                 displayID: (targetCanvas == nil && activeDisplayID != 0) ? activeDisplayID : nil,
                 isStreaming: entry.isStreaming,
-                source: .ink
+                source: .ink,
+                persistentName: entry.name,
+                trackFace: isDesktopTracked,
+                faceAnchorID: isDesktopTracked ? idKey : nil
             ) {
                 desiredLabels.append(projected)
             }
         }
 
         return (desiredStrokes, desiredLabels, bgOn, bgColor, bgCanvasID)
+    }
+
+    // MARK: - Opt-In 30fps Vision Face Tracking Reconciliation & Lazy Canonical Sync
+
+    private func currentDisplayGeometryForFaceTracking() -> DisplayGeometry {
+        if let geom = lastCapturedGeometry {
+            return geom
+        }
+        let space = commandExecutor.coordinateSpace
+        let dispID = currentEffectiveDisplayID()
+        return DisplayGeometry(
+            displayID: dispID,
+            originX: Double(space.screenBounds.minX),
+            originY: Double(space.screenBounds.minY),
+            screenWidth: Double(max(1.0, space.screenBounds.width)),
+            screenHeight: Double(max(1.0, space.screenBounds.height)),
+            imageWidth: max(1, Int(space.frameWidth.rounded())),
+            imageHeight: max(1, Int(space.frameHeight.rounded()))
+        )
+    }
+
+    /// Reconciles `FaceAnchorTracker` strictly against currently visible desktop `track=face` anchors.
+    /// Automatically drops Vision to 0-FPS dormancy the instant count reaches 0 or the host app is hidden.
+    internal func syncFaceTrackingAnchors() {
+        let activeDisplayID = currentEffectiveDisplayID()
+        let space = commandExecutor.coordinateSpace
+        let screenBounds = space.screenBounds
+        let screenW = max(1.0, screenBounds.width)
+        let screenH = max(1.0, screenBounds.height)
+
+        var descriptors: [FaceTrackedAnchorDescriptor] = []
+        let inkUUIDBySyncID: [String: UUID] = Dictionary(
+            uniqueKeysWithValues: inkLayer.texts.map { ($0.syncID, $0.id) }
+        )
+
+        for label in state.visibleDesktopLabels where label.trackFace {
+            guard let anchorID = label.resolvedFaceAnchorID else { continue }
+            let dispID = label.displayID ?? activeDisplayID
+            let targetKind: FaceTrackedAnchorDescriptor.TargetKind
+            if label.source == .ink, let uuid = inkUUIDBySyncID[label.id.lowercased()] {
+                targetKind = .inkText(uuid)
+            } else {
+                targetKind = .drawingLabel(label.id)
+            }
+            descriptors.append(FaceTrackedAnchorDescriptor(
+                anchorID: anchorID,
+                displayID: dispID,
+                ownerPID: label.attachedAppPID,
+                baseNormPoint: CGPoint(x: label.x, y: label.y),
+                kind: targetKind
+            ))
+        }
+
+        for shape in state.visibleDesktopShapes where shape.trackFace {
+            guard let anchorID = shape.resolvedFaceAnchorID else { continue }
+            let dispID = shape.displayID ?? activeDisplayID
+            let sb = shape.screenBounds
+            let normX = (sb.midX - screenBounds.minX) / screenW
+            let normY = (sb.midY - screenBounds.minY) / screenH
+            let targetKind: FaceTrackedAnchorDescriptor.TargetKind
+            if Self.isInkStrokeShape(shape), let sid = shape.shapeID {
+                targetKind = .inkStroke(sid)
+            } else {
+                targetKind = .drawingShape(shape.shapeID ?? shape.id.uuidString)
+            }
+            descriptors.append(FaceTrackedAnchorDescriptor(
+                anchorID: anchorID,
+                displayID: dispID,
+                ownerPID: shape.attachedAppPID,
+                baseNormPoint: CGPoint(x: normX, y: normY),
+                kind: targetKind
+            ))
+        }
+
+        if descriptors.isEmpty {
+            state.faceTrackingOffsets = [:]
+        }
+        faceAnchorTracker.reconcileAnchors(
+            descriptors,
+            geometry: currentDisplayGeometryForFaceTracking()
+        )
+    }
+
+    /// Lazily flushes accumulated screen-point face-tracking offsets back into canonical `inkLayer` /
+    /// `drawingOverlay` coordinates (~2Hz or at turn/capture boundaries) and rebases offsets atomically
+    /// with zero visual seam.
+    internal func flushFaceTrackingCanonicalOffsets() {
+        let trackStates = faceAnchorTracker.currentTrackStates()
+        guard !trackStates.isEmpty else { return }
+
+        let activeDisplayID = currentEffectiveDisplayID()
+        let space = commandExecutor.coordinateSpace
+        let scaleX = CGFloat(max(1e-6, space.scaleX))
+        let scaleY = CGFloat(max(1e-6, space.scaleY))
+        let picW = CGFloat(max(1.0, space.frameWidth))
+        let picH = CGFloat(max(1.0, space.frameHeight))
+        let screenW = max(1.0, space.screenBounds.width)
+        let screenH = max(1.0, space.screenBounds.height)
+
+        var mutatedCanonical = false
+        for st in trackStates {
+            if activeDisplayID != 0 && st.displayID != 0 && st.displayID != activeDisplayID {
+                continue
+            }
+            let offset = st.publishedOffset
+            guard hypot(offset.width, offset.height) >= FaceAnchorMatcher.deadbandPoints else {
+                continue
+            }
+            let picDX = offset.width / scaleX
+            let picDY = offset.height / scaleY
+
+            var appliedPicDelta: CGPoint? = nil
+            switch st.kind {
+            case .inkText(let uuid):
+                let syncID = "ink_text_\(uuid.uuidString.prefix(8).lowercased())"
+                if let entry = inkLayer.texts.first(where: { $0.id == uuid }) {
+                    let nextX = min(picW, max(0, entry.anchor.x + picDX))
+                    let nextY = min(picH, max(0, entry.anchor.y + picDY))
+                    let actual = CGPoint(x: nextX - entry.anchor.x, y: nextY - entry.anchor.y)
+                    if inkLayer.updateTextAnchor(matchingSyncID: syncID, anchor: CGPoint(x: nextX, y: nextY)) {
+                        appliedPicDelta = actual
+                    }
+                }
+            case .drawingLabel(let labelID):
+                if let drawing = drawingOverlay.allDrawings(for: .desktop).first(where: { $0.id == labelID }),
+                   let oldOrigin = drawing.rect?.origin ?? drawing.points.first {
+                    let nextX = min(picW, max(0, oldOrigin.x + picDX))
+                    let nextY = min(picH, max(0, oldOrigin.y + picDY))
+                    let actual = CGPoint(x: nextX - oldOrigin.x, y: nextY - oldOrigin.y)
+                    if drawingOverlay.updateLabelOrigin(id: labelID, origin: CGPoint(x: nextX, y: nextY)) {
+                        appliedPicDelta = actual
+                    }
+                }
+            case .drawingShape(let shapeID):
+                appliedPicDelta = drawingOverlay.translateDrawing(
+                    id: shapeID,
+                    delta: CGPoint(x: picDX, y: picDY),
+                    target: .desktop
+                )
+            case .inkStroke(let syncID):
+                appliedPicDelta = inkLayer.translateStroke(
+                    matchingSyncID: syncID,
+                    delta: CGPoint(x: picDX, y: picDY),
+                    forDisplay: activeDisplayID
+                )
+            }
+
+            if let applied = appliedPicDelta, hypot(applied.x, applied.y) > 1e-4 {
+                let appliedScreen = CGSize(width: applied.x * scaleX, height: applied.y * scaleY)
+                let appliedNorm = CGPoint(x: appliedScreen.width / screenW, y: appliedScreen.height / screenH)
+                _ = faceAnchorTracker.rebaseAnchor(
+                    anchorID: st.anchorID,
+                    appliedNormDelta: appliedNorm,
+                    appliedScreenDelta: appliedScreen
+                )
+                mutatedCanonical = true
+            }
+        }
+
+        if mutatedCanonical {
+            state.faceTrackingOffsets = faceAnchorTracker.currentOffsets()
+            syncDrawingOverlayToAppState()
+        } else {
+            faceAnchorTracker.markCanonicalSynced()
+        }
     }
 
     internal func syncInkLayerToAppState() {

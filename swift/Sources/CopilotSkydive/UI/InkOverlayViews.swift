@@ -1,6 +1,20 @@
 import AppKit
 import SwiftUI
 
+/// Leaf SwiftUI view observing `FaceTrackingOffsetModel` ONLY for face-tracked overlays
+/// so 30Hz `.offset` updates never invalidate `InkOverlayCanvasView` or untracked shapes/labels.
+private struct FaceTrackedOffsetWrapper<Content: View>: View {
+    let anchorID: String
+    @ObservedObject var model: FaceTrackingOffsetModel
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let delta = model.offset(for: anchorID)
+        content()
+            .offset(x: delta.width, y: delta.height)
+    }
+}
+
 // MARK: - 1. Full-Screen Click-Through Ink Overlay View
 
 internal struct InkOverlayCanvasView: View {
@@ -19,11 +33,21 @@ internal struct InkOverlayCanvasView: View {
 
             ZStack(alignment: .topLeading) {
                 ForEach(desktopShapes) { shape in
-                    DrawnShapeOverlayView(
-                        shape: shape,
-                        geometry: geometry,
-                        canvasBounds: CGRect(origin: .zero, size: canvasSize)
-                    )
+                    if let anchorID = shape.resolvedFaceAnchorID {
+                        FaceTrackedOffsetWrapper(anchorID: anchorID, model: state.faceTrackingModel) {
+                            DrawnShapeOverlayView(
+                                shape: shape,
+                                geometry: geometry,
+                                canvasBounds: CGRect(origin: .zero, size: canvasSize)
+                            )
+                        }
+                    } else {
+                        DrawnShapeOverlayView(
+                            shape: shape,
+                            geometry: geometry,
+                            canvasBounds: CGRect(origin: .zero, size: canvasSize)
+                        )
+                    }
                 }
             }
             .frame(width: canvasSize.width, height: canvasSize.height, alignment: .topLeading)
@@ -42,12 +66,23 @@ internal struct InkOverlayCanvasView: View {
                 )
             }
             ForEach(desktopLabels, id: \.semanticKey) { label in
-                FloatingLabelBadgeView(
-                    label: label,
-                    canvasSize: canvasSize,
-                    visibleLocalRect: visibleLocalRect,
-                    platterLocalRects: platterLocalRects
-                )
+                if let anchorID = label.resolvedFaceAnchorID {
+                    FaceTrackedOffsetWrapper(anchorID: anchorID, model: state.faceTrackingModel) {
+                        FloatingLabelBadgeView(
+                            label: label,
+                            canvasSize: canvasSize,
+                            visibleLocalRect: visibleLocalRect,
+                            platterLocalRects: platterLocalRects
+                        )
+                    }
+                } else {
+                    FloatingLabelBadgeView(
+                        label: label,
+                        canvasSize: canvasSize,
+                        visibleLocalRect: visibleLocalRect,
+                        platterLocalRects: platterLocalRects
+                    )
+                }
             }
             .animation(.easeInOut(duration: 0.16), value: state.activeExternalAppPID)
             .onChange(of: desktopLabels) { oldLabels, newLabels in

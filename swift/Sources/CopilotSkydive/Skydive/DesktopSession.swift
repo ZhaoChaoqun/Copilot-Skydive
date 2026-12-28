@@ -253,6 +253,7 @@ public final class DesktopSession {
     public let drawingOverlay: DesktopDrawingOverlay
     public let canvasWindows: DesktopCanvasWindows
     public let inkLayer: InkLayer
+    public let faceAnchorTracker: FaceAnchorTracker
     public let accessibilityPresentation: AccessibilityTreePresentation
     public let physicalMonitor: PhysicalInputMonitor
     public let commandExecutor: CommandExecutor
@@ -517,6 +518,7 @@ public final class DesktopSession {
     internal var lastObservedDisplayTopology: [DisplayTopologyEntry]?
     private var cursorSpeedCancellable: AnyCancellable?
     private var screenParametersCancellable: AnyCancellable?
+    private var faceTrackingAppVisibilityCancellable: AnyCancellable?
 
     private enum VoiceAudioForwardItem: Sendable {
         case pcm(UInt64, Data)
@@ -840,6 +842,8 @@ public final class DesktopSession {
             var point: SkydiveAppEvent.Point
             var color: String?
             var size: Double?
+            var idName: String? = nil
+            var trackFace: Bool = false
         }
 
         var parser = DesktopCommandSyntax.ReplyStreamParser()
@@ -1028,7 +1032,8 @@ public final class DesktopSession {
         recentAmbientBuffer: RecentAmbientBuffer? = nil,
         dualRailDiarizationClient: DualRailDiarizationClient? = nil,
         activeCallHintDetector: ActiveCallHintDetector? = nil,
-        speakerDeviceBucketProvider: (@Sendable () -> AudioDeviceBucket)? = nil
+        speakerDeviceBucketProvider: (@Sendable () -> AudioDeviceBucket)? = nil,
+        faceAnchorTracker: FaceAnchorTracker? = nil
     ) {
         self.state = state
         self.config = config
@@ -1172,6 +1177,7 @@ public final class DesktopSession {
         self.drawingOverlay = DesktopDrawingOverlay()
         self.canvasWindows = DesktopCanvasWindows()
         self.inkLayer = InkLayer()
+        self.faceAnchorTracker = faceAnchorTracker ?? FaceAnchorTracker()
         self.accessibilityPresentation = AccessibilityTreePresentation()
         self.pointerHover = LocalPointerPassthrough()
         self.multiDisplayCoordinator = MultiDisplayCoordinator(
@@ -1230,6 +1236,20 @@ public final class DesktopSession {
                 Task { @MainActor [weak self] in
                     self?.lastObservedDisplayTopology = nil
                 }
+            }
+
+        self.faceAnchorTracker.onOffsetsUpdated = { [weak self] offsets, shouldSyncCanonical in
+            guard let self else { return }
+            self.state.faceTrackingOffsets = offsets
+            if shouldSyncCanonical {
+                self.flushFaceTrackingCanonicalOffsets()
+            }
+        }
+
+        self.faceTrackingAppVisibilityCancellable = state.overlayDidChange
+            .sink { [weak self] changes in
+                guard let self, changes.contains(.activeApp) else { return }
+                self.syncFaceTrackingAnchors()
             }
 
         wireOverlayAppStateCallbacks()
@@ -1387,6 +1407,8 @@ public final class DesktopSession {
             state.clearHighlights()
             state.requestNarrationInterrupt(.clearCommand)
         }
+        faceAnchorTracker.stop()
+        state.faceTrackingOffsets = [:]
         syncDrawingOverlayToAppState()
     }
 
@@ -2876,6 +2898,7 @@ public final class DesktopSession {
         state.streamingAnswerIsProse = false
         state.currentTurnHasFormalVisualAnswer = false
         state.requestNarrationInterrupt(source == "voice" ? .newVoiceTurn : .newTask)
+        flushFaceTrackingCanonicalOffsets()
         clearDesktopInkTexts()
         awaitingVoiceUtteranceFinal = false
         voiceUtteranceActive = false
@@ -2972,6 +2995,8 @@ public final class DesktopSession {
         lastPointerScreenPoint = nil
         drawingOverlay.clearAll()
         inkLayer.reset()
+        faceAnchorTracker.stop()
+        state.faceTrackingOffsets = [:]
         accessibilityPresentation.reset()
         for c in canvasWindows.listCanvases() {
             _ = try? canvasWindows.handle(
@@ -3041,6 +3066,8 @@ public final class DesktopSession {
 
     public func shutdown() {
         invalidatePendingReviewForLifecycle(reason: "session_shutdown")
+        faceAnchorTracker.stop()
+        state.faceTrackingOffsets = [:]
         cancelAllJevSidecarTasks()
         cancelSteerCoalesceTimerAndBuffer()
         pendingPrepExecutionNotices.removeAll()
@@ -7230,7 +7257,9 @@ public final class DesktopSession {
                 if existing.lastText == preview.text
                     && existing.point == preview.point
                     && existing.color == preview.color
-                    && existing.size == preview.size {
+                    && existing.size == preview.size
+                    && existing.idName == preview.id
+                    && existing.trackFace == preview.trackFace {
                     return
                 }
             } else {
@@ -7242,7 +7271,9 @@ public final class DesktopSession {
                     lastText: preview.text,
                     point: preview.point,
                     color: preview.color,
-                    size: preview.size
+                    size: preview.size,
+                    idName: preview.id,
+                    trackFace: preview.trackFace
                 )
                 state.currentTurnHasFormalVisualAnswer = true
                 let trimmed = preview.text.trimmingCharacters(in: .whitespacesAndNewlines)

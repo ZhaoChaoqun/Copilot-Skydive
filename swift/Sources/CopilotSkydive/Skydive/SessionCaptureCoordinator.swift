@@ -733,6 +733,9 @@ extension DesktopSession {
         forceFresh: Bool,
         includeMultiDisplayStrip: Bool = true
     ) async -> CapturedFrame? {
+        if faceAnchorTracker.isTrackingActive {
+            flushFaceTrackingCanonicalOffsets()
+        }
         multiDisplayCoordinator.singleDisplayLocked = state.singleDisplayMode
         multiDisplayCoordinator.lockedDisplayID = state.selectedDisplayID
         multiDisplayCoordinator.followsDisplays = state.followsDisplays
@@ -991,6 +994,7 @@ extension DesktopSession {
     ) -> CapturedFrame {
         setLatestFrame(finalFrame, backdropImage: backdropImage)
         updateCoordinateSpace(from: finalFrame)
+        faceAnchorTracker.updateDisplayGeometry(finalFrame.geometry)
 
         if capturedDisplayID != 0 {
             state.isPeekingDisplay = fenceAfter.isPeekingDisplay
