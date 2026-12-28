@@ -39,6 +39,15 @@ public enum AzureTranscriptionModel: String, CaseIterable, Codable, Sendable, Eq
 
 /// Runtime configuration for `AzureTranscriptionClient`.
 public struct AzureTranscriptionConfiguration: Sendable, Equatable {
+    /// Default per-utterance deadline (seconds) waiting for an ASR `.completed` Final after commit.
+    public static let defaultCommitFinalTimeoutSeconds: Double = 3.0
+    /// Environment variable overriding `commitFinalTimeoutSeconds` (`<= 0` disables client-side deadlines).
+    public static let commitFinalTimeoutEnvKey = "SKYDIVE_ASR_FINAL_TIMEOUT_SECONDS"
+    /// Consecutive timed-out commits required before triggering bounded WebSocket stall recovery.
+    public static let defaultStallRecoveryTimeoutThreshold: Int = 2
+    /// Minimum interval (seconds) between bounded stall-recovery reconnect attempts.
+    public static let defaultStallRecoveryCooldownSeconds: Double = 10.0
+
     public var model: String
     public var language: String?
     public var sampleRate: Int
@@ -51,9 +60,35 @@ public struct AzureTranscriptionConfiguration: Sendable, Equatable {
     /// Local idle silence timeout (seconds) before proactively closing an idle WebSocket into `.dormant`
     /// while keeping local Silero VAD + `preRollBuffer` active (`<= 0` disables local auto-dormancy).
     public var idleDormancySeconds: Double
+    /// Independent per-utterance deadline (seconds) waiting for `.completed` Final after commit.
+    /// `nil` defers to `EnvConfig` (`SKYDIVE_ASR_FINAL_TIMEOUT_SECONDS`, default `3.0s`); `<= 0` disables.
+    public var commitFinalTimeoutSeconds: Double?
+    /// Consecutive timed-out commits without a valid Final before triggering bounded WS reconnect (`<= 0` disables).
+    public var stallRecoveryTimeoutThreshold: Int
+    /// Cooldown (seconds) between stall-recovery reconnects to prevent reconnect storms.
+    public var stallRecoveryCooldownSeconds: Double
 
     public var serverVADEnabled: Bool {
         turnDetectionMode.serverVADEnabled
+    }
+
+    /// Resolves `SKYDIVE_ASR_FINAL_TIMEOUT_SECONDS` from `EnvConfig`, falling back to `defaultCommitFinalTimeoutSeconds` (`3.0s`).
+    public static func resolveCommitFinalTimeoutSeconds(from config: EnvConfig) -> Double {
+        guard let raw = config[commitFinalTimeoutEnvKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Double(raw),
+              parsed.isFinite else {
+            return defaultCommitFinalTimeoutSeconds
+        }
+        return parsed > 0 ? parsed : 0.0
+    }
+
+    /// Returns the effective per-utterance deadline (seconds), honoring an explicit override over `EnvConfig`.
+    public func effectiveCommitFinalTimeoutSeconds(config: EnvConfig = .shared) -> Double {
+        if let explicit = commitFinalTimeoutSeconds {
+            return (explicit.isFinite && explicit > 0) ? explicit : 0.0
+        }
+        return Self.resolveCommitFinalTimeoutSeconds(from: config)
     }
 
     public init(
@@ -66,7 +101,10 @@ public struct AzureTranscriptionConfiguration: Sendable, Equatable {
         customURL: String? = nil,
         apiVersion: String = "v1",
         maxBufferedChunks: Int = 120,
-        idleDormancySeconds: Double = 60.0
+        idleDormancySeconds: Double = 60.0,
+        commitFinalTimeoutSeconds: Double? = nil,
+        stallRecoveryTimeoutThreshold: Int = AzureTranscriptionConfiguration.defaultStallRecoveryTimeoutThreshold,
+        stallRecoveryCooldownSeconds: Double = AzureTranscriptionConfiguration.defaultStallRecoveryCooldownSeconds
     ) {
         self.init(
             rawModel: model.rawValue,
@@ -78,7 +116,10 @@ public struct AzureTranscriptionConfiguration: Sendable, Equatable {
             customURL: customURL,
             apiVersion: apiVersion,
             maxBufferedChunks: maxBufferedChunks,
-            idleDormancySeconds: idleDormancySeconds
+            idleDormancySeconds: idleDormancySeconds,
+            commitFinalTimeoutSeconds: commitFinalTimeoutSeconds,
+            stallRecoveryTimeoutThreshold: stallRecoveryTimeoutThreshold,
+            stallRecoveryCooldownSeconds: stallRecoveryCooldownSeconds
         )
     }
 
@@ -92,7 +133,10 @@ public struct AzureTranscriptionConfiguration: Sendable, Equatable {
         customURL: String? = nil,
         apiVersion: String = "v1",
         maxBufferedChunks: Int = 120,
-        idleDormancySeconds: Double = 60.0
+        idleDormancySeconds: Double = 60.0,
+        commitFinalTimeoutSeconds: Double? = nil,
+        stallRecoveryTimeoutThreshold: Int = AzureTranscriptionConfiguration.defaultStallRecoveryTimeoutThreshold,
+        stallRecoveryCooldownSeconds: Double = AzureTranscriptionConfiguration.defaultStallRecoveryCooldownSeconds
     ) {
         self.model = rawModel
         let trimmedLang = language?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -105,6 +149,44 @@ public struct AzureTranscriptionConfiguration: Sendable, Equatable {
         self.apiVersion = apiVersion
         self.maxBufferedChunks = max(1, maxBufferedChunks)
         self.idleDormancySeconds = (idleDormancySeconds.isFinite && idleDormancySeconds > 0) ? idleDormancySeconds : 0.0
+        if let explicit = commitFinalTimeoutSeconds {
+            self.commitFinalTimeoutSeconds = (explicit.isFinite && explicit > 0) ? explicit : 0.0
+        } else {
+            self.commitFinalTimeoutSeconds = nil
+        }
+        self.stallRecoveryTimeoutThreshold = max(0, stallRecoveryTimeoutThreshold)
+        self.stallRecoveryCooldownSeconds = (stallRecoveryCooldownSeconds.isFinite && stallRecoveryCooldownSeconds >= 0)
+            ? stallRecoveryCooldownSeconds
+            : 0.0
+    }
+}
+
+/// Immutable per-utterance ledger record tracking one committed ASR utterance awaiting its `.completed` Final.
+public struct PendingASRCommit: Sendable, Equatable {
+    public let utteranceID: String
+    public let telemetryUtteranceID: String?
+    public let itemID: String?
+    public let commitMonotonicTime: TimeInterval
+    public let connectionGeneration: UInt64
+    public let deadlineSeconds: Double
+    public let commitReason: String?
+
+    public init(
+        utteranceID: String,
+        telemetryUtteranceID: String? = nil,
+        itemID: String? = nil,
+        commitMonotonicTime: TimeInterval,
+        connectionGeneration: UInt64,
+        deadlineSeconds: Double,
+        commitReason: String? = nil
+    ) {
+        self.utteranceID = utteranceID
+        self.telemetryUtteranceID = telemetryUtteranceID
+        self.itemID = itemID
+        self.commitMonotonicTime = commitMonotonicTime
+        self.connectionGeneration = connectionGeneration
+        self.deadlineSeconds = deadlineSeconds
+        self.commitReason = commitReason
     }
 }
 
@@ -118,6 +200,7 @@ public enum AzureTranscriptionEvent: Sendable, Equatable {
     case delta(String, itemID: String? = nil)
     case stablePartial(String, itemID: String? = nil, metrics: SpeechUtteranceMetrics? = nil)
     case completed(itemID: String, transcript: String, metrics: SpeechUtteranceMetrics? = nil)
+    case commitTimedOut(utteranceID: String, itemID: String?, connectionGeneration: UInt64, elapsedMs: Double)
     case error(code: String?, message: String, itemID: String? = nil)
 }
 
@@ -642,7 +725,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         case commit(
             metrics: SpeechUtteranceMetrics?,
             shadowSnapshot: PartialASRShadowSnapshot?,
-            telemetryUtteranceID: String? = nil
+            telemetryUtteranceID: String? = nil,
+            commitReason: String? = nil
         )
         case clear
     }
@@ -654,9 +738,23 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         let shadowSnapshot: PartialASRShadowSnapshot?
     }
 
-    private struct PendingCommitEntry: Sendable {
+    private struct PendingCommitSlot {
         let token: UUID
+        var commit: PendingASRCommit
         let context: CommittedTurnContext
+        var deadlineTask: Task<Void, Never>?
+
+        var boundItemID: String? { commit.itemID }
+    }
+
+    private struct TimedOutCommitRecord: Sendable {
+        let token: UUID
+        let utteranceID: String
+        let telemetryUtteranceID: String?
+        var boundItemID: String?
+        let commitMonotonicTime: TimeInterval
+        let connectionGeneration: UInt64
+        let timedOutAt: TimeInterval
     }
 
     private struct ActiveUtteranceShadowState: Sendable {
@@ -826,11 +924,17 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private var isFlushingPending = false
     private var serverVADSpeechActive = false
     private var reconnectCount = 0
+    private var connectionGeneration: UInt64 = 0
+    private var activeConnectionGeneration: UInt64?
+    private var consecutiveCommitTimeouts = 0
+    private var lastStallRecoveryAt: TimeInterval?
     private var pendingActions: [PendingAction] = []
     private var committedItemIDs: [String] = []
     private var recentlyFinishedItemIDs: [String] = []
-    private var pendingCommitEntries: [PendingCommitEntry] = []
-    private var committedItemContexts: [String: CommittedTurnContext] = [:]
+    private var pendingCommitSlots: [PendingCommitSlot] = []
+    private var timedOutCommitRecords: [TimedOutCommitRecord] = []
+    private var timedOutItemIDs: Set<String> = []
+    private var timedOutItemIDOrder: [String] = []
     private var activeShadow = ActiveUtteranceShadowState()
     private var lastCommittedItemID: String?
     private var confirmedModel: String
@@ -845,6 +949,15 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private var contextualEventHandler: (@Sendable (AzureTranscriptionEvent, String?) -> Void)?
     private var dormancyHandler: (@Sendable (Bool) -> Void)?
     private var readyWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+
+    deinit {
+        idleDormancyTask?.cancel()
+        receiveLoopTask?.cancel()
+        reconnectTask?.cancel()
+        for slot in pendingCommitSlots {
+            slot.deadlineTask?.cancel()
+        }
+    }
 
     public nonisolated func consumeLastEndpointLatencyMs() -> Double? {
         lastEndpointLatencyMs.take()
@@ -1149,6 +1262,22 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         reconnectCount
     }
 
+    public func currentConnectionGeneration() -> UInt64 {
+        connectionGeneration
+    }
+
+    public func pendingASRCommits() -> [PendingASRCommit] {
+        pendingCommitSlots.map(\.commit)
+    }
+
+    public func timedOutASRCommitCount() -> Int {
+        timedOutCommitRecords.count
+    }
+
+    public func consecutiveASRCommitTimeouts() -> Int {
+        consecutiveCommitTimeouts
+    }
+
     public func bufferedChunkCount() -> Int {
         pendingActions.reduce(0) { count, action in
             switch action {
@@ -1222,6 +1351,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         try await openWebSocketConnection()
     }
 
+    @discardableResult
+    private func allocateConnectionGeneration() -> UInt64 {
+        connectionGeneration &+= 1
+        activeConnectionGeneration = connectionGeneration
+        return connectionGeneration
+    }
+
     private func openWebSocketConnection() async throws {
         let url = try Self.buildWebSocketURL(
             config: config,
@@ -1235,6 +1371,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 _ = try await headersOverride()
             }
             guard !explicitlyDisconnected else { return }
+            _ = allocateConnectionGeneration()
             handshakeState = .awaitingSessionCreated
             return
         }
@@ -1253,12 +1390,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         ws.maximumMessageSize = 16 * 1024 * 1024
         ws.resume()
 
+        let wsGeneration = allocateConnectionGeneration()
         self.session = urlSession
         self.task = ws
         self.handshakeState = .awaitingSessionCreated
 
         receiveLoopTask = Task { [weak self] in
-            await self?.runReceiveLoop(ws)
+            await self?.runReceiveLoop(ws, connectionGeneration: wsGeneration)
         }
     }
 
@@ -1403,7 +1541,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 metrics: stopInfo?.1,
                 preCommitSnapshot: preCommitSnapshot,
                 preferredItemID: shadowItemID,
-                telemetryUtteranceID: committedTelemetryUID
+                telemetryUtteranceID: committedTelemetryUID,
+                commitReason: "manual"
             )
             if let (measuredMs, metrics) = stopInfo {
                 notifySpeechStopped(
@@ -1456,7 +1595,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             pendingActions.append(.commit(
                 metrics: commitMetrics,
                 shadowSnapshot: preCommitSnapshot,
-                telemetryUtteranceID: committedTelemetryUID
+                telemetryUtteranceID: committedTelemetryUID,
+                commitReason: "manual"
             ))
             triggerDormantReconnectIfNeeded()
             return
@@ -1468,7 +1608,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             pendingActions.append(.commit(
                 metrics: nil,
                 shadowSnapshot: nil,
-                telemetryUtteranceID: committedTelemetryUID
+                telemetryUtteranceID: committedTelemetryUID,
+                commitReason: "manual"
             ))
             return
         }
@@ -1532,7 +1673,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     metrics: decision.utteranceMetrics,
                     preCommitSnapshot: preCommitSnapshot,
                     preferredItemID: shadowItemID,
-                    telemetryUtteranceID: committedTelemetryUID
+                    telemetryUtteranceID: committedTelemetryUID,
+                    commitReason: "flush"
                 )
                 notifySpeechStopped(
                     endpointLatencyMs: decision.endpointLatencyMs,
@@ -1580,7 +1722,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 pendingActions.append(.commit(
                     metrics: decision.utteranceMetrics,
                     shadowSnapshot: preCommitSnapshot,
-                    telemetryUtteranceID: committedTelemetryUID
+                    telemetryUtteranceID: committedTelemetryUID,
+                    commitReason: "flush"
                 ))
             } else if decision.shouldClearBuffer {
                 let discardedTelemetryUID = activeTelemetryUtteranceID
@@ -1613,10 +1756,38 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     /// Parses and applies one raw JSON server event frame.
     /// Exposed as a public `async` method so tests can deterministically drive every protocol transition.
     public func handleServerEventJSON(_ rawJSON: String) async {
+        await handleServerEventJSON(rawJSON, connectionGeneration: nil)
+    }
+
+    /// Parses and applies one raw JSON server event frame tagged with the `connectionGeneration`
+    /// that produced it. Frames arriving from a stale generation are cleanly dropped.
+    public func handleServerEventJSON(_ rawJSON: String, connectionGeneration eventGeneration: UInt64?) async {
         guard let data = rawJSON.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = json["type"] as? String else {
             return
+        }
+
+        if let eventGeneration {
+            let expectedGeneration = activeConnectionGeneration
+            if expectedGeneration == nil || eventGeneration != expectedGeneration {
+                if type == "conversation.item.input_audio_transcription.completed" {
+                    let rawItemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rawTranscript = (json["transcript"] as? String) ?? ""
+                    var fields: [String: Any] = [
+                        "reason": "stale_connection_generation",
+                        "event_connection_generation": eventGeneration,
+                        "current_connection_generation": self.connectionGeneration,
+                        "raw_length": rawTranscript.count
+                    ]
+                    if let itemID = rawItemID, !itemID.isEmpty {
+                        fields["item_id"] = itemID
+                        fields["utterance_id"] = itemID
+                    }
+                    telemetry.logEvent("voice.asr_stale_final_dropped", fields: fields)
+                }
+                return
+            }
         }
 
         switch type {
@@ -1674,7 +1845,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             serverVADSpeechActive = false
             lastEndpointLatencyMs.store(nil)
             let rawServerItemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let preferredID = (rawServerItemID?.isEmpty == false) ? rawServerItemID : activeShadow.latestItemID
+            let normalizedServerItemID = (rawServerItemID?.isEmpty == false) ? rawServerItemID : nil
+            let preferredID = normalizedServerItemID ?? activeShadow.latestItemID
             let utteranceID = allocateUtteranceID(preferredServerItemID: preferredID)
             lastSpeechStoppedItemIDBox.store(utteranceID)
             let stoppedUID = activeTelemetryUtteranceID
@@ -1684,14 +1856,17 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 activeShadow.checkPartialStability(now: now, trailingSilenceMs: activeShadow.wallSilenceMs(at: now))
                 let snapshot = activeShadow.makePreCommitSnapshotAndReset().withCommitTimestamp(now)
                 stoppedPartial = snapshot.stoppedLatestPartial
-                enqueuePendingCommitEntry(
+                registerPendingCommitSlot(
                     token: UUID(),
                     context: CommittedTurnContext(
                         utteranceID: utteranceID,
                         telemetryUtteranceID: stoppedUID,
                         metrics: nil,
                         shadowSnapshot: snapshot
-                    )
+                    ),
+                    preboundItemID: normalizedServerItemID,
+                    commitAt: now,
+                    commitReason: "server_vad"
                 )
             }
             lastSpeechStoppedPartials.store(utteranceID: stoppedUID, text: stoppedPartial ?? "")
@@ -1776,7 +1951,24 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
         case "conversation.item.input_audio_transcription.completed":
             let completedAt = nowProvider()
+            let rawTranscript = (json["transcript"] as? String) ?? ""
+            let rawItemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let explicitItemID = (rawItemID?.isEmpty == false) ? rawItemID : nil
+
+            if dropStaleCompletedIfTimedOut(
+                explicitItemID: explicitItemID,
+                rawTranscript: rawTranscript,
+                completedAt: completedAt
+            ) {
+                if handshakeState == .ready && !vad.isSpeaking && !serverVADSpeechActive {
+                    resetIdleDormancyTimer()
+                }
+                return
+            }
+
             let (itemID, turnContext) = consumeCompletedItem(from: json)
+            consecutiveCommitTimeouts = 0
+            timedOutCommitRecords.removeAll { $0.boundItemID == nil }
             if !itemID.isEmpty {
                 recordFinishedItemID(itemID)
             }
@@ -1784,7 +1976,6 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 activeShadow.reset()
             }
             let completedUID = turnContext?.telemetryUtteranceID
-            let rawTranscript = (json["transcript"] as? String) ?? ""
             let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 if let snapshot = turnContext?.shadowSnapshot {
@@ -1816,18 +2007,22 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             var failedContext: CommittedTurnContext? = nil
             let rawFailedItemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let failedItemID = (rawFailedItemID?.isEmpty == false) ? rawFailedItemID : nil
+            if consumeTimedOutRecordIfMatching(explicitItemID: failedItemID) != nil {
+                if let failedItemID {
+                    removeCommittedItemID(failedItemID)
+                    recordFinishedItemID(failedItemID)
+                }
+                return
+            }
             if let itemID = failedItemID {
                 removeCommittedItemID(itemID)
                 recordFinishedItemID(itemID)
-                if let removed = committedItemContexts.removeValue(forKey: itemID) {
-                    failedContext = removed
-                    consumedCommit = true
-                } else if !pendingCommitEntries.isEmpty {
-                    failedContext = pendingCommitEntries.removeFirst().context
+                if let removed = removePendingCommitSlot(matchingItemID: itemID, fallbackUnboundOldest: true) {
+                    failedContext = removed.context
                     consumedCommit = true
                 }
-            } else if !pendingCommitEntries.isEmpty {
-                failedContext = pendingCommitEntries.removeFirst().context
+            } else if let removed = removeOldestPendingCommitSlot(unboundOnly: false) {
+                failedContext = removed.context
                 consumedCommit = true
             }
             if !consumedCommit && !vad.isSpeaking && !serverVADSpeechActive {
@@ -1845,8 +2040,11 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 enterDormantState(reason: code ?? "session_idle_timeout")
                 return
             }
-            if Self.isCommitError(code: code, message: message), !pendingCommitEntries.isEmpty {
-                pendingCommitEntries.removeFirst()
+            if Self.isCommitError(code: code, message: message) {
+                timedOutCommitRecords.removeAll { $0.boundItemID == nil }
+                if removeOldestPendingCommitSlot(unboundOnly: true) == nil {
+                    _ = removeOldestPendingCommitSlot(unboundOnly: false)
+                }
             }
             emitEvent(.error(code: code, message: message))
             if handshakeState != .ready {
@@ -2035,7 +2233,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             pendingActions.append(.commit(
                 metrics: decision.utteranceMetrics,
                 shadowSnapshot: preCommitSnapshot,
-                telemetryUtteranceID: startedTelemetryUID
+                telemetryUtteranceID: startedTelemetryUID,
+                commitReason: resolveCommitReason(for: decision)
             ))
         } else if decision.shouldClearBuffer {
             // Silently clear discarded short noise or far-field utterances without emitting
@@ -2061,6 +2260,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         ])
 
         if outboundSenderOverride != nil {
+            _ = allocateConnectionGeneration()
             if let headersOverride {
                 reconnectTask = Task { [weak self] in
                     guard let self else { return }
@@ -2097,13 +2297,19 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private func runReconnectWithBackoff(
         reason: String,
         immediateFirstAttempt: Bool,
+        initialDelaySeconds: Double = 0.0,
         fallbackDisconnectReason: String
     ) async {
         defer { reconnectTask = nil }
 
-        let delays: [Double] = immediateFirstAttempt
-            ? ([0.0] + reconnectBackoffSeconds)
-            : reconnectBackoffSeconds
+        let delays: [Double]
+        if initialDelaySeconds > 0 {
+            delays = [initialDelaySeconds] + reconnectBackoffSeconds
+        } else if immediateFirstAttempt {
+            delays = [0.0] + reconnectBackoffSeconds
+        } else {
+            delays = reconnectBackoffSeconds
+        }
 
         var lastError: String = fallbackDisconnectReason
 
@@ -2118,6 +2324,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
             if index > 0 || !immediateFirstAttempt {
                 reconnectCount += 1
+            }
+            if initialDelaySeconds > 0 && index == 0 {
+                lastStallRecoveryAt = nowProvider()
             }
 
             do {
@@ -2147,9 +2356,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         teardownConnection(emitDisconnectedReason: lastError)
     }
 
-    private func handleReceiveLoopFailure(from ws: URLSessionWebSocketTask, reason: String) async {
+    private func handleReceiveLoopFailure(
+        from ws: URLSessionWebSocketTask,
+        connectionGeneration eventGeneration: UInt64,
+        reason: String
+    ) async {
         // Ignore stale EOF/close callbacks from an older socket after dormancy or reconnect.
-        guard ws === self.task else { return }
+        guard ws === self.task, activeConnectionGeneration == eventGeneration else { return }
         await handleTransportDrop(reason: reason)
     }
 
@@ -2164,7 +2377,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         closeWebSocketOnly()
         handshakeState = .idle
         telemetry.logEvent("transcription.transient_drop", fields: [
-            "reason": reason
+            "reason": reason,
+            "connection_generation": connectionGeneration
         ])
 
         reconnectTask = Task { [weak self] in
@@ -2177,6 +2391,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     }
 
     private func closeWebSocketOnly() {
+        activeConnectionGeneration = nil
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
         task?.cancel(with: .goingAway, reason: nil)
@@ -2240,7 +2455,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 await processReadyAudioChunk(chunk)
             case .rawAudio(let chunk):
                 await sendAudioAppend(chunk)
-            case .commit(let queuedMetrics, let queuedSnapshot, let queuedTelemetryUID):
+            case .commit(let queuedMetrics, let queuedSnapshot, let queuedTelemetryUID, let queuedCommitReason):
                 let now = nowProvider()
                 let resolvedCommitUID = queuedTelemetryUID ?? activeTelemetryUtteranceID
                 if queuedTelemetryUID == nil {
@@ -2270,7 +2485,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     try await sendCommit(
                         metrics: metricsToSend,
                         preCommitSnapshot: snapshotToSend,
-                        telemetryUtteranceID: resolvedCommitUID
+                        telemetryUtteranceID: resolvedCommitUID,
+                        commitReason: queuedCommitReason ?? "queued"
                     )
                     if let measuredMs = stopLatencyToEmit {
                         notifySpeechStopped(
@@ -2343,7 +2559,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                         metrics: decision.utteranceMetrics,
                         preCommitSnapshot: preCommitSnapshot,
                         preferredItemID: shadowItemID,
-                        telemetryUtteranceID: currentTelemetryUID
+                        telemetryUtteranceID: currentTelemetryUID,
+                        commitReason: resolveCommitReason(for: decision)
                     )
                     notifySpeechStopped(
                         endpointLatencyMs: decision.endpointLatencyMs,
@@ -2463,44 +2680,425 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
     }
 
-    private func enqueuePendingCommitEntry(token: UUID, context: CommittedTurnContext) {
-        pendingCommitEntries.append(PendingCommitEntry(token: token, context: context))
-        while pendingCommitEntries.count > Self.maxTrackedCommittedItemIDs {
-            pendingCommitEntries.removeFirst()
+    private func resolveCommitReason(for decision: HybridVoiceActivityDetector.Decision) -> String {
+        if let probe = decision.smartTurnProbe {
+            return probe.decision
+        }
+        if let metrics = decision.utteranceMetrics,
+           (decision.endpointLatencyMs ?? 0.0) <= 1e-6,
+           metrics.speechDurationMs + 250.0 >= vad.configuration.maxTurnSeconds * 1000.0 {
+            return "max_duration"
+        }
+        return "silence"
+    }
+
+    private func registerPendingCommitSlot(
+        token: UUID,
+        context: CommittedTurnContext,
+        preboundItemID: String? = nil,
+        commitAt: TimeInterval,
+        commitReason: String? = nil
+    ) {
+        let normalizedPrebound = (preboundItemID?.isEmpty == false) ? preboundItemID : nil
+        let deadlineSeconds = configuration.effectiveCommitFinalTimeoutSeconds(config: config)
+        let commitGen = connectionGeneration
+        let commit = PendingASRCommit(
+            utteranceID: context.utteranceID,
+            telemetryUtteranceID: context.telemetryUtteranceID,
+            itemID: normalizedPrebound,
+            commitMonotonicTime: commitAt,
+            connectionGeneration: commitGen,
+            deadlineSeconds: deadlineSeconds,
+            commitReason: commitReason
+        )
+        var deadlineTask: Task<Void, Never>? = nil
+        if deadlineSeconds > 0 {
+            let timeoutNanos = UInt64(max(1.0, (deadlineSeconds * 1_000_000_000.0).rounded()))
+            deadlineTask = Task { [weak self] in
+                do {
+                    try await Task.sleep(nanoseconds: timeoutNanos)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                await self?.handlePendingCommitDeadlineExpired(token: token, connectionGeneration: commitGen)
+            }
+        }
+        pendingCommitSlots.append(
+            PendingCommitSlot(
+                token: token,
+                commit: commit,
+                context: context,
+                deadlineTask: deadlineTask
+            )
+        )
+        if let normalizedPrebound {
+            utteranceAliasMap.store(serverItemID: normalizedPrebound, utteranceID: context.utteranceID)
+        }
+        while pendingCommitSlots.count > Self.maxTrackedCommittedItemIDs {
+            let evicted = pendingCommitSlots.removeFirst()
+            evicted.deadlineTask?.cancel()
         }
     }
 
-    /// Sends `input_audio_buffer.commit` and records `metrics` + shadow timing snapshot in `pendingCommitEntries`
+    private func removePendingCommitSlot(token: UUID) -> PendingCommitSlot? {
+        guard let idx = pendingCommitSlots.firstIndex(where: { $0.token == token }) else {
+            return nil
+        }
+        let slot = pendingCommitSlots.remove(at: idx)
+        slot.deadlineTask?.cancel()
+        return slot
+    }
+
+    private func removePendingCommitSlot(matchingItemID itemID: String, fallbackUnboundOldest: Bool) -> PendingCommitSlot? {
+        if let exactIdx = pendingCommitSlots.firstIndex(where: {
+            $0.boundItemID == itemID || $0.commit.utteranceID == itemID
+        }) {
+            let slot = pendingCommitSlots.remove(at: exactIdx)
+            slot.deadlineTask?.cancel()
+            return slot
+        }
+        if fallbackUnboundOldest {
+            return removeOldestPendingCommitSlot(unboundOnly: true)
+        }
+        return nil
+    }
+
+    private func removeOldestPendingCommitSlot(unboundOnly: Bool) -> PendingCommitSlot? {
+        let idx: Int?
+        if unboundOnly {
+            idx = pendingCommitSlots.firstIndex(where: { $0.boundItemID == nil })
+        } else {
+            idx = pendingCommitSlots.isEmpty ? nil : 0
+        }
+        guard let idx else { return nil }
+        let slot = pendingCommitSlots.remove(at: idx)
+        slot.deadlineTask?.cancel()
+        return slot
+    }
+
+    private func recordTimedOutItemID(_ itemID: String) {
+        guard !itemID.isEmpty else { return }
+        if timedOutItemIDs.insert(itemID).inserted {
+            timedOutItemIDOrder.append(itemID)
+            while timedOutItemIDOrder.count > Self.maxTrackedCommittedItemIDs {
+                let evicted = timedOutItemIDOrder.removeFirst()
+                timedOutItemIDs.remove(evicted)
+            }
+        }
+    }
+
+    private func recordTimedOutCommit(_ record: TimedOutCommitRecord) {
+        timedOutCommitRecords.append(record)
+        while timedOutCommitRecords.count > Self.maxTrackedCommittedItemIDs {
+            timedOutCommitRecords.removeFirst()
+        }
+        if let itemID = record.boundItemID, !itemID.isEmpty {
+            recordTimedOutItemID(itemID)
+        }
+    }
+
+    private func consumeTimedOutRecordIfMatching(explicitItemID: String?) -> TimedOutCommitRecord? {
+        if let itemID = explicitItemID, !itemID.isEmpty {
+            if let idx = timedOutCommitRecords.firstIndex(where: {
+                $0.boundItemID == itemID || $0.utteranceID == itemID
+            }) {
+                return timedOutCommitRecords.remove(at: idx)
+            }
+            return nil
+        }
+        if let idx = timedOutCommitRecords.firstIndex(where: {
+            $0.connectionGeneration == self.connectionGeneration && $0.boundItemID == nil
+        }) {
+            let candidate = timedOutCommitRecords[idx]
+            if let oldestActive = pendingCommitSlots.first,
+               candidate.commitMonotonicTime > oldestActive.commit.commitMonotonicTime {
+                return nil
+            }
+            return timedOutCommitRecords.remove(at: idx)
+        }
+        return nil
+    }
+
+    private func dropStaleCompletedIfTimedOut(
+        explicitItemID: String?,
+        rawTranscript: String,
+        completedAt: TimeInterval
+    ) -> Bool {
+        if let record = consumeTimedOutRecordIfMatching(explicitItemID: explicitItemID) {
+            if let itemID = explicitItemID, !itemID.isEmpty {
+                removeCommittedItemID(itemID)
+                recordFinishedItemID(itemID)
+                recordTimedOutItemID(itemID)
+            }
+            let elapsedMs = max(0.0, (completedAt - record.commitMonotonicTime) * 1000.0)
+            let lateAfterTimeoutMs = max(0.0, (completedAt - record.timedOutAt) * 1000.0)
+            var fields: [String: Any] = [
+                "reason": "timed_out_utterance",
+                "utterance_id": record.telemetryUtteranceID ?? record.utteranceID,
+                "commit_utterance_id": record.utteranceID,
+                "connection_generation": record.connectionGeneration,
+                "elapsed_ms": (elapsedMs * 10.0).rounded() / 10.0,
+                "late_after_timeout_ms": (lateAfterTimeoutMs * 10.0).rounded() / 10.0,
+                "raw_length": rawTranscript.count
+            ]
+            if let itemID = explicitItemID ?? record.boundItemID, !itemID.isEmpty {
+                fields["item_id"] = itemID
+            }
+            telemetry.logEvent("voice.asr_stale_final_dropped", fields: fields)
+            return true
+        }
+        if let itemID = explicitItemID, !itemID.isEmpty, timedOutItemIDs.contains(itemID) {
+            removeCommittedItemID(itemID)
+            recordFinishedItemID(itemID)
+            telemetry.logEvent("voice.asr_stale_final_dropped", fields: [
+                "reason": "timed_out_utterance",
+                "utterance_id": itemID,
+                "item_id": itemID,
+                "connection_generation": connectionGeneration,
+                "raw_length": rawTranscript.count
+            ])
+            return true
+        }
+        return false
+    }
+
+    private func handlePendingCommitDeadlineExpired(
+        token: UUID,
+        connectionGeneration commitGeneration: UInt64
+    ) {
+        let isLiveGeneration = (activeConnectionGeneration == commitGeneration)
+            || (activeConnectionGeneration == nil && commitGeneration == 0 && connectionGeneration == 0)
+        guard !explicitlyDisconnected, isLiveGeneration else { return }
+        guard let slot = removePendingCommitSlot(token: token) else { return }
+
+        let now = nowProvider()
+        if let boundItemID = slot.boundItemID, !boundItemID.isEmpty {
+            removeCommittedItemID(boundItemID)
+            recordFinishedItemID(boundItemID)
+        }
+        recordTimedOutCommit(
+            TimedOutCommitRecord(
+                token: slot.token,
+                utteranceID: slot.commit.utteranceID,
+                telemetryUtteranceID: slot.commit.telemetryUtteranceID,
+                boundItemID: slot.boundItemID,
+                commitMonotonicTime: slot.commit.commitMonotonicTime,
+                connectionGeneration: slot.commit.connectionGeneration,
+                timedOutAt: now
+            )
+        )
+        consecutiveCommitTimeouts += 1
+
+        let elapsedMs = max(0.0, (now - slot.commit.commitMonotonicTime) * 1000.0)
+        var fields: [String: Any] = [
+            "utterance_id": slot.commit.telemetryUtteranceID ?? slot.commit.utteranceID,
+            "commit_utterance_id": slot.commit.utteranceID,
+            "elapsed_ms": (elapsedMs * 10.0).rounded() / 10.0,
+            "deadline_ms": (slot.commit.deadlineSeconds * 1000.0 * 10.0).rounded() / 10.0,
+            "connection_generation": slot.commit.connectionGeneration,
+            "pending_count": pendingCommitSlots.count,
+            "consecutive_timeouts": consecutiveCommitTimeouts
+        ]
+        if let boundItemID = slot.boundItemID, !boundItemID.isEmpty {
+            fields["item_id"] = boundItemID
+        }
+        if let commitReason = slot.commit.commitReason, !commitReason.isEmpty {
+            fields["commit_reason"] = commitReason
+        }
+        telemetry.logEvent("voice.asr_final_timeout", fields: fields)
+
+        emitEvent(
+            .commitTimedOut(
+                utteranceID: slot.commit.utteranceID,
+                itemID: slot.boundItemID,
+                connectionGeneration: slot.commit.connectionGeneration,
+                elapsedMs: elapsedMs
+            ),
+            telemetryUtteranceID: slot.commit.telemetryUtteranceID
+        )
+
+        let wasUnacknowledged = (slot.boundItemID == nil)
+        if wasUnacknowledged {
+            // Server never echoed `input_audio_buffer.committed` within the deadline, making WS FIFO
+            // correlation ambiguous for any subsequent commit on this generation: always isolate
+            // immediately even during reconnect cooldown (throttle only the WebSocket reconnect).
+            triggerStallRecoveryReconnect(
+                reason: "asr_commit_unacknowledged_timeout",
+                at: now,
+                mandatoryGenerationIsolation: true
+            )
+        } else if configuration.stallRecoveryTimeoutThreshold > 0,
+                  consecutiveCommitTimeouts >= configuration.stallRecoveryTimeoutThreshold {
+            triggerStallRecoveryReconnect(reason: "asr_commit_backlog_stall", at: now)
+        }
+    }
+
+    private func triggerStallRecoveryReconnect(
+        reason: String,
+        at now: TimeInterval,
+        mandatoryGenerationIsolation: Bool = false
+    ) {
+        guard !explicitlyDisconnected,
+              reconnectTask == nil,
+              handshakeState == .ready else {
+            return
+        }
+        let remainingCooldown: Double
+        if let lastRecovery = lastStallRecoveryAt,
+           configuration.stallRecoveryCooldownSeconds > 0 {
+            remainingCooldown = max(0.0, configuration.stallRecoveryCooldownSeconds - (now - lastRecovery))
+        } else {
+            remainingCooldown = 0.0
+        }
+        if !mandatoryGenerationIsolation && remainingCooldown > 0 {
+            return
+        }
+
+        let previousGen = connectionGeneration
+        let remainingPending = pendingCommitSlots.filter { $0.commit.connectionGeneration == previousGen }.count
+        let timeoutsBeforeRecovery = consecutiveCommitTimeouts
+
+        cancelIdleDormancyTimer()
+        serverVADSpeechActive = false
+        closeWebSocketOnly()
+        cancelAndClearActivePendingCommits(forGeneration: previousGen, at: now)
+        activeShadow.reset()
+        consecutiveCommitTimeouts = 0
+        handshakeState = .awaitingSessionCreated
+
+        if remainingCooldown > 0 {
+            // Generation is already isolated (`activeConnectionGeneration == nil` rejects all stale
+            // frames from `previousGen`); throttle only the follow-up WebSocket reconnect.
+            telemetry.logEvent("voice.asr_stall_recovery_triggered", fields: [
+                "reason": reason,
+                "previous_connection_generation": previousGen,
+                "connection_generation": previousGen &+ 1,
+                "consecutive_timeouts": timeoutsBeforeRecovery,
+                "pending_count": remainingPending,
+                "throttled_by_cooldown": true,
+                "cooldown_remaining_s": (remainingCooldown * 100.0).rounded() / 100.0
+            ])
+            reconnectTask = Task { [weak self] in
+                await self?.runReconnectWithBackoff(
+                    reason: reason,
+                    immediateFirstAttempt: false,
+                    initialDelaySeconds: remainingCooldown,
+                    fallbackDisconnectReason: "Failed to recover transcription connection after ASR commit stall"
+                )
+            }
+            return
+        }
+
+        lastStallRecoveryAt = now
+        reconnectCount += 1
+
+        let nextGen: UInt64
+        if outboundSenderOverride != nil {
+            nextGen = allocateConnectionGeneration()
+        } else {
+            // Live WebSocket: `openWebSocketConnection()` inside `runReconnectWithBackoff` allocates
+            // the single next `connectionGeneration` (`previousGen + 1`) while `activeConnectionGeneration == nil`
+            // immediately blocks any late frames from `previousGen`.
+            nextGen = previousGen &+ 1
+        }
+
+        telemetry.logEvent("voice.asr_stall_recovery_triggered", fields: [
+            "reason": reason,
+            "previous_connection_generation": previousGen,
+            "connection_generation": nextGen,
+            "consecutive_timeouts": timeoutsBeforeRecovery,
+            "pending_count": remainingPending
+        ])
+
+        if outboundSenderOverride != nil {
+            if let headersOverride {
+                reconnectTask = Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        _ = try await headersOverride()
+                    } catch {
+                        await self.handleDormantReconnectFailure(error)
+                    }
+                    await self.clearReconnectTaskIfFinished()
+                }
+            }
+            return
+        }
+
+        reconnectTask = Task { [weak self] in
+            await self?.runReconnectWithBackoff(
+                reason: reason,
+                immediateFirstAttempt: true,
+                fallbackDisconnectReason: "Failed to recover transcription connection after ASR commit stall"
+            )
+        }
+    }
+
+    private func cancelAndClearActivePendingCommits(forGeneration generation: UInt64, at now: TimeInterval) {
+        var remaining: [PendingCommitSlot] = []
+        for slot in pendingCommitSlots {
+            if slot.commit.connectionGeneration == generation {
+                slot.deadlineTask?.cancel()
+                if let itemID = slot.boundItemID, !itemID.isEmpty {
+                    removeCommittedItemID(itemID)
+                    recordFinishedItemID(itemID)
+                    recordTimedOutItemID(itemID)
+                }
+                let elapsedMs = max(0.0, (now - slot.commit.commitMonotonicTime) * 1000.0)
+                emitEvent(
+                    .commitTimedOut(
+                        utteranceID: slot.commit.utteranceID,
+                        itemID: slot.boundItemID,
+                        connectionGeneration: generation,
+                        elapsedMs: elapsedMs
+                    ),
+                    telemetryUtteranceID: slot.commit.telemetryUtteranceID
+                )
+            } else {
+                remaining.append(slot)
+            }
+        }
+        pendingCommitSlots = remaining
+        if remaining.isEmpty {
+            committedItemIDs.removeAll()
+            lastCommittedItemID = nil
+        }
+    }
+
+    /// Sends `input_audio_buffer.commit` and records a per-utterance `PendingASRCommit` slot
     /// atomically with rollback if transmission throws, keeping FIFO alignment 1:1 with server commits.
     @discardableResult
     private func sendCommit(
         metrics: SpeechUtteranceMetrics?,
         preCommitSnapshot: PartialASRShadowSnapshot? = nil,
         preferredItemID: String? = nil,
-        telemetryUtteranceID: String? = nil
+        telemetryUtteranceID: String? = nil,
+        commitReason: String? = nil
     ) async throws -> String {
         let token = UUID()
         let commitAt = nowProvider()
         let baseSnapshot = preCommitSnapshot ?? PartialASRShadowSnapshot()
         let snapshot = baseSnapshot.withCommitTimestamp(commitAt)
         let utteranceID = allocateUtteranceID(preferredServerItemID: preferredItemID)
-        enqueuePendingCommitEntry(
+        registerPendingCommitSlot(
             token: token,
             context: CommittedTurnContext(
                 utteranceID: utteranceID,
                 telemetryUtteranceID: telemetryUtteranceID,
                 metrics: metrics,
                 shadowSnapshot: snapshot
-            )
+            ),
+            preboundItemID: nil,
+            commitAt: commitAt,
+            commitReason: commitReason
         )
         do {
             try await sendJSON(["type": "input_audio_buffer.commit"])
             lastSpeechStoppedItemIDBox.store(utteranceID)
             return utteranceID
         } catch {
-            if let idx = pendingCommitEntries.lastIndex(where: { $0.token == token }) {
-                pendingCommitEntries.remove(at: idx)
-            }
+            _ = removePendingCommitSlot(token: token)
             throw error
         }
     }
@@ -2533,10 +3131,16 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     }
 
     private func clearCommitTrackingState() {
+        for slot in pendingCommitSlots {
+            slot.deadlineTask?.cancel()
+        }
+        pendingCommitSlots.removeAll()
         committedItemIDs.removeAll()
         recentlyFinishedItemIDs.removeAll()
-        pendingCommitEntries.removeAll()
-        committedItemContexts.removeAll()
+        timedOutCommitRecords.removeAll()
+        timedOutItemIDs.removeAll()
+        timedOutItemIDOrder.removeAll()
+        consecutiveCommitTimeouts = 0
         utteranceAliasMap.clear()
         lastSpeechStoppedItemIDBox.store(nil)
         lastSpeechStoppedPartials.clear()
@@ -2547,9 +3151,10 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
     private func isStaleCommittedItemID(_ itemID: String?) -> Bool {
         guard let itemID, !itemID.isEmpty else { return false }
-        return committedItemContexts[itemID] != nil
+        return pendingCommitSlots.contains(where: { $0.boundItemID == itemID })
             || committedItemIDs.contains(itemID)
             || recentlyFinishedItemIDs.contains(itemID)
+            || timedOutItemIDs.contains(itemID)
     }
 
     private func shouldDropStalePartialEvent(itemID: String?) -> Bool {
@@ -2747,16 +3352,16 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         try await ws.send(.string(text))
     }
 
-    private func runReceiveLoop(_ ws: URLSessionWebSocketTask) async {
+    private func runReceiveLoop(_ ws: URLSessionWebSocketTask, connectionGeneration wsGeneration: UInt64) async {
         while !Task.isCancelled {
             do {
                 let message = try await ws.receive()
                 switch message {
                 case .string(let text):
-                    await handleServerEventJSON(text)
+                    await handleServerEventJSON(text, connectionGeneration: wsGeneration)
                 case .data(let data):
                     if let text = String(data: data, encoding: .utf8) {
-                        await handleServerEventJSON(text)
+                        await handleServerEventJSON(text, connectionGeneration: wsGeneration)
                     }
                 @unknown default:
                     break
@@ -2771,7 +3376,11 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     } else {
                         closeNote = error.localizedDescription
                     }
-                    await handleReceiveLoopFailure(from: ws, reason: closeNote)
+                    await handleReceiveLoopFailure(
+                        from: ws,
+                        connectionGeneration: wsGeneration,
+                        reason: closeNote
+                    )
                 }
                 break
             }
@@ -2804,15 +3413,35 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
     private func recordCommittedItemID(_ itemID: String) {
         lastCommittedItemID = itemID
-        committedItemIDs.append(itemID)
-        if !pendingCommitEntries.isEmpty {
-            let entry = pendingCommitEntries.removeFirst()
-            committedItemContexts[itemID] = entry.context
-            utteranceAliasMap.store(serverItemID: itemID, utteranceID: entry.context.utteranceID)
+        if !committedItemIDs.contains(itemID) {
+            committedItemIDs.append(itemID)
+        }
+        // 1. Already pre-bound at server-VAD speech_stopped: keep alias without double-binding.
+        if let existing = pendingCommitSlots.first(where: { $0.boundItemID == itemID }) {
+            utteranceAliasMap.store(serverItemID: itemID, utteranceID: existing.context.utteranceID)
+        // 2. Bind FIFO to the oldest unbound active commit on the current synchronized generation.
+        } else if let unboundIdx = pendingCommitSlots.firstIndex(where: { $0.boundItemID == nil }) {
+            let old = pendingCommitSlots[unboundIdx].commit
+            pendingCommitSlots[unboundIdx].commit = PendingASRCommit(
+                utteranceID: old.utteranceID,
+                telemetryUtteranceID: old.telemetryUtteranceID,
+                itemID: itemID,
+                commitMonotonicTime: old.commitMonotonicTime,
+                connectionGeneration: old.connectionGeneration,
+                deadlineSeconds: old.deadlineSeconds,
+                commitReason: old.commitReason
+            )
+            utteranceAliasMap.store(
+                serverItemID: itemID,
+                utteranceID: pendingCommitSlots[unboundIdx].context.utteranceID
+            )
         }
         while committedItemIDs.count > Self.maxTrackedCommittedItemIDs {
             let evicted = committedItemIDs.removeFirst()
-            committedItemContexts.removeValue(forKey: evicted)
+            if let idx = pendingCommitSlots.firstIndex(where: { $0.boundItemID == evicted }) {
+                let slot = pendingCommitSlots.remove(at: idx)
+                slot.deadlineTask?.cancel()
+            }
         }
     }
 
@@ -2833,16 +3462,14 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             itemID = lastCommittedItemID ?? ""
         }
 
-        if !itemID.isEmpty, let bound = committedItemContexts.removeValue(forKey: itemID) {
-            utteranceAliasMap.store(serverItemID: itemID, utteranceID: bound.utteranceID)
-            return (itemID, bound)
+        if !itemID.isEmpty,
+           let slot = removePendingCommitSlot(matchingItemID: itemID, fallbackUnboundOldest: true) {
+            utteranceAliasMap.store(serverItemID: itemID, utteranceID: slot.context.utteranceID)
+            return (itemID, slot.context)
         }
-        if !pendingCommitEntries.isEmpty {
-            let ctx = pendingCommitEntries.removeFirst().context
-            if !itemID.isEmpty {
-                utteranceAliasMap.store(serverItemID: itemID, utteranceID: ctx.utteranceID)
-            }
-            return (itemID, ctx)
+        if itemID.isEmpty,
+           let slot = removeOldestPendingCommitSlot(unboundOnly: false) {
+            return (itemID, slot.context)
         }
         return (itemID, nil)
     }

@@ -387,6 +387,20 @@ public final class DesktopSession {
     private var awaitingVoiceUtteranceFinal = false
     private var voiceUtteranceActive = false
     public nonisolated static let defaultSpeechStoppedFinalTimeoutSeconds: TimeInterval = 5.0
+
+    /// Aligns `DesktopSession`'s fallback foreground HUD watchdog with `SKYDIVE_ASR_FINAL_TIMEOUT_SECONDS`
+    /// so it never fires before (or when disabled alongside) `AzureTranscriptionClient`'s authoritative deadline.
+    public nonisolated static func resolveFallbackSpeechStoppedTimeoutSeconds(from config: EnvConfig) -> TimeInterval {
+        guard config[AzureTranscriptionConfiguration.commitFinalTimeoutEnvKey] != nil else {
+            return defaultSpeechStoppedFinalTimeoutSeconds
+        }
+        let asrDeadline = AzureTranscriptionConfiguration.resolveCommitFinalTimeoutSeconds(from: config)
+        guard asrDeadline > 0 else {
+            return 0.0
+        }
+        return max(defaultSpeechStoppedFinalTimeoutSeconds, asrDeadline + 2.0)
+    }
+
     internal var speechStoppedFinalTimeoutSeconds: TimeInterval = DesktopSession.defaultSpeechStoppedFinalTimeoutSeconds
     private var speechStoppedWatchdogTask: Task<Void, Never>?
     private var speechStoppedWatchdogGeneration: UInt64 = 0
@@ -766,6 +780,7 @@ public final class DesktopSession {
     ) {
         self.state = state
         self.config = config
+        self.speechStoppedFinalTimeoutSeconds = Self.resolveFallbackSpeechStoppedTimeoutSeconds(from: config)
         // Warm named-color lookup and the reply parser before the first SSE parse.
         // A cold debug-build init on that path can land between response-id commit and command-runner start.
         _ = SkydiveNamedColors.acceptedNames
@@ -1524,6 +1539,7 @@ public final class DesktopSession {
 
     private func armSpeechStoppedWatchdog() {
         cancelSpeechStoppedWatchdog()
+        guard speechStoppedFinalTimeoutSeconds.isFinite, speechStoppedFinalTimeoutSeconds > 0 else { return }
         let timeoutSeconds = max(0.01, speechStoppedFinalTimeoutSeconds)
         let timeoutNs = UInt64((timeoutSeconds * 1_000_000_000.0).rounded())
         let generation = speechStoppedWatchdogGeneration
@@ -1570,6 +1586,82 @@ public final class DesktopSession {
         }
         telemetry.logEvent("voice.speech_stopped_timeout", fields: timeoutFields)
         _ = flushDeferredVoiceFragmentsIfNeeded(reason: "newer_speech_stopped_timeout")
+    }
+
+    private func matchesForegroundUtterance(
+        telemetryUtteranceID: String?,
+        utteranceID: String?,
+        itemID: String?
+    ) -> Bool {
+        let incomingUID = (telemetryUtteranceID?.isEmpty == false) ? telemetryUtteranceID : nil
+        let activeUID = (activeVoiceTelemetryUtteranceID?.isEmpty == false) ? activeVoiceTelemetryUtteranceID : nil
+        if incomingUID != nil || activeUID != nil {
+            guard incomingUID == activeUID else { return false }
+        }
+
+        let incomingIDs = [itemID, utteranceID].compactMap { id -> String? in
+            guard let id, !id.isEmpty else { return nil }
+            return id
+        }
+        let activeID = (activeUtteranceID?.isEmpty == false) ? activeUtteranceID : nil
+        if let activeID {
+            guard incomingIDs.contains(activeID) else { return false }
+        } else if !incomingIDs.isEmpty && incomingUID == nil {
+            return false
+        }
+        return incomingUID != nil || activeID != nil
+    }
+
+    private func handleASRCommitTimedOut(
+        utteranceID: String?,
+        itemID: String?,
+        telemetryUtteranceID: String?
+    ) {
+        let candidateIDs = [itemID, utteranceID].compactMap { id -> String? in
+            guard let id, !id.isEmpty else { return nil }
+            return id
+        }
+        for id in candidateIDs {
+            recordStoppedOrSupersededUtteranceID(id)
+            preemptedUtteranceIDs.remove(id)
+            preemptedTelemetryUtteranceIDByItemID.removeValue(forKey: id)
+        }
+        if candidateIDs.isEmpty,
+           let uid = telemetryUtteranceID, !uid.isEmpty,
+           let idx = pendingAnonymousPreemptedTelemetryUtteranceIDs.firstIndex(of: uid) {
+            pendingAnonymousPreemptedTelemetryUtteranceIDs.remove(at: idx)
+            if pendingAnonymousPreemptedFinalCount > 0 {
+                pendingAnonymousPreemptedFinalCount -= 1
+            }
+        }
+
+        guard awaitingVoiceUtteranceFinal,
+              !hasActiveTurn,
+              !isPromotingSpeculative,
+              !voiceUtteranceActive,
+              matchesForegroundUtterance(
+                  telemetryUtteranceID: telemetryUtteranceID,
+                  utteranceID: utteranceID,
+                  itemID: itemID
+              ) else {
+            return
+        }
+
+        cancelSpeechStoppedWatchdog()
+        awaitingVoiceUtteranceFinal = false
+        activeUtteranceID = nil
+        activeVoiceTelemetryUtteranceID = nil
+        discardPendingSpeculative(reason: "asr_final_timeout")
+        invalidateSpeechOnsetForFreshFallback()
+        transcriptBuffer = ""
+        lastSpeechStoppedAt = nil
+        state.transcriptFeedback.clear()
+        state.blossomStatus.clearTaskTitle()
+        state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
+        state.statusText = state.isVoiceActive
+            ? (state.isMuted ? "已静音" : "正在聆听…")
+            : "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
+        _ = flushDeferredVoiceFragmentsIfNeeded(reason: "asr_final_timeout")
     }
 
     private func clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: Bool) {
@@ -3402,6 +3494,7 @@ public final class DesktopSession {
                  .disconnected,
                  .speechStarted,
                  .speechStopped,
+                 .asrCommitTimedOut,
                  .stablePartialTranscript,
                  .userTranscript:
                 break
@@ -3420,6 +3513,7 @@ public final class DesktopSession {
                  .disconnected,
                  .speechStarted,
                  .speechStopped,
+                 .asrCommitTimedOut,
                  .stablePartialTranscript,
                  .userTranscript:
                 break
@@ -3576,6 +3670,13 @@ public final class DesktopSession {
                     )
                 }
             }
+
+        case .asrCommitTimedOut(let utteranceID, let itemID, _):
+            handleASRCommitTimedOut(
+                utteranceID: utteranceID,
+                itemID: itemID,
+                telemetryUtteranceID: incomingUID
+            )
 
         case .stablePartialTranscript(let text, _, let itemID):
             guard !hasActiveTurn, !isPromotingSpeculative, state.isVoiceActive, !state.isMuted else { return }
