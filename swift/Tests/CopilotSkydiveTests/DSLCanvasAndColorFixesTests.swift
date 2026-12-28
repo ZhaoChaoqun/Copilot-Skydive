@@ -197,6 +197,18 @@ final class DSLCanvasAndColorFixesTests: XCTestCase {
         XCTAssertEqual(moved.frame, CGRect(x: 635, y: 220, width: 320, height: 260))
         XCTAssertEqual(moved.title, "Feedback")
 
+        // JSON `"canvas"` key alias for canvas ID
+        let jsonCanvasAliasMove = try DesktopCommandSyntax.parseAppActionJSON(
+            Data(#"{"command":"canvas","operation":"move","canvas":"feedback","x":635,"y":220}"#.utf8),
+            pictureBounds: pictureBounds
+        )
+        XCTAssertEqual(jsonCanvasAliasMove.canvasOperation, .move)
+        XCTAssertEqual(jsonCanvasAliasMove.placement?.canvasID, "feedback")
+        XCTAssertEqual(jsonCanvasAliasMove.placement?.x1, 635)
+        XCTAssertEqual(jsonCanvasAliasMove.placement?.y1, 220)
+        _ = try windows.handle(command: jsonCanvasAliasMove)
+        XCTAssertEqual(windows.listCanvases().first(where: { $0.id == "feedback" })?.frame, CGRect(x: 635, y: 220, width: 320, height: 260))
+
         // JSON point-object move
         let jsonPointMove = try DesktopCommandSyntax.parseAppActionJSON(
             Data(#"{"command":"canvas","operation":"move","id":"feedback","point":{"x":500,"y":180}}"#.utf8),

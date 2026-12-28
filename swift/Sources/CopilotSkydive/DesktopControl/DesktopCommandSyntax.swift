@@ -2141,7 +2141,7 @@ public enum DesktopCommandSyntax {
             let opStr = (obj["operation"] as? String) ?? (obj["action"] as? String) ?? "open"
             let op = SkydiveAppEvent.CanvasOperation(rawValue: opStr.lowercased()) ?? .open
             var rawCanvasID: String? = nil
-            for key in ["id", "canvas_id", "canvasID"] {
+            for key in ["id", "canvas", "canvas_id", "canvasID"] {
                 if let rawVal = obj[key] {
                     guard let str = rawVal as? String else {
                         throw DesktopControlError.invalidCommandArgument("Invalid canvas ID.")
