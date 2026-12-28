@@ -309,6 +309,8 @@ public final class SpeakerProfileStore: @unchecked Sendable {
         public static let hardFloorAutoEnrollMinVoicedMs: Int = 1_500
         public static let hardFloorAutoEnrollMinSNRDB: Double = 15.0
         public static let defaultAutoEnrollConsistencyFloor: Float = 0.55
+        public static let maxOwnerMediumThreshold: Float = 0.95
+        public static let slidingWindowCoverageRequiredMs: Int = 2_000
 
         /// Maximum Owner prototypes retained per `AudioDeviceBucket` (`K = 5`).
         public var maxPrototypesPerDevice: Int
@@ -357,7 +359,7 @@ public final class SpeakerProfileStore: @unchecked Sendable {
                 ? min(1.0, max(0.0, ownerHighThreshold))
                 : EnvConfig.defaultSpeakerOwnerHighThreshold
             let safeMedium = ownerMediumThreshold.isFinite
-                ? min(safeHigh, max(0.0, ownerMediumThreshold))
+                ? min(safeHigh, min(Self.maxOwnerMediumThreshold, max(0.0, ownerMediumThreshold)))
                 : min(safeHigh, EnvConfig.defaultSpeakerOwnerMediumThreshold)
             self.ownerHighThreshold = safeHigh
             self.ownerMediumThreshold = safeMedium
@@ -495,7 +497,8 @@ public final class SpeakerProfileStore: @unchecked Sendable {
     /// - `isWakeConfirmed == true`
     /// - `voicedMs >= max(1500, autoEnrollMinVoicedMs)`
     /// - `snrDB >= max(15.0, autoEnrollMinSNRDB)`
-    /// - `!isMixedSpeaker && hasCompleteWindowCoverage`
+    /// - `!isMixedSpeaker && effectiveCompleteWindowCoverage` (when `hasCompleteWindowCoverage` is omitted/`nil`,
+    ///   utterances with `voicedMs >= 2000` fail closed as `false` so partial sliding-window failures can never bypass protection)
     /// - `embedding` is a valid finite 192-d vector
     /// - When `deviceBucket` is already calibrated, similarity to existing prototypes is
     ///   `>= max(autoEnrollConsistencyThreshold, ownerHighThreshold, 0.55)` and strictly `> ownerMediumThreshold`
@@ -510,18 +513,19 @@ public final class SpeakerProfileStore: @unchecked Sendable {
         snrDB: Double,
         isWakeConfirmed: Bool,
         isMixedSpeaker: Bool = false,
-        hasCompleteWindowCoverage: Bool = true
+        hasCompleteWindowCoverage: Bool? = nil
     ) -> Bool {
         let minVoicedMs = max(Configuration.hardFloorAutoEnrollMinVoicedMs, configuration.autoEnrollMinVoicedMs)
         let minSNRDB = max(
             Configuration.hardFloorAutoEnrollMinSNRDB,
             configuration.autoEnrollMinSNRDB.isFinite ? configuration.autoEnrollMinSNRDB : Configuration.hardFloorAutoEnrollMinSNRDB
         )
+        let effectiveCompleteCoverage = hasCompleteWindowCoverage ?? (voicedMs < Configuration.slidingWindowCoverageRequiredMs)
 
         guard deviceBucket != .unknown,
               isWakeConfirmed,
               !isMixedSpeaker,
-              hasCompleteWindowCoverage,
+              effectiveCompleteCoverage,
               voicedMs >= minVoicedMs,
               snrDB.isFinite,
               snrDB >= minSNRDB,
@@ -535,7 +539,7 @@ public final class SpeakerProfileStore: @unchecked Sendable {
             ? min(1.0, max(0.0, configuration.ownerHighThreshold))
             : EnvConfig.defaultSpeakerOwnerHighThreshold
         let safeOwnerMedium = configuration.ownerMediumThreshold.isFinite
-            ? min(safeOwnerHigh, max(0.0, configuration.ownerMediumThreshold))
+            ? min(safeOwnerHigh, min(Configuration.maxOwnerMediumThreshold, max(0.0, configuration.ownerMediumThreshold)))
             : min(safeOwnerHigh, EnvConfig.defaultSpeakerOwnerMediumThreshold)
         let rawConsistency = configuration.autoEnrollConsistencyThreshold.isFinite
             ? configuration.autoEnrollConsistencyThreshold
@@ -662,7 +666,7 @@ public final class SpeakerProfileStore: @unchecked Sendable {
         voicedMs: Int,
         proximity: AcousticProximityMetrics = .unknown,
         overlapDetected: Bool = false,
-        hasCompleteWindowCoverage: Bool = true
+        hasCompleteWindowCoverage: Bool? = nil
     ) -> SpeakerMatchResult {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -705,13 +709,14 @@ public final class SpeakerProfileStore: @unchecked Sendable {
             configuration.minReliableVoicedMs
         )
         let isReliableDuration = sanitizedVoicedMs >= effectiveMinReliableMs
-        let safetyForcesLowConfidence = !isReliableDuration || overlapDetected || !hasCompleteWindowCoverage
+        let effectiveCompleteCoverage = hasCompleteWindowCoverage ?? (sanitizedVoicedMs < Configuration.slidingWindowCoverageRequiredMs)
+        let safetyForcesLowConfidence = !isReliableDuration || overlapDetected || !effectiveCompleteCoverage
 
         let ownerHigh = configuration.ownerHighThreshold.isFinite
             ? min(1.0, max(0.0, configuration.ownerHighThreshold))
             : EnvConfig.defaultSpeakerOwnerHighThreshold
         let ownerMedium = configuration.ownerMediumThreshold.isFinite
-            ? min(ownerHigh, max(0.0, configuration.ownerMediumThreshold))
+            ? min(ownerHigh, min(Configuration.maxOwnerMediumThreshold, max(0.0, configuration.ownerMediumThreshold)))
             : min(ownerHigh, EnvConfig.defaultSpeakerOwnerMediumThreshold)
         let rawNonOwner = configuration.nonOwnerHighConfidenceUpperBound.isFinite
             ? configuration.nonOwnerHighConfidenceUpperBound

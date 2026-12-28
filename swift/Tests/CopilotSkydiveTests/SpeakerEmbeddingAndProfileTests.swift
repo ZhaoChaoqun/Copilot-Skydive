@@ -320,7 +320,8 @@ final class SpeakerEmbeddingAndProfileTests: XCTestCase {
             deviceBucket: .builtInMic,
             voicedMs: 2_000,
             snrDB: 22.0,
-            isWakeConfirmed: true
+            isWakeConfirmed: true,
+            hasCompleteWindowCoverage: true
         )
         XCTAssertTrue(enrolled)
         XCTAssertTrue(store.isCalibrated(for: .builtInMic))
@@ -403,7 +404,8 @@ final class SpeakerEmbeddingAndProfileTests: XCTestCase {
                 deviceBucket: .builtInMic,
                 voicedMs: 2_000,
                 snrDB: 20.0,
-                isWakeConfirmed: false
+                isWakeConfirmed: false,
+                hasCompleteWindowCoverage: true
             )
         )
 
@@ -425,7 +427,8 @@ final class SpeakerEmbeddingAndProfileTests: XCTestCase {
                 deviceBucket: .builtInMic,
                 voicedMs: 2_000,
                 snrDB: 14.9,
-                isWakeConfirmed: true
+                isWakeConfirmed: true,
+                hasCompleteWindowCoverage: true
             )
         )
 
@@ -437,7 +440,8 @@ final class SpeakerEmbeddingAndProfileTests: XCTestCase {
                 voicedMs: 2_500,
                 snrDB: 25.0,
                 isWakeConfirmed: true,
-                isMixedSpeaker: true
+                isMixedSpeaker: true,
+                hasCompleteWindowCoverage: true
             )
         )
         XCTAssertFalse(store.isCalibrated(for: .builtInMic))
@@ -463,7 +467,8 @@ final class SpeakerEmbeddingAndProfileTests: XCTestCase {
                 deviceBucket: .builtInMic,
                 voicedMs: 2_200,
                 snrDB: 24.0,
-                isWakeConfirmed: true
+                isWakeConfirmed: true,
+                hasCompleteWindowCoverage: true
             )
         )
         XCTAssertEqual(store.ownerPrototypes(for: .builtInMic).count, 1)
@@ -477,7 +482,8 @@ final class SpeakerEmbeddingAndProfileTests: XCTestCase {
                 deviceBucket: .builtInMic,
                 voicedMs: 2_500,
                 snrDB: 25.0,
-                isWakeConfirmed: true
+                isWakeConfirmed: true,
+                hasCompleteWindowCoverage: true
             )
         )
 
@@ -490,7 +496,8 @@ final class SpeakerEmbeddingAndProfileTests: XCTestCase {
                     deviceBucket: .builtInMic,
                     voicedMs: 2_000,
                     snrDB: 20.0 + Double(seed),
-                    isWakeConfirmed: true
+                    isWakeConfirmed: true,
+                    hasCompleteWindowCoverage: true
                 )
             )
         }
@@ -569,7 +576,8 @@ final class SpeakerEmbeddingAndProfileTests: XCTestCase {
                 deviceBucket: .builtInMic,
                 voicedMs: 2_000,
                 snrDB: 22.0,
-                isWakeConfirmed: true
+                isWakeConfirmed: true,
+                hasCompleteWindowCoverage: true
             )
         )
         XCTAssertTrue(
@@ -752,7 +760,8 @@ final class SpeakerEmbeddingAndProfileTests: XCTestCase {
                 deviceBucket: .builtInMic,
                 voicedMs: 2_000,
                 snrDB: 14.9,
-                isWakeConfirmed: true
+                isWakeConfirmed: true,
+                hasCompleteWindowCoverage: true
             )
         )
         XCTAssertTrue(
@@ -806,7 +815,8 @@ final class SpeakerEmbeddingAndProfileTests: XCTestCase {
                 deviceBucket: .builtInMic,
                 voicedMs: 2_500,
                 snrDB: 25.0,
-                isWakeConfirmed: true
+                isWakeConfirmed: true,
+                hasCompleteWindowCoverage: true
             ),
             "Bystander at cosine 0.40 must NEVER poison an already-calibrated Owner profile"
         )
@@ -947,7 +957,8 @@ final class SpeakerEmbeddingAndProfileTests: XCTestCase {
                 deviceBucket: .builtInMic,
                 voicedMs: 2_000,
                 snrDB: 22.0,
-                isWakeConfirmed: true
+                isWakeConfirmed: true,
+                hasCompleteWindowCoverage: true
             ),
             "Failed disk write must report false instead of swallowing error"
         )
@@ -1065,10 +1076,76 @@ final class SpeakerEmbeddingAndProfileTests: XCTestCase {
                 deviceBucket: .unknown,
                 voicedMs: 2_500,
                 snrDB: 25.0,
-                isWakeConfirmed: true
+                isWakeConfirmed: true,
+                hasCompleteWindowCoverage: true
             )
         )
         XCTAssertFalse(store.enrollOwnerPrototype(embedding: ownerVec, deviceBucket: .unknown))
         XCTAssertFalse(store.isCalibrated(for: .unknown))
+    }
+
+    func testRawEmbeddingOverloadsFailClosedForLongUtteranceWithoutExplicitCoverageAndClampOwnerMediumThreshold() throws {
+        let (storageURL, cleanup) = try makeTempStorageURL()
+        defer { cleanup() }
+
+        // Extreme threshold override attempting ownerMediumThreshold = 1.0 must clamp <= 0.95
+        // so consistency floor always remains strictly above ownerMediumThreshold.
+        let extremeCfg = SpeakerProfileStore.Configuration(
+            ownerHighThreshold: 1.0,
+            ownerMediumThreshold: 1.0
+        )
+        XCTAssertLessThanOrEqual(extremeCfg.ownerMediumThreshold, 0.95)
+        XCTAssertGreaterThan(extremeCfg.autoEnrollConsistencyThreshold, extremeCfg.ownerMediumThreshold)
+
+        let store = SpeakerProfileStore(storageURL: storageURL, loadFromDisk: false)
+        let ownerVec = makeBasisVector(seed: 0)
+
+        // Raw-embedding auto-enroll with voicedMs = 2000 and OMITTED (nil) or false coverage MUST fail closed.
+        XCTAssertFalse(
+            store.recordAutoEnrollmentCandidate(
+                embedding: ownerVec,
+                deviceBucket: .builtInMic,
+                voicedMs: 2_000,
+                snrDB: 25.0,
+                isWakeConfirmed: true
+            )
+        )
+        XCTAssertFalse(
+            store.recordAutoEnrollmentCandidate(
+                embedding: ownerVec,
+                deviceBucket: .builtInMic,
+                voicedMs: 2_000,
+                snrDB: 25.0,
+                isWakeConfirmed: true,
+                hasCompleteWindowCoverage: false
+            )
+        )
+        XCTAssertFalse(store.isCalibrated(for: .builtInMic))
+
+        // Calibrate cleanly, then verify raw-embedding score(voicedMs: 2000) with omitted or false coverage
+        // NEVER emits .high confidence; explicit true unlocks .high.
+        XCTAssertTrue(store.enrollOwnerPrototype(embedding: ownerVec, deviceBucket: .builtInMic))
+        XCTAssertEqual(
+            store.score(embedding: ownerVec, deviceBucket: .builtInMic, voicedMs: 2_000).confidence,
+            .low
+        )
+        XCTAssertEqual(
+            store.score(
+                embedding: ownerVec,
+                deviceBucket: .builtInMic,
+                voicedMs: 2_000,
+                hasCompleteWindowCoverage: false
+            ).confidence,
+            .low
+        )
+        XCTAssertEqual(
+            store.score(
+                embedding: ownerVec,
+                deviceBucket: .builtInMic,
+                voicedMs: 2_000,
+                hasCompleteWindowCoverage: true
+            ).confidence,
+            .high
+        )
     }
 }
