@@ -833,6 +833,70 @@ final class PermissionOnboardingTests: XCTestCase {
             .unavailable,
             "Non-permission SCStreamErrorDomain code -3803 must classify as .unavailable, not .denied"
         )
+
+        let unrelatedDomain3801 = NSError(
+            domain: "com.example.UnrelatedDomain",
+            code: -3801
+        )
+        XCTAssertEqual(
+            SkydivePermissions.classifyScreenCaptureError(unrelatedDomain3801),
+            .unavailable,
+            "Unrelated error domain sharing code -3801 must not be misclassified as Screen Recording .denied"
+        )
+    }
+
+    @MainActor
+    func testAccessibilityFailureMidVerificationResetsInFlightFlagSoRecoveryVerificationSucceeds() async throws {
+        let (state, defaults, cleanup) = try makeIsolatedFixtures()
+        defer { cleanup() }
+
+        defaults.set(true, forKey: PermissionOnboardingCoordinator.onboardingCompletedKey)
+        let firstProbeGate = AsyncProbeGate()
+        let probeCallCount = LockedValue(0)
+        var currentPerms = PermissionStatus(accessibility: true, screenRecording: true, microphone: true)
+
+        let coordinator = PermissionOnboardingCoordinator(
+            state: state,
+            userDefaults: defaults,
+            statusProvider: { currentPerms },
+            microphoneAuthStatusProvider: { .authorized },
+            installLocationProvider: { self.stableAppAssessment() },
+            liveScreenCaptureVerifier: {
+                let idx = probeCallCount.mutateAndReturn { count -> Int in
+                    count += 1
+                    return count
+                }
+                if idx == 1 {
+                    return await firstProbeGate.wait()
+                }
+                return .verified
+            }
+        )
+        defer { coordinator.shutdown() }
+
+        coordinator.start(launchContext: .init())
+        let verifyingStarted = await waitUntil { await MainActor.run { coordinator.isVerifyingScreenCapture } }
+        XCTAssertTrue(verifyingStarted)
+        XCTAssertEqual(coordinator.step, .verifying)
+
+        // Accessibility failure mid-verification must cancel/invalidate the in-flight probe and reset isVerifyingScreenCapture
+        currentPerms.accessibility = false
+        coordinator.handleRuntimePermissionFailure(kind: .accessibility)
+        XCTAssertFalse(coordinator.isVerifyingScreenCapture, "Entering .recovery mid-verification must reset isVerifyingScreenCapture")
+        XCTAssertEqual(coordinator.step, .recovery(missing: [.accessibility]))
+
+        // Even if the superseded first probe resolves later, it must be ignored without corrupting state
+        firstProbeGate.resolve(.denied(errorCode: -3801))
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        // Restore Accessibility & trigger recovery re-check -> subsequent verification MUST run and succeed into .running
+        currentPerms.accessibility = true
+        coordinator.refreshPermissionsNow()
+        let recovered = await waitUntil {
+            await MainActor.run { coordinator.step == .running && coordinator.screenCaptureVerified }
+        }
+        XCTAssertTrue(recovered, "Subsequent recovery verification must run cleanly and transition to .running")
+        XCTAssertGreaterThanOrEqual(probeCallCount.value, 2)
     }
 
     // MARK: - 5. CGWindowList Resolver, Coordinate Flip, Dock Placement & Auth Dialog Dodge
@@ -1275,6 +1339,10 @@ private final class LockedValue<T>: @unchecked Sendable {
     }
 
     func mutate(_ block: (inout T) -> Void) {
+        lock.withLock { block(&_value) }
+    }
+
+    func mutateAndReturn<R>(_ block: (inout T) -> R) -> R {
         lock.withLock { block(&_value) }
     }
 }

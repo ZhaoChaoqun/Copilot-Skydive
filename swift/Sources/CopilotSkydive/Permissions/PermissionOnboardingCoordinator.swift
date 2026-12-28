@@ -65,6 +65,7 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
     private let liveScreenCaptureVerifier: @Sendable () async -> ScreenCaptureVerificationResult
     private let relauncher: @MainActor (PermissionRelauncher.RelaunchAction) -> Bool
     private var isShutdown: Bool = false
+    private var activeVerificationTask: Task<Void, Never>?
 
     public init(
         state: AppState,
@@ -179,13 +180,24 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
 
     private func advanceOnboardingGeneration() {
         onboardingGeneration &+= 1
-        invalidateScreenVerification()
+        invalidateScreenVerification(clearVerifiedFlag: true)
     }
 
-    private func invalidateScreenVerification() {
+    private func invalidateScreenVerification(clearVerifiedFlag: Bool = true) {
+        activeVerificationTask?.cancel()
+        activeVerificationTask = nil
         verificationGeneration &+= 1
         isVerifyingScreenCapture = false
-        screenCaptureVerified = false
+        if clearVerifiedFlag {
+            screenCaptureVerified = false
+        }
+    }
+
+    private func scheduleVerificationTask(_ operation: @escaping @MainActor () async -> Void) {
+        activeVerificationTask?.cancel()
+        activeVerificationTask = Task { @MainActor in
+            await operation()
+        }
     }
 
     // MARK: - Startup Entry Point
@@ -233,7 +245,7 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
             step = .corePermissions
             monitor.startOnboardingPolling()
             presentOnboardingWindow()
-            Task { @MainActor [weak self] in
+            scheduleVerificationTask { [weak self] in
                 await self?.reconcileScreenCaptureVerification(
                     afterRestart: true,
                     preflightWasAlreadyGranted: true
@@ -250,7 +262,7 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
                 step = .verifying
                 isOnboardingPresented = false
                 monitor.switchToRunningMonitor()
-                Task { @MainActor [weak self] in
+                scheduleVerificationTask { [weak self] in
                     await self?.verifyReturningUserScreenCapture()
                 }
             } else {
@@ -259,7 +271,7 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
                 monitor.startOnboardingPolling()
                 presentOnboardingWindow()
                 if currentStatus.screenRecording {
-                    Task { @MainActor [weak self] in
+                    scheduleVerificationTask { [weak self] in
                         await self?.reconcileScreenCaptureVerification(
                             afterRestart: false,
                             preflightWasAlreadyGranted: true
@@ -319,7 +331,7 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
         monitor.startOnboardingPolling()
 
         if currentStatus.screenRecording {
-            Task { @MainActor [weak self] in
+            scheduleVerificationTask { [weak self] in
                 guard let self else { return }
                 await self.reconcileScreenCaptureVerification(
                     afterRestart: self.autoScreenRelaunchCount >= Self.maxAutoScreenRelaunches,
@@ -468,13 +480,13 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
     public func refreshPermissionsNow() {
         _ = monitor.pollNow(force: true)
         if step == .verifying {
-            Task { @MainActor [weak self] in
+            scheduleVerificationTask { [weak self] in
                 await self?.verifyReturningUserScreenCapture()
             }
             return
         }
         if permissions.screenRecording && !screenCaptureVerified && step != .welcome && step != .ready {
-            Task { @MainActor [weak self] in
+            scheduleVerificationTask { [weak self] in
                 guard let self else { return }
                 await self.reconcileScreenCaptureVerification(
                     afterRestart: self.autoScreenRelaunchCount >= Self.maxAutoScreenRelaunches,
@@ -617,6 +629,12 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
         let capturedOnboardingGen = onboardingGeneration
         let capturedVerificationGen = verificationGeneration
         isVerifyingScreenCapture = true
+        defer {
+            if onboardingGeneration == capturedOnboardingGen
+                && verificationGeneration == capturedVerificationGen {
+                isVerifyingScreenCapture = false
+            }
+        }
 
         let result = await liveScreenCaptureVerifier()
 
@@ -691,6 +709,12 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
         let capturedOnboardingGen = onboardingGeneration
         let capturedVerificationGen = verificationGeneration
         isVerifyingScreenCapture = true
+        defer {
+            if onboardingGeneration == capturedOnboardingGen
+                && verificationGeneration == capturedVerificationGen {
+                isVerifyingScreenCapture = false
+            }
+        }
 
         let result = await liveScreenCaptureVerifier()
 
@@ -805,7 +829,7 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
             }
             if !screenCaptureVerified {
                 if screenPreflightFlippedOn || didOpenScreenRecordingSettings {
-                    Task { @MainActor [weak self] in
+                    scheduleVerificationTask { [weak self] in
                         guard let self else { return }
                         await self.reconcileScreenCaptureVerification(
                             afterRestart: self.autoScreenRelaunchCount >= Self.maxAutoScreenRelaunches,
@@ -834,7 +858,7 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
             }
             if !screenCaptureVerified {
                 if screenPreflightFlippedOn {
-                    Task { @MainActor [weak self] in
+                    scheduleVerificationTask { [weak self] in
                         guard let self else { return }
                         await self.reconcileScreenCaptureVerification(
                             afterRestart: self.autoScreenRelaunchCount >= Self.maxAutoScreenRelaunches,
@@ -926,6 +950,10 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
         recoveryMessage: String?
     ) {
         guard !isOnboardingBypassed else { return }
+        let shouldClearVerified = isVerifyingScreenCapture
+            || !screenCaptureVerified
+            || missing.contains(.screenRecording)
+        invalidateScreenVerification(clearVerifiedFlag: shouldClearVerified)
         onRevocationStopActiveWork?()
         settingsCoordinator.stopGuiding()
         screenCaptureRecoveryMessage = recoveryMessage

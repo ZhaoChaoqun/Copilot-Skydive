@@ -263,6 +263,11 @@ public enum SkydivePermissions {
     }
 
     public static func classifyScreenCaptureError(_ error: NSError) -> ScreenCaptureVerificationResult {
+        let isSCStreamDomain = (error.domain == SCStreamErrorDomain
+            || error.domain == "com.apple.ScreenCaptureKit.SCStreamErrorDomain")
+        guard isSCStreamDomain else {
+            return .unavailable
+        }
         if error.code == -3801 || error.code == SCStreamError.userDeclined.rawValue {
             return .denied(errorCode: error.code)
         }
