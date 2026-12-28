@@ -769,6 +769,48 @@ public struct EnvConfig: Sendable {
         }
     }
 
+    /// Scoped physical input quiet periods (ms) configurable via `SKYDIVE_POINTER_QUIET_MS`,
+    /// `SKYDIVE_KEYBOARD_QUIET_MS`, and `SKYDIVE_CLICK_QUIET_MS` (with UserDefaults fallback
+    /// `skydive.{pointer,keyboard,click}QuietPeriodMilliseconds`; defaults `300 / 500 / 600` ms,
+    /// `0` allowed while strictly preserving `pictureTime > pictureRequiredAfter`).
+    public var physicalInputQuietPeriods: PhysicalInputMonitor.QuietPeriods {
+        resolvePhysicalInputQuietPeriods(userDefaults: .standard)
+    }
+
+    public func resolvePhysicalInputQuietPeriods(
+        userDefaults: UserDefaults = .standard
+    ) -> PhysicalInputMonitor.QuietPeriods {
+        func resolve(envKey: String, defaultsKey: String, fallback: Int) -> Int {
+            if let raw = self[envKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty,
+               let parsed = Int(raw), parsed >= 0 {
+                return parsed
+            }
+            if let obj = userDefaults.object(forKey: defaultsKey) as? NSNumber {
+                let value = obj.intValue
+                if value >= 0 { return value }
+            }
+            return fallback
+        }
+        return PhysicalInputMonitor.QuietPeriods(
+            pointerMs: resolve(
+                envKey: "SKYDIVE_POINTER_QUIET_MS",
+                defaultsKey: "skydive.pointerQuietPeriodMilliseconds",
+                fallback: PhysicalInputMonitor.QuietPeriods.defaultPointerMs
+            ),
+            keyboardMs: resolve(
+                envKey: "SKYDIVE_KEYBOARD_QUIET_MS",
+                defaultsKey: "skydive.keyboardQuietPeriodMilliseconds",
+                fallback: PhysicalInputMonitor.QuietPeriods.defaultKeyboardMs
+            ),
+            clickMs: resolve(
+                envKey: "SKYDIVE_CLICK_QUIET_MS",
+                defaultsKey: "skydive.clickQuietPeriodMilliseconds",
+                fallback: PhysicalInputMonitor.QuietPeriods.defaultClickMs
+            )
+        )
+    }
+
     /// Extract the Azure resource prefix (e.g. `https://myres.openai.azure.com/` -> `myres`)
     public var azureResourceHostPrefix: String? {
         guard let ep = azureEndpoint else { return nil }

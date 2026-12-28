@@ -246,12 +246,13 @@ public enum VirtualInput {
         to point: CGPoint,
         flags: CGEventFlags = [],
         postEvents: Bool = true,
-        physicalMonitor: PhysicalInputMonitor = .shared
+        physicalMonitor: PhysicalInputMonitor = .shared,
+        pictureTime: CFAbsoluteTime? = nil
     ) throws {
         var interrupted = false
         if !postEvents {
             try ExecutionPermit.post(commit: false) {
-                if physicalMonitor.isInterrupted() {
+                if physicalMonitor.conflictsWithPointerMove(isDragging: false, pictureTime: pictureTime) {
                     interrupted = true
                 }
             }
@@ -267,7 +268,7 @@ public enum VirtualInput {
             if !flags.isEmpty { move.flags = flags }
         }
         try ExecutionPermit.post(commit: false) {
-            if physicalMonitor.isInterrupted() {
+            if physicalMonitor.conflictsWithPointerMove(isDragging: false, pictureTime: pictureTime) {
                 interrupted = true
                 return
             }
@@ -285,12 +286,13 @@ public enum VirtualInput {
         button: SkydiveAppEvent.MouseButton,
         flags: CGEventFlags = [],
         postEvents: Bool = true,
-        physicalMonitor: PhysicalInputMonitor = .shared
+        physicalMonitor: PhysicalInputMonitor = .shared,
+        pictureTime: CFAbsoluteTime? = nil
     ) throws {
         var interrupted = false
         if !postEvents {
             try ExecutionPermit.post(commit: false) {
-                if physicalMonitor.isInterrupted() {
+                if physicalMonitor.conflictsWithPointerMove(isDragging: true, pictureTime: pictureTime) {
                     interrupted = true
                 }
             }
@@ -313,7 +315,7 @@ public enum VirtualInput {
             if !flags.isEmpty { ev.flags = flags }
         }
         try ExecutionPermit.post(commit: false) {
-            if physicalMonitor.isInterrupted() {
+            if physicalMonitor.conflictsWithPointerMove(isDragging: true, pictureTime: pictureTime) {
                 interrupted = true
                 return
             }
@@ -383,6 +385,24 @@ public enum VirtualInput {
         }
     }
 
+    internal static func makeKeyEvent(
+        keyCode: CGKeyCode,
+        down: Bool,
+        flags: CGEventFlags = [],
+        isModifierFlagsChanged: Bool = false
+    ) -> CGEvent? {
+        let source = CGEventSource(stateID: .hidSystemState)
+        guard let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: down) else {
+            return nil
+        }
+        tagSyntheticEvent(ev)
+        if isModifierFlagsChanged {
+            ev.type = .flagsChanged
+        }
+        ev.flags = flags
+        return ev
+    }
+
     public static func postKey(
         keyCode: CGKeyCode,
         down: Bool,
@@ -395,15 +415,14 @@ public enum VirtualInput {
             if down { try ExecutionPermit.post(commit: requiresCommit) {} }
             return
         }
-        let source = CGEventSource(stateID: .hidSystemState)
-        guard let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: down) else {
+        guard let ev = makeKeyEvent(
+            keyCode: keyCode,
+            down: down,
+            flags: flags,
+            isModifierFlagsChanged: isModifierFlagsChanged
+        ) else {
             throw DesktopControlError.cannotCreateKeyboardEvent
         }
-        tagSyntheticEvent(ev)
-        if isModifierFlagsChanged {
-            ev.type = .flagsChanged
-        }
-        ev.flags = flags
         if down {
             try ExecutionPermit.post(commit: requiresCommit) {
                 ev.post(tap: .cghidEventTap)

@@ -90,25 +90,66 @@ public final class GlobalHotKeyDeduplicator: @unchecked Sendable {
     public func reset() { lock.withLock { lastTriggeredAt.removeAll() } }
 }
 
-/// Lean global hotkey manager (`CGEventTap` primary + Carbon fallback + wake rebuild) for `⌃⌥Space` and `⌥K`.
+/// Lean global hotkey manager (`CGEventTap` primary + Carbon fallback + wake rebuild) for `⌃⌥Space` and `⌥K`,
+/// with a decoupled, on-demand high-priority background `CFRunLoop` physical input tap (Accessibility-only,
+/// zero new Input Monitoring TCC prompt, zero idle main-thread overhead).
 public final class GlobalHotKeyManager: @unchecked Sendable {
     public enum TriggerSource: String, Equatable, Sendable {
         case cgEventTap = "cg_event_tap"
         case carbon = "carbon"
     }
 
+    /// Main-thread hotkey & review-key tap mask: strictly `.keyDown | .keyUp` only so idle desktop
+    /// pointer/scrolling has zero overhead on `CFRunLoopGetMain()`.
+    public static let hotKeyEventMask: CGEventMask =
+        (CGEventMask(1) << CGEventType.keyDown.rawValue)
+        | (CGEventMask(1) << CGEventType.keyUp.rawValue)
+
+    /// High-frequency physical input tap mask enabled ONLY while `isPhysicalInputObservationEnabled == true`
+    /// on a dedicated background `CFRunLoop` thread (still `.cgSessionEventTap` + `.defaultTap` so it
+    /// requires only existing Accessibility permission — zero new Input Monitoring TCC popup).
+    public static let physicalInputEventMask: CGEventMask = {
+        let types: [CGEventType] = [
+            .keyDown,
+            .keyUp,
+            .flagsChanged,
+            .mouseMoved,
+            .leftMouseDown,
+            .leftMouseUp,
+            .rightMouseDown,
+            .rightMouseUp,
+            .otherMouseDown,
+            .otherMouseUp,
+            .leftMouseDragged,
+            .rightMouseDragged,
+            .otherMouseDragged,
+            .scrollWheel
+        ]
+        return types.reduce(CGEventMask(0)) { mask, type in
+            mask | (CGEventMask(1) << type.rawValue)
+        }
+    }()
+
     public let matcher: GlobalHotKeyMatcher
     public let hotKeySignature: OSType
+    public let physicalMonitor: PhysicalInputMonitor?
 
     private let deduplicator: GlobalHotKeyDeduplicator
     private let onPassThroughKeyDown: (@MainActor (_ keyCode: CGKeyCode, _ flags: CGEventFlags, _ isAutoRepeat: Bool, _ isSynthetic: Bool, _ timestamp: CFAbsoluteTime) -> Void)?
+    private let onPhysicalInput: (@Sendable (ObservedPhysicalInputEvent) -> Void)?
     private let onTrigger: @MainActor (UInt32) -> Void
     private let lock = NSLock()
     private var keyDownInterceptor: (@Sendable (_ keyCode: CGKeyCode, _ flags: CGEventFlags, _ isAutoRepeat: Bool, _ isSynthetic: Bool) -> Bool)?
     private var keyUpInterceptor: (@Sendable (_ keyCode: CGKeyCode, _ isSynthetic: Bool) -> Bool)?
     private var isActive = false
+    private var _physicalObservationOverride: Bool? = nil
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var physicalEventTap: CFMachPort?
+    private var physicalRunLoopSource: CFRunLoopSource?
+    private var physicalTapThread: Thread?
+    private var physicalTapRunLoop: CFRunLoop?
+    private var observationObserverID: UUID?
     private var eventHandlerRef: EventHandlerRef?
     private var carbonHotKeyRefs: [EventHotKeyRef] = []
     private var wakeObserver: NSObjectProtocol?
@@ -117,7 +158,23 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
     public var isCGEventTapActive: Bool {
         lock.withLock { eventTap.map { CFMachPortIsValid($0) && CGEvent.tapIsEnabled(tap: $0) } ?? false }
     }
+    public var isPhysicalEventTapActive: Bool {
+        lock.withLock { physicalEventTap.map { CFMachPortIsValid($0) && CGEvent.tapIsEnabled(tap: $0) } ?? false }
+    }
     public var carbonRegisteredCount: Int { lock.withLock { carbonHotKeyRefs.count } }
+
+    /// Explicitly enables or disables physical input observation on this manager (when `nil`,
+    /// automatically follows `physicalMonitor?.isObservationActive`).
+    public func setPhysicalInputObservationEnabled(_ enabled: Bool?) {
+        lock.withLock { _physicalObservationOverride = enabled }
+        syncPhysicalEventTapState()
+    }
+
+    public var isPhysicalInputObservationEnabled: Bool {
+        let override = lock.withLock { _physicalObservationOverride }
+        if let override { return override }
+        return physicalMonitor?.isObservationActive ?? (onPhysicalInput != nil)
+    }
 
     public init(
         bindings: [GlobalHotKeyMatcher.Binding],
@@ -125,6 +182,8 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         deduplicator: GlobalHotKeyDeduplicator = GlobalHotKeyDeduplicator(),
         keyDownInterceptor: (@Sendable (_ keyCode: CGKeyCode, _ flags: CGEventFlags, _ isAutoRepeat: Bool, _ isSynthetic: Bool) -> Bool)? = nil,
         keyUpInterceptor: (@Sendable (_ keyCode: CGKeyCode, _ isSynthetic: Bool) -> Bool)? = nil,
+        physicalMonitor: PhysicalInputMonitor? = nil,
+        onPhysicalInput: (@Sendable (ObservedPhysicalInputEvent) -> Void)? = nil,
         onPassThroughKeyDown: (@MainActor (_ keyCode: CGKeyCode, _ flags: CGEventFlags, _ isAutoRepeat: Bool, _ isSynthetic: Bool, _ timestamp: CFAbsoluteTime) -> Void)? = nil,
         onTrigger: @escaping @MainActor (UInt32) -> Void
     ) {
@@ -133,6 +192,8 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         self.deduplicator = deduplicator
         self.keyDownInterceptor = keyDownInterceptor
         self.keyUpInterceptor = keyUpInterceptor
+        self.physicalMonitor = physicalMonitor
+        self.onPhysicalInput = onPhysicalInput
         self.onPassThroughKeyDown = onPassThroughKeyDown
         self.onTrigger = onTrigger
     }
@@ -154,11 +215,19 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         }
         if alreadyActive {
             refreshTapIfNeeded()
+            syncPhysicalEventTapState()
             return
         }
         installWakeObserver()
         _ = installCGEventTap()
         installCarbonFallback()
+        if let monitor = physicalMonitor {
+            let obsID = monitor.addObservationStateObserver { [weak self] _ in
+                self?.syncPhysicalEventTapState()
+            }
+            lock.withLock { observationObserverID = obsID }
+        }
+        syncPhysicalEventTapState()
     }
 
     public func refreshTapIfNeeded() {
@@ -167,24 +236,31 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         if let existing {
             if CFMachPortIsValid(existing) {
                 if !CGEvent.tapIsEnabled(tap: existing) { CGEvent.tapEnable(tap: existing, enable: true) }
-                return
+            } else {
+                tearDownCGEventTap()
+                _ = installCGEventTap()
             }
-            tearDownCGEventTap()
+        } else {
+            _ = installCGEventTap()
         }
-        _ = installCGEventTap()
+        syncPhysicalEventTapState()
     }
 
     public func stop() {
-        let (wasActive, tap, source, handler, refs, wake) = lock.withLock { () -> (Bool, CFMachPort?, CFRunLoopSource?, EventHandlerRef?, [EventHotKeyRef], NSObjectProtocol?) in
-            let state = (isActive, eventTap, runLoopSource, eventHandlerRef, carbonHotKeyRefs, wakeObserver)
+        let (wasActive, tap, source, handler, refs, wake, obsID) = lock.withLock {
+            () -> (Bool, CFMachPort?, CFRunLoopSource?, EventHandlerRef?, [EventHotKeyRef], NSObjectProtocol?, UUID?) in
+            let state = (isActive, eventTap, runLoopSource, eventHandlerRef, carbonHotKeyRefs, wakeObserver, observationObserverID)
             isActive = false
             eventTap = nil
             runLoopSource = nil
             eventHandlerRef = nil
             carbonHotKeyRefs.removeAll()
             wakeObserver = nil
+            observationObserverID = nil
             return state
         }
+        if let obsID { physicalMonitor?.removeObservationStateObserver(obsID) }
+        tearDownPhysicalEventTap()
         if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         if let tap { CFMachPortInvalidate(tap) }
@@ -192,6 +268,269 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         if let handler { RemoveEventHandler(handler) }
         if let wake { NSWorkspace.shared.notificationCenter.removeObserver(wake) }
         if wasActive { deduplicator.reset() }
+    }
+
+    /// Unified O(1), non-blocking event router shared by unit tests and live taps.
+    /// Returns `true` when the event should be swallowed (matched non-synthetic global hotkey);
+    /// returns `false` to pass through.
+    @discardableResult
+    public func handleTapCGEvent(
+        type: CGEventType,
+        event: CGEvent,
+        timestampMonotonic: CFAbsoluteTime = PhysicalInputMonitor.currentMonotonicTime()
+    ) -> Bool {
+        let active = lock.withLock { isActive }
+        guard active else { return false }
+
+        // ALWAYS filter synthetic agent events FIRST — before hotkey matching — so synthetic
+        // `⌥K` / `⌃⌥Space` never self-triggers Skydive hotkeys or wipes real held modifiers.
+        if event.getIntegerValueField(.eventSourceUserData) == VirtualInput.syntheticEventUserData {
+            return false
+        }
+
+        if type == .keyUp {
+            if let code = UInt32(exactly: event.getIntegerValueField(.keyboardEventKeycode)) {
+                let upInterceptor = lock.withLock { keyUpInterceptor }
+                if let upInterceptor, upInterceptor(CGKeyCode(code), false) {
+                    return true
+                }
+            }
+            if isPhysicalInputObservationEnabled {
+                handlePhysicalNonKeyDownEvent(type: type, event: event, timestampMonotonic: timestampMonotonic)
+            }
+            return false
+        }
+
+        if type == .keyDown {
+            let swallow = handleHotKeyDownEvent(event, forwardToPhysicalMonitor: true, timestampMonotonic: timestampMonotonic)
+            return swallow
+        }
+
+        guard isPhysicalInputObservationEnabled else {
+            return false
+        }
+        handlePhysicalNonKeyDownEvent(type: type, event: event, timestampMonotonic: timestampMonotonic)
+        return false
+    }
+
+    /// Main-thread hotkey & review-key tap handler (`.keyDown` / `.keyUp` only — never routes pointer/scroll traffic on main).
+    private func handleMainHotKeyTapEvent(type: CGEventType, event: CGEvent) -> Bool {
+        let active = lock.withLock { isActive }
+        guard active else { return false }
+        if event.getIntegerValueField(.eventSourceUserData) == VirtualInput.syntheticEventUserData {
+            return false
+        }
+        if type == .keyUp {
+            guard let code = UInt32(exactly: event.getIntegerValueField(.keyboardEventKeycode)) else { return false }
+            let upInterceptor = lock.withLock { keyUpInterceptor }
+            if let upInterceptor, upInterceptor(CGKeyCode(code), false) {
+                return true
+            }
+            return false
+        }
+        guard type == .keyDown else { return false }
+        // Only forward `.keyDown` to physicalMonitor from the main tap when the background physical
+        // tap is NOT active (prevents double delivery when both taps are running).
+        let shouldForwardToPhysical = !isPhysicalEventTapActive
+        return handleHotKeyDownEvent(
+            event,
+            forwardToPhysicalMonitor: shouldForwardToPhysical,
+            timestampMonotonic: PhysicalInputMonitor.currentMonotonicTime()
+        )
+    }
+
+    /// Background-thread high-frequency physical tap handler. Never swallows events (hotkey swallowing
+    /// belongs exclusively to the main `.keyDown` tap) and never blocks WindowServer.
+    private func handleBackgroundPhysicalTapEvent(type: CGEventType, event: CGEvent) {
+        let active = lock.withLock { isActive }
+        guard active, isPhysicalInputObservationEnabled else { return }
+        if event.getIntegerValueField(.eventSourceUserData) == VirtualInput.syntheticEventUserData {
+            return
+        }
+        let now = PhysicalInputMonitor.currentMonotonicTime()
+        if type == .keyDown {
+            guard let code = UInt32(exactly: event.getIntegerValueField(.keyboardEventKeycode)) else { return }
+            let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+            switch matcher.match(keyCode: code, flags: event.flags, isAutoRepeat: isRepeat) {
+            case .swallowOnly:
+                return
+            case .triggerAndSwallow:
+                physicalMonitor?.recordGlobalHotKeyTriggered()
+                return
+            case .passThrough:
+                let observed = ObservedPhysicalInputEvent(
+                    kind: .keyDown,
+                    keyCode: CGKeyCode(code),
+                    flags: event.flags,
+                    isAutoRepeat: isRepeat,
+                    isSynthetic: false,
+                    timestampMonotonic: now
+                )
+                dispatchObservedPhysicalInput(observed)
+                return
+            }
+        }
+        handlePhysicalNonKeyDownEvent(type: type, event: event, timestampMonotonic: now)
+    }
+
+    private func handleHotKeyDownEvent(
+        _ event: CGEvent,
+        forwardToPhysicalMonitor: Bool,
+        timestampMonotonic: CFAbsoluteTime
+    ) -> Bool {
+        guard let code = UInt32(exactly: event.getIntegerValueField(.keyboardEventKeycode)) else {
+            return false
+        }
+        let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        switch matcher.match(keyCode: code, flags: event.flags, isAutoRepeat: isRepeat) {
+        case .swallowOnly:
+            return true
+        case .triggerAndSwallow(let binding):
+            physicalMonitor?.recordGlobalHotKeyTriggered()
+            DispatchQueue.main.async { [weak self] in
+                self?.deliverTrigger(id: binding.id, source: .cgEventTap)
+            }
+            return true
+        case .passThrough:
+            let keyCode = CGKeyCode(code)
+            let flags = event.flags
+            let interceptor = lock.withLock { keyDownInterceptor }
+            if let interceptor, interceptor(keyCode, flags, isRepeat, false) {
+                return true
+            }
+            if !isRepeat, onPassThroughKeyDown != nil {
+                let wallNow = CFAbsoluteTimeGetCurrent()
+                DispatchQueue.main.async { [weak self] in
+                    self?.deliverPassThroughKeyDown(
+                        keyCode: keyCode,
+                        flags: flags,
+                        isAutoRepeat: isRepeat,
+                        isSynthetic: false,
+                        timestamp: wallNow
+                    )
+                }
+            }
+            if forwardToPhysicalMonitor && isPhysicalInputObservationEnabled {
+                let observed = ObservedPhysicalInputEvent(
+                    kind: .keyDown,
+                    keyCode: keyCode,
+                    flags: flags,
+                    isAutoRepeat: isRepeat,
+                    isSynthetic: false,
+                    timestampMonotonic: timestampMonotonic
+                )
+                dispatchObservedPhysicalInput(observed)
+            }
+            return false
+        }
+    }
+
+    private func handlePhysicalNonKeyDownEvent(
+        type: CGEventType,
+        event: CGEvent,
+        timestampMonotonic: CFAbsoluteTime
+    ) {
+        let observed: ObservedPhysicalInputEvent?
+        switch type {
+        case .keyUp:
+            guard let code = UInt32(exactly: event.getIntegerValueField(.keyboardEventKeycode)) else { return }
+            observed = ObservedPhysicalInputEvent(
+                kind: .keyUp,
+                keyCode: CGKeyCode(code),
+                flags: event.flags,
+                isSynthetic: false,
+                timestampMonotonic: timestampMonotonic
+            )
+        case .flagsChanged:
+            observed = ObservedPhysicalInputEvent(
+                kind: .flagsChanged,
+                flags: event.flags,
+                isSynthetic: false,
+                timestampMonotonic: timestampMonotonic
+            )
+        case .mouseMoved:
+            observed = ObservedPhysicalInputEvent(
+                kind: .mouseMoved,
+                location: event.location,
+                deltaX: CGFloat(event.getDoubleValueField(.mouseEventDeltaX)),
+                deltaY: CGFloat(event.getDoubleValueField(.mouseEventDeltaY)),
+                flags: event.flags,
+                isSynthetic: false,
+                timestampMonotonic: timestampMonotonic
+            )
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            observed = ObservedPhysicalInputEvent(
+                kind: .mouseDown,
+                location: event.location,
+                mouseButtonNumber: Self.mouseButtonNumber(for: type, event: event),
+                flags: event.flags,
+                isSynthetic: false,
+                timestampMonotonic: timestampMonotonic
+            )
+        case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+            observed = ObservedPhysicalInputEvent(
+                kind: .mouseUp,
+                location: event.location,
+                mouseButtonNumber: Self.mouseButtonNumber(for: type, event: event),
+                flags: event.flags,
+                isSynthetic: false,
+                timestampMonotonic: timestampMonotonic
+            )
+        case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            observed = ObservedPhysicalInputEvent(
+                kind: .mouseDragged,
+                location: event.location,
+                deltaX: CGFloat(event.getDoubleValueField(.mouseEventDeltaX)),
+                deltaY: CGFloat(event.getDoubleValueField(.mouseEventDeltaY)),
+                mouseButtonNumber: Self.mouseButtonNumber(for: type, event: event),
+                flags: event.flags,
+                isSynthetic: false,
+                timestampMonotonic: timestampMonotonic
+            )
+        case .scrollWheel:
+            // Ignore trackpad inertia / momentum tail events after fingers lift.
+            if event.getIntegerValueField(.scrollWheelEventMomentumPhase) != 0 {
+                return
+            }
+            let pointDY = event.getDoubleValueField(.scrollWheelEventPointDeltaAxis1)
+            let pointDX = event.getDoubleValueField(.scrollWheelEventPointDeltaAxis2)
+            let dy = abs(pointDY) > 0.001 ? pointDY : event.getDoubleValueField(.scrollWheelEventDeltaAxis1)
+            let dx = abs(pointDX) > 0.001 ? pointDX : event.getDoubleValueField(.scrollWheelEventDeltaAxis2)
+            observed = ObservedPhysicalInputEvent(
+                kind: .scrollWheel,
+                location: event.location,
+                scrollDeltaY: dy,
+                scrollDeltaX: dx,
+                flags: event.flags,
+                isSynthetic: false,
+                timestampMonotonic: timestampMonotonic
+            )
+        default:
+            observed = nil
+        }
+
+        if let observed {
+            dispatchObservedPhysicalInput(observed)
+        }
+    }
+
+    private static func mouseButtonNumber(for type: CGEventType, event: CGEvent) -> Int {
+        switch type {
+        case .leftMouseDown, .leftMouseUp, .leftMouseDragged:
+            return 0
+        case .rightMouseDown, .rightMouseUp, .rightMouseDragged:
+            return 1
+        default:
+            let raw = Int(event.getIntegerValueField(.mouseEventButtonNumber))
+            return raw > 0 ? raw : 2
+        }
+    }
+
+    private func dispatchObservedPhysicalInput(_ observed: ObservedPhysicalInputEvent) {
+        if let monitor = physicalMonitor {
+            _ = monitor.handleObservedTapEvent(observed)
+        }
+        onPhysicalInput?(observed)
     }
 
     @discardableResult
@@ -204,61 +543,14 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
                 DispatchQueue.main.async { [weak mgr] in mgr?.refreshTapIfNeeded() }
                 return Unmanaged.passUnretained(event)
             }
-            if type == .keyUp {
-                guard let code = UInt32(exactly: event.getIntegerValueField(.keyboardEventKeycode)) else {
-                    return Unmanaged.passUnretained(event)
-                }
-                let isSynthetic = event.getIntegerValueField(.eventSourceUserData) == VirtualInput.syntheticEventUserData
-                let (active, upInterceptor) = mgr.lock.withLock { (mgr.isActive, mgr.keyUpInterceptor) }
-                if active, let upInterceptor, upInterceptor(CGKeyCode(code), isSynthetic) {
-                    return nil
-                }
-                return Unmanaged.passUnretained(event)
-            }
-            guard type == .keyDown,
-                  let code = UInt32(exactly: event.getIntegerValueField(.keyboardEventKeycode)) else {
-                return Unmanaged.passUnretained(event)
-            }
-            let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-            switch mgr.matcher.match(keyCode: code, flags: event.flags, isAutoRepeat: isRepeat) {
-            case .passThrough:
-                let isSynthetic = event.getIntegerValueField(.eventSourceUserData) == VirtualInput.syntheticEventUserData
-                let (active, interceptor) = mgr.lock.withLock { (mgr.isActive, mgr.keyDownInterceptor) }
-                if active, let interceptor, interceptor(CGKeyCode(code), event.flags, isRepeat, isSynthetic) {
-                    return nil
-                }
-                if !isRepeat, mgr.onPassThroughKeyDown != nil, active {
-                    let keyCode = CGKeyCode(code)
-                    let flags = event.flags
-                    let now = CFAbsoluteTimeGetCurrent()
-                    DispatchQueue.main.async { [weak mgr] in
-                        mgr?.deliverPassThroughKeyDown(
-                            keyCode: keyCode,
-                            flags: flags,
-                            isAutoRepeat: isRepeat,
-                            isSynthetic: isSynthetic,
-                            timestamp: now
-                        )
-                    }
-                }
-                return Unmanaged.passUnretained(event)
-            case .swallowOnly:
-                return mgr.lock.withLock { mgr.isActive } ? nil : Unmanaged.passUnretained(event)
-            case .triggerAndSwallow(let binding):
-                guard mgr.lock.withLock({ mgr.isActive }) else { return Unmanaged.passUnretained(event) }
-                DispatchQueue.main.async { [weak mgr] in
-                    mgr?.deliverTrigger(id: binding.id, source: .cgEventTap)
-                }
-                return nil
-            }
+            let swallow = mgr.handleMainHotKeyTapEvent(type: type, event: event)
+            return swallow ? nil : Unmanaged.passUnretained(event)
         }
-        let eventsMask: CGEventMask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
-            | (CGEventMask(1) << CGEventType.keyUp.rawValue)
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
-            eventsOfInterest: eventsMask,
+            eventsOfInterest: Self.hotKeyEventMask,
             callback: callback,
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ), let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
@@ -291,6 +583,122 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         if let tap { CFMachPortInvalidate(tap) }
+    }
+
+    private func syncPhysicalEventTapState() {
+        // Under XCTest, unit tests drive `handleTapCGEvent` directly without spawning OS-level event tap threads.
+        guard !SystemCursorVisibilityGuard.isXCTestEnvironment else { return }
+        let shouldObserve = lock.withLock { isActive }
+            && isPhysicalInputObservationEnabled
+            && (physicalMonitor != nil || onPhysicalInput != nil)
+            && !IsSecureEventInputEnabled()
+
+        if !shouldObserve {
+            let existing = lock.withLock { physicalEventTap }
+            if let existing, CFMachPortIsValid(existing), CGEvent.tapIsEnabled(tap: existing) {
+                CGEvent.tapEnable(tap: existing, enable: false)
+            }
+            return
+        }
+
+        let existing = lock.withLock { physicalEventTap }
+        if let existing {
+            if CFMachPortIsValid(existing) {
+                if !CGEvent.tapIsEnabled(tap: existing) {
+                    CGEvent.tapEnable(tap: existing, enable: true)
+                }
+                return
+            }
+            tearDownPhysicalEventTap()
+        }
+        installPhysicalEventTapOnBackgroundRunLoop()
+    }
+
+    private func installPhysicalEventTapOnBackgroundRunLoop() {
+        let canStart = lock.withLock { isActive && physicalEventTap == nil && physicalTapThread == nil }
+        guard canStart else { return }
+
+        let callback: CGEventTapCallBack = { _, type, event, userInfo in
+            guard let userInfo else { return Unmanaged.passUnretained(event) }
+            let mgr = Unmanaged<GlobalHotKeyManager>.fromOpaque(userInfo).takeUnretainedValue()
+            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                DispatchQueue.global(qos: .userInteractive).async { [weak mgr] in
+                    mgr?.syncPhysicalEventTapState()
+                }
+                return Unmanaged.passUnretained(event)
+            }
+            mgr.handleBackgroundPhysicalTapEvent(type: type, event: event)
+            return Unmanaged.passUnretained(event)
+        }
+
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .tailAppendEventTap,
+            options: .defaultTap,
+            eventsOfInterest: Self.physicalInputEventMask,
+            callback: callback,
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ), let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+            return
+        }
+
+        let ready = DispatchSemaphore(value: 0)
+        let thread = Thread { [weak self] in
+            let rl = CFRunLoopGetCurrent()
+            CFRunLoopAddSource(rl, source, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+            if let self {
+                let keepRunning = self.lock.withLock { () -> Bool in
+                    guard self.isActive, self.physicalEventTap === tap else { return false }
+                    self.physicalTapRunLoop = rl
+                    return true
+                }
+                ready.signal()
+                if keepRunning {
+                    CFRunLoopRun()
+                }
+            } else {
+                ready.signal()
+            }
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFRunLoopRemoveSource(rl, source, .commonModes)
+            CFMachPortInvalidate(tap)
+        }
+        thread.name = "com.copilot.skydive.physical-input-tap"
+        thread.qualityOfService = .userInteractive
+
+        let stored = lock.withLock { () -> Bool in
+            guard isActive, physicalEventTap == nil else { return false }
+            physicalEventTap = tap
+            physicalRunLoopSource = source
+            physicalTapThread = thread
+            return true
+        }
+        guard stored else {
+            CFMachPortInvalidate(tap)
+            return
+        }
+        thread.start()
+        _ = ready.wait(timeout: .now() + 0.5)
+    }
+
+    private func tearDownPhysicalEventTap() {
+        let (tap, source, rl) = lock.withLock { () -> (CFMachPort?, CFRunLoopSource?, CFRunLoop?) in
+            let state = (physicalEventTap, physicalRunLoopSource, physicalTapRunLoop)
+            physicalEventTap = nil
+            physicalRunLoopSource = nil
+            physicalTapThread = nil
+            physicalTapRunLoop = nil
+            return state
+        }
+        if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
+        if let rl {
+            if let source { CFRunLoopRemoveSource(rl, source, .commonModes) }
+            CFRunLoopStop(rl)
+            CFRunLoopWakeUp(rl)
+        } else if let tap {
+            CFMachPortInvalidate(tap)
+        }
     }
 
     private func installCarbonFallback() {
@@ -341,7 +749,9 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         ) { [weak self] _ in
             guard let self, self.lock.withLock({ self.isActive }), !IsSecureEventInputEnabled() else { return }
             self.tearDownCGEventTap()
+            self.tearDownPhysicalEventTap()
             _ = self.installCGEventTap()
+            self.syncPhysicalEventTapState()
         }
         lock.withLock { wakeObserver = obs }
     }

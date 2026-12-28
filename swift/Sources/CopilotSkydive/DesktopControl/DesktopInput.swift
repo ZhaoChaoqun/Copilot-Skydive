@@ -226,7 +226,51 @@ public enum DesktopInput {
         return pressPacing(for: chord, activeModifierFlags: activeModifierFlags)
     }
 
-    /// Guard checking held-input invariants strictly following original Skydive's `release`-first policy.
+    /// Command scope taxonomy aligned with Original ChatGPT Skydive (`DesktopInput.InputScope`)
+    /// used to enforce 3-scope physical input yield isolation (`pointer`, `keyboard`, `click`).
+    public enum CommandInputScope: String, Equatable, Sendable {
+        /// Plain pointer move without a held mouse button.
+        case pointer
+        /// Mouse click, drag start (`hold left|right|middle`), or active mouse drag (`move` with held button).
+        case mouseButton
+        /// Scroll wheel dispatch.
+        case scroll
+        /// Keyboard actions (`press`, `hold <key>`, `text`, `hotkey`).
+        case keyboard
+        /// Local desktop/canvas visual annotations and ink.
+        case drawing
+        /// Non-interactive / always-allowed control actions (`release`, `sleep`, `angle`, `inspect`, `confirm*`, `stop`, `hangup`, `task*`).
+        case passive
+    }
+
+    public static func commandInputScope(
+        for command: SkydiveAppEvent.Command,
+        hasHeldMouseButton: Bool = false
+    ) -> CommandInputScope {
+        switch command.kind {
+        case .click:
+            return .mouseButton
+        case .hold:
+            if command.button != nil
+                || (command.keyToken.flatMap(SkydiveAppEvent.MouseButton.parse) != nil) {
+                return .mouseButton
+            }
+            return .keyboard
+        case .move:
+            return hasHeldMouseButton ? .mouseButton : .pointer
+        case .scroll:
+            return .scroll
+        case .press, .text, .hotkey:
+            return .keyboard
+        case .box, .rect, .fill, .line, .circle, .arc, .polyline, .platter, .label, .annotationsClear, .canvas, .canvasList, .ink:
+            return .drawing
+        case .release, .sleep, .angle, .confirm, .confirmCancel, .inspect, .stop, .hangup, .taskActivate, .taskDismiss, .taskFinish:
+            return .passive
+        }
+    }
+
+    /// Guard checking held-input invariants and scoped physical-yield + picture-epoch fences
+    /// strictly following original Skydive's `release`-first and `InputGuard` policies.
     public enum InputGuard {
         public static func ensureKeyNotHeld(keyCode: CGKeyCode, displayName: String, state: State) throws {
             if state.heldKeys.contains(where: { $0.keyCode == keyCode }) {
@@ -255,6 +299,25 @@ public enum DesktopInput {
         public static func ensureNoMouseButtonAlreadyHeld(state: State) throws {
             if state.hasHeldButtons {
                 throw DesktopControlError.mouseButtonAlreadyHeld
+            }
+        }
+
+        /// Enforces scoped physical-input yield isolation AND `pictureTime > fence.pictureRequiredAfter`
+        /// (no stale-screenshot command replay).
+        public static func ensureNoPhysicalYieldConflict(
+            for command: SkydiveAppEvent.Command,
+            hasHeldMouseButton: Bool,
+            pictureTime: CFAbsoluteTime?,
+            monitor: PhysicalInputMonitor,
+            now: CFAbsoluteTime = PhysicalInputMonitor.currentMonotonicTime()
+        ) throws {
+            if let conflict = monitor.activeConflict(
+                for: command,
+                hasHeldMouseButton: hasHeldMouseButton,
+                pictureTime: pictureTime,
+                now: now
+            ) {
+                throw DesktopControlError.userInputConflict(conflict.reason)
             }
         }
     }
@@ -299,6 +362,7 @@ public final class CommandExecutor: @unchecked Sendable {
     public var delegates: Delegates
 
     private var _state: DesktopInput.State
+    private var _currentPictureMonotonicTime: CFAbsoluteTime?
 
     public init(
         target: DesktopInput.Target = .localMac,
@@ -326,10 +390,19 @@ public final class CommandExecutor: @unchecked Sendable {
         var initial = DesktopInput.State()
         initial.cursorPosition = settings.postEvents ? VirtualInput.currentCursor() : .zero
         self._state = initial
+        self._currentPictureMonotonicTime = nil
     }
 
     public var state: DesktopInput.State {
         lock.withLock { _state }
+    }
+
+    public var currentPictureMonotonicTime: CFAbsoluteTime? {
+        lock.withLock { _currentPictureMonotonicTime }
+    }
+
+    public func updatePictureTimestamp(_ monotonicTime: CFAbsoluteTime?) {
+        lock.withLock { _currentPictureMonotonicTime = monotonicTime }
     }
 
     public func updateSettings(_ newSettings: DesktopInput.Settings) {
@@ -353,11 +426,19 @@ public final class CommandExecutor: @unchecked Sendable {
         _ command: SkydiveAppEvent.Command,
         isolation: isolated (any Actor)?
     ) async throws -> DesktopInput.CompletedCommand {
-        if physicalMonitor.isInterrupted() {
-            _ = releaseAllHeldInputs()
-            throw DesktopControlError.userInputConflict(
-                physicalMonitor.currentConflictReason ?? "用户触发紧急中断，已安全释放按住输入"
+        let (hasHeldButtons, pictureTime) = lock.withLock {
+            (_state.hasHeldButtons, _currentPictureMonotonicTime)
+        }
+        do {
+            try DesktopInput.InputGuard.ensureNoPhysicalYieldConflict(
+                for: command,
+                hasHeldMouseButton: hasHeldButtons,
+                pictureTime: pictureTime,
+                monitor: physicalMonitor
             )
+        } catch let err as DesktopControlError {
+            _ = releaseAllHeldInputs()
+            throw err
         }
 
         switch command.kind {
@@ -455,17 +536,23 @@ public final class CommandExecutor: @unchecked Sendable {
             throw DesktopControlError.safetyBlocked(blocked)
         }
 
-        let (startPt, heldButton, heldFlags, postEvents) = lock.withLock {
+        let (startPt, heldButton, heldFlags, postEvents, pictureTime) = lock.withLock {
             let cur = settings.postEvents ? VirtualInput.currentCursor() : _state.cursorPosition
-            return (cur, _state.heldButtons.last?.button, _state.activeModifierFlags, settings.postEvents)
+            return (cur, _state.heldButtons.last?.button, _state.activeModifierFlags, settings.postEvents, _currentPictureMonotonicTime)
         }
 
         await delegates.onWillStartPointerActivity?(startPt)
-        if physicalMonitor.isInterrupted() || Task.isCancelled {
+        if Task.isCancelled {
             _ = releaseAllHeldInputs()
-            throw DesktopControlError.userInputConflict(
-                physicalMonitor.currentConflictReason ?? "用户触发紧急中断，已安全释放按住输入"
-            )
+            throw CancellationError()
+        }
+        if let conflict = physicalMonitor.activeConflict(
+            for: command,
+            hasHeldMouseButton: heldButton != nil,
+            pictureTime: pictureTime
+        ) {
+            _ = releaseAllHeldInputs()
+            throw DesktopControlError.userInputConflict(conflict.reason)
         }
 
         let execResult = await VirtualInput.performOffMain { [self] () -> Result<(Int, Double, Bool), DesktopControlError> in
@@ -478,8 +565,10 @@ public final class CommandExecutor: @unchecked Sendable {
                     isDragging: heldButton != nil,
                     sleepEnabled: postEvents,
                     shouldCancel: {
-                        self.physicalMonitor.isInterrupted()
-                            || ExecutionPermit.current?.blocksAllInteractiveDispatches == true
+                        self.physicalMonitor.conflictsWithPointerMove(
+                            isDragging: heldButton != nil,
+                            pictureTime: pictureTime
+                        ) || ExecutionPermit.current?.blocksAllInteractiveDispatches == true
                     },
                     emitStep: { waypoint in
                         if let btn = heldButton {
@@ -488,14 +577,16 @@ public final class CommandExecutor: @unchecked Sendable {
                                 button: btn,
                                 flags: heldFlags,
                                 postEvents: postEvents,
-                                physicalMonitor: self.physicalMonitor
+                                physicalMonitor: self.physicalMonitor,
+                                pictureTime: pictureTime
                             )
                         } else {
                             try VirtualInput.warpAndMoveCursor(
                                 to: waypoint,
                                 flags: heldFlags,
                                 postEvents: postEvents,
-                                physicalMonitor: self.physicalMonitor
+                                physicalMonitor: self.physicalMonitor,
+                                pictureTime: pictureTime
                             )
                         }
                         self.lock.withLock {
@@ -565,17 +656,22 @@ public final class CommandExecutor: @unchecked Sendable {
             dismissed = delegates.onLeftClickDismissAnnotation?(screenPoint) ?? false
         }
 
-        let (pacing, flags, postEvents, preTakeoverPoint) = lock.withLock {
+        let (pacing, flags, postEvents, preTakeoverPoint, pictureTime) = lock.withLock {
             let cur = settings.postEvents ? VirtualInput.currentCursor() : _state.cursorPosition
-            return (settings.clickPacing, _state.activeModifierFlags, settings.postEvents, cur)
+            return (settings.clickPacing, _state.activeModifierFlags, settings.postEvents, cur, _currentPictureMonotonicTime)
         }
 
         await delegates.onWillStartPointerActivity?(preTakeoverPoint)
-        if physicalMonitor.isInterrupted() || Task.isCancelled {
+        if Task.isCancelled {
             _ = releaseAllHeldInputs()
-            throw DesktopControlError.userInputConflict(
-                physicalMonitor.currentConflictReason ?? "用户触发紧急中断，已安全释放按住输入"
-            )
+            throw CancellationError()
+        }
+        if let conflict = physicalMonitor.activeConflict(
+            forCommandScope: .mouseButton,
+            pictureTime: pictureTime
+        ) {
+            _ = releaseAllHeldInputs()
+            throw DesktopControlError.userInputConflict(conflict.reason)
         }
 
         let clickResult = await VirtualInput.performOffMain { [self] () -> Result<Void, DesktopControlError> in
@@ -583,12 +679,19 @@ public final class CommandExecutor: @unchecked Sendable {
             var postedAnyClick = false
             do {
                 try ExecutionPermit.checkDispatch(commit: requiresBarrier)
+                if let conflict = self.physicalMonitor.activeConflict(
+                    forCommandScope: .mouseButton,
+                    pictureTime: pictureTime
+                ) {
+                    throw DesktopControlError.userInputConflict(conflict.reason)
+                }
                 if postEvents {
                     try VirtualInput.warpAndMoveCursor(
                         to: screenPoint,
                         flags: flags,
                         postEvents: true,
-                        physicalMonitor: self.physicalMonitor
+                        physicalMonitor: self.physicalMonitor,
+                        pictureTime: pictureTime
                     )
                     if pacing.preClickSettleUs > 0 { usleep(pacing.preClickSettleUs) }
                 }
@@ -597,8 +700,11 @@ public final class CommandExecutor: @unchecked Sendable {
                 self.delegates.onCursorClicked?(screenPoint)
 
                 if requestedCount == 1 {
-                    if self.physicalMonitor.isInterrupted() {
-                        throw DesktopControlError.userInputConflict("Click interrupted.")
+                    if let conflict = self.physicalMonitor.activeConflict(
+                        forCommandScope: .mouseButton,
+                        pictureTime: pictureTime
+                    ) {
+                        throw DesktopControlError.userInputConflict(conflict.reason)
                     }
                     try VirtualInput.postMouseButton(button, down: true, at: screenPoint, clickState: resolvedClickState, flags: flags, postEvents: postEvents)
                     postedAnyClick = true
@@ -607,13 +713,16 @@ public final class CommandExecutor: @unchecked Sendable {
                     if postEvents && pacing.postClickSettleUs > 0 { usleep(pacing.postClickSettleUs) }
                 } else {
                     for c in 1...requestedCount {
-                        if self.physicalMonitor.isInterrupted() {
+                        if let conflict = self.physicalMonitor.activeConflict(
+                            forCommandScope: .mouseButton,
+                            pictureTime: pictureTime
+                        ) {
                             if postedAnyClick {
                                 throw DesktopControlError.partiallyDispatchedOutcomeUnknown(
                                     "click \(button.rawValue) interrupted after \(c - 1)/\(requestedCount) click(s)"
                                 )
                             }
-                            throw DesktopControlError.userInputConflict("Click interrupted.")
+                            throw DesktopControlError.userInputConflict(conflict.reason)
                         }
                         do {
                             try VirtualInput.postMouseButton(button, down: true, at: screenPoint, clickState: c, flags: flags, postEvents: postEvents)
@@ -663,9 +772,15 @@ public final class CommandExecutor: @unchecked Sendable {
             throw DesktopControlError.safetyBlocked(blocked)
         }
         let dx = command.scrollDX ?? 0
-        let postEvents = lock.withLock { settings.postEvents }
-        let res = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
+        let (postEvents, pictureTime) = lock.withLock { (settings.postEvents, _currentPictureMonotonicTime) }
+        let res = await VirtualInput.performOffMain { [self] () -> Result<Void, DesktopControlError> in
             do {
+                if let conflict = self.physicalMonitor.activeConflict(
+                    forCommandScope: .scroll,
+                    pictureTime: pictureTime
+                ) {
+                    throw DesktopControlError.userInputConflict(conflict.reason)
+                }
                 if postEvents {
                     guard let ev = VirtualInput.makeScrollEvent(dy: dy, dx: dx) else {
                         throw DesktopControlError.cannotCreateMouseEvent
@@ -829,11 +944,17 @@ public final class CommandExecutor: @unchecked Sendable {
             let flags = current.activeModifierFlags
 
             await delegates.onWillStartPointerActivity?(pt)
-            if physicalMonitor.isInterrupted() || Task.isCancelled {
+            if Task.isCancelled {
                 _ = releaseAllHeldInputs()
-                throw DesktopControlError.userInputConflict(
-                    physicalMonitor.currentConflictReason ?? "用户触发紧急中断，已安全释放按住输入"
-                )
+                throw CancellationError()
+            }
+            let pictureTime = lock.withLock { _currentPictureMonotonicTime }
+            if let conflict = physicalMonitor.activeConflict(
+                forCommandScope: .mouseButton,
+                pictureTime: pictureTime
+            ) {
+                _ = releaseAllHeldInputs()
+                throw DesktopControlError.userInputConflict(conflict.reason)
             }
 
             let res = await VirtualInput.performOffMain { [self] () -> Result<Void, DesktopControlError> in
@@ -913,7 +1034,7 @@ public final class CommandExecutor: @unchecked Sendable {
         }
         try checkSecureInputIfLive()
 
-        let postEvents = lock.withLock { settings.postEvents }
+        let (postEvents, pictureTime) = lock.withLock { (settings.postEvents, _currentPictureMonotonicTime) }
         let totalUTF16 = payload.utf16.count
         let isShort = totalUTF16 <= DesktopText.shortTextNaturalTypingThreshold
         let chunkLimit = isShort ? 2 : DesktopText.unicodeChunkSize
@@ -927,13 +1048,16 @@ public final class CommandExecutor: @unchecked Sendable {
                 do {
                     try ExecutionPermit.checkDispatch(commit: requiresBarrier)
                     for token in tokens {
-                        if self.physicalMonitor.isInterrupted() {
+                        if let conflict = self.physicalMonitor.activeConflict(
+                            forCommandScope: .keyboard,
+                            pictureTime: pictureTime
+                        ) {
                             if postedAnyToken {
                                 throw DesktopControlError.partiallyDispatchedOutcomeUnknown(
                                     "text input interrupted after partial output"
                                 )
                             }
-                            throw DesktopControlError.userInputConflict("Text input interrupted.")
+                            throw DesktopControlError.userInputConflict(conflict.reason)
                         }
                         switch token {
                         case .text(let seg):
