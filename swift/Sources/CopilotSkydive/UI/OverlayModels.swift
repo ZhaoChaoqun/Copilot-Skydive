@@ -259,14 +259,16 @@ public enum FloatingLabelSource: String, Codable, Equatable, Sendable {
 }
 
 /// Composite semantic identity for `FloatingLabel` reconciliation and SwiftUI view identity so
-/// same-ID `.drawing` and `.ink` labels never overwrite or collide with each other.
+/// same-ID `.drawing` and `.ink` labels or same-ID labels across distinct displays never collide.
 public struct FloatingLabelSemanticKey: Hashable, Sendable {
     public let source: FloatingLabelSource
     public let id: String
+    public let displayID: CGDirectDisplayID?
 
-    public init(source: FloatingLabelSource, id: String) {
+    public init(source: FloatingLabelSource, id: String, displayID: CGDirectDisplayID? = nil) {
         self.source = source
         self.id = id
+        self.displayID = (displayID ?? 0) != 0 ? displayID : nil
     }
 }
 
@@ -322,7 +324,8 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
     public var semanticKey: FloatingLabelSemanticKey {
         FloatingLabelSemanticKey(
             source: source,
-            id: id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            id: id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            displayID: canvasID == nil ? displayID : nil
         )
     }
 
@@ -409,6 +412,20 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
     }
 }
 
+/// Composite semantic identity for `GlassPlatter` reconciliation across canvases and displays.
+public struct GlassPlatterSemanticKey: Hashable, Sendable {
+    public let id: String
+    public let canvasID: String?
+    public let displayID: CGDirectDisplayID?
+
+    public init(id: String, canvasID: String? = nil, displayID: CGDirectDisplayID? = nil) {
+        self.id = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmedCanvas = canvasID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.canvasID = (trimmedCanvas?.isEmpty == false) ? trimmedCanvas : nil
+        self.displayID = (self.canvasID == nil && (displayID ?? 0) != 0) ? displayID : nil
+    }
+}
+
 /// Interactive draggable Liquid Glass backing container (`platter x1 y1 x2 y2 [tint] [radius] [id] [canvas]`).
 public struct GlassPlatter: Identifiable, Equatable, Codable, Sendable {
     public let id: String
@@ -420,6 +437,10 @@ public struct GlassPlatter: Identifiable, Equatable, Codable, Sendable {
     public var attachedAppPID: pid_t?
     /// Optional CoreGraphics display ID (`nil` = untagged / primary display).
     public var displayID: CGDirectDisplayID?
+
+    public var semanticKey: GlassPlatterSemanticKey {
+        GlassPlatterSemanticKey(id: id, canvasID: canvasID, displayID: displayID)
+    }
 
     public init(
         id: String,

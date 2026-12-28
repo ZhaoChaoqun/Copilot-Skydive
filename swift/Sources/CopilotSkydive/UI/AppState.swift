@@ -436,21 +436,59 @@ public final class AppState: ObservableObject {
         return attached == active
     }
 
+    public nonisolated static func isDisplayVisible(
+        itemDisplayID: CGDirectDisplayID?,
+        activeDisplayID: CGDirectDisplayID
+    ) -> Bool {
+        guard activeDisplayID != 0, let itemDisplayID, itemDisplayID != 0 else { return true }
+        return itemDisplayID == activeDisplayID
+    }
+
     public var visibleDesktopShapes: [DrawnShape] {
         drawnShapes.filter {
-            $0.canvasID == nil && Self.isAttachmentVisible(attachedAppPID: $0.attachedAppPID, activeExternalAppPID: activeExternalAppPID)
+            $0.canvasID == nil
+                && Self.isDisplayVisible(itemDisplayID: $0.displayID, activeDisplayID: activeCapturedDisplayID)
+                && Self.isAttachmentVisible(attachedAppPID: $0.attachedAppPID, activeExternalAppPID: activeExternalAppPID)
         }
     }
 
     public var visibleDesktopLabels: [FloatingLabel] {
         floatingLabels.filter {
-            $0.canvasID == nil && Self.isAttachmentVisible(attachedAppPID: $0.attachedAppPID, activeExternalAppPID: activeExternalAppPID)
+            $0.canvasID == nil
+                && Self.isDisplayVisible(itemDisplayID: $0.displayID, activeDisplayID: activeCapturedDisplayID)
+                && Self.isAttachmentVisible(attachedAppPID: $0.attachedAppPID, activeExternalAppPID: activeExternalAppPID)
         }
     }
 
     public var visibleDesktopPlatters: [GlassPlatter] {
         glassPlatters.filter {
-            $0.canvasID == nil && Self.isAttachmentVisible(attachedAppPID: $0.attachedAppPID, activeExternalAppPID: activeExternalAppPID)
+            $0.canvasID == nil
+                && Self.isDisplayVisible(itemDisplayID: $0.displayID, activeDisplayID: activeCapturedDisplayID)
+                && Self.isAttachmentVisible(attachedAppPID: $0.attachedAppPID, activeExternalAppPID: activeExternalAppPID)
+        }
+    }
+
+    public func visibleDesktopShapes(forDisplay displayID: CGDirectDisplayID) -> [DrawnShape] {
+        drawnShapes.filter {
+            $0.canvasID == nil
+                && $0.displayID == displayID
+                && Self.isAttachmentVisible(attachedAppPID: $0.attachedAppPID, activeExternalAppPID: activeExternalAppPID)
+        }
+    }
+
+    public func visibleDesktopLabels(forDisplay displayID: CGDirectDisplayID) -> [FloatingLabel] {
+        floatingLabels.filter {
+            $0.canvasID == nil
+                && $0.displayID == displayID
+                && Self.isAttachmentVisible(attachedAppPID: $0.attachedAppPID, activeExternalAppPID: activeExternalAppPID)
+        }
+    }
+
+    public func visibleDesktopPlatters(forDisplay displayID: CGDirectDisplayID) -> [GlassPlatter] {
+        glassPlatters.filter {
+            $0.canvasID == nil
+                && $0.displayID == displayID
+                && Self.isAttachmentVisible(attachedAppPID: $0.attachedAppPID, activeExternalAppPID: activeExternalAppPID)
         }
     }
 
@@ -1005,15 +1043,15 @@ public final class AppState: ObservableObject {
 
     public static let maxGlassPlatters = 16
 
-    /// Incrementally reconciles `glassPlatters` against `desired` keyed by `GlassPlatter.id`,
-    /// preserving untouched platters and their AppKit panels while adopting canonical z-order.
+    /// Incrementally reconciles `glassPlatters` against `desired` keyed by `GlassPlatterSemanticKey`
+    /// (`id` + `canvasID` + `displayID`), preserving untouched platters across displays and adopting canonical z-order.
     public func reconcileGlassPlatters(_ desired: [GlassPlatter]) {
-        var seenIDs = Set<String>()
-        seenIDs.reserveCapacity(desired.count)
+        var seenKeys = Set<GlassPlatterSemanticKey>()
+        seenKeys.reserveCapacity(desired.count)
         var dedupedReversed: [GlassPlatter] = []
         dedupedReversed.reserveCapacity(desired.count)
         for item in desired.reversed() {
-            if seenIDs.insert(item.id).inserted {
+            if seenKeys.insert(item.semanticKey).inserted {
                 dedupedReversed.append(item)
             }
         }
@@ -1022,9 +1060,13 @@ public final class AppState: ObservableObject {
             ? dedupedDesired.suffix(Self.maxGlassPlatters)
             : dedupedDesired[...]
 
-        let existingByID = Dictionary(uniqueKeysWithValues: glassPlatters.map { ($0.id, $0) })
+        var existingByKey: [GlassPlatterSemanticKey: GlassPlatter] = [:]
+        existingByKey.reserveCapacity(glassPlatters.count)
+        for existing in glassPlatters {
+            existingByKey[existing.semanticKey] = existing
+        }
         let nextPlatters: [GlassPlatter] = effectiveSlice.map { candidate in
-            if let existing = existingByID[candidate.id], existing == candidate {
+            if let existing = existingByKey[candidate.semanticKey], existing == candidate {
                 return existing
             }
             return candidate
@@ -1062,7 +1104,7 @@ public final class AppState: ObservableObject {
             attachedAppPID: attachedAppPID,
             displayID: displayID
         )
-        if let idx = glassPlatters.firstIndex(where: { $0.id == normalizedID }) {
+        if let idx = glassPlatters.firstIndex(where: { $0.semanticKey == platter.semanticKey }) {
             glassPlatters[idx] = platter
         } else {
             if glassPlatters.count >= Self.maxGlassPlatters {
@@ -1079,7 +1121,12 @@ public final class AppState: ObservableObject {
         desktopBounds: CGRect? = nil
     ) {
         let normalizedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard let idx = glassPlatters.firstIndex(where: { $0.id == normalizedID }) else { return }
+        let idx = glassPlatters.firstIndex(where: {
+            $0.id == normalizedID
+                && $0.canvasID == nil
+                && Self.isDisplayVisible(itemDisplayID: $0.displayID, activeDisplayID: activeCapturedDisplayID)
+        }) ?? glassPlatters.firstIndex(where: { $0.id == normalizedID })
+        guard let idx else { return }
         let oldRect = glassPlatters[idx].screenRect
         var updated = glassPlatters[idx]
         updated.screenRect.origin = origin
@@ -1093,6 +1140,9 @@ public final class AppState: ObservableObject {
             let dyNorm = Double((origin.y - oldRect.origin.y) / bounds.height)
             let hitRect = oldRect.insetBy(dx: -4, dy: -4)
             for i in floatingLabels.indices where floatingLabels[i].canvasID == nil {
+                if let pd = updated.displayID, let ld = floatingLabels[i].displayID, pd != ld {
+                    continue
+                }
                 let lx = bounds.minX + CGFloat(floatingLabels[i].x) * bounds.width
                 let ly = bounds.minY + CGFloat(floatingLabels[i].y) * bounds.height
                 if hitRect.contains(CGPoint(x: lx, y: ly)) {
@@ -1108,18 +1158,37 @@ public final class AppState: ObservableObject {
     }
 
     @discardableResult
-    public func removeGlassPlatter(id rawID: String, desktopBounds: CGRect? = nil) -> Bool {
+    public func removeGlassPlatter(
+        id rawID: String,
+        desktopBounds: CGRect? = nil,
+        displayID: CGDirectDisplayID = 0
+    ) -> Bool {
         let normalizedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalizedID.isEmpty else { return false }
-        let removedDesktopPlatters = glassPlatters.filter { $0.id == normalizedID && $0.canvasID == nil }
-        let survivingDesktopPlatters = glassPlatters.filter { $0.id != normalizedID && $0.canvasID == nil }
+        let targetDisplayID = displayID != 0 ? displayID : activeCapturedDisplayID
+        let matchesTarget: (GlassPlatter) -> Bool = { platter in
+            guard platter.id == normalizedID else { return false }
+            if platter.canvasID != nil { return displayID == 0 }
+            return Self.isDisplayVisible(itemDisplayID: platter.displayID, activeDisplayID: targetDisplayID)
+        }
+        let hasScopedMatch = glassPlatters.contains(where: matchesTarget)
+        let shouldRemove: (GlassPlatter) -> Bool = (displayID != 0 || hasScopedMatch)
+            ? matchesTarget
+            : { $0.id == normalizedID }
+
+        let removedDesktopPlatters = glassPlatters.filter { shouldRemove($0) && $0.canvasID == nil }
+        let survivingDesktopPlatters = glassPlatters.filter { !shouldRemove($0) && $0.canvasID == nil }
         let before = glassPlatters.count
-        glassPlatters.removeAll { $0.id == normalizedID }
+        glassPlatters.removeAll(where: shouldRemove)
         let didRemove = (glassPlatters.count != before)
         guard didRemove else { return false }
 
         // When canonical DesktopSession owns projection, delegate platter + contained-label
         // ownership exclusively to canonical storage so UI never contradicts canonical rules.
+        if displayID != 0, let onGlassPlatterDismissedOnDisplay {
+            onGlassPlatterDismissedOnDisplay(normalizedID, displayID)
+            return true
+        }
         if let onGlassPlatterDismissed {
             onGlassPlatterDismissed(normalizedID)
             return true

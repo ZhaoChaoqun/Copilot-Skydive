@@ -226,7 +226,7 @@ final class Issue5OverlaySyncTests: XCTestCase {
         )
         _ = try await session.executeCommandForTesting(
             try DesktopCommandSyntax.parseCommandLine(
-                "ink text1 white 24 240,280:Ink Inside",
+                "ink text1 white 24 240,280 id ink_inside:Ink Inside",
                 pictureBounds: bounds
             )
         )

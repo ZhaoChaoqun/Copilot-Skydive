@@ -298,13 +298,14 @@ final class InkClusterPlatterAndClearTests: XCTestCase {
         XCTAssertEqual(session.inkLayer.strokes(forDisplay: display1).count, 6)
         XCTAssertEqual(state.drawnShapes.count, 6)
 
-        // Multi-display round-trip Display 1 -> Display 2 -> Display 1: zero resurrection.
+        // Multi-display round-trip Display 1 -> Display 2 -> Display 1: zero resurrection and Issue #95 preservation.
         let frame2 = try makeDisplayFrame(displayID: display2, screenRect: screen2)
         session.drawingOverlay.setActiveDisplay(display2)
         session.inkLayer.setActiveDisplay(display2)
         session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: frame2.geometry))
         session.syncDrawingOverlayToAppStateForTesting()
-        XCTAssertTrue(state.drawnShapes.isEmpty)
+        XCTAssertTrue(state.shapes(forDisplay: display2).isEmpty)
+        XCTAssertEqual(state.shapes(forDisplay: display1).count, 6)
 
         let frame1 = try makeDisplayFrame(displayID: display1, screenRect: screen1)
         session.drawingOverlay.setActiveDisplay(display1)
@@ -1188,7 +1189,8 @@ final class InkClusterPlatterAndClearTests: XCTestCase {
         session.inkLayer.setActiveDisplay(display2)
         session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: frame2.geometry))
         session.syncDrawingOverlayToAppStateForTesting()
-        XCTAssertTrue(state.drawnShapes.isEmpty)
+        XCTAssertTrue(state.shapes(forDisplay: display2).isEmpty)
+        XCTAssertEqual(state.shapes(forDisplay: display1).map(\.shapeID), ["distant_sun"])
 
         let frame1 = try makeDisplayFrame(displayID: display1, screenRect: screenRect2x)
         session.drawingOverlay.setActiveDisplay(display1)

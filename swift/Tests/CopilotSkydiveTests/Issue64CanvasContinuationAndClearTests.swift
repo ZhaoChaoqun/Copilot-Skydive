@@ -940,8 +940,9 @@ final class Issue64CanvasContinuationAndClearTests: XCTestCase {
             session.inkLayer.texts(forDisplay: display2).first?.targetCanvasID,
             "ink text1 on Display 2 must never attach to Canvas A bound to Display 1"
         )
-        XCTAssertEqual(state.visibleDesktopShapes.count, 1)
-        XCTAssertEqual(state.visibleDesktopLabels.count, 1)
+        XCTAssertEqual(state.visibleDesktopShapes(forDisplay: display1).count, 1)
+        XCTAssertEqual(state.visibleDesktopShapes(forDisplay: display2).count, 1)
+        XCTAssertEqual(state.visibleDesktopLabels(forDisplay: display2).count, 1)
 
         // Clearing Canvas A on Display 1 must preserve both Display 1's around-stroke and Display 2's desktop ink.
         _ = try await session.executeCommandForTesting(

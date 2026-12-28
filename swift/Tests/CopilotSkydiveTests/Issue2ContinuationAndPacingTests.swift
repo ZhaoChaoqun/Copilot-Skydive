@@ -608,9 +608,13 @@ final class Issue2ContinuationAndPacingTests: XCTestCase {
         XCTAssertEqual(captureCount.value, 2)
         XCTAssertEqual(continuation.attachedImages.count, 1)
 
-        // Pointer crosshair must still be rendered on the single final frame even though trailing commands were `press`!
-        XCTAssertNotNil(session.lastOutboundAnnotatedJPEG)
-        XCTAssertNotEqual(continuation.attachedImages[0].jpegData, frame.jpegData)
+        // Picture-pixel pointer hint must still be preserved across trailing `press` commands while keeping raw JPEG unannotated (#121).
+        XCTAssertNil(session.lastOutboundAnnotatedJPEG)
+        XCTAssertEqual(continuation.attachedImages[0].jpegData, frame.jpegData)
+        XCTAssertTrue(
+            continuation.text.contains("Last pointer: click at (220,140) in picture px"),
+            "Pointer hint must survive trailing press commands; got:\n\(continuation.text)"
+        )
 
         // Hitting the per-batch cap marks abortedBatchOnError = true, so recovery capture skips fastPostActionSettleNs.
         XCTAssertFalse(sleepDurations.value.contains(DesktopSession.fastPostActionSettleNs))

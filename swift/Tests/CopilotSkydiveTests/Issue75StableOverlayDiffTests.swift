@@ -326,10 +326,11 @@ final class Issue75StableOverlayDiffTests: XCTestCase {
             try DesktopCommandSyntax.parseCommandLine("box 50,50,200,150 blue id shared_box", pictureBounds: d2Bounds)
         )
         session.syncDrawingOverlayToAppStateForTesting()
-        let d2Box = try XCTUnwrap(state.drawnShapes.first(where: { $0.shapeID == "shared_box" }))
+        let d2Box = try XCTUnwrap(state.shapes(forDisplay: display2).first(where: { $0.shapeID == "shared_box" }))
         XCTAssertEqual(d2Box.displayID, display2)
         XCTAssertNotEqual(d2Box.id, d1Box.id, "Distinct displays sharing a shapeID must not reuse the other display's UUID")
-        XCTAssertEqual(state.drawnShapes.count, 1)
+        XCTAssertEqual(state.shapes(forDisplay: display2).count, 1)
+        XCTAssertEqual(state.shapes(forDisplay: display1).count, 2, "Issue #95: Display 1 shapes must remain projected while Display 2 is active")
 
         // Switch back Display 2 -> Display 1
         session.drawingOverlay.setActiveDisplay(display1)
@@ -340,18 +341,19 @@ final class Issue75StableOverlayDiffTests: XCTestCase {
         session.inkLayer.pictureSize = CGSize(width: 1440, height: 900)
         session.syncDrawingOverlayToAppStateForTesting()
 
-        let d1BoxRestored = try XCTUnwrap(state.drawnShapes.first(where: { $0.shapeID == "shared_box" }))
-        let d1PenRestored = try XCTUnwrap(state.drawnShapes.first(where: { $0.kind == .pen }))
+        let d1BoxRestored = try XCTUnwrap(state.shapes(forDisplay: display1).first(where: { $0.shapeID == "shared_box" }))
+        let d1PenRestored = try XCTUnwrap(state.shapes(forDisplay: display1).first(where: { $0.kind == .pen }))
         XCTAssertEqual(d1BoxRestored.displayID, display1)
         XCTAssertEqual(d1PenRestored.displayID, display1)
+        XCTAssertEqual(d1BoxRestored.id, d1Box.id, "Display 1 shape UUID must survive unbroken across multi-display switch")
 
         // Appending on Display 1 preserves restored Display 1 UUIDs.
         _ = try await session.executeCommandForTesting(
             try DesktopCommandSyntax.parseCommandLine("circle 500,300,40 green id d1_extra", pictureBounds: d1Bounds)
         )
         session.syncDrawingOverlayToAppStateForTesting()
-        XCTAssertEqual(state.drawnShapes.first(where: { $0.shapeID == "shared_box" })?.id, d1BoxRestored.id)
-        XCTAssertEqual(state.drawnShapes.first(where: { $0.kind == .pen })?.id, d1PenRestored.id)
+        XCTAssertEqual(state.shapes(forDisplay: display1).first(where: { $0.shapeID == "shared_box" })?.id, d1BoxRestored.id)
+        XCTAssertEqual(state.shapes(forDisplay: display1).first(where: { $0.kind == .pen })?.id, d1PenRestored.id)
     }
 
     // MARK: - 2. 1-Point & Zero-Length `ink pen` Dot Projection and Rendering

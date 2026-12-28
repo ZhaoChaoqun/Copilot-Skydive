@@ -230,13 +230,13 @@ final class Issue34ShapeGroupDismissalTests: XCTestCase {
         session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: frame1.geometry))
         session.syncDrawingOverlayToAppStateForTesting()
 
-        let d1Box = try XCTUnwrap(state.drawnShapes.first(where: { $0.shapeID == "shared_box" }))
-        let d1PenInitial = try XCTUnwrap(state.drawnShapes.first(where: { $0.kind == .pen }))
+        let d1Box = try XCTUnwrap(state.shapes(forDisplay: display1).first(where: { $0.shapeID == "shared_box" }))
+        let d1PenInitial = try XCTUnwrap(state.shapes(forDisplay: display1).first(where: { $0.kind == .pen }))
         let d1PenSyncID = try XCTUnwrap(d1PenInitial.shapeID)
 
         // Dismiss Display 1's "shared_box", then hover-hit and dismiss Display 1's pen stroke.
         panel.dismissInkCloseTargetForTesting(.shapeGroup(key: "id:shared_box", shapeIDs: [d1Box.id], bounds: d1Box.screenBounds))
-        let d1PenLive = try XCTUnwrap(state.drawnShapes.first(where: { $0.shapeID == d1PenSyncID }))
+        let d1PenLive = try XCTUnwrap(state.shapes(forDisplay: display1).first(where: { $0.shapeID == d1PenSyncID }))
         panel.dismissInkCloseTargetForTesting(.shapeGroup(key: "id:\(d1PenSyncID)", shapeIDs: [d1PenLive.id], bounds: d1PenLive.screenBounds))
 
         XCTAssertFalse(session.drawingOverlay.drawings(forDisplay: display1).contains(where: { $0.id == "shared_box" }))
@@ -252,8 +252,8 @@ final class Issue34ShapeGroupDismissalTests: XCTestCase {
         session.inkLayer.setActiveDisplay(display2)
         session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: frame2.geometry))
         session.syncDrawingOverlayToAppStateForTesting()
-        XCTAssertTrue(state.drawnShapes.contains(where: { $0.shapeID == "shared_box" }))
-        XCTAssertEqual(state.drawnShapes.filter { $0.kind == .pen }.count, 1)
+        XCTAssertTrue(state.shapes(forDisplay: display2).contains(where: { $0.shapeID == "shared_box" }))
+        XCTAssertEqual(state.shapes(forDisplay: display2).filter { $0.kind == .pen }.count, 1)
 
         session.drawingOverlay.setActiveDisplay(display1)
         session.inkLayer.setActiveDisplay(display1)
@@ -261,14 +261,15 @@ final class Issue34ShapeGroupDismissalTests: XCTestCase {
         session.syncDrawingOverlayToAppStateForTesting()
 
         XCTAssertFalse(
-            state.drawnShapes.contains(where: { $0.shapeID == "shared_box" }),
+            state.shapes(forDisplay: display1).contains(where: { $0.shapeID == "shared_box" }),
             "Display 1 dismissed shape must not resurrect after Display 1 -> Display 2 -> Display 1 switch"
         )
         XCTAssertFalse(
             state.drawnShapes.contains(where: { $0.shapeID == d1PenSyncID }),
             "Display 1 dismissed pen stroke must not resurrect after Display 1 -> Display 2 -> Display 1 switch"
         )
-        XCTAssertEqual(state.drawnShapes.map(\.shapeID), ["keep_d1"])
+        XCTAssertEqual(state.shapes(forDisplay: display1).map(\.shapeID), ["keep_d1"])
+        XCTAssertTrue(state.shapes(forDisplay: display2).contains(where: { $0.shapeID == "shared_box" }))
     }
 
     @MainActor

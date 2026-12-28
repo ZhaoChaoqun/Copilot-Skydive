@@ -324,7 +324,7 @@ final class Issue30ContinuousSpeedEngineTests: XCTestCase {
         let fMoving = makeThumbnail(base: 80, patches: [(x: 8..<16, y: 4..<12, value: 140)])
         let fSettled = makeThumbnail(base: 80, patches: [(x: 8..<16, y: 4..<12, value: 141)]) // diff = 1.0 < 3.0
 
-        // 3a. Motion at poll 1 (16ms), stable at poll 2 (32ms) and poll 3 (48ms) -> returns early at 48ms (< 100ms)!
+        // 3a. Motion at poll 1 (16ms), stable at poll 2 (32ms) -> returns early at 32ms (< 100ms) with 15fps defaultRequiredStableFrames=1!
         let seqA = Issue30LockedBox<[ [UInt8] ]>([f0, fMoving, fSettled, fSettled])
         let sleptA = Issue30LockedBox<[UInt64]>([])
         let outcomeA = await ScreenCaptureManager.waitForMotionStabilization(
@@ -340,10 +340,10 @@ final class Issue30ContinuousSpeedEngineTests: XCTestCase {
         )
         XCTAssertEqual(outcomeA.reason, .stabilizedEarly)
         XCTAssertTrue(outcomeA.sawMotion)
-        XCTAssertEqual(outcomeA.polls, 3)
-        XCTAssertEqual(outcomeA.elapsedMs, 48.0, accuracy: 0.5)
+        XCTAssertEqual(outcomeA.polls, 2)
+        XCTAssertEqual(outcomeA.elapsedMs, 32.0, accuracy: 0.5)
         XCTAssertLessThan(outcomeA.elapsedMs, 100.0)
-        XCTAssertEqual(sleptA.value, [16_000_000, 16_000_000, 16_000_000])
+        XCTAssertEqual(sleptA.value, [16_000_000, 16_000_000])
 
         // 3b. Continuous motion never stabilizes -> stops cleanly at hard 120ms cap!
         let tickB = Issue30LockedBox<Int>(0)
@@ -422,7 +422,7 @@ final class Issue30ContinuousSpeedEngineTests: XCTestCase {
 
         let a2 = await waitUntil { await transportA.sentTurns.count == 2 }
         XCTAssertTrue(a2)
-        XCTAssertEqual(sleepsA.value, [16_000_000, 16_000_000, 16_000_000])
+        XCTAssertEqual(sleepsA.value, [16_000_000, 16_000_000])
         XCTAssertFalse(
             sleepsA.value.contains(DesktopSession.fastPostActionSettleNs),
             "Motion-stabilized early capture must replace the blind 100ms settle on rapid keyboard continuations"
@@ -727,7 +727,7 @@ final class Issue30ContinuousSpeedEngineTests: XCTestCase {
         let fPostAction = makeThumbnail(base: 80, patches: [(x: 8..<16, y: 4..<12, value: 150)])
 
         // Case A: Live 15 fps SCStream holds seq=10 across polls at 16ms, 32ms, 48ms, then delivers
-        // post-action motion at 64ms (seq=11), followed by 2 new stable sequences at 80ms (seq=12) and 96ms (seq=13).
+        // post-action motion at 64ms (seq=11), followed by 1 new distinct quiet sequence at 80ms (seq=12).
         // Must NOT falsely exit at 32ms on repeated seq=10!
         let framesA: [(thumbnail: [UInt8], sequence: UInt64?)] = [
             (f0, 10),         // t=0 initial sample
@@ -735,22 +735,21 @@ final class Issue30ContinuousSpeedEngineTests: XCTestCase {
             (f0, 10),         // t=32ms same seq (must NOT falsely stabilize here!)
             (f0, 10),         // t=48ms same seq
             (fPostAction, 11),// t=64ms new seq with motion
-            (fPostAction, 12),// t=80ms new seq stable #1
-            (fPostAction, 13),// t=96ms new seq stable #2 -> stabilizes!
+            (fPostAction, 12),// t=80ms new seq stable #1 -> stabilizes (defaultRequiredStableFrames=1)!
         ]
         let boxA = Issue30LockedBox(framesA)
         let outcomeA = await ScreenCaptureManager.waitForMotionStabilization(
             sampleFrame: {
                 boxA.mutate { arr in
-                    arr.isEmpty ? (fPostAction, 13) : arr.removeFirst()
+                    arr.isEmpty ? (fPostAction, 12) : arr.removeFirst()
                 }
             },
             sleepNs: { _ in true }
         )
         XCTAssertEqual(outcomeA.reason, .stabilizedEarly)
         XCTAssertTrue(outcomeA.sawMotion)
-        XCTAssertEqual(outcomeA.polls, 6)
-        XCTAssertEqual(outcomeA.elapsedMs, 96.0, accuracy: 0.5)
+        XCTAssertEqual(outcomeA.polls, 5)
+        XCTAssertEqual(outcomeA.elapsedMs, 80.0, accuracy: 0.5)
 
         // Case B: Genuinely static screen (seq=10 never changes): must NOT exit at 32ms;
         // waits the full 95ms no-damage quiet window (poll 6 at 96ms) before stabilizing cleanly.

@@ -2416,22 +2416,7 @@ extension DesktopSession {
         for frame: CapturedFrame,
         pointerScreenPoint: CGPoint?
     ) -> Data {
-        guard config.pointerMarkerEnabled,
-              let ptrScreen = pointerScreenPoint,
-              Self.isPointWithinDisplayBounds(ptrScreen, geometry: frame.geometry) else {
-            return frame.jpegData
-        }
-        let imgPt = frame.geometry.toImage(
-            screenX: Double(ptrScreen.x),
-            screenY: Double(ptrScreen.y)
-        )
-        if let annotated = PointerMarkerAnnotator.annotate(
-            cgImage: frame.cgImage,
-            imagePoint: imgPt
-        ) {
-            lastOutboundAnnotatedJPEG = annotated
-            return annotated
-        }
+        _ = pointerScreenPoint
         return frame.jpegData
     }
 
@@ -2491,10 +2476,8 @@ extension DesktopSession {
         }
         guard !Task.isCancelled, epoch == turnEpoch else { return nil }
 
-        let outboundJPEG = annotateOutboundJPEGIfNeeded(
-            for: postFrame,
-            pointerScreenPoint: pointerScreenPoint
-        )
+        _ = pointerScreenPoint
+        let outboundJPEG = postFrame.jpegData
         let postScreenshotName = telemetry.saveScreenshot(
             outboundJPEG,
             step: stepCount,

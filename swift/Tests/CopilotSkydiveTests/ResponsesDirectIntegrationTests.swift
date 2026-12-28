@@ -328,8 +328,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         for rawBackend in ["responses-direct", "responses", "azure-responses", "responses-direct", "  RESPONSES-DIRECT  ", ""] {
             let cfg = EnvConfig(values: rawBackend.isEmpty ? [:] : ["SKYDIVE_BACKEND": rawBackend])
             XCTAssertEqual(cfg.backend, "responses-direct", "Expected \(rawBackend) to resolve to responses-direct")
-            // Default red crosshair to false; SKYDIVE_POINTER_MARKER=1 enables opt-in A/B mode
-            XCTAssertFalse(cfg.pointerMarkerEnabled)
             // Responses & transcription defaults (append-only screenshots by default for Prompt Cache)
             XCTAssertEqual(cfg.responsesModel, "gpt-4.1")
             XCTAssertEqual(cfg.responsesReasoningEffort, .none)
@@ -943,10 +941,8 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let clickEntry = try XCTUnwrap(executed.first(where: { $0.name == "click" }))
         XCTAssertTrue(clickEntry.ok)
 
-        let annotatedJPEG = try XCTUnwrap(session.lastOutboundAnnotatedJPEG)
-        let decodedAnnotated = try decodeRGBABytes(fromJPEG: annotatedJPEG)
-        let redCount = countRedPixels(in: decodedAnnotated, around: 640, centerY: 360, radius: 18)
-        XCTAssertGreaterThan(redCount, 20, "Post-click outbound JPEG must contain vivid red crosshair pixels at (640,360)")
+        XCTAssertNil(session.lastOutboundAnnotatedJPEG, "PointerMarkerAnnotator removed (#121): outbound JPEG must remain raw and unannotated")
+        XCTAssertEqual(extractLastInputImageJPEG(from: bodies[1]), postOriginalBytes, "Post-click outbound JPEG must stay raw without red crosshair re-encoding")
         XCTAssertEqual(postFrame.jpegData, postOriginalBytes, "Original CapturedFrame must stay unmutated")
 
         let records = try readTelemetryRecords(from: eventsURL)
@@ -1106,11 +1102,12 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             "reasoning.effort must stay locked to configured baseline ('none') even on no_effect retries to preserve Azure Prompt Cache"
         )
 
-        // Verify Request 2's outbound continuation image actually carried the red crosshair at (640, 360)
+        // Verify Request 2's outbound continuation image stayed raw and unannotated (#121: PointerMarkerAnnotator removed)
         let continuationJPEG = try XCTUnwrap(extractLastInputImageJPEG(from: bodies[1]))
         let decodedContinuation = try decodeRGBABytes(fromJPEG: continuationJPEG)
         let redPixels = countRedPixels(in: decodedContinuation, around: 640, centerY: 360, radius: 18)
-        XCTAssertGreaterThan(redPixels, 20, "Continuation screenshot sent to Responses must contain the red crosshair marker")
+        XCTAssertEqual(redPixels, 0, "Continuation screenshot sent to Responses must not contain a baked red crosshair marker")
+        XCTAssertNil(session.lastOutboundAnnotatedJPEG)
 
         // Verify telemetry recorded all 4 `responses.usage` entries with locked effort="none"
         let records = try readTelemetryRecords(from: eventsURL)
