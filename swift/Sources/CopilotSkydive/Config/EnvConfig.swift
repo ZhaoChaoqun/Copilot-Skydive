@@ -631,7 +631,7 @@ public struct EnvConfig: Sendable {
         return (raw?.isEmpty == false) ? raw : nil
     }
     public var overlayCapturable: Bool { bool("SKYDIVE_OVERLAY_CAPTURABLE", default: true) }
-    public var pointerMarkerEnabled: Bool { bool("SKYDIVE_POINTER_MARKER", default: true) }
+    public var pointerMarkerEnabled: Bool { bool("SKYDIVE_POINTER_MARKER", default: false) }
     /// Maximum LLM continuation turns per user request (`SKYDIVE_MAX_CONTINUATION_TURNS`, default `60`; `0` disables the turn cap).
     public var maxContinuationTurns: Int {
         guard let raw = self["SKYDIVE_MAX_CONTINUATION_TURNS"]?.trimmingCharacters(in: .whitespacesAndNewlines),

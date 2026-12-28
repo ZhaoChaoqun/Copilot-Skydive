@@ -1101,7 +1101,8 @@ extension DesktopSession {
                     return .handled(
                         DesktopInput.CompletedCommand(
                             command: effectiveCommand,
-                            summary: "Hovered display \(displayID) thumbnail without moving real cursor."
+                            summary: "Hovered display \(displayID) thumbnail without moving real cursor.",
+                            telemetryNote: "thumbnail_pointer"
                         )
                     )
                 case .moveRealCursor(_, let localPoint, let committedSwitch, let releaseHeld, let notice):
@@ -1139,7 +1140,8 @@ extension DesktopSession {
                     return .handled(
                         DesktopInput.CompletedCommand(
                             command: effectiveCommand,
-                            summary: notice ?? "Peeking display \(targetDisplayID) without moving the real cursor."
+                            summary: notice ?? "Peeking display \(targetDisplayID) without moving the real cursor.",
+                            telemetryNote: "thumbnail_peek"
                         )
                     )
                 case .clickRealCursor:
@@ -1283,13 +1285,50 @@ extension DesktopSession {
         )
     }
 
+    internal nonisolated static func isPointerMarkerCommand(_ cmd: SkydiveAppEvent.Command) -> Bool {
+        switch cmd.kind {
+        case .move, .click:
+            return true
+        case .hold:
+            return cmd.button != nil
+        default:
+            return false
+        }
+    }
+
+    internal nonisolated static func isPointWithinDisplayBounds(
+        _ point: CGPoint,
+        geometry: DisplayGeometry
+    ) -> Bool {
+        guard point.x.isFinite, point.y.isFinite else { return false }
+        let bounds = geometry.screenRect.standardized
+        guard !bounds.isEmpty, geometry.imageWidth > 0, geometry.imageHeight > 0 else { return false }
+        return bounds.contains(point)
+    }
+
+    internal nonisolated static func formatLastPointerHint(
+        action: SkydiveAppEvent.Command.Kind,
+        screenPoint: CGPoint,
+        geometry: DisplayGeometry
+    ) -> String? {
+        guard isPointWithinDisplayBounds(screenPoint, geometry: geometry) else { return nil }
+        let imgPt = geometry.toImage(
+            screenX: Double(screenPoint.x),
+            screenY: Double(screenPoint.y)
+        )
+        guard imgPt.x.isFinite, imgPt.y.isFinite else { return nil }
+        let x = min(max(0, Int(imgPt.x.rounded())), geometry.imageWidth - 1)
+        let y = min(max(0, Int(imgPt.y.rounded())), geometry.imageHeight - 1)
+        return "\(action.rawValue) at (\(x),\(y)) in picture px"
+    }
+
     internal func annotateOutboundJPEGIfNeeded(
         for frame: CapturedFrame,
-        annotatePointer: Bool
+        pointerScreenPoint: CGPoint?
     ) -> Data {
         guard config.pointerMarkerEnabled,
-              annotatePointer,
-              let ptrScreen = lastPointerScreenPoint else {
+              let ptrScreen = pointerScreenPoint,
+              Self.isPointWithinDisplayBounds(ptrScreen, geometry: frame.geometry) else {
             return frame.jpegData
         }
         let imgPt = frame.geometry.toImage(
@@ -1311,7 +1350,8 @@ extension DesktopSession {
     internal func captureMidBatchPostStepScreenshotIfNeeded(
         cmd: SkydiveAppEvent.Command,
         rawLine: String,
-        epoch: UInt64
+        epoch: UInt64,
+        pointerScreenPoint: CGPoint?
     ) async -> (screenChanged: Bool?, screenshotName: String?)? {
         guard batchScreenshotLimit > 1 else {
             return (nil, nil)
@@ -1360,7 +1400,7 @@ extension DesktopSession {
 
         let outboundJPEG = annotateOutboundJPEGIfNeeded(
             for: postFrame,
-            annotatePointer: [.move, .click, .hold].contains(cmd.kind)
+            pointerScreenPoint: pointerScreenPoint
         )
         let postScreenshotName = telemetry.saveScreenshot(
             outboundJPEG,
@@ -1380,6 +1420,13 @@ extension DesktopSession {
                 pictureHeight: postFrame.geometry.imageHeight,
                 encodedWidth: postFrame.cgImage.width,
                 encodedHeight: postFrame.cgImage.height
+            )
+        )
+        replyState.batchScreenshotMetadata.append(
+            ReplyTurnState.BatchScreenshotMetadata(
+                outboundJPEG: outboundJPEG,
+                geometry: postFrame.geometry,
+                sleepSnapshot: SleepScreenSnapshot(postFrame)
             )
         )
         return (changed, postScreenshotName)

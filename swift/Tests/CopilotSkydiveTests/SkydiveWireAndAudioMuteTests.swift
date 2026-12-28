@@ -202,13 +202,15 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         )
     }
 
-    // MARK: - 1. EnvConfig Pointer Marker Default & Opt-Out
+    // MARK: - 1. EnvConfig Pointer Marker Default & Opt-In
 
     func testEnvConfigPointerMarkerDefaultAndOptOut() {
         let defaults = EnvConfig(values: [:])
         XCTAssertEqual(defaults.backend, "responses-direct")
-        XCTAssertTrue(defaults.pointerMarkerEnabled)
+        XCTAssertFalse(defaults.pointerMarkerEnabled)
 
+        XCTAssertTrue(EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "1"]).pointerMarkerEnabled)
+        XCTAssertTrue(EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "true"]).pointerMarkerEnabled)
         XCTAssertFalse(EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]).pointerMarkerEnabled)
         XCTAssertFalse(EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "false"]).pointerMarkerEnabled)
     }
@@ -927,5 +929,606 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertFalse(ScreenCaptureManager.shouldReuseStream(hasStream: true, streamDisplayID: 1, targetDisplayID: 1, streamExcludedSelf: false))
         XCTAssertFalse(ScreenCaptureManager.shouldReuseStream(hasStream: true, streamDisplayID: 1, targetDisplayID: 2, streamExcludedSelf: true))
         XCTAssertFalse(ScreenCaptureManager.shouldReuseStream(hasStream: false, streamDisplayID: 1, targetDisplayID: 1, streamExcludedSelf: true))
+    }
+
+    // MARK: - 8. Pointer Marker Default-Off, Sleep Dedup, Trigger Guards & Picture-Px Hint
+
+    private func makeCapturedFrameWithGeometry(
+        displayID: CGDirectDisplayID = 1,
+        originX: Double = 0,
+        originY: Double = 0,
+        screenWidth: Double = 2560,
+        screenHeight: Double = 1440,
+        imageWidth: Int = 1280,
+        imageHeight: Int = 720,
+        r: UInt8 = 255,
+        g: UInt8 = 255,
+        b: UInt8 = 255,
+        thumbByte: UInt8 = 200
+    ) throws -> CapturedFrame {
+        let cg = try makeSolidImage(width: imageWidth, height: imageHeight, r: r, g: g, b: b)
+        let jpg = try encodeJPEG(cg)
+        let geom = DisplayGeometry(
+            displayID: displayID,
+            originX: originX,
+            originY: originY,
+            screenWidth: screenWidth,
+            screenHeight: screenHeight,
+            imageWidth: imageWidth,
+            imageHeight: imageHeight,
+            backingScaleFactor: 2.0
+        )
+        return CapturedFrame(
+            cgImage: cg,
+            jpegData: jpg,
+            geometry: geom,
+            thumbnail: [UInt8](repeating: thumbByte, count: 64),
+            capturedAt: CFAbsoluteTimeGetCurrent(),
+            frameGeneration: 0
+        )
+    }
+
+    @MainActor
+    func testDefaultPointerMarkerDisabledPreservesRawJPEGAndEmitsPicturePixelHint() async throws {
+        // Non-1.0 ptScale (2.0: 1280x720 picture -> 2560x1440 screen) with non-zero display origin
+        // verifies picture-pixel hint uses geometry.toImage without coordinate double-scaling.
+        let postFrame = try makeCapturedFrameWithGeometry(
+            displayID: 1,
+            originX: 100,
+            originY: 50,
+            screenWidth: 2560,
+            screenHeight: 1440,
+            imageWidth: 1280,
+            imageHeight: 720,
+            r: 255,
+            g: 255,
+            b: 255,
+            thumbByte: 200
+        )
+        let rawOriginalBytes = Data(postFrame.jpegData)
+        let transport = RecordingMockTransport()
+        let cfg = EnvConfig(values: [:])
+        XCTAssertFalse(cfg.pointerMarkerEnabled)
+
+        let session = DesktopSession(
+            state: AppState(),
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            captureFrameHook: { _ in postFrame },
+            audioStartHook: {},
+            clickActionHook: { _, _, _, _ in },
+            moveActionHook: { _ in },
+            postActionSleepHook: { _ in }
+        )
+
+        session.submitTextPrompt("Click and drag on scaled display")
+        let initialSent = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(initialSent)
+        let initialText = await transport.userTexts[0].text
+        XCTAssertFalse(initialText.contains("Last pointer:"))
+
+        // Batch 1: move + click -> unannotated raw JPEG + picture-pixel click hint.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("move 220,140\nclick\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let cont1Sent = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(cont1Sent)
+
+        let cont1 = await transport.userTexts[1]
+        XCTAssertEqual(cont1.attachedJPEG, rawOriginalBytes, "Default pointerMarkerEnabled=false must send raw unannotated JPEG")
+        XCTAssertNil(session.lastOutboundAnnotatedJPEG)
+        XCTAssertTrue(
+            cont1.text.contains("Last pointer: click at (220,140) in picture px"),
+            "Expected exact picture-pixel hint in continuation header, got:\n\(cont1.text)"
+        )
+        XCTAssertFalse(
+            cont1.text.contains("Last pointer: click at (540,330)"),
+            "Hint must report picture pixels, not screen points"
+        )
+
+        // Batch 2: standalone move -> move hint.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("move 640,360\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let cont2Sent = await waitUntil { await transport.userTexts.count == 3 }
+        XCTAssertTrue(cont2Sent)
+
+        let cont2 = await transport.userTexts[2]
+        XCTAssertEqual(cont2.attachedJPEG, rawOriginalBytes)
+        XCTAssertTrue(
+            cont2.text.contains("Last pointer: move at (640,360) in picture px"),
+            "Expected move picture-pixel hint, got:\n\(cont2.text)"
+        )
+
+        // Batch 3: mouse button hold (`hold left`, cmd.button != nil) -> hold hint.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("hold left\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let cont3Sent = await waitUntil { await transport.userTexts.count == 4 }
+        XCTAssertTrue(cont3Sent)
+
+        let cont3 = await transport.userTexts[3]
+        XCTAssertEqual(cont3.attachedJPEG, rawOriginalBytes)
+        XCTAssertTrue(
+            cont3.text.contains("Last pointer: hold at (640,360) in picture px"),
+            "Expected mouse-button hold picture-pixel hint, got:\n\(cont3.text)"
+        )
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("release\nstop\n"))
+        session.dispatchEventForTesting(.responseDone)
+    }
+
+    @MainActor
+    func testOptInPointerMarkerDrawsCrosshairAndPreservesSleepScreenSnapshotDedup() async throws {
+        let initialFrame = try makeCapturedFrameWithGeometry(
+            displayID: 1,
+            screenWidth: 2560,
+            screenHeight: 1440,
+            imageWidth: 1280,
+            imageHeight: 720,
+            r: 230,
+            g: 230,
+            b: 230,
+            thumbByte: 100
+        )
+        let postClickFrame = try makeCapturedFrameWithGeometry(
+            displayID: 1,
+            screenWidth: 2560,
+            screenHeight: 1440,
+            imageWidth: 1280,
+            imageHeight: 720,
+            r: 255,
+            g: 255,
+            b: 255,
+            thumbByte: 200
+        )
+        let postClickOriginalBytes = Data(postClickFrame.jpegData)
+        let captureCount = SharedLockedBox<Int>(0)
+        let transport = RecordingMockTransport()
+        let cfg = EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "1"])
+        XCTAssertTrue(cfg.pointerMarkerEnabled)
+
+        let session = DesktopSession(
+            state: AppState(),
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            captureFrameHook: { _ in
+                var current = 0
+                captureCount.mutate { $0 += 1; current = $0 }
+                return current == 1 ? initialFrame : postClickFrame
+            },
+            audioStartHook: {},
+            clickActionHook: { _, _, _, _ in },
+            moveActionHook: { _ in },
+            postActionSleepHook: { _ in }
+        )
+
+        session.submitTextPrompt("Click and wait")
+        let initialSent = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(initialSent)
+
+        // Batch 1: pointer click with SKYDIVE_POINTER_MARKER=1 annotates JPEG AND must still record SleepScreenSnapshot.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("move 220,140\nclick\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let cont1Sent = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(cont1Sent)
+
+        let cont1 = await transport.userTexts[1]
+        let annotatedJPEG = try XCTUnwrap(cont1.attachedJPEG)
+        XCTAssertNotEqual(annotatedJPEG, postClickOriginalBytes, "SKYDIVE_POINTER_MARKER=1 must annotate outbound JPEG")
+        let decoded = try decodeRGBABytes(fromJPEG: annotatedJPEG)
+        let redPixels = countMatchingPixels(
+            in: decoded,
+            around: 220,
+            centerY: 140,
+            radius: 26,
+            predicate: { r, g, b in r > 180 && g < 85 && b < 85 }
+        )
+        XCTAssertGreaterThan(redPixels, 80, "Opt-in pointer marker must render red crosshair at (220,140)")
+        XCTAssertTrue(cont1.text.contains("Last pointer: click at (220,140) in picture px"))
+
+        // Batch 2: sleep-only batch on unchanged screen MUST deduplicate even though Batch 1 JPEG was annotated!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("sleep 1000\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let cont2Sent = await waitUntil { await transport.userTexts.count == 3 }
+        XCTAssertTrue(cont2Sent)
+
+        let cont2 = await transport.userTexts[2]
+        XCTAssertTrue(
+            cont2.attachedImages.isEmpty,
+            "SleepScreenSnapshot dedup must omit redundant JPEG after an annotated pointer turn"
+        )
+        XCTAssertTrue(
+            cont2.text.contains("[Screen unchanged after sleep]"),
+            "Expected sleep dedup marker in continuation header, got:\n\(cont2.text)"
+        )
+        XCTAssertFalse(cont2.text.contains("Last pointer:"), "Sleep-only batch must not emit a stale pointer hint")
+    }
+
+    @MainActor
+    func testKeyboardHoldDoesNotMarkPointerBatchOrDrawStaleCrosshair() async throws {
+        // Direct predicate checks for pointer-marker command classification.
+        XCTAssertTrue(DesktopSession.isPointerMarkerCommand(try DesktopCommandSyntax.parseCommandLine("move 100,100")))
+        XCTAssertTrue(DesktopSession.isPointerMarkerCommand(try DesktopCommandSyntax.parseCommandLine("click")))
+        XCTAssertTrue(DesktopSession.isPointerMarkerCommand(try DesktopCommandSyntax.parseCommandLine("hold left")))
+        XCTAssertFalse(DesktopSession.isPointerMarkerCommand(try DesktopCommandSyntax.parseCommandLine("hold cmd")))
+        XCTAssertFalse(DesktopSession.isPointerMarkerCommand(try DesktopCommandSyntax.parseCommandLine("hold shift")))
+
+        let frame = try makeCapturedFrameWithGeometry(
+            displayID: 1,
+            screenWidth: 2560,
+            screenHeight: 1440,
+            imageWidth: 1280,
+            imageHeight: 720,
+            r: 255,
+            g: 255,
+            b: 255,
+            thumbByte: 200
+        )
+        let rawOriginalBytes = Data(frame.jpegData)
+        let transport = RecordingMockTransport()
+        let cfg = EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "1"])
+
+        let session = DesktopSession(
+            state: AppState(),
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            captureFrameHook: { _ in frame },
+            audioStartHook: {},
+            clickActionHook: { _, _, _, _ in },
+            moveActionHook: { _ in },
+            postActionSleepHook: { _ in }
+        )
+
+        session.submitTextPrompt("Click then hold modifier key")
+        let initialSent = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(initialSent)
+
+        // Turn 1: establish cached `lastPointerScreenPoint` at picture (220,140).
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("move 220,140\nclick\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let cont1Sent = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(cont1Sent)
+        XCTAssertNotNil(session.lastPointerScreenPoint)
+        let cont1JPEG = await transport.userTexts[1].attachedJPEG
+        XCTAssertNotEqual(cont1JPEG, rawOriginalBytes)
+
+        // Turn 2: pure keyboard `hold cmd` + `release` must NOT mark pointer batch or draw stale crosshair.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("hold cmd\nrelease\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let cont2Sent = await waitUntil { await transport.userTexts.count == 3 }
+        XCTAssertTrue(cont2Sent)
+
+        let cont2 = await transport.userTexts[2]
+        let cont2JPEG = try XCTUnwrap(cont2.attachedJPEG)
+        XCTAssertEqual(cont2JPEG, rawOriginalBytes, "Keyboard `hold cmd` must not draw a stale crosshair")
+        let decoded = try decodeRGBABytes(fromJPEG: cont2JPEG)
+        let redPixels = countMatchingPixels(
+            in: decoded,
+            around: 220,
+            centerY: 140,
+            radius: 26,
+            predicate: { r, g, b in r > 180 && g < 85 && b < 85 }
+        )
+        XCTAssertEqual(redPixels, 0, "Expected zero red crosshair pixels after pure keyboard hold")
+        XCTAssertFalse(cont2.text.contains("Last pointer:"), "Keyboard `hold cmd` must not emit a Last pointer hint")
+    }
+
+    @MainActor
+    func testOutOfDisplayPointerIsNotClampedToEdgeDuringCrossDisplayPeek() async throws {
+        let mainID = CGMainDisplayID()
+        let secondaryID = mainID &+ 200
+        let display1Rect = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let display2Rect = CGRect(x: 1512, y: 0, width: 1920, height: 1080)
+        let displays = [
+            DisplayDescriptor(displayID: mainID, bounds: display1Rect, backingScaleFactor: 2.0, isMain: true, name: "Main"),
+            DisplayDescriptor(displayID: secondaryID, bounds: display2Rect, backingScaleFactor: 2.0, isMain: false, name: "External")
+        ]
+
+        let frame1 = try makeCapturedFrameWithGeometry(
+            displayID: mainID,
+            originX: Double(display1Rect.origin.x),
+            originY: Double(display1Rect.origin.y),
+            screenWidth: Double(display1Rect.width),
+            screenHeight: Double(display1Rect.height),
+            imageWidth: 1280,
+            imageHeight: 831,
+            r: 255,
+            g: 255,
+            b: 255,
+            thumbByte: 180
+        )
+        let frame2 = try makeCapturedFrameWithGeometry(
+            displayID: secondaryID,
+            originX: Double(display2Rect.origin.x),
+            originY: Double(display2Rect.origin.y),
+            screenWidth: Double(display2Rect.width),
+            screenHeight: Double(display2Rect.height),
+            imageWidth: 1280,
+            imageHeight: 720,
+            r: 255,
+            g: 255,
+            b: 255,
+            thumbByte: 210
+        )
+        let frame2OriginalBytes = Data(frame2.jpegData)
+
+        let coordinatorBox = SharedLockedBox<MultiDisplayCoordinator?>(nil)
+        let physicalDisplayBox = SharedLockedBox<CGDirectDisplayID>(mainID)
+        let transport = RecordingMockTransport()
+        let state = AppState()
+        state.singleDisplayMode = false
+        state.followsDisplays = true
+        let cfg = EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "1"])
+        let eventsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-peek-telemetry-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: eventsURL) }
+        let telemetry = TelemetryLogger(
+            config: cfg,
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: false,
+            eventsFileURL: eventsURL
+        )
+
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: telemetry,
+            actionGate: ActionGate(),
+            captureFrameHook: { _ in
+                let fence = coordinatorBox.value?.snapshot()
+                let targetID = fence?.pendingDisplayID ?? fence?.activeDisplayID ?? mainID
+                return targetID == secondaryID ? frame2 : frame1
+            },
+            audioStartHook: {},
+            clickActionHook: { _, _, _, _ in },
+            moveActionHook: { pt in
+                physicalDisplayBox.value = display2Rect.contains(pt) ? secondaryID : mainID
+            },
+            postActionSleepHook: { _ in }
+        )
+        coordinatorBox.value = session.multiDisplayCoordinator
+        session.onlineDisplaysProvider = { displays }
+        session.physicalCursorDisplayProvider = { physicalDisplayBox.value }
+
+        session.submitTextPrompt("Click Display 1 then peek Display 2")
+        let initialSent = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(initialSent)
+
+        // Initial capture includes the multi-display thumbnail strip.
+        let layout = try XCTUnwrap(session.lastMultiDisplayLayout)
+        let thumb2 = try XCTUnwrap(layout.thumbnails.first(where: { $0.displayID == secondaryID }))
+        let thumbX = Int(thumb2.slotRect.midX.rounded())
+        let thumbY = Int(thumb2.slotRect.midY.rounded())
+
+        // Turn 1: click on Display 1 (sets `lastPointerScreenPoint` on Display 1 AND `hadPointerCommandInBatch = true`),
+        // then hover Display 2's bottom thumbnail and click to peek Display 2 in the same batch.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("move 220,140\nclick\nmove \(thumbX),\(thumbY)\nclick\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let cont1Sent = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(cont1Sent)
+        XCTAssertTrue(state.isPeekingDisplay)
+
+        let ptrOnDisplay1 = try XCTUnwrap(session.lastPointerScreenPoint)
+        XCTAssertTrue(display1Rect.contains(ptrOnDisplay1))
+        XCTAssertFalse(display2Rect.contains(ptrOnDisplay1))
+
+        // Direct guard check: even with an explicit pointer screen point and `SKYDIVE_POINTER_MARKER=1`,
+        // an out-of-bounds pointer on Display 1 must never be clamped onto Display 2's edge.
+        let unannotatedDisplay2 = session.annotateOutboundJPEGIfNeeded(for: frame2, pointerScreenPoint: ptrOnDisplay1)
+        XCTAssertEqual(unannotatedDisplay2, frame2OriginalBytes, "Out-of-bounds pointer must not draw a clamped edge crosshair")
+        XCTAssertNil(
+            DesktopSession.formatLastPointerHint(
+                action: .click,
+                screenPoint: ptrOnDisplay1,
+                geometry: frame2.geometry
+            ),
+            "Out-of-bounds pointer must not produce a Last pointer hint"
+        )
+
+        // End-to-end cross-display Peek continuation: Display 2 main view (y in 0..<720) must have
+        // zero edge-clamped red crosshair pixels and no out-of-bounds Last pointer hint.
+        let cont1 = await transport.userTexts[1]
+        let cont1JPEG = try XCTUnwrap(cont1.attachedJPEG)
+        let decodedPeek = try decodeRGBABytes(fromJPEG: cont1JPEG)
+        var clampedEdgeRedPixels = 0
+        for y in 0..<720 {
+            for x in 0..<30 {
+                let px = pixelRGB(in: decodedPeek, x: x, y: y)
+                if px.r > 180 && px.g < 85 && px.b < 85 {
+                    clampedEdgeRedPixels += 1
+                }
+            }
+        }
+        XCTAssertEqual(clampedEdgeRedPixels, 0, "Cross-display Peek must not clamp Display 1 pointer onto Display 2's left edge")
+        XCTAssertFalse(
+            cont1.text.contains("Last pointer:"),
+            "Cross-display Peek must not emit an out-of-bounds Last pointer hint, got:\n\(cont1.text)"
+        )
+
+        // Verify telemetry logged screen coordinates for real Display 1 pointer steps,
+        // but NOT for thumbnail hover (`thumbnail_pointer`) or thumbnail peek (`thumbnail_peek`).
+        let jsonl = try String(contentsOf: eventsURL, encoding: .utf8)
+        let toolCalls: [[String: Any]] = jsonl
+            .split(separator: "\n")
+            .compactMap { line in
+                guard let data = line.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      (obj["name"] as? String) == "tool.call" else {
+                    return nil
+                }
+                return obj
+            }
+        XCTAssertEqual(toolCalls.count, 4)
+        XCTAssertNotNil(toolCalls[0]["screen_x"], "Real Display 1 move must log screen_x")
+        XCTAssertNotNil(toolCalls[1]["screen_x"], "Real Display 1 click must log screen_x")
+        XCTAssertNil(toolCalls[2]["screen_x"], "Thumbnail hover must NOT log previous physical cursor screen_x")
+        XCTAssertNil(toolCalls[2]["screen_y"], "Thumbnail hover must NOT log previous physical cursor screen_y")
+        XCTAssertNil(toolCalls[3]["screen_x"], "Thumbnail peek click must NOT log previous physical cursor screen_x")
+        XCTAssertNil(toolCalls[3]["screen_y"], "Thumbnail peek click must NOT log previous physical cursor screen_y")
+
+        // Turn 2: committing a real move inside Display 2's main view DOES emit Display 2 picture-pixel hint
+        // and draws the opt-in crosshair at (640,360).
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("move 640,360\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let cont2Sent = await waitUntil { await transport.userTexts.count == 3 }
+        XCTAssertTrue(cont2Sent)
+        XCTAssertFalse(state.isPeekingDisplay)
+
+        let cont2 = await transport.userTexts[2]
+        XCTAssertTrue(
+            cont2.text.contains("Last pointer: move at (640,360) in picture px"),
+            "Real move committed on Display 2 must emit exact Display 2 picture-pixel hint, got:\n\(cont2.text)"
+        )
+        let cont2JPEG = try XCTUnwrap(cont2.attachedJPEG)
+        let decodedCommit = try decodeRGBABytes(fromJPEG: cont2JPEG)
+        let commitRedPixels = countMatchingPixels(
+            in: decodedCommit,
+            around: 640,
+            centerY: 360,
+            radius: 26,
+            predicate: { r, g, b in r > 180 && g < 85 && b < 85 }
+        )
+        XCTAssertGreaterThan(commitRedPixels, 80, "Opt-in crosshair must render on Display 2 after real pointer commit")
+    }
+
+    @MainActor
+    func testPointerHintEdgeClampingLightweightBatchMetadataAndAtomicCapture() async throws {
+        // 1. Edge clamping: x=2559, y=1439 on a 2560x1440 -> 1280x720 display maps to (1279.5, 719.5),
+        //    which must clamp to valid pixel indices (1279,719) instead of out-of-bounds (1280,720).
+        let scaledGeom = DisplayGeometry(
+            displayID: 1,
+            originX: 0,
+            originY: 0,
+            screenWidth: 2560,
+            screenHeight: 1440,
+            imageWidth: 1280,
+            imageHeight: 720,
+            backingScaleFactor: 2.0
+        )
+        XCTAssertEqual(
+            DesktopSession.formatLastPointerHint(
+                action: .click,
+                screenPoint: CGPoint(x: 2559, y: 1439),
+                geometry: scaledGeom
+            ),
+            "click at (1279,719) in picture px"
+        )
+        XCTAssertEqual(
+            DesktopSession.formatLastPointerHint(
+                action: .move,
+                screenPoint: CGPoint(x: 0, y: 0),
+                geometry: scaledGeom
+            ),
+            "move at (0,0) in picture px"
+        )
+        XCTAssertNil(
+            DesktopSession.formatLastPointerHint(
+                action: .click,
+                screenPoint: CGPoint(x: 2560, y: 1440),
+                geometry: scaledGeom
+            )
+        )
+
+        let offsetGeom = DisplayGeometry(
+            displayID: 2,
+            originX: 100,
+            originY: 50,
+            screenWidth: 2560,
+            screenHeight: 1440,
+            imageWidth: 1280,
+            imageHeight: 720,
+            backingScaleFactor: 2.0
+        )
+        XCTAssertEqual(
+            DesktopSession.formatLastPointerHint(
+                action: .click,
+                screenPoint: CGPoint(x: 100 + 2559, y: 50 + 1439),
+                geometry: offsetGeom
+            ),
+            "click at (1279,719) in picture px"
+        )
+
+        // 2. Multi-frame debug mode (`maxBatchScreenshots: 3`, `SKYDIVE_POINTER_MARKER=1`) with
+        //    non-hook `commandExecutor` path: lightweight `batchScreenshotMetadata` (no CapturedFrame
+        //    retention) preserves picture-px hint, atomic pointer coordinate capture, and sleep dedup.
+        let frame = try makeCapturedFrameWithGeometry(
+            displayID: 1,
+            originX: 0,
+            originY: 0,
+            screenWidth: 2560,
+            screenHeight: 1440,
+            imageWidth: 1280,
+            imageHeight: 720,
+            r: 255,
+            g: 255,
+            b: 255,
+            thumbByte: 200
+        )
+        let transport = RecordingMockTransport()
+        let cfg = EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "1"])
+        let env = DesktopEnvironment(
+            captureFrame: { _ in frame },
+            postActionSleep: { _ in }
+        )
+        let session = DesktopSession(
+            state: AppState(),
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env,
+            maxBatchScreenshots: 3
+        )
+
+        session.submitTextPrompt("Multi-frame click then sleep")
+        let initSent = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(initSent)
+
+        // Batch 1: move + click via default CommandExecutor (no move/click hooks) -> captures mid-batch
+        // screenshot metadata without retaining CapturedFrame, annotates pointer, and emits exact hint.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("move 220,140\nclick\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let cont1Sent = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(cont1Sent)
+
+        let cont1 = await transport.userTexts[1]
+        XCTAssertTrue(
+            cont1.text.contains("Last pointer: click at (220,140) in picture px"),
+            "Atomic pointer capture on CommandExecutor path must emit exact picture-px hint, got:\n\(cont1.text)"
+        )
+        XCTAssertTrue(session.replyState.batchScreenshotMetadata.isEmpty, "replyState.reset must clear batchScreenshotMetadata")
+
+        // Batch 2: sleep-only batch on unchanged screen still deduplicates using the lightweight SleepScreenSnapshot!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("sleep 1000\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let cont2Sent = await waitUntil { await transport.userTexts.count == 3 }
+        XCTAssertTrue(cont2Sent)
+
+        let cont2 = await transport.userTexts[2]
+        XCTAssertTrue(cont2.attachedImages.isEmpty, "Multi-frame lightweight SleepScreenSnapshot must still deduplicate sleep")
+        XCTAssertTrue(cont2.text.contains("[Screen unchanged after sleep]"))
     }
 }

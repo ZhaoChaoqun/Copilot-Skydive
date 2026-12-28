@@ -29,7 +29,7 @@ Run this checklist against the PR diff before merging. Look for silent semantic 
 
 - **`CapturedFrame` fields**: Verify multi-display composition and fallback JPEG re-encoding preserve uncomposed `backdropCGImage` so contrast sampling (`BackdropContrastResolver`) never samples the appended thumbnail strip.
 - **Protocol default extensions**: When adding methods to `RealtimeTransport` or other protocols with default no-op extensions, verify every concrete actor (`ResponsesClient`, `ResponsesVoiceDirectTransport`) actually witnesses the requirement rather than silently falling back to a default no-op.
-- **Config defaults & clamping**: Check `EnvConfig` defaults (`SKYDIVE_OVERLAY_CAPTURABLE=1`, `SKYDIVE_POINTER_MARKER=1`, `SKYDIVE_VAD_MIN_UTTERANCE_PEAK_RMS=0.015`) and confirm tests, docs, and `.env.example` agree.
+- **Config defaults & clamping**: Check `EnvConfig` defaults (`SKYDIVE_OVERLAY_CAPTURABLE=1`, `SKYDIVE_POINTER_MARKER=0`, `SKYDIVE_VAD_MIN_UTTERANCE_PEAK_RMS=0.015`) and confirm tests, docs, and `.env.example` agree.
 
 ## 5. Prompt Cache Safety & App-Agnostic Prompt Invariants
 

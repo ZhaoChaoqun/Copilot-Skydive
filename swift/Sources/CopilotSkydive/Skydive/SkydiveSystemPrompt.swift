@@ -82,6 +82,7 @@ public enum SkydiveSystemPrompt {
         public let heldKeys: [String]
         public let heldMouseButtons: [String]
         public let confirmedCommands: [String]
+        public let lastPointerHint: String?
         public let focusedContextSummary: String?
         public let activeTaskSummary: String?
         public let displayChangeNotice: String?
@@ -107,6 +108,7 @@ public enum SkydiveSystemPrompt {
             heldKeys: [String] = [],
             heldMouseButtons: [String] = [],
             confirmedCommands: [String] = [],
+            lastPointerHint: String? = nil,
             focusedContextSummary: String? = nil,
             activeTaskSummary: String? = nil,
             displayChangeNotice: String? = nil,
@@ -131,6 +133,7 @@ public enum SkydiveSystemPrompt {
             self.heldKeys = heldKeys
             self.heldMouseButtons = heldMouseButtons
             self.confirmedCommands = confirmedCommands
+            self.lastPointerHint = lastPointerHint
             self.focusedContextSummary = focusedContextSummary
             self.activeTaskSummary = activeTaskSummary
             self.displayChangeNotice = displayChangeNotice
@@ -426,6 +429,10 @@ public enum SkydiveSystemPrompt {
 
         if !state.confirmedCommands.isEmpty {
             lines.append("Confirmed commands: \(state.confirmedCommands.joined(separator: "; "))")
+        }
+
+        if let lastPointer = state.lastPointerHint, !lastPointer.isEmpty {
+            lines.append("Last pointer: \(lastPointer)")
         }
 
         if let canvases = state.activeCanvasesSummary, !canvases.isEmpty {
