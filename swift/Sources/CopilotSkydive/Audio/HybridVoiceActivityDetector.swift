@@ -140,6 +140,11 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         /// Hard silence cap (ms) forcing a commit when Smart-Turn keeps predicting incomplete.
         public var smartTurnMaxSilenceMs: Int
 
+        /// Trailing silence duration (ms) at which a tentative cloud ASR commit starts while keeping
+        /// the parallel continuation guard active until `smartTurnMaxSilenceMs` (default `800` ms; `0` disables).
+        /// Active strictly when `smartTurnTentativeCommitMs > smartTurnProbeSilenceMs && smartTurnTentativeCommitMs < smartTurnMaxSilenceMs`.
+        public var smartTurnTentativeCommitMs: Int
+
         /// Speech start probability threshold in `[0, 1]` when a neural `SpeechActivityDetector` (Silero VAD) is active.
         public var sileroStartThreshold: Float
 
@@ -168,6 +173,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         public static let defaultSmartTurnRecheckIntervalMs: Int = EnvConfig.defaultSmartTurnRecheckIntervalMs
         public static let defaultEarlySmartTurnMinSilenceMs: Int = EnvConfig.defaultSmartTurnEarlyMinSilenceMs
         public static let defaultEarlySmartTurnThreshold: Double = EnvConfig.defaultSmartTurnEarlyThreshold
+        public static let defaultSmartTurnTentativeCommitMs: Int = EnvConfig.defaultSmartTurnTentativeCommitMs
         public static let defaultSmartTurnShadowProbesEnabled: Bool = EnvConfig.defaultSmartTurnShadowProbesEnabled
         public static let shadowProbeMilestonesMs: (first: Int, second: Int) = (240, 320)
 
@@ -205,7 +211,8 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             minUtterancePeakRMS: Double = Configuration.defaultMinUtterancePeakRMS,
             earlySmartTurnMinSilenceMs: Int = Configuration.defaultEarlySmartTurnMinSilenceMs,
             earlySmartTurnThreshold: Double? = nil,
-            smartTurnShadowProbesEnabled: Bool = Configuration.defaultSmartTurnShadowProbesEnabled
+            smartTurnShadowProbesEnabled: Bool = Configuration.defaultSmartTurnShadowProbesEnabled,
+            smartTurnTentativeCommitMs: Int = Configuration.defaultSmartTurnTentativeCommitMs
         ) {
             self.sampleRate = max(1, sampleRate)
             self.speechStartThreshold = speechStartThreshold
@@ -234,6 +241,7 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             }
             self.smartTurnShadowProbesEnabled = smartTurnShadowProbesEnabled
             self.smartTurnMaxSilenceMs = max(resolvedProbeSilenceMs, smartTurnMaxSilenceMs)
+            self.smartTurnTentativeCommitMs = max(0, smartTurnTentativeCommitMs)
             let clampedStart = min(1.0, max(0.0, sileroStartThreshold))
             self.sileroStartThreshold = clampedStart
             self.sileroStopThreshold = min(clampedStart, max(0.0, sileroStopThreshold))
@@ -250,6 +258,13 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         /// Whether stepped early Smart-Turn probing is active (`0 < earlySmartTurnMinSilenceMs < smartTurnProbeSilenceMs`).
         public var hasEarlySteppedProbe: Bool {
             earlySmartTurnMinSilenceMs > 0 && earlySmartTurnMinSilenceMs < smartTurnProbeSilenceMs
+        }
+
+        /// Whether decoupled tentative ASR commit + parallel continuation guard is active
+        /// (`smartTurnProbeSilenceMs < smartTurnTentativeCommitMs < smartTurnMaxSilenceMs`).
+        public var hasTentativeCommit: Bool {
+            smartTurnTentativeCommitMs > smartTurnProbeSilenceMs
+                && smartTurnTentativeCommitMs < smartTurnMaxSilenceMs
         }
 
         /// Effective standard threshold in `[0, 1]` applied from `smartTurnProbeSilenceMs` onward.
@@ -389,6 +404,19 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         /// `true` when a completed utterance met `minSpeechMs` but was rejected before commit because
         /// `utteranceMetrics.peakRMS < configuration.minUtterancePeakRMS`.
         public let rejectedAsFarField: Bool
+        /// `true` when trailing silence reached `smartTurnTentativeCommitMs` while Smart-Turn was still holding
+        /// and near-field RMS floor passed: client should commit segment 1's audio to ASR immediately while
+        /// keeping the parallel continuation guard active up to `smartTurnMaxSilenceMs`.
+        public let shouldTentativeCommit: Bool
+        /// `true` when a previously tentatively committed utterance finalized (`didEndSpeech == true`,
+        /// `shouldCommit == true`) via Smart-Turn flip, `smartTurnMaxSilenceMs`, `maxTurnSeconds`, or
+        /// `forceEndTurn()`: client must promote the tentative commit without sending a duplicate commit.
+        public let didPromoteTentativeCommit: Bool
+        /// `true` when voiced speech resumed inside the `[smartTurnTentativeCommitMs, smartTurnMaxSilenceMs)`
+        /// continuation guard window, starting a new ASR segment for the same logical utterance.
+        public let didContinueAfterTentativeCommit: Bool
+        /// Trailing silence duration (ms) right before speech resumed when `didContinueAfterTentativeCommit == true`.
+        public let tentativeResumePauseMs: Double?
 
         public init(
             rms: Double,
@@ -409,7 +437,11 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             discardedSpeechMs: Double? = nil,
             minSpeechThresholdMs: Int? = nil,
             utteranceMetrics: SpeechUtteranceMetrics? = nil,
-            rejectedAsFarField: Bool = false
+            rejectedAsFarField: Bool = false,
+            shouldTentativeCommit: Bool = false,
+            didPromoteTentativeCommit: Bool = false,
+            didContinueAfterTentativeCommit: Bool = false,
+            tentativeResumePauseMs: Double? = nil
         ) {
             self.rms = rms
             self.dBFS = dBFS
@@ -430,6 +462,10 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             self.minSpeechThresholdMs = minSpeechThresholdMs
             self.utteranceMetrics = utteranceMetrics
             self.rejectedAsFarField = rejectedAsFarField
+            self.shouldTentativeCommit = shouldTentativeCommit
+            self.didPromoteTentativeCommit = didPromoteTentativeCommit
+            self.didContinueAfterTentativeCommit = didContinueAfterTentativeCommit
+            self.tentativeResumePauseMs = tentativeResumePauseMs
         }
     }
 
@@ -457,11 +493,19 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
     private var nextSmartTurnProbeSilenceMs: Double?
     private var streakShadow240Probe: SmartTurnShadowProbe? = nil
     private var streakShadow320Probe: SmartTurnShadowProbe? = nil
+    private var _tentativeCommitActive: Bool = false
+    private var tentativeGuardPreRoll: [Data] = []
 
     public var isSpeaking: Bool {
         lock.lock()
         defer { lock.unlock() }
         return _isSpeaking
+    }
+
+    public var isTentativeCommitActive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _tentativeCommitActive
     }
 
     public var speechDurationMs: Double {
@@ -686,6 +730,10 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         var shouldCommit = false
         var shouldClearBuffer = false
         var rejectedAsFarField = false
+        var shouldTentativeCommit = false
+        var didPromoteTentativeCommit = false
+        var didContinueAfterTentativeCommit = false
+        var tentativeResumePauseMs: Double? = nil
         var discardedSpeechMs: Double? = nil
         var minSpeechThresholdMs: Int? = nil
         var utteranceMetrics: SpeechUtteranceMetrics? = nil
@@ -796,16 +844,37 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
                 if _trailingSilenceMs > 0 {
                     smartTurnShadowTelemetry = takeStreakShadowTelemetryLocked(didResume: true)
                 }
-                _speechDurationMs += chunkDurationMs
+                if _tentativeCommitActive {
+                    didContinueAfterTentativeCommit = true
+                    tentativeResumePauseMs = _trailingSilenceMs
+                    _tentativeCommitActive = false
+                    chunksToSend.reserveCapacity(tentativeGuardPreRoll.count + 1)
+                    chunksToSend.append(contentsOf: tentativeGuardPreRoll)
+                    tentativeGuardPreRoll.removeAll(keepingCapacity: true)
+                    // Segment 1 was already committed to ASR; reset segment-level speech duration &
+                    // RMS stats so segment 2 is independently validated for minSpeechMs/far-field,
+                    // while `_turnDurationMs` and `turnAudioBuffer` remain cumulative across hops.
+                    _speechDurationMs = chunkDurationMs
+                    utterancePeakRMS = rms
+                    utteranceRMSSum = rms
+                    utteranceSpeechFrameCount = 1
+                } else {
+                    _speechDurationMs += chunkDurationMs
+                    utterancePeakRMS = max(utterancePeakRMS, rms)
+                    utteranceRMSSum += rms
+                    utteranceSpeechFrameCount += 1
+                }
                 _trailingSilenceMs = 0
-                utterancePeakRMS = max(utterancePeakRMS, rms)
-                utteranceRMSSum += rms
-                utteranceSpeechFrameCount += 1
                 nextSmartTurnProbeSilenceMs = initialSmartTurnProbeSilenceMsLocked()
+                chunksToSend.append(pcmData)
             } else {
                 _trailingSilenceMs += chunkDurationMs
+                if _tentativeCommitActive {
+                    appendTentativeGuardPreRollLocked(pcmData)
+                } else {
+                    chunksToSend.append(pcmData)
+                }
             }
-            chunksToSend.append(pcmData)
             if predictor != nil {
                 turnAudioBuffer.append(pcm16Data: pcmData)
             }
@@ -824,7 +893,11 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             utteranceMetrics = metrics
             didEndSpeech = true
             measuredEndpointLatencyMs = endpointLatency
-            if _speechDurationMs < Double(activeMinSpeechMs) {
+            if _tentativeCommitActive {
+                didPromoteTentativeCommit = true
+                shouldCommit = true
+                chunksToSend.removeAll()
+            } else if _speechDurationMs < Double(activeMinSpeechMs) {
                 shouldClearBuffer = true
                 discardedSpeechMs = _speechDurationMs
                 minSpeechThresholdMs = activeMinSpeechMs
@@ -959,6 +1032,17 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
                             }
                         }
                     }
+
+                    if !didEndSpeech,
+                       !_tentativeCommitActive,
+                       configuration.hasTentativeCommit,
+                       passesNearFieldFloor,
+                       _trailingSilenceMs + epsilon >= Double(configuration.smartTurnTentativeCommitMs) {
+                        _tentativeCommitActive = true
+                        shouldTentativeCommit = true
+                        utteranceMetrics = buildUtteranceMetricsLocked()
+                        measuredEndpointLatencyMs = _trailingSilenceMs + (smartTurnProbe?.inferenceMs ?? 0.0)
+                    }
                 }
             }
         } else {
@@ -987,7 +1071,11 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
             discardedSpeechMs: discardedSpeechMs,
             minSpeechThresholdMs: minSpeechThresholdMs,
             utteranceMetrics: utteranceMetrics,
-            rejectedAsFarField: rejectedAsFarField
+            rejectedAsFarField: rejectedAsFarField,
+            shouldTentativeCommit: shouldTentativeCommit,
+            didPromoteTentativeCommit: didPromoteTentativeCommit,
+            didContinueAfterTentativeCommit: didContinueAfterTentativeCommit,
+            tentativeResumePauseMs: tentativeResumePauseMs
         )
     }
 
@@ -1017,11 +1105,32 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
 
         let minThresholdMs = effectiveMinSpeechMs
         let accumulatedSpeechMs = _speechDurationMs
+        let wasTentativeActive = _tentativeCommitActive
         let metrics = buildUtteranceMetricsLocked()
         let measuredMs = _trailingSilenceMs
         let shadowTelemetry = takeStreakShadowTelemetryLocked(didResume: false)
         resetActiveTurnStateLocked()
         resetNeuralDetectorIfDirtyLocked()
+
+        if wasTentativeActive {
+            return Decision(
+                rms: 0.0,
+                dBFS: -120.0,
+                crestFactor: 0.0,
+                isSpeechFrame: false,
+                isSpeaking: false,
+                didStartSpeech: false,
+                didEndSpeech: true,
+                shouldCommit: true,
+                shouldClearBuffer: false,
+                chunksToSend: [],
+                smartTurnShadowTelemetry: shadowTelemetry,
+                endpointLatencyMs: measuredMs,
+                utteranceMetrics: metrics,
+                rejectedAsFarField: false,
+                didPromoteTentativeCommit: true
+            )
+        }
 
         if accumulatedSpeechMs < Double(minThresholdMs) {
             return Decision(
@@ -1293,6 +1402,8 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         pendingOnsetFrameRMS.removeAll(keepingCapacity: true)
         pendingOnsetDurationMs = 0
         nextSmartTurnProbeSilenceMs = nil
+        _tentativeCommitActive = false
+        tentativeGuardPreRoll.removeAll(keepingCapacity: true)
         resetStreakShadowStateLocked()
         turnAudioBuffer.reset()
     }
@@ -1309,6 +1420,14 @@ public final class HybridVoiceActivityDetector: @unchecked Sendable {
         preRollBuffer.append(chunk)
         while preRollBuffer.count > configuration.preRollChunks {
             preRollBuffer.removeFirst()
+        }
+    }
+
+    private func appendTentativeGuardPreRollLocked(_ chunk: Data) {
+        guard configuration.preRollChunks > 0 else { return }
+        tentativeGuardPreRoll.append(chunk)
+        while tentativeGuardPreRoll.count > configuration.preRollChunks {
+            tentativeGuardPreRoll.removeFirst()
         }
     }
 }

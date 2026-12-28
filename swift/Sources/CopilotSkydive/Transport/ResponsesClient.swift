@@ -1594,6 +1594,8 @@ public actor ResponsesClient: RealtimeTransport {
             && lastSyncedCursorSpeedPreset == cursorSpeedPreset
     }
 
+    public func clearVoiceAudioBuffer() async {}
+
     public func resetConversation(rotateCacheKey: Bool) async {
         resetConversationState(rotateCacheKey: rotateCacheKey, refreshManagedPrompt: managesSystemPrompt)
     }

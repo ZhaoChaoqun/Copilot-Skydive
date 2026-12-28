@@ -600,6 +600,10 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         try await transcriptionClient.clearAudioBuffer()
     }
 
+    public func clearVoiceAudioBuffer() async {
+        try? await clearAudioBuffer()
+    }
+
     public func sendUserText(_ text: String, attachedJPEG: Data? = nil, triggerResponse: Bool = true) async throws {
         let images = attachedJPEG.flatMap { $0.isEmpty ? nil : [ScreenImageAttachment(jpegData: $0)] } ?? []
         try await sendUserText(text, attachedImages: images, triggerResponse: triggerResponse)
@@ -964,6 +968,9 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
 
         case .intermediateHypothesis(let text, let itemID, let metrics):
             if let itemID, !itemID.isEmpty {
+                if let active = activePartialItemID, active != itemID {
+                    partialTranscriptBuffer.reset()
+                }
                 activePartialItemID = itemID
             }
             let combined = partialTranscriptBuffer.applyIntermediate(text)
@@ -974,6 +981,9 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
 
         case .delta(let text, let itemID, let metrics):
             if let itemID, !itemID.isEmpty {
+                if let active = activePartialItemID, active != itemID {
+                    partialTranscriptBuffer.reset()
+                }
                 activePartialItemID = itemID
             }
             let combined = partialTranscriptBuffer.applyDelta(text)

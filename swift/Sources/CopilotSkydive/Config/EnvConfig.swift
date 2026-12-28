@@ -479,6 +479,7 @@ public struct EnvConfig: Sendable {
     public static let defaultSmartTurnRecheckIntervalMs: Int = 80
     public static let defaultSmartTurnEarlyMinSilenceMs: Int = 380
     public static let defaultSmartTurnEarlyThreshold: Double = 0.91
+    public static let defaultSmartTurnTentativeCommitMs: Int = 800
     public static let defaultSmartTurnShadowProbesEnabled: Bool = false
 
     /// Explicit environment override for `SKYDIVE_SMART_TURN_PROBE_SILENCE_MS`, or `nil` when unset/invalid.
@@ -581,6 +582,30 @@ public struct EnvConfig: Sendable {
     /// (`SKYDIVE_SMART_TURN_SHADOW_PROBES`, default `false` opt-in). Never triggers early commits below `380ms`.
     public var smartTurnShadowProbesEnabled: Bool {
         smartTurnShadowProbesEnabledOverride ?? Self.defaultSmartTurnShadowProbesEnabled
+    }
+
+    /// Explicit environment override for `SKYDIVE_SMART_TURN_TENTATIVE_COMMIT_MS`, or `nil` when unset/invalid.
+    /// Accepts `"0"`, `"off"`, `"false"`, `"none"`, or `"disabled"` to disable tentative ASR commits cleanly.
+    public var smartTurnTentativeCommitMsOverride: Int? {
+        guard let raw = self["SKYDIVE_SMART_TURN_TENTATIVE_COMMIT_MS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        switch raw.lowercased() {
+        case "0", "off", "false", "none", "disabled":
+            return 0
+        default:
+            guard let parsed = Int(raw), parsed >= 0 else { return nil }
+            return parsed
+        }
+    }
+
+    /// Trailing silence duration (ms) at which a tentative ASR commit starts while keeping the
+    /// parallel continuation guard active up to `smartTurnMaxSilenceMs`
+    /// (`SKYDIVE_SMART_TURN_TENTATIVE_COMMIT_MS`, default `800`; `0` / `off` / `false` / `disabled` disables).
+    public var smartTurnTentativeCommitMs: Int {
+        smartTurnTentativeCommitMsOverride ?? Self.defaultSmartTurnTentativeCommitMs
     }
     /// Minimum utterance peak linear RMS required for a completed local-VAD utterance to commit to ASR
     /// (`SKYDIVE_VAD_MIN_UTTERANCE_PEAK_RMS`, default `0.015`, clamped to `0.0...0.5`; `0` disables).
