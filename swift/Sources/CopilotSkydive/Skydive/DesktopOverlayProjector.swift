@@ -943,11 +943,16 @@ extension DesktopSession {
 
                 case .polyline:
                     if d.points.count >= 2 {
+                        let hasFill = d.fillColor != nil && d.points.count >= 3
                         desiredShapes.append(DrawnShape(
                             kind: .polyline,
-                            color: DrawnShapeColor.parse(d.strokeColor),
+                            color: DrawnShapeColor.parse(d.strokeColor ?? d.fillColor),
+                            fillColor: hasFill ? d.fillColor.map { DrawnShapeColor.parse($0) } : nil,
+                            hasStroke: d.strokeColor != nil || !hasFill,
                             lineWidth: d.lineWidth,
+                            fillOpacity: hasFill ? 0.55 : 0.0,
                             points: d.points.map { picturePointToScreen($0, in: space) },
+                            closed: hasFill,
                             shapeID: d.id,
                             canvasID: canvasID,
                             attachedAppPID: shapeAttachedPID,

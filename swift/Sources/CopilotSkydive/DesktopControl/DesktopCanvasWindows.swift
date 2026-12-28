@@ -155,6 +155,24 @@ public final class DesktopCanvasWindows: @unchecked Sendable {
         return "\(canvas.id)\(focusTag) \"\(canvas.title)\" (\(x1),\(y1),\(x2),\(y2); \(w)x\(h))"
     }
 
+    /// Clamps a canvas rectangle into `bounds` while preserving its exact `(width, height)`
+    /// whenever the size fits inside `bounds`.
+    public static func clampCanvasFrame(_ frame: CGRect, toBounds bounds: CGRect) -> CGRect {
+        guard bounds.width.isFinite, bounds.height.isFinite,
+              bounds.width > 0, bounds.height > 0,
+              frame.origin.x.isFinite, frame.origin.y.isFinite,
+              frame.width.isFinite, frame.height.isFinite else {
+            return frame
+        }
+        let clampedW = min(max(1.0, frame.width), bounds.width)
+        let clampedH = min(max(1.0, frame.height), bounds.height)
+        let maxX = bounds.maxX - clampedW
+        let maxY = bounds.maxY - clampedH
+        let clampedX = min(max(frame.minX, bounds.minX), maxX)
+        let clampedY = min(max(frame.minY, bounds.minY), maxY)
+        return CGRect(x: clampedX, y: clampedY, width: clampedW, height: clampedH)
+    }
+
     private func validateCanvasCoordinates(x1: Double, y1: Double, x2: Double, y2: Double, pictureSize: CGSize) throws -> CGRect {
         guard x1.isFinite, y1.isFinite, x2.isFinite, y2.isFinite else {
             throw DesktopControlError.absoluteCoordinatesOutOfPicture
@@ -172,6 +190,48 @@ public final class DesktopCanvasWindows: @unchecked Sendable {
             height: max(100, abs(y2 - y1))
         )
     }
+
+    private func validateCanvasOrigin(
+        x: Double,
+        y: Double,
+        preservingSize size: CGSize,
+        pictureSize: CGSize
+    ) throws -> CGRect {
+        guard x.isFinite, y.isFinite else {
+            throw DesktopControlError.absoluteCoordinatesOutOfPicture
+        }
+        let maxW = max(1.0, Double(pictureSize.width))
+        let maxH = max(1.0, Double(pictureSize.height))
+        guard x >= 0, y >= 0, x <= maxW, y <= maxH else {
+            throw DesktopControlError.absoluteCoordinatesOutOfPicture
+        }
+        let preservedW = min(max(1.0, Double(size.width)), maxW)
+        let preservedH = min(max(1.0, Double(size.height)), maxH)
+        let raw = CGRect(x: x, y: y, width: preservedW, height: preservedH)
+        return Self.clampCanvasFrame(raw, toBounds: CGRect(x: 0, y: 0, width: maxW, height: maxH))
+    }
+
+    private func validateCanvasResizeDimensions(
+        width: Double,
+        height: Double,
+        preservingOrigin origin: CGPoint,
+        pictureSize: CGSize
+    ) throws -> CGRect {
+        guard width.isFinite, height.isFinite else {
+            throw DesktopControlError.absoluteCoordinatesOutOfPicture
+        }
+        let maxW = max(1.0, Double(pictureSize.width))
+        let maxH = max(1.0, Double(pictureSize.height))
+        guard width > 0, height > 0, width <= maxW, height <= maxH else {
+            throw DesktopControlError.absoluteCoordinatesOutOfPicture
+        }
+        let resolvedW = min(max(120.0, width), maxW)
+        let resolvedH = min(max(100.0, height), maxH)
+        let raw = CGRect(x: Double(origin.x), y: Double(origin.y), width: resolvedW, height: resolvedH)
+        return Self.clampCanvasFrame(raw, toBounds: CGRect(x: 0, y: 0, width: maxW, height: maxH))
+    }
+
+    private static let allowedCanvasIDCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789_-")
 
     /// Executes `canvas` or `canvas.list` commands (`create`, `open`, `focus`, `close`, `move`, `resize`, `list`).
     public func handle(command: SkydiveAppEvent.Command, activeDisplayID overrideDisplayID: CGDirectDisplayID? = nil) throws -> String {
@@ -234,46 +294,121 @@ public final class DesktopCanvasWindows: @unchecked Sendable {
             guard let updated else { throw DesktopControlError.targetWindowNotVisible }
             return "Renamed canvas \(Self.formattedSummary(for: updated))."
 
-        case .move, .resize, .open:
-            // open / create / update / move / resize
-            let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789_-")
-            if let rawID, !rawID.isEmpty {
-                guard rawID.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
-                    throw DesktopControlError.invalidCommandArgument("Canvas ID must match [a-z0-9_-].")
-                }
-            }
-            let currentPictureSize = pictureSize
-            let rect: CGRect = try {
+        case .move:
+            let moved = try updateExistingCanvas(
+                rawID: rawID,
+                overrideDisplayID: overrideDisplayID,
+                rawTitle: command.placement?.title ?? command.text
+            ) { existing, currentPictureSize in
                 if let pl = command.placement {
                     let hasAnyCoord = pl.x1 != nil || pl.y1 != nil || pl.x2 != nil || pl.y2 != nil
                     if hasAnyCoord {
-                        guard let x1 = pl.x1, let y1 = pl.y1, let x2 = pl.x2, let y2 = pl.y2 else {
-                            throw DesktopControlError.absoluteCoordinatesOutOfPicture
+                        if let x1 = pl.x1, let y1 = pl.y1, let x2 = pl.x2, let y2 = pl.y2 {
+                            return try validateCanvasCoordinates(x1: x1, y1: y1, x2: x2, y2: y2, pictureSize: currentPictureSize)
                         }
-                        return try validateCanvasCoordinates(x1: x1, y1: y1, x2: x2, y2: y2, pictureSize: currentPictureSize)
+                        if let x1 = pl.x1, let y1 = pl.y1, pl.x2 == nil, pl.y2 == nil {
+                            return try validateCanvasOrigin(
+                                x: x1,
+                                y: y1,
+                                preservingSize: existing.frame.size,
+                                pictureSize: currentPictureSize
+                            )
+                        }
+                        throw DesktopControlError.absoluteCoordinatesOutOfPicture
                     }
                 }
                 if let p1 = command.point, let p2 = command.secondaryPoint {
                     return try validateCanvasCoordinates(x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, pictureSize: currentPictureSize)
                 }
-                return CGRect(x: 160, y: 120, width: 720, height: 520)
-            }()
+                if let p1 = command.point {
+                    return try validateCanvasOrigin(
+                        x: p1.x,
+                        y: p1.y,
+                        preservingSize: existing.frame.size,
+                        pictureSize: currentPictureSize
+                    )
+                }
+                throw DesktopControlError.invalidCommandArgument("Use canvas move id <ID> X,Y or X1,Y1,X2,Y2.")
+            }
+            return "Moved canvas \(Self.formattedSummary(for: moved))."
+
+        case .resize:
+            let resized = try updateExistingCanvas(
+                rawID: rawID,
+                overrideDisplayID: overrideDisplayID,
+                rawTitle: command.placement?.title ?? command.text
+            ) { existing, currentPictureSize in
+                if let pl = command.placement {
+                    let hasAnyCoord = pl.x1 != nil || pl.y1 != nil || pl.x2 != nil || pl.y2 != nil
+                    if hasAnyCoord {
+                        if let x1 = pl.x1, let y1 = pl.y1, let x2 = pl.x2, let y2 = pl.y2 {
+                            return try validateCanvasCoordinates(x1: x1, y1: y1, x2: x2, y2: y2, pictureSize: currentPictureSize)
+                        }
+                        if let w = pl.x1, let h = pl.y1, pl.x2 == nil, pl.y2 == nil {
+                            return try validateCanvasResizeDimensions(
+                                width: w,
+                                height: h,
+                                preservingOrigin: existing.frame.origin,
+                                pictureSize: currentPictureSize
+                            )
+                        }
+                        throw DesktopControlError.absoluteCoordinatesOutOfPicture
+                    }
+                }
+                if let p1 = command.point, let p2 = command.secondaryPoint {
+                    return try validateCanvasCoordinates(x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, pictureSize: currentPictureSize)
+                }
+                throw DesktopControlError.invalidCommandArgument("Use canvas resize id <ID> W,H or X1,Y1,X2,Y2.")
+            }
+            return "Resized canvas \(Self.formattedSummary(for: resized))."
+
+        case .open:
+            if let rawID, !rawID.isEmpty {
+                guard rawID.unicodeScalars.allSatisfy({ Self.allowedCanvasIDCharacters.contains($0) }) else {
+                    throw DesktopControlError.invalidCommandArgument("Canvas ID must match [a-z0-9_-].")
+                }
+            }
             let rawTitle = (command.placement?.title ?? command.text)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
 
-            let opened: Canvas = lock.withLock {
+            let opened: Canvas = try lock.withLock {
+                let currentPictureSize = _pictureSize
                 let id = (rawID?.isEmpty == false) ? rawID! : "canvas_\(nextZOrder)"
                 let existing = windowsByID[id]?.canvas
-                let title = (rawTitle?.isEmpty == false) ? rawTitle! : (existing?.title ?? id)
-                let resolvedDisplayID: CGDirectDisplayID = {
-                    if let overrideDisplayID, overrideDisplayID != 0 {
-                        return overrideDisplayID
+                let existingSize = existing?.frame.size ?? CGSize(width: 720, height: 520)
+                let rect: CGRect = try {
+                    if let pl = command.placement {
+                        let hasAnyCoord = pl.x1 != nil || pl.y1 != nil || pl.x2 != nil || pl.y2 != nil
+                        if hasAnyCoord {
+                            if let x1 = pl.x1, let y1 = pl.y1, let x2 = pl.x2, let y2 = pl.y2 {
+                                return try validateCanvasCoordinates(x1: x1, y1: y1, x2: x2, y2: y2, pictureSize: currentPictureSize)
+                            }
+                            if let x1 = pl.x1, let y1 = pl.y1, pl.x2 == nil, pl.y2 == nil {
+                                return try validateCanvasOrigin(
+                                    x: x1,
+                                    y: y1,
+                                    preservingSize: existingSize,
+                                    pictureSize: currentPictureSize
+                                )
+                            }
+                            throw DesktopControlError.absoluteCoordinatesOutOfPicture
+                        }
                     }
-                    if _activeDisplayID != 0 {
-                        return _activeDisplayID
+                    if let p1 = command.point, let p2 = command.secondaryPoint {
+                        return try validateCanvasCoordinates(x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, pictureSize: currentPictureSize)
                     }
-                    return existing?.displayID ?? 0
+                    if let p1 = command.point {
+                        return try validateCanvasOrigin(
+                            x: p1.x,
+                            y: p1.y,
+                            preservingSize: existingSize,
+                            pictureSize: currentPictureSize
+                        )
+                    }
+                    return CGRect(x: 160, y: 120, width: 720, height: 520)
                 }()
+                let title = (rawTitle?.isEmpty == false) ? rawTitle! : (existing?.title ?? id)
+                let resolvedDisplayID = resolveDisplayIDLocked(override: overrideDisplayID, fallback: existing?.displayID ?? 0)
                 let canvas = Canvas(
                     id: id,
                     title: title,
@@ -286,6 +421,52 @@ public final class DesktopCanvasWindows: @unchecked Sendable {
             }
             return "Opened canvas \(Self.formattedSummary(for: opened))."
         }
+    }
+
+    private func updateExistingCanvas(
+        rawID: String?,
+        overrideDisplayID: CGDirectDisplayID?,
+        rawTitle: String?,
+        resolveRect: (Canvas, CGSize) throws -> CGRect
+    ) throws -> Canvas {
+        if let rawID, !rawID.isEmpty {
+            guard rawID.unicodeScalars.allSatisfy({ Self.allowedCanvasIDCharacters.contains($0) }) else {
+                throw DesktopControlError.invalidCommandArgument("Canvas ID must match [a-z0-9_-].")
+            }
+        }
+        let trimmedTitle = rawTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try lock.withLock {
+            let targetID = (rawID?.isEmpty == false) ? rawID : activeCanvasID
+            guard let id = targetID, !id.isEmpty,
+                  let existing = windowsByID[id]?.canvas else {
+                throw DesktopControlError.targetWindowNotVisible
+            }
+            let rect = try resolveRect(existing, _pictureSize)
+            let title = (trimmedTitle?.isEmpty == false) ? trimmedTitle! : existing.title
+            let resolvedDisplayID = resolveDisplayIDLocked(override: overrideDisplayID, fallback: existing.displayID)
+            let canvas = Canvas(
+                id: id,
+                title: title,
+                frame: rect,
+                isFocused: true,
+                displayID: resolvedDisplayID
+            )
+            bringToFrontLocked(id: id, canvas: canvas)
+            return windowsByID[id]?.canvas ?? canvas
+        }
+    }
+
+    private func resolveDisplayIDLocked(
+        override overrideDisplayID: CGDirectDisplayID?,
+        fallback: CGDirectDisplayID
+    ) -> CGDirectDisplayID {
+        if let overrideDisplayID, overrideDisplayID != 0 {
+            return overrideDisplayID
+        }
+        if _activeDisplayID != 0 {
+            return _activeDisplayID
+        }
+        return fallback
     }
 
     public func closeAll() {

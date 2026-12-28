@@ -853,13 +853,14 @@ internal struct DrawnShapeOverlayView: View {
         case .polyline:
             let localPoints = (shape.points ?? []).map { geometry.localPoint(fromCG: $0) }
             if localPoints.count >= 2 {
+                let isClosed = shape.closed || (shape.fillColor != nil && localPoints.count >= 3)
                 let vectorShape = PolylineVectorShape(
                     points: localPoints,
-                    closed: shape.closed,
+                    closed: isClosed,
                     smooth: shape.smooth
                 )
                 ZStack {
-                    if shape.closed && shape.fillOpacity > 0.001 {
+                    if isClosed && shape.fillOpacity > 0.001 {
                         vectorShape
                             .fill(effectiveFillColor.opacity(shape.fillOpacity * fillProgress))
                     }

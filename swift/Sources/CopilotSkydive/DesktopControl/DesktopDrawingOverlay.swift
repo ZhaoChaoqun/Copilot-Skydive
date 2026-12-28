@@ -360,12 +360,20 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
             for p in pts { try validatePointInPicture(p) }
             let distinct = Set(pts.map { "\(Int($0.x.rounded())),\(Int($0.y.rounded()))" })
             guard distinct.count >= 2 else { throw DesktopControlError.drawingSyntax(kind: "polyline") }
+            if style.fillColor != nil {
+                guard pts.count >= 3, distinct.count >= 3 else {
+                    throw DesktopControlError.invalidCommandArgument(
+                        "Filled polyline requires at least 3 distinct points. \(DesktopControlError.drawingUsageHint(for: "polyline"))"
+                    )
+                }
+            }
             drawing = DesktopDrawing(
                 id: drawingID,
                 kind: .polyline,
                 targetCanvasID: canvasName,
                 points: pts.map { CGPoint(x: $0.x, y: $0.y) },
                 strokeColor: style.strokeColor ?? style.color,
+                fillColor: style.fillColor,
                 lineWidth: CGFloat(style.width ?? 3.0),
                 trackFace: trackFace,
                 ownerPID: pinnedOwnerPID
