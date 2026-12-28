@@ -105,7 +105,34 @@ public enum InkCloseHitTester {
     private enum ShapeGeometry {
         case segments([CGPoint], closed: Bool)
         case disk(center: CGPoint, radius: CGFloat)
+        case ring(center: CGPoint, radius: CGFloat)
         case box(CGRect)
+    }
+
+    private static func rectBorderPoints(_ rect: CGRect) -> [CGPoint] {
+        [
+            CGPoint(x: rect.minX, y: rect.minY),
+            CGPoint(x: rect.maxX, y: rect.minY),
+            CGPoint(x: rect.maxX, y: rect.maxY),
+            CGPoint(x: rect.minX, y: rect.maxY),
+        ]
+    }
+
+    private static func translating(_ geom: ShapeGeometry, by delta: CGSize) -> ShapeGeometry {
+        guard delta != .zero else { return geom }
+        switch geom {
+        case .segments(let pts, let closed):
+            return .segments(
+                pts.map { CGPoint(x: $0.x + delta.width, y: $0.y + delta.height) },
+                closed: closed
+            )
+        case .disk(let c, let r):
+            return .disk(center: CGPoint(x: c.x + delta.width, y: c.y + delta.height), radius: r)
+        case .ring(let c, let r):
+            return .ring(center: CGPoint(x: c.x + delta.width, y: c.y + delta.height), radius: r)
+        case .box(let rect):
+            return .box(rect.offsetBy(dx: delta.width, dy: delta.height))
+        }
     }
 
     private static func sampledArcPoints(
@@ -129,15 +156,23 @@ public enum InkCloseHitTester {
         return pts
     }
 
-    private static func geometry(for shape: DrawnShape) -> ShapeGeometry {
+    /// Geometry used for spatial Union-Find clustering: hollow circles (`fillColor == nil`) use
+    /// their ring perimeter and hollow boxes/rects (`fillColor == nil`) use their 4 border segments
+    /// so a large hollow outline never swallows unrelated interior drawings far from its edges.
+    private static func clusteringGeometry(for shape: DrawnShape) -> ShapeGeometry {
         switch shape.kind {
         case .circle:
             if let c = shape.center, let r = shape.radius {
-                return .disk(center: c, radius: max(0, r))
+                let radius = max(0, r)
+                return shape.fillColor != nil
+                    ? .disk(center: c, radius: radius)
+                    : .ring(center: c, radius: radius)
             }
-            return .box(shape.screenBounds)
+            let r = shape.screenBounds
+            return shape.fillColor != nil ? .box(r) : .segments(rectBorderPoints(r), closed: true)
         case .rect:
-            return .box(shape.rect ?? shape.screenBounds)
+            let r = shape.rect ?? shape.screenBounds
+            return shape.fillColor != nil ? .box(r) : .segments(rectBorderPoints(r), closed: true)
         case .line, .arrow:
             if let s = shape.startPoint, let e = shape.endPoint {
                 return .segments([s, e], closed: false)
@@ -145,12 +180,12 @@ public enum InkCloseHitTester {
             if let pts = shape.points, !pts.isEmpty {
                 return .segments(pts, closed: false)
             }
-            return .box(shape.screenBounds)
+            return .segments(rectBorderPoints(shape.screenBounds), closed: true)
         case .polyline, .pen:
             if let pts = shape.points, !pts.isEmpty {
                 return .segments(pts, closed: shape.closed)
             }
-            return .box(shape.screenBounds)
+            return .segments(rectBorderPoints(shape.screenBounds), closed: true)
         case .arc:
             if let c = shape.center, let r = shape.radius {
                 return .segments(
@@ -163,7 +198,21 @@ public enum InkCloseHitTester {
                     closed: false
                 )
             }
+            return .segments(rectBorderPoints(shape.screenBounds), closed: true)
+        }
+    }
+
+    private static func hitTestGeometry(for shape: DrawnShape) -> ShapeGeometry {
+        switch shape.kind {
+        case .circle:
+            if let c = shape.center, let r = shape.radius {
+                return .disk(center: c, radius: max(0, r))
+            }
             return .box(shape.screenBounds)
+        case .rect:
+            return .box(shape.rect ?? shape.screenBounds)
+        case .line, .arrow, .polyline, .pen, .arc:
+            return clusteringGeometry(for: shape)
         }
     }
 
@@ -273,9 +322,42 @@ public enum InkCloseHitTester {
         )
     }
 
+    private static func ringToSegmentDistance(
+        center: CGPoint,
+        radius: CGFloat,
+        _ p0: CGPoint,
+        _ p1: CGPoint
+    ) -> CGFloat {
+        let dMin = sqrt(pointToSegmentDistanceSquared(center, p0, p1))
+        let d0 = hypot(p0.x - center.x, p0.y - center.y)
+        let d1 = hypot(p1.x - center.x, p1.y - center.y)
+        let dMax = max(d0, d1)
+        if dMin <= radius && radius <= dMax {
+            return 0
+        }
+        return dMax < radius ? (radius - dMax) : (dMin - radius)
+    }
+
+    private static func ringToBoxDistance(
+        center: CGPoint,
+        radius: CGFloat,
+        _ rect: CGRect
+    ) -> CGFloat {
+        let dMin = sqrt(pointToRectDistanceSquared(center, rect))
+        var dMax: CGFloat = 0
+        for corner in rectBorderPoints(rect) {
+            dMax = max(dMax, hypot(corner.x - center.x, corner.y - center.y))
+        }
+        if dMin <= radius && radius <= dMax {
+            return 0
+        }
+        return dMax < radius ? (radius - dMax) : (dMin - radius)
+    }
+
     /// Broad-phase AABB filter followed by exact primitive distance across mixed `pen` / `line` /
-    /// `arrow` / `polyline` / `arc` / `circle` / `rect` shapes, preventing long diagonal lines or
-    /// strokes from false-merging with distant shapes inside their empty bounding-box corners.
+    /// `arrow` / `polyline` / `arc` / `circle` (filled disk vs hollow ring) / `rect` (filled box vs
+    /// hollow 4-edge perimeter), preventing both diagonal AABB corners and hollow interiors from
+    /// false-merging with unrelated shapes.
     private static func shapesWithinGap(
         _ geomA: ShapeGeometry,
         rectA: CGRect,
@@ -297,6 +379,37 @@ public enum InkCloseHitTester {
             let dx = c1.x - c2.x
             let dy = c1.y - c2.y
             return (dx * dx + dy * dy) <= limit * limit
+        case (.ring(let c1, let r1), .ring(let c2, let r2)):
+            let d = hypot(c1.x - c2.x, c1.y - c2.y)
+            let dist: CGFloat
+            if d > r1 + r2 {
+                dist = d - (r1 + r2)
+            } else if d < abs(r1 - r2) {
+                dist = abs(r1 - r2) - d
+            } else {
+                dist = 0
+            }
+            return dist <= gap
+        case (.ring(let rc, let rr), .disk(let dc, let dr)),
+             (.disk(let dc, let dr), .ring(let rc, let rr)):
+            let d = hypot(rc.x - dc.x, rc.y - dc.y)
+            let dist: CGFloat
+            if d + dr < rr {
+                dist = rr - (d + dr)
+            } else if d > rr + dr {
+                dist = d - (rr + dr)
+            } else {
+                dist = 0
+            }
+            return dist <= gap
+        case (.ring(let c, let r), .segments(let pts, let closed)),
+             (.segments(let pts, let closed), .ring(let c, let r)):
+            return forEachSegment(in: pts, closed: closed) { p0, p1 in
+                ringToSegmentDistance(center: c, radius: r, p0, p1) <= gap
+            }
+        case (.ring(let c, let r), .box(let boxRect)),
+             (.box(let boxRect), .ring(let c, let r)):
+            return ringToBoxDistance(center: c, radius: r, boxRect) <= gap
         case (.disk(let c, let r), .segments(let pts, let closed)),
              (.segments(let pts, let closed), .disk(let c, let r)):
             let limitSq = (r + gap) * (r + gap)
@@ -323,7 +436,7 @@ public enum InkCloseHitTester {
         }
         let radius = slop + max(1.0, shape.lineWidth * 0.5)
         let radiusSq = radius * radius
-        switch geometry(for: shape) {
+        switch hitTestGeometry(for: shape) {
         case .segments(let pts, let closed):
             return forEachSegment(in: pts, closed: closed) { p0, p1 in
                 pointToSegmentDistanceSquared(point, p0, p1) <= radiusSq
@@ -333,6 +446,8 @@ public enum InkCloseHitTester {
             let dx = point.x - center.x
             let dy = point.y - center.y
             return (dx * dx + dy * dy) <= limit * limit
+        case .ring(let center, let r):
+            return abs(hypot(point.x - center.x, point.y - center.y) - r) <= radius
         case .box(let boxRect):
             return boxRect.insetBy(dx: -slop, dy: -slop).contains(point)
         }
@@ -367,16 +482,18 @@ public enum InkCloseHitTester {
             guard labels.contains(where: { $0.id == id }) else { return nil }
             return activeTarget
         case .inkCluster(let key, _, _, _):
-            guard let live = buildIndexedSpatialClusters(from: shapes, gap: inkClusterGap)
-                .first(where: { $0.cluster.key == key }) else {
+            guard let live = buildIndexedSpatialClusters(
+                from: shapes,
+                gap: inkClusterGap,
+                faceTrackingOffsets: faceTrackingOffsets
+            ).first(where: { $0.cluster.key == key }) else {
                 return nil
             }
-            let resolved = offsetBounds(for: live.memberShapes, faceTrackingOffsets: faceTrackingOffsets)
             return .inkCluster(
                 key: live.cluster.key,
                 shapeIDs: live.cluster.shapeIDs,
-                bounds: resolved.union,
-                strokeBounds: resolved.members
+                bounds: live.cluster.bounds,
+                strokeBounds: live.cluster.strokeBounds
             )
         case .shapeGroup(let key, _, _):
             let explicitMembers = shapes.filter { !isSpatialClusterEligible($0) && clusterKey(for: $0) == key }
@@ -384,13 +501,16 @@ public enum InkCloseHitTester {
                 let resolved = offsetBounds(for: explicitMembers, faceTrackingOffsets: faceTrackingOffsets)
                 return .shapeGroup(key: key, shapeIDs: explicitMembers.map(\.id), bounds: resolved.union)
             }
-            if let singleton = buildIndexedSpatialClusters(from: shapes, gap: inkClusterGap).first(where: {
+            if let singleton = buildIndexedSpatialClusters(
+                from: shapes,
+                gap: inkClusterGap,
+                faceTrackingOffsets: faceTrackingOffsets
+            ).first(where: {
                 $0.memberShapes.count == 1
                     && !isSpatialInkStroke($0.memberShapes[0])
                     && clusterKey(for: $0.memberShapes[0]) == key
             }) {
-                let resolved = offsetBounds(for: singleton.memberShapes, faceTrackingOffsets: faceTrackingOffsets)
-                return .shapeGroup(key: key, shapeIDs: singleton.cluster.shapeIDs, bounds: resolved.union)
+                return .shapeGroup(key: key, shapeIDs: singleton.cluster.shapeIDs, bounds: singleton.cluster.bounds)
             }
             return nil
         }
@@ -422,17 +542,19 @@ public enum InkCloseHitTester {
 
     private static func buildIndexedSpatialClusters(
         from shapes: [DrawnShape],
-        gap: CGFloat
+        gap: CGFloat,
+        faceTrackingOffsets: [String: CGSize] = [:]
     ) -> [IndexedInkCluster] {
         var originalIndices: [Int] = []
         var eligibleShapes: [DrawnShape] = []
         var rects: [CGRect] = []
         var geometries: [ShapeGeometry] = []
         for (idx, shape) in shapes.enumerated() where isSpatialClusterEligible(shape) {
+            let delta = shape.resolvedFaceAnchorID.flatMap { faceTrackingOffsets[$0] } ?? .zero
             originalIndices.append(idx)
             eligibleShapes.append(shape)
-            rects.append(shape.screenBounds)
-            geometries.append(geometry(for: shape))
+            rects.append(shape.screenBounds.offsetBy(dx: delta.width, dy: delta.height))
+            geometries.append(translating(clusteringGeometry(for: shape), by: delta))
         }
         let count = eligibleShapes.count
         guard count > 0 else { return [] }
@@ -525,9 +647,14 @@ public enum InkCloseHitTester {
     /// ascending top-most z-index.
     public static func inkClusters(
         from shapes: [DrawnShape],
-        gap: CGFloat = inkClusterGap
+        gap: CGFloat = inkClusterGap,
+        faceTrackingOffsets: [String: CGSize] = [:]
     ) -> [InkCluster] {
-        buildIndexedSpatialClusters(from: shapes, gap: gap).map(\.cluster)
+        buildIndexedSpatialClusters(
+            from: shapes,
+            gap: gap,
+            faceTrackingOffsets: faceTrackingOffsets
+        ).map(\.cluster)
     }
 
     public static func estimatedLabelBounds(
@@ -701,8 +828,11 @@ public enum InkCloseHitTester {
             }
         }
 
-        var candidates: [ShapeCandidate] = buildIndexedSpatialClusters(from: shapes, gap: inkClusterGap)
-            .map { indexed -> ShapeCandidate in
+        var candidates: [ShapeCandidate] = buildIndexedSpatialClusters(
+            from: shapes,
+            gap: inkClusterGap,
+            faceTrackingOffsets: faceTrackingOffsets
+        ).map { indexed -> ShapeCandidate in
                 if indexed.memberShapes.count == 1,
                    let only = indexed.memberShapes.first,
                    !isSpatialInkStroke(only) {
@@ -922,7 +1052,10 @@ internal final class InkCloseHoverController {
         case .platter(let id, _):
             return platters.contains(where: { $0.id == id })
         case .inkCluster(let key, _, _, _):
-            return InkCloseHitTester.inkClusters(from: shapes).contains(where: { $0.key == key })
+            return InkCloseHitTester.inkClusters(
+                from: shapes,
+                faceTrackingOffsets: state.faceTrackingOffsets
+            ).contains(where: { $0.key == key })
         case .shapeGroup(let key, let ids, _):
             let idSet = Set(ids)
             return shapes.contains(where: { idSet.contains($0.id) || InkCloseHitTester.clusterKey(for: $0) == key })

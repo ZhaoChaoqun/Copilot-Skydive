@@ -1710,7 +1710,8 @@ final class SelectiveClearAndFaceTrackingTests: XCTestCase {
         )
         XCTAssertTrue(state.labels(forCanvas: "board").contains(where: { $0.id == "note" }))
 
-        // 2. Mixed tracked + untracked `inkCluster`: member 0 untracked (`offset = .zero`), member 1 tracked (`+100, +40`).
+        // 2. Mixed tracked + untracked `inkCluster`: member 0 untracked (`offset = .zero`), member 1 tracked (`+20, +12`,
+        //    live edge-to-edge gap ~27.7pt <= 36pt so both stay in the same cluster).
         //    Hit-test close-box bounds MUST translate each member by its OWN face offset (not `memberShapes.first`!).
         let untrackedStroke = DrawnShape(
             kind: .pen,
@@ -1731,13 +1732,13 @@ final class SelectiveClearAndFaceTrackingTests: XCTestCase {
             trackFace: true,
             faceAnchorID: "ink_mix00002"
         )
-        let offsets: [String: CGSize] = ["ink_mix00002": CGSize(width: 100, height: 40)]
+        let offsets: [String: CGSize] = ["ink_mix00002": CGSize(width: 20, height: 12)]
 
-        // Cursor hovering the tracked stroke at its live shifted position `(360, 240)` must hit the cluster
-        // and produce union bounds spanning BOTH untracked `(200..240, 200)` and shifted tracked `(345..380, 240)`.
+        // Cursor hovering the tracked stroke at its live shifted position `(280, 212)` must hit the cluster
+        // and produce union bounds spanning BOTH untracked `(200..240, 200)` and shifted tracked `(265..300, 212)`.
         let hit = try XCTUnwrap(
             InkCloseHitTester.hitTest(
-                cursorCGPoint: CGPoint(x: 360, y: 240),
+                cursorCGPoint: CGPoint(x: 280, y: 212),
                 shapes: [untrackedStroke, trackedStroke],
                 labels: [],
                 platters: [],
@@ -1750,9 +1751,28 @@ final class SelectiveClearAndFaceTrackingTests: XCTestCase {
         }
         XCTAssertEqual(memberBounds.count, 2)
         XCTAssertEqual(memberBounds[0].minX, 200, accuracy: 3.0, "Untracked member 0 must keep its base X")
-        XCTAssertEqual(memberBounds[1].maxX, 380, accuracy: 3.0, "Tracked member 1 must reflect its own +100pt X offset")
-        XCTAssertEqual(memberBounds[1].midY, 240, accuracy: 3.0, "Tracked member 1 must reflect its own +40pt Y offset")
-        XCTAssertGreaterThanOrEqual(unionBounds.maxX, 378, "Cluster union bounds must include member 1's individual face offset")
-        XCTAssertGreaterThanOrEqual(unionBounds.maxY, 238, "Cluster union bounds must include member 1's individual Y offset")
+        XCTAssertEqual(memberBounds[1].maxX, 300, accuracy: 3.0, "Tracked member 1 must reflect its own +20pt X offset")
+        XCTAssertEqual(memberBounds[1].midY, 212, accuracy: 3.0, "Tracked member 1 must reflect its own +12pt Y offset")
+        XCTAssertGreaterThanOrEqual(unionBounds.maxX, 298, "Cluster union bounds must include member 1's individual face offset")
+        XCTAssertGreaterThanOrEqual(unionBounds.maxY, 210, "Cluster union bounds must include member 1's individual Y offset")
+
+        // When the tracked member drifts far away (`+300, +40`, live gap >> 36pt), live-translated
+        // Union-Find separates it cleanly from the stationary stroke at its old origin.
+        let farOffsets: [String: CGSize] = ["ink_mix00002": CGSize(width: 300, height: 40)]
+        let farHit = try XCTUnwrap(
+            InkCloseHitTester.hitTest(
+                cursorCGPoint: CGPoint(x: 560, y: 240),
+                shapes: [untrackedStroke, trackedStroke],
+                labels: [],
+                platters: [],
+                displayBounds: screen,
+                faceTrackingOffsets: farOffsets
+            )
+        )
+        guard case .inkCluster(_, let farIDs, _, let farMemberBounds) = farHit else {
+            return XCTFail("Expected separated .inkCluster hit for far-drifted tracked stroke")
+        }
+        XCTAssertEqual(farIDs, [trackedStroke.id])
+        XCTAssertEqual(farMemberBounds.count, 1)
     }
 }

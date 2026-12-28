@@ -1218,5 +1218,118 @@ final class InkClusterPlatterAndClearTests: XCTestCase {
         XCTAssertFalse(hostView.isOpaque, "InkClosePanel hostingView must be non-opaque")
         XCTAssertNil(hostView.layer?.backgroundColor, "InkClosePanel hostingView layer backgroundColor must be nil")
         XCTAssertEqual(hostView.layer?.isOpaque, false)
+
+        // 7. Playbook B P1 #4: Hollow circle & hollow rectangle use outline perimeter distance (NOT filled interior!).
+        let hollowRing = DrawnShape(
+            kind: .circle,
+            color: .parse("cyan"),
+            fillColor: nil,
+            lineWidth: 4,
+            fillOpacity: 0.0,
+            center: CGPoint(x: 500, y: 500),
+            radius: 150,
+            shapeID: "hollow_ring",
+            displayID: display1
+        )
+        let centerInteriorStroke = DrawnShape(
+            kind: .pen,
+            color: .parse("yellow"),
+            lineWidth: 4,
+            points: [CGPoint(x: 495, y: 500), CGPoint(x: 505, y: 500)], // 145pt from the radius-150 rim!
+            shapeID: "ink_center01",
+            displayID: display1
+        )
+        XCTAssertEqual(
+            InkCloseHitTester.inkClusters(from: [hollowRing, centerInteriorStroke]).count,
+            2,
+            "Hollow radius-150pt circle must NOT swallow an unrelated interior pen stroke >140pt from its rim"
+        )
+        let nearRimStroke = DrawnShape(
+            kind: .pen,
+            color: .parse("pink"),
+            lineWidth: 4,
+            points: [CGPoint(x: 630, y: 500), CGPoint(x: 642, y: 500)], // 8pt from the radius-150 rim!
+            shapeID: "ink_nearrim1",
+            displayID: display1
+        )
+        XCTAssertEqual(
+            InkCloseHitTester.inkClusters(from: [hollowRing, nearRimStroke]).count,
+            1,
+            "Hollow circle must still merge with a stroke within 36pt of its ring perimeter"
+        )
+        let hollowFrame = DrawnShape(
+            kind: .rect,
+            color: .parse("red"),
+            fillColor: nil,
+            lineWidth: 4,
+            fillOpacity: 0.0,
+            rect: CGRect(x: 100, y: 100, width: 600, height: 500),
+            shapeID: "hollow_frame",
+            displayID: display1
+        )
+        let interiorBoxStroke = DrawnShape(
+            kind: .pen,
+            color: .parse("green"),
+            lineWidth: 4,
+            points: [CGPoint(x: 390, y: 350), CGPoint(x: 410, y: 350)], // >=240pt from all 4 border edges!
+            shapeID: "ink_inbox001",
+            displayID: display1
+        )
+        XCTAssertEqual(
+            InkCloseHitTester.inkClusters(from: [hollowFrame, interiorBoxStroke]).count,
+            2,
+            "Hollow rectangle must use its 4 border segments and never swallow an unrelated interior stroke"
+        )
+
+        // 8. Playbook B P1 #5: Active `faceTrackingOffsets` must be applied BEFORE spatial Union-Find clustering
+        //    so a face-tracked shape that moved 300pt away separates from an originally adjacent stationary shape.
+        let stationaryShape = DrawnShape(
+            kind: .pen,
+            color: .parse("cyan"),
+            lineWidth: 4,
+            points: [CGPoint(x: 200, y: 200), CGPoint(x: 240, y: 200)],
+            shapeID: "ink_stat0001",
+            displayID: display1,
+            trackFace: false
+        )
+        let faceTrackedShape = DrawnShape(
+            kind: .pen,
+            color: .parse("magenta"),
+            lineWidth: 4,
+            points: [CGPoint(x: 246, y: 200), CGPoint(x: 286, y: 200)], // 6pt base gap when offset == .zero
+            shapeID: "ink_face0001",
+            displayID: display1,
+            trackFace: true,
+            faceAnchorID: "ink_face0001"
+        )
+        XCTAssertEqual(
+            InkCloseHitTester.inkClusters(from: [stationaryShape, faceTrackedShape], faceTrackingOffsets: [:]).count,
+            1,
+            "Adjacent stationary + face-tracked shapes merge at zero offset"
+        )
+        let driftedOffsets: [String: CGSize] = ["ink_face0001": CGSize(width: 300, height: 0)]
+        let driftedClusters = InkCloseHitTester.inkClusters(
+            from: [stationaryShape, faceTrackedShape],
+            faceTrackingOffsets: driftedOffsets
+        )
+        XCTAssertEqual(
+            driftedClusters.count,
+            2,
+            "Face-tracked shape moved 300pt away must separate from stationary shape at its old origin"
+        )
+        let driftedHit = try XCTUnwrap(
+            InkCloseHitTester.hitTest(
+                cursorCGPoint: CGPoint(x: 566, y: 200),
+                shapes: [stationaryShape, faceTrackedShape],
+                labels: [],
+                displayBounds: screenRect2x,
+                faceTrackingOffsets: driftedOffsets
+            )
+        )
+        guard case .inkCluster(_, let driftedHitIDs, let driftedBounds, _) = driftedHit else {
+            return XCTFail("Expected separated .inkCluster for drifted face-tracked shape, got \(driftedHit)")
+        }
+        XCTAssertEqual(driftedHitIDs, [faceTrackedShape.id], "Hovering drifted face-tracked shape must NOT include stationary shape 300pt away")
+        XCTAssertEqual(driftedBounds.minX, 546, accuracy: 3.0)
     }
 }

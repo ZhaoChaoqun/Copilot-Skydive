@@ -280,14 +280,27 @@ public final class DesktopSession {
     /// Optional test hook supplying deterministic Spotlight WindowServer snapshots (for macOS 27.3
     /// `com.apple.campo` pre-hotkey/post-hotkey Guard 2 verification without disturbing `env.isSpotlightVisible` tests).
     internal var spotlightWindowSnapshotProvider: (@Sendable () -> SpotlightWindowSnapshot?)?
-    /// Tracks a Spotlight window opened by `hotkey spotlight` within the current turn so
+    /// Tracks a Spotlight window eagerly bound by `hotkey spotlight` within the current turn so
     /// subsequent rounds in the SAME turn (e.g. `press cmd+a` + `text ...` to refine/retry)
-    /// preserve `.spotlightHotkey` intent instead of failing with `sensitive_overlay_active`.
+    /// preserve `.spotlightHotkey` intent instead of failing with `sensitive_overlay_active`,
+    /// while carrying the pre-retype Gate-3 hot-reuse baseline across `.responseCreated` resets.
     internal struct TurnOpenedSpotlightState: Equatable, Sendable {
         let turnEpoch: UInt64
-        let verifiedFocus: SpotlightWindowSnapshot.QueryFocus?
+        let verifiedFocus: SpotlightWindowSnapshot.QueryFocus
         let underlyingAppPID: pid_t?
-        let preHotkeySnapshot: SpotlightWindowSnapshot?
+        var continuationHotReuseBaseline: SpotlightHotReuseState?
+
+        init(
+            turnEpoch: UInt64,
+            verifiedFocus: SpotlightWindowSnapshot.QueryFocus,
+            underlyingAppPID: pid_t?,
+            continuationHotReuseBaseline: SpotlightHotReuseState? = nil
+        ) {
+            self.turnEpoch = turnEpoch
+            self.verifiedFocus = verifiedFocus
+            self.underlyingAppPID = underlyingAppPID
+            self.continuationHotReuseBaseline = continuationHotReuseBaseline
+        }
     }
 
     /// Optional production-seam test hook overriding only the final live WindowServer/AX Spotlight probe
@@ -934,9 +947,11 @@ public final class DesktopSession {
         var abortedBatchOnError = false
         var awaitingSpotlightVerification = false
         var preHotkeySpotlightSnapshot: SpotlightWindowSnapshot? = nil
+        var spotlightLaunchUnderlyingAppPID: pid_t? = nil
         var activeKeyboardTransaction: KeyboardInputTransaction? = nil
         var spotlightHotReuseState: SpotlightHotReuseState? = nil
         var lastVerifiedSpotlightQueryFocus: SpotlightWindowSnapshot.QueryFocus? = nil
+        var lastVerifiedSpotlightWindowIDs: Set<Int>? = nil
         var rapidPressBurstWatchdog = RapidPressBurstWatchdog()
         var consecutiveRapidPressCount: Int = 0
         var rapidPressRunInitialPID: pid_t = 0
@@ -972,6 +987,7 @@ public final class DesktopSession {
             let bounds = parser.pictureBounds
             let savedAwaitingSpotlight = preserveSpotlightVerification ? awaitingSpotlightVerification : false
             let savedPreHotkeySnapshot = preserveSpotlightVerification ? preHotkeySpotlightSnapshot : nil
+            let savedLaunchUnderlyingPID = preserveSpotlightVerification ? spotlightLaunchUnderlyingAppPID : nil
             parser = DesktopCommandSyntax.ReplyStreamParser(pictureBounds: bounds)
             proseLines.removeAll()
             visualReplyTexts.removeAll()
@@ -988,9 +1004,11 @@ public final class DesktopSession {
             abortedBatchOnError = false
             awaitingSpotlightVerification = savedAwaitingSpotlight
             preHotkeySpotlightSnapshot = savedPreHotkeySnapshot
+            spotlightLaunchUnderlyingAppPID = savedLaunchUnderlyingPID
             activeKeyboardTransaction = nil
             spotlightHotReuseState = nil
             lastVerifiedSpotlightQueryFocus = nil
+            lastVerifiedSpotlightWindowIDs = nil
             rapidPressBurstWatchdog.reset()
             consecutiveRapidPressCount = 0
             rapidPressRunInitialPID = 0
@@ -8540,7 +8558,8 @@ public final class DesktopSession {
                                 expected: kbPreflight.expected,
                                 baselineGeneration: kbPreflight.baselineGeneration,
                                 baselineHasModalSheet: kbPreflight.baselineHasModalSheet,
-                                baselineSpotlightFocus: kbPreflight.baselineSpotlightFocus
+                                baselineSpotlightFocus: kbPreflight.baselineSpotlightFocus,
+                                baselineSpotlightWindowIDs: kbPreflight.baselineSpotlightWindowIDs
                             )
                             commandExecutor.delegates.checkKeyboardInFlight = {
                                 if let existingReason = previousInFlight?() {
@@ -8833,12 +8852,19 @@ public final class DesktopSession {
                         }
                         return nil
                     }()
-                    spotlightOpenedByCurrentTurn = TurnOpenedSpotlightState(
-                        turnEpoch: epoch,
-                        verifiedFocus: spotlight?.queryFocus,
-                        underlyingAppPID: underlyingPID,
-                        preHotkeySnapshot: spotlight
-                    )
+                    replyState.spotlightLaunchUnderlyingAppPID = underlyingPID
+                    if let focus = spotlight?.queryFocus {
+                        spotlightOpenedByCurrentTurn = TurnOpenedSpotlightState(
+                            turnEpoch: epoch,
+                            verifiedFocus: focus,
+                            underlyingAppPID: underlyingPID
+                        )
+                    } else {
+                        // Never leave an unbound `verifiedFocus == nil` ownership record that could
+                        // lazily adopt an unrelated external Campo window in a later round; the exact
+                        // opened windowID is eagerly bound upon Guard-2 verification.
+                        spotlightOpenedByCurrentTurn = nil
+                    }
                 }
                 if let focus = spotlight?.queryFocus {
                     // Hot reuse (`cmd+a` + `backspace`): bump client-side `QueryRevision` and capture
@@ -8896,10 +8922,16 @@ public final class DesktopSession {
                 }
             } else if cmd.kind == .click {
                 spotlightOpenedByCurrentTurn = nil
+                if expectedKeyboardTarget?.isSpotlight == true {
+                    expectedKeyboardTarget = nil
+                }
                 establishExpectedKeyboardTarget(intent: .click)
                 replyState.spotlightHotReuseState = nil
             } else if let pressIntent = SpotlightInputPolicy.targetIntentForPress(cmd) {
                 spotlightOpenedByCurrentTurn = nil
+                if expectedKeyboardTarget?.isSpotlight == true {
+                    expectedKeyboardTarget = nil
+                }
                 establishExpectedKeyboardTarget(intent: pressIntent)
                 replyState.spotlightHotReuseState = nil
             }
@@ -9832,9 +9864,26 @@ public final class DesktopSession {
         replyState.reset(preserveSpotlightVerification: pendingLaunch)
         if keepSpotlightTarget {
             expectedKeyboardTarget = .spotlight(intent: .spotlightHotkey)
-        } else if spotlightOpenedByCurrentTurn?.verifiedFocus != nil,
-                  refreshAgentOpenedSpotlightIfStillActive(epoch: epoch) {
+        } else if refreshAgentOpenedSpotlightIfStillActive(epoch: epoch),
+                  let opened = spotlightOpenedByCurrentTurn {
             expectedKeyboardTarget = .spotlight(intent: .spotlightHotkey)
+            // Seed pre-retype hot-reuse baseline so Round 2 (`cmd+a` -> `text` -> `press enter`)
+            // still requires positive result-region refresh evidence at Gate 3 before sending Return.
+            let preSnap: SpotlightWindowSnapshot? = shouldVerifySpotlightFocus()
+                ? spotlightPreflight(includeResultDigest: true)
+                : nil
+            let preVisualDigest = preSnap?.visualDigest
+                ?? currentWatchdogThumbnailReading().flatMap {
+                    SpotlightInputPolicy.spotlightResultRegionDigest(thumbnail: $0.thumbnail)
+                }
+            spotlightQueryRevisionCounter &+= 1
+            spotlightOpenedByCurrentTurn?.continuationHotReuseBaseline = SpotlightHotReuseState(
+                revision: spotlightQueryRevisionCounter,
+                queryFocus: opened.verifiedFocus,
+                preReuseQueryText: preSnap?.queryText,
+                preReuseResultDigest: preSnap?.resultDigest,
+                preReuseVisualDigest: preVisualDigest
+            )
         } else {
             expectedKeyboardTarget = nil
             establishExpectedKeyboardTarget(intent: .turnContext)
