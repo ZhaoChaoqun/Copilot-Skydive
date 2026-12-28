@@ -700,4 +700,375 @@ final class SpeakerEmbeddingAndProfileTests: XCTestCase {
         XCTAssertEqual(customEnv.speakerOverlapCosineThreshold, 0.40, accuracy: 1e-6)
         XCTAssertEqual(customEnv.speakerAutoEnrollMinSNRDB, 18.5, accuracy: 1e-6)
     }
+
+    // MARK: - 10. Negative-Control Safety, Concurrency, Partial Failure & Honest Persistence Tests
+
+    func testHardSafetyFloorsCannotBeWeakenedByConfigOrEnvOverrides() throws {
+        let (storageURL, cleanup) = try makeTempStorageURL()
+        defer { cleanup() }
+
+        // Env override attempting to weaken auto-enroll SNR below 15.0 dB must clamp to 15.0 dB.
+        let weakenedEnv = EnvConfig(values: [
+            "SKYDIVE_SPEAKER_AUTO_ENROLL_MIN_SNR_DB": "5.0"
+        ])
+        XCTAssertEqual(weakenedEnv.speakerAutoEnrollMinSNRDB, 15.0, accuracy: 1e-6)
+
+        // Even if Configuration is initialized with weakened values AND mutated directly afterward,
+        // decision-time enforcement MUST preserve 1000ms / 1500ms / 15.0 dB hard safety floors.
+        var weakenedConfig = SpeakerProfileStore.Configuration(
+            minReliableVoicedMs: 0,
+            autoEnrollMinVoicedMs: 200,
+            autoEnrollMinSNRDB: 5.0
+        )
+        XCTAssertEqual(weakenedConfig.minReliableVoicedMs, 1_000)
+        XCTAssertEqual(weakenedConfig.autoEnrollMinVoicedMs, 1_500)
+        XCTAssertEqual(weakenedConfig.autoEnrollMinSNRDB, 15.0, accuracy: 1e-6)
+
+        // Direct post-init property mutation attempting to weaken decision-time floors:
+        weakenedConfig.minReliableVoicedMs = 0
+        weakenedConfig.autoEnrollMinVoicedMs = 100
+        weakenedConfig.autoEnrollMinSNRDB = 5.0
+
+        let store = SpeakerProfileStore(
+            storageURL: storageURL,
+            configuration: weakenedConfig,
+            loadFromDisk: false
+        )
+        let ownerVec = makeBasisVector(seed: 0)
+
+        // Auto-enrollment must still reject < 1500 ms and < 15.0 dB SNR.
+        XCTAssertFalse(
+            store.recordAutoEnrollmentCandidate(
+                embedding: ownerVec,
+                deviceBucket: .builtInMic,
+                voicedMs: 1_499,
+                snrDB: 22.0,
+                isWakeConfirmed: true
+            )
+        )
+        XCTAssertFalse(
+            store.recordAutoEnrollmentCandidate(
+                embedding: ownerVec,
+                deviceBucket: .builtInMic,
+                voicedMs: 2_000,
+                snrDB: 14.9,
+                isWakeConfirmed: true
+            )
+        )
+        XCTAssertTrue(
+            store.recordAutoEnrollmentCandidate(
+                embedding: ownerVec,
+                deviceBucket: .builtInMic,
+                voicedMs: 1_500,
+                snrDB: 15.0,
+                isWakeConfirmed: true
+            )
+        )
+
+        // Scoring must still cap confidence at .low below 1000 ms even with mutated config.
+        let shortScore = store.score(embedding: ownerVec, deviceBucket: .builtInMic, voicedMs: 999)
+        XCTAssertEqual(shortScore.confidence, .low)
+        let reliableScore = store.score(embedding: ownerVec, deviceBucket: .builtInMic, voicedMs: 1_000)
+        XCTAssertEqual(reliableScore.confidence, .high)
+    }
+
+    func testCalibratedBucketRejectsBystanderPoisoningAtCosine040AndEnforcesMutuallyExclusiveBounds() throws {
+        let (storageURL, cleanup) = try makeTempStorageURL()
+        defer { cleanup() }
+
+        // Even with an explicit attempt to set consistency=0.20 and nonOwnerUpper=0.60 (> medium=0.48),
+        // the store must enforce consistency > ownerMediumThreshold and nonOwnerUpper < ownerMediumThreshold.
+        let cfg = SpeakerProfileStore.Configuration(
+            ownerHighThreshold: 0.62,
+            ownerMediumThreshold: 0.48,
+            nonOwnerHighConfidenceUpperBound: 0.60,
+            autoEnrollConsistencyThreshold: 0.20
+        )
+        XCTAssertGreaterThan(cfg.autoEnrollConsistencyThreshold, cfg.ownerMediumThreshold)
+        XCTAssertGreaterThanOrEqual(cfg.autoEnrollConsistencyThreshold, 0.55)
+        XCTAssertLessThan(cfg.nonOwnerHighConfidenceUpperBound, cfg.ownerMediumThreshold)
+
+        let store = SpeakerProfileStore(storageURL: storageURL, configuration: cfg, loadFromDisk: false)
+        let ownerVec = makeBasisVector(seed: 0)
+        let orthoVec = makeBasisVector(seed: 1)
+        XCTAssertEqual(SpeakerEmbeddingMath.cosineSimilarity(ownerVec, orthoVec), 0.0, accuracy: 1e-5)
+
+        XCTAssertTrue(store.enrollOwnerPrototype(embedding: ownerVec, deviceBucket: .builtInMic))
+        XCTAssertEqual(store.ownerPrototypes(for: .builtInMic).count, 1)
+
+        // Construct a bystander embedding with exact cosine similarity 0.40 to the calibrated Owner.
+        let bystanderAt040 = makeBlendedUnitVector(ownerVec, orthoVec, weightA: 0.40, weightB: sqrt(1.0 - 0.16))
+        XCTAssertEqual(SpeakerEmbeddingMath.cosineSimilarity(ownerVec, bystanderAt040), 0.40, accuracy: 1e-4)
+
+        XCTAssertFalse(
+            store.recordAutoEnrollmentCandidate(
+                embedding: bystanderAt040,
+                deviceBucket: .builtInMic,
+                voicedMs: 2_500,
+                snrDB: 25.0,
+                isWakeConfirmed: true
+            ),
+            "Bystander at cosine 0.40 must NEVER poison an already-calibrated Owner profile"
+        )
+        XCTAssertEqual(store.ownerPrototypes(for: .builtInMic).count, 1)
+
+        // Verify exact boundary at ownerMediumThreshold (0.48) classifies as .owner/.medium, never .other.
+        let atMediumBoundary = makeBlendedUnitVector(ownerVec, orthoVec, weightA: 0.48, weightB: sqrt(1.0 - 0.48 * 0.48))
+        let boundaryScore = store.score(embedding: atMediumBoundary, deviceBucket: .builtInMic, voicedMs: 1_500)
+        XCTAssertEqual(boundaryScore.speakerLabel, .owner)
+        XCTAssertEqual(boundaryScore.confidence, .medium)
+    }
+
+    func testPartialSlidingWindowFailureFiniteGuardsTinyNormCosineAndRealVADDuration() throws {
+        let (storageURL, cleanup) = try makeTempStorageURL()
+        defer { cleanup() }
+
+        let ownerVec = makeBasisVector(seed: 0)
+        let store = SpeakerProfileStore(storageURL: storageURL, loadFromDisk: false)
+        XCTAssertTrue(store.enrollOwnerPrototype(embedding: ownerVec, deviceBucket: .builtInMic))
+
+        // Sequence helper returning scripted window outputs.
+        final class ScriptedBackend: SpeakerEmbeddingBackend, @unchecked Sendable {
+            let isAvailable = true
+            private let lock = NSLock()
+            private var outputs: [[Float]?]
+            init(_ outputs: [[Float]?]) { self.outputs = outputs }
+            func extractEmbedding(waveform16k: [Float]) -> [Float]? {
+                lock.lock()
+                defer { lock.unlock() }
+                return outputs.isEmpty ? nil : outputs.removeFirst()
+            }
+        }
+
+        // Case 1: [A, nil] on a 2.0 s (2-window) utterance.
+        let engine2 = SpeakerEmbeddingEngine(backend: ScriptedBackend([ownerVec, nil]))
+        let wave2s = [Float](repeating: 0.2, count: 32_000)
+        let analysis2 = try XCTUnwrap(engine2.analyzeUtterance(waveform16k: wave2s, voicedDurationMs: 2_000))
+        XCTAssertEqual(analysis2.expectedWindowCount, 2)
+        XCTAssertEqual(analysis2.windowCount, 1)
+        XCTAssertFalse(analysis2.hasCompleteWindowCoverage)
+        XCTAssertNil(analysis2.minAdjacentCosine)
+
+        // Partial coverage MUST block auto-enrollment AND cap confidence at .low.
+        XCTAssertFalse(
+            store.recordAutoEnrollmentCandidate(
+                analysis: analysis2,
+                deviceBucket: .airPodsOrBluetoothHFP,
+                snrDB: 25.0,
+                isWakeConfirmed: true
+            )
+        )
+        let score2 = store.score(analysis: analysis2, deviceBucket: .builtInMic)
+        XCTAssertEqual(score2.confidence, .low)
+
+        // Case 2: [A, nil, A] on a 3.0 s (3-window) utterance — must NOT bridge across nil!
+        let engine3 = SpeakerEmbeddingEngine(backend: ScriptedBackend([ownerVec, nil, ownerVec]))
+        let wave3s = [Float](repeating: 0.2, count: 48_000)
+        let analysis3 = try XCTUnwrap(engine3.analyzeUtterance(waveform16k: wave3s, voicedDurationMs: 3_000))
+        XCTAssertEqual(analysis3.expectedWindowCount, 3)
+        XCTAssertEqual(analysis3.windowCount, 2)
+        XCTAssertFalse(analysis3.hasCompleteWindowCoverage)
+        XCTAssertNil(analysis3.minAdjacentCosine, "Must never compute adjacency across a failed middle window")
+
+        XCTAssertFalse(
+            store.recordAutoEnrollmentCandidate(
+                analysis: analysis3,
+                deviceBucket: .airPodsOrBluetoothHFP,
+                snrDB: 25.0,
+                isWakeConfirmed: true
+            )
+        )
+        let score3 = store.score(analysis: analysis3, deviceBucket: .builtInMic)
+        XCTAssertEqual(score3.confidence, .low)
+
+        // Case 3: Non-finite / huge window config values must clamp cleanly without trapping.
+        let extremeConfig = SpeakerEmbeddingEngine.Configuration(
+            windowDurationSeconds: .infinity,
+            windowStrideSeconds: 1e20,
+            minTailCoverageSeconds: .nan,
+            overlapCosineThreshold: .nan
+        )
+        XCTAssertTrue(extremeConfig.windowDurationSeconds.isFinite)
+        XCTAssertTrue(extremeConfig.windowStrideSeconds.isFinite)
+        XCTAssertTrue(extremeConfig.minTailCoverageSeconds.isFinite)
+        XCTAssertTrue(extremeConfig.overlapCosineThreshold.isFinite)
+        let safeEngine = SpeakerEmbeddingEngine(
+            backend: ClosureSpeakerEmbeddingBackend { _ in ownerVec },
+            configuration: extremeConfig
+        )
+        XCTAssertNotNil(safeEngine.analyzeUtterance(waveform16k: wave3s, voicedDurationMs: 3_000))
+
+        // Case 4: Tiny-magnitude (1e-7) vectors must NOT underflow sqrt(normA * normB).
+        let tinyA: [Float] = [1e-7, 2e-7, -1e-7]
+        let tinyB: [Float] = [2e-7, 4e-7, -2e-7]
+        XCTAssertEqual(SpeakerEmbeddingMath.cosineSimilarity(tinyA, tinyB), 1.0, accuracy: 1e-5)
+
+        // Case 5: Omitting real VAD voicedDurationMs on 500ms speech + 2000ms silence must NOT
+        // treat total 2500ms buffer length as voiced speech for auto-enrollment or high confidence.
+        let silencePadded = [Float](repeating: 0.25, count: 8_000) + [Float](repeating: 0.0, count: 32_000)
+        let unverifiedEngine = SpeakerEmbeddingEngine(backend: ClosureSpeakerEmbeddingBackend { _ in ownerVec })
+        let unverified = try XCTUnwrap(unverifiedEngine.analyzeUtterance(waveform16k: silencePadded, voicedDurationMs: nil))
+        XCTAssertEqual(unverified.audioDurationMs, 2_500)
+        XCTAssertEqual(unverified.voicedDurationMs, 0)
+        XCTAssertFalse(unverified.hasVerifiedVoicedDuration)
+        XCTAssertFalse(
+            store.recordAutoEnrollmentCandidate(
+                analysis: unverified,
+                deviceBucket: .airPodsOrBluetoothHFP,
+                snrDB: 25.0,
+                isWakeConfirmed: true
+            )
+        )
+        XCTAssertEqual(store.score(analysis: unverified, deviceBucket: .builtInMic).confidence, .low)
+    }
+
+    func testHonestPersistenceFailureOnReadOnlyDirectoryKeepsMemoryInSyncWithDisk() throws {
+        // Root ignores POSIX 0555 directory permission checks; normal macOS developer runs are non-root.
+        try XCTSkipIf(geteuid() == 0, "POSIX read-only directory test requires non-root UID")
+
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory
+            .appendingPathComponent("skydive-ro-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer {
+            _ = try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+            try? fm.removeItem(at: dir)
+        }
+
+        let storageURL = dir.appendingPathComponent("speaker-profiles.json", isDirectory: false)
+        let ownerVec = makeBasisVector(seed: 0)
+
+        // 1. Write failure on read-only parent directory must return false AND leave memory uncalibrated.
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        let store1 = SpeakerProfileStore(storageURL: storageURL, loadFromDisk: false)
+        XCTAssertFalse(
+            store1.recordAutoEnrollmentCandidate(
+                embedding: ownerVec,
+                deviceBucket: .builtInMic,
+                voicedMs: 2_000,
+                snrDB: 22.0,
+                isWakeConfirmed: true
+            ),
+            "Failed disk write must report false instead of swallowing error"
+        )
+        XCTAssertFalse(store1.isCalibrated(for: .builtInMic), "Memory must stay in sync with disk on failed write")
+        XCTAssertFalse(store1.enrollOwnerPrototype(embedding: ownerVec, deviceBucket: .builtInMic))
+        XCTAssertFalse(store1.isCalibrated(for: .builtInMic))
+
+        // 2. Restore write permissions, enroll cleanly, then lock directory read-only to test delete failure.
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        XCTAssertTrue(store1.enrollOwnerPrototype(embedding: ownerVec, deviceBucket: .builtInMic))
+        XCTAssertTrue(store1.isCalibrated(for: .builtInMic))
+        XCTAssertTrue(fm.fileExists(atPath: storageURL.path))
+
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        XCTAssertFalse(
+            store1.clearAllProfiles(),
+            "clearAllProfiles must return false when on-disk file cannot be deleted"
+        )
+        XCTAssertTrue(
+            store1.isCalibrated(for: .builtInMic),
+            "In-memory profile must NOT be wiped when disk deletion fails (prevents resurrection divergence)"
+        )
+        XCTAssertFalse(store1.clearProfiles(forDeviceBucket: .builtInMic))
+        XCTAssertTrue(store1.isCalibrated(for: .builtInMic))
+
+        // 3. Restoring permissions allows clean deletion.
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        XCTAssertTrue(store1.clearAllProfiles())
+        XCTAssertFalse(store1.isCalibrated(for: .builtInMic))
+        XCTAssertFalse(fm.fileExists(atPath: storageURL.path))
+    }
+
+    func testIsAvailableDoesNotBlockWhileSlowBackendHoldsInference() {
+        let ownerVec = makeBasisVector(seed: 0)
+        let enteredInference = DispatchSemaphore(value: 0)
+        let releaseInference = DispatchSemaphore(value: 0)
+        let inferenceDone = DispatchSemaphore(value: 0)
+
+        let slowBackend = ClosureSpeakerEmbeddingBackend { _ in
+            enteredInference.signal()
+            _ = releaseInference.wait(timeout: .now() + 2.0)
+            return ownerVec
+        }
+        let engine = SpeakerEmbeddingEngine(backend: slowBackend)
+        let waveform = [Float](repeating: 0.2, count: 16_000)
+
+        var extractedResult: [Float]?
+        DispatchQueue.global(qos: .userInitiated).async {
+            extractedResult = engine.extractEmbedding(waveform16k: waveform)
+            inferenceDone.signal()
+        }
+
+        XCTAssertEqual(enteredInference.wait(timeout: .now() + 2.0), .success)
+
+        // While the slow backend is actively holding inferenceLock, `isAvailable` must return immediately.
+        let probeStart = CFAbsoluteTimeGetCurrent()
+        let available = engine.isAvailable
+        let probeElapsedMs = (CFAbsoluteTimeGetCurrent() - probeStart) * 1000.0
+
+        XCTAssertTrue(available)
+        XCTAssertLessThan(probeElapsedMs, 50.0, "isAvailable must never block on an active inference call")
+
+        releaseInference.signal()
+        XCTAssertEqual(inferenceDone.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(extractedResult?.count, SpeakerEmbeddingMath.embeddingDimension)
+    }
+
+    func testUnknownDeviceRouteNeverInheritsCalibratedBuiltInMic() throws {
+        let (storageURL, cleanup) = try makeTempStorageURL()
+        defer { cleanup() }
+
+        // Verify CoreAudio failure / unknown device resolves to `.unknown` (NEVER `.builtInMic`).
+        XCTAssertEqual(
+            AudioDeviceBucket.resolveFromCoreAudioQuery(
+                status: OSStatus(-1),
+                deviceID: AudioDeviceID(42),
+                deviceName: "MacBook Pro Microphone",
+                transportType: kAudioDeviceTransportTypeBuiltIn,
+                uid: "BuiltInMic"
+            ),
+            .unknown
+        )
+        XCTAssertEqual(
+            AudioDeviceBucket.resolveFromCoreAudioQuery(
+                status: noErr,
+                deviceID: AudioDeviceID(kAudioObjectUnknown),
+                deviceName: "MacBook Pro Microphone",
+                transportType: kAudioDeviceTransportTypeBuiltIn,
+                uid: "BuiltInMic"
+            ),
+            .unknown
+        )
+        XCTAssertEqual(
+            AudioDeviceBucket.classify(deviceName: nil, transportType: nil, uid: nil),
+            .unknown
+        )
+
+        let store = SpeakerProfileStore(storageURL: storageURL, loadFromDisk: false)
+        let ownerVec = makeBasisVector(seed: 0)
+        XCTAssertTrue(store.enrollOwnerPrototype(embedding: ownerVec, deviceBucket: .builtInMic))
+        XCTAssertTrue(store.isCalibrated(for: .builtInMic))
+
+        // Unknown route MUST stay fail-safe uncalibrated (`.unknown` / `.low`), never inheriting `.builtInMic`.
+        XCTAssertFalse(store.isCalibrated(for: .unknown))
+        let unknownScore = store.score(embedding: ownerVec, deviceBucket: .unknown, voicedMs: 2_500)
+        XCTAssertFalse(unknownScore.isCalibratedForDevice)
+        XCTAssertEqual(unknownScore.speakerLabel, .unknown)
+        XCTAssertEqual(unknownScore.confidence, .low)
+        XCTAssertEqual(unknownScore.similarity, 0.0, accuracy: 1e-6)
+
+        // Enrollment onto `.unknown` is also blocked so unknown routes can never poison a shared bucket.
+        XCTAssertFalse(
+            store.recordAutoEnrollmentCandidate(
+                embedding: ownerVec,
+                deviceBucket: .unknown,
+                voicedMs: 2_500,
+                snrDB: 25.0,
+                isWakeConfirmed: true
+            )
+        )
+        XCTAssertFalse(store.enrollOwnerPrototype(embedding: ownerVec, deviceBucket: .unknown))
+        XCTAssertFalse(store.isCalibrated(for: .unknown))
+    }
 }

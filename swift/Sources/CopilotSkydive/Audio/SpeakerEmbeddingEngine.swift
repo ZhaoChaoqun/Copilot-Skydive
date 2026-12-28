@@ -122,23 +122,25 @@ public enum SpeakerEmbeddingMath {
     }
 
     /// Computes cosine similarity in `[-1, 1]` between two equal-length vectors.
-    /// Safe for both L2-normalized and unnormalized inputs; returns `0` on mismatch or zero-norm vectors.
+    /// Safe for both L2-normalized and unnormalized inputs (including tiny-magnitude vectors);
+    /// returns `0` on mismatch or near-zero-norm vectors.
     public static func cosineSimilarity(_ lhs: [Float], _ rhs: [Float]) -> Float {
         guard !lhs.isEmpty, lhs.count == rhs.count else { return 0.0 }
         var dot = 0.0
-        var normA = 0.0
-        var normB = 0.0
+        var normSqA = 0.0
+        var normSqB = 0.0
         for i in 0..<lhs.count {
             let a = Double(lhs[i])
             let b = Double(rhs[i])
             guard a.isFinite, b.isFinite else { return 0.0 }
             dot += a * b
-            normA += a * a
-            normB += b * b
+            normSqA += a * a
+            normSqB += b * b
         }
-        let denom = sqrt(normA * normB)
-        guard denom.isFinite, denom > 1e-12 else { return 0.0 }
-        let raw = dot / denom
+        let magA = sqrt(normSqA)
+        let magB = sqrt(normSqB)
+        guard magA.isFinite, magB.isFinite, magA > 1e-12, magB > 1e-12 else { return 0.0 }
+        let raw = (dot / magA) / magB
         guard raw.isFinite else { return 0.0 }
         return Float(min(1.0, max(-1.0, raw)))
     }
@@ -226,7 +228,12 @@ public final class CoreMLSpeakerEmbeddingBackend: SpeakerEmbeddingBackend, @unch
     public let embedderURL: URL
     public let embedderComputeUnits: MLComputeUnits
 
-    private let lock = NSLock()
+    /// Microsecond lock protecting only in-memory availability flags and compiled model pointers.
+    /// Never held during `MLModel(contentsOf:)` compilation or `prediction(from:)` inference so
+    /// `isAvailable` checks from MainActor / AudioEngine never block.
+    private let stateLock = NSLock()
+    /// Serializes CoreML model compilation and prediction calls independently of `stateLock`.
+    private let inferenceLock = NSLock()
     private var preprocessorModel: MLModel?
     private var embedderModel: MLModel?
     private var loadFailed = false
@@ -242,10 +249,10 @@ public final class CoreMLSpeakerEmbeddingBackend: SpeakerEmbeddingBackend, @unch
     }
 
     public var isAvailable: Bool {
-        lock.lock()
+        stateLock.lock()
         let failed = loadFailed
         let loaded = (preprocessorModel != nil && embedderModel != nil)
-        lock.unlock()
+        stateLock.unlock()
         if failed { return false }
         if loaded { return true }
         return Self.isValidCompiledModelDirectory(preprocessorURL)
@@ -303,9 +310,9 @@ public final class CoreMLSpeakerEmbeddingBackend: SpeakerEmbeddingBackend, @unch
     /// Eagerly loads CoreML models on demand (thread-safe). Returns `true` if both models are ready.
     @discardableResult
     public func ensureModelsLoaded() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return ensureModelsLoadedLocked() != nil
+        inferenceLock.lock()
+        defer { inferenceLock.unlock() }
+        return ensureModelsLoadedUnderInferenceLock() != nil
     }
 
     public func extractEmbedding(waveform16k: [Float]) -> [Float]? {
@@ -313,10 +320,10 @@ public final class CoreMLSpeakerEmbeddingBackend: SpeakerEmbeddingBackend, @unch
             return nil
         }
 
-        lock.lock()
-        defer { lock.unlock() }
+        inferenceLock.lock()
+        defer { inferenceLock.unlock() }
 
-        guard let (preprocessor, embedder) = ensureModelsLoadedLocked() else {
+        guard let (preprocessor, embedder) = ensureModelsLoadedUnderInferenceLock() else {
             return nil
         }
 
@@ -397,14 +404,23 @@ public final class CoreMLSpeakerEmbeddingBackend: SpeakerEmbeddingBackend, @unch
         return SpeakerEmbeddingMath.l2Normalize(rawEmbedding)
     }
 
-    private func ensureModelsLoadedLocked() -> (MLModel, MLModel)? {
-        if loadFailed { return nil }
+    private func ensureModelsLoadedUnderInferenceLock() -> (MLModel, MLModel)? {
+        stateLock.lock()
+        if loadFailed {
+            stateLock.unlock()
+            return nil
+        }
         if let prep = preprocessorModel, let embed = embedderModel {
+            stateLock.unlock()
             return (prep, embed)
         }
+        stateLock.unlock()
+
         guard Self.isValidCompiledModelDirectory(preprocessorURL),
               Self.isValidCompiledModelDirectory(embedderURL) else {
+            stateLock.lock()
             loadFailed = true
+            stateLock.unlock()
             return nil
         }
 
@@ -418,11 +434,15 @@ public final class CoreMLSpeakerEmbeddingBackend: SpeakerEmbeddingBackend, @unch
             embedConfig.computeUnits = embedderComputeUnits
             let embed = try MLModel(contentsOf: embedderURL, configuration: embedConfig)
 
+            stateLock.lock()
             self.preprocessorModel = prep
             self.embedderModel = embed
+            stateLock.unlock()
             return (prep, embed)
         } catch {
+            stateLock.lock()
             self.loadFailed = true
+            stateLock.unlock()
             return nil
         }
     }
@@ -853,32 +873,50 @@ public final class AcousticProximityEstimator: @unchecked Sendable {
 public struct SpeakerWindowAnalysis: Sendable, Equatable {
     /// Primary L2-normalized 192-d speaker embedding representing the utterance.
     public let primaryEmbedding: [Float]
-    /// Number of windows evaluated (`1` when `< 2000 ms`, `>= 2` when sliding window runs).
+    /// Number of windows that succeeded (`1` when `< 2000 ms`, up to `expectedWindowCount` when sliding window runs).
     public let windowCount: Int
-    /// Minimum cosine similarity across consecutive overlapping windows (`nil` when `windowCount < 2`).
+    /// Total sliding windows scheduled for this utterance (`1` for single-pass utterances).
+    public let expectedWindowCount: Int
+    /// `true` iff every scheduled window succeeded without partial inference failure.
+    /// When `false`, downstream enrollment MUST be blocked and scoring confidence MUST cap at `.low`.
+    public let hasCompleteWindowCoverage: Bool
+    /// Minimum cosine similarity across truly consecutive overlapping windows (`nil` when fewer than 2 adjacent pairs succeeded).
     public let minAdjacentCosine: Float?
     /// `true` when consecutive window cosine drops strictly below `overlapCosineThreshold` (default `0.35`).
     public let isMixedSpeaker: Bool
     /// Convenience alias matching downstream overlap terminology.
     public var overlapDetected: Bool { isMixedSpeaker }
-    /// Voiced duration in milliseconds associated with this utterance.
+    /// Verified active voiced speech duration in milliseconds (from VAD). Zero when caller omitted `voicedDurationMs`.
     public let voicedDurationMs: Int
+    /// `true` iff `voicedDurationMs` was explicitly supplied by a real VAD rather than omitted.
+    /// Prevents silence-padded waveforms from masquerading as long voiced speech during auto-enrollment.
+    public let hasVerifiedVoicedDuration: Bool
+    /// Total waveform duration in milliseconds (including any leading/trailing silence).
+    public let audioDurationMs: Int
     /// Total inference wall-clock time in milliseconds.
     public let inferenceMs: Double
 
     public init(
         primaryEmbedding: [Float],
         windowCount: Int,
+        expectedWindowCount: Int? = nil,
+        hasCompleteWindowCoverage: Bool = true,
         minAdjacentCosine: Float?,
         isMixedSpeaker: Bool,
         voicedDurationMs: Int,
+        hasVerifiedVoicedDuration: Bool = true,
+        audioDurationMs: Int? = nil,
         inferenceMs: Double = 0.0
     ) {
         self.primaryEmbedding = primaryEmbedding
         self.windowCount = windowCount
+        self.expectedWindowCount = max(windowCount, expectedWindowCount ?? windowCount)
+        self.hasCompleteWindowCoverage = hasCompleteWindowCoverage
         self.minAdjacentCosine = minAdjacentCosine
         self.isMixedSpeaker = isMixedSpeaker
-        self.voicedDurationMs = voicedDurationMs
+        self.voicedDurationMs = max(0, voicedDurationMs)
+        self.hasVerifiedVoicedDuration = hasVerifiedVoicedDuration
+        self.audioDurationMs = max(0, audioDurationMs ?? voicedDurationMs)
         self.inferenceMs = max(0.0, inferenceMs)
     }
 }
@@ -893,14 +931,19 @@ public struct SpeakerWindowAnalysis: Sendable, Equatable {
 /// - Dedicated background `DispatchQueue` async entry points so `AudioEngine`'s 24 kHz FIFO and ASR uplink never block.
 public final class SpeakerEmbeddingEngine: @unchecked Sendable {
     public struct Configuration: Sendable, Equatable {
+        public static let defaultWindowDurationSeconds: Double = 1.5
+        public static let defaultWindowStrideSeconds: Double = 0.75
+        public static let defaultMinTailCoverageSeconds: Double = 0.35
+        public static let maxWindowSeconds: Double = 60.0
+
         /// Minimum voiced duration (ms) to activate multi-window speaker-change detection (default `2000`).
         public var slidingWindowActivationMs: Int
-        /// Sliding window duration in seconds (default `1.5`).
+        /// Sliding window duration in seconds (default `1.5`, clamped to `0.5...60.0`).
         public var windowDurationSeconds: Double
-        /// Sliding window stride in seconds (default `0.75`).
+        /// Sliding window stride in seconds (default `0.75`, clamped to `0.1...60.0`).
         public var windowStrideSeconds: Double
         /// Minimum tail duration (seconds) required to append a tail-aligned final window when
-        /// regular stride windows don't reach the utterance end (default `0.35`, matching CAM++ min frames).
+        /// regular stride windows don't reach the utterance end (default `0.35`, clamped to `0.1...60.0`).
         public var minTailCoverageSeconds: Double
         /// Consecutive-window cosine similarity below which `overlapDetected` / `isMixedSpeaker` triggers (default `0.35`).
         public var overlapCosineThreshold: Float
@@ -911,31 +954,60 @@ public final class SpeakerEmbeddingEngine: @unchecked Sendable {
 
         public init(
             slidingWindowActivationMs: Int = 2_000,
-            windowDurationSeconds: Double = 1.5,
-            windowStrideSeconds: Double = 0.75,
-            minTailCoverageSeconds: Double = 0.35,
+            windowDurationSeconds: Double = Configuration.defaultWindowDurationSeconds,
+            windowStrideSeconds: Double = Configuration.defaultWindowStrideSeconds,
+            minTailCoverageSeconds: Double = Configuration.defaultMinTailCoverageSeconds,
             overlapCosineThreshold: Float = EnvConfig.defaultSpeakerOverlapCosineThreshold,
             embedderComputeUnits: MLComputeUnits = .cpuAndGPU
         ) {
             self.slidingWindowActivationMs = max(500, slidingWindowActivationMs)
-            self.windowDurationSeconds = max(0.5, windowDurationSeconds)
-            self.windowStrideSeconds = max(0.1, windowStrideSeconds)
-            self.minTailCoverageSeconds = max(0.1, minTailCoverageSeconds)
-            self.overlapCosineThreshold = min(1.0, max(-1.0, overlapCosineThreshold))
+            self.windowDurationSeconds = Self.clampDurationSeconds(
+                windowDurationSeconds,
+                min: 0.5,
+                max: Self.maxWindowSeconds,
+                fallback: Self.defaultWindowDurationSeconds
+            )
+            self.windowStrideSeconds = Self.clampDurationSeconds(
+                windowStrideSeconds,
+                min: 0.1,
+                max: Self.maxWindowSeconds,
+                fallback: Self.defaultWindowStrideSeconds
+            )
+            self.minTailCoverageSeconds = Self.clampDurationSeconds(
+                minTailCoverageSeconds,
+                min: 0.1,
+                max: Self.maxWindowSeconds,
+                fallback: Self.defaultMinTailCoverageSeconds
+            )
+            let safeThreshold = overlapCosineThreshold.isFinite
+                ? overlapCosineThreshold
+                : EnvConfig.defaultSpeakerOverlapCosineThreshold
+            self.overlapCosineThreshold = min(1.0, max(-1.0, safeThreshold))
             self.embedderComputeUnits = embedderComputeUnits
+        }
+
+        internal static func clampDurationSeconds(
+            _ value: Double,
+            min lower: Double,
+            max upper: Double,
+            fallback: Double
+        ) -> Double {
+            guard value.isFinite else { return fallback }
+            return Swift.min(upper, Swift.max(lower, value))
         }
     }
 
     public let configuration: Configuration
 
     private let backend: SpeakerEmbeddingBackend
-    private let lock = NSLock()
+    private let inferenceLock = NSLock()
     private let inferenceQueue = DispatchQueue(
         label: "copilot.skydive.audio.speaker-embedding",
         qos: .utility
     )
 
     /// Indicates whether an embedding backend (CoreML models on disk or injected backend) is available.
+    /// Never acquires `inferenceLock`, so MainActor / AudioEngine probes never stall on active inference.
     public var isAvailable: Bool {
         backend.isAvailable
     }
@@ -1003,8 +1075,8 @@ public final class SpeakerEmbeddingEngine: @unchecked Sendable {
               waveform16k.count >= SpeakerEmbeddingMath.minWaveformSamples else {
             return nil
         }
-        lock.lock()
-        defer { lock.unlock() }
+        inferenceLock.lock()
+        defer { inferenceLock.unlock() }
         guard let raw = backend.extractEmbedding(waveform16k: waveform16k),
               raw.count == SpeakerEmbeddingMath.embeddingDimension else {
             return nil
@@ -1026,8 +1098,14 @@ public final class SpeakerEmbeddingEngine: @unchecked Sendable {
 
     // MARK: - Sliding-Window Utterance Analysis
 
-    /// Runs utterance speaker embedding extraction and, when `voicedDurationMs >= 2000`, runs
+    /// Runs utterance speaker embedding extraction and, when `voicedDurationMs >= 2000` (or when
+    /// `voicedDurationMs` is omitted on a long waveform for defensive overlap checking), runs
     /// overlapping `1.5 s` windows (`0.75 s` stride) to detect multi-speaker overlap / speaker switches.
+    ///
+    /// Note on `voicedDurationMs`: callers should pass real VAD-measured active speech duration.
+    /// When `voicedDurationMs` is `nil`, `analysis.voicedDurationMs` is reported as `0` with
+    /// `hasVerifiedVoicedDuration == false` so silence-padded buffers can never masquerade as long
+    /// voiced speech for auto-enrollment or high-confidence scoring.
     public func analyzeUtterance(
         waveform16k: [Float],
         voicedDurationMs: Int? = nil
@@ -1038,22 +1116,49 @@ public final class SpeakerEmbeddingEngine: @unchecked Sendable {
         }
 
         let start = CFAbsoluteTimeGetCurrent()
-        let inferredDurationMs = Int(
+        let audioDurationMs = Int(
             (Double(waveform16k.count) * 1000.0 / Double(SpeakerEmbeddingMath.sampleRate16k)).rounded()
         )
-        let effectiveVoicedMs = max(0, voicedDurationMs ?? inferredDurationMs)
+        let hasVerifiedVoicedDuration = voicedDurationMs != nil
+        let effectiveVoicedMs = max(0, voicedDurationMs ?? 0)
+        // Use verified VAD duration when present; fall back to waveform duration ONLY for deciding
+        // whether to run defensive multi-window overlap detection (never for enrollment eligibility).
+        let overlapCheckDurationMs = hasVerifiedVoicedDuration ? effectiveVoicedMs : audioDurationMs
+
+        let safeWindowSeconds = Configuration.clampDurationSeconds(
+            configuration.windowDurationSeconds,
+            min: 0.5,
+            max: Configuration.maxWindowSeconds,
+            fallback: Configuration.defaultWindowDurationSeconds
+        )
+        let safeStrideSeconds = Configuration.clampDurationSeconds(
+            configuration.windowStrideSeconds,
+            min: 0.1,
+            max: Configuration.maxWindowSeconds,
+            fallback: Configuration.defaultWindowStrideSeconds
+        )
+        let safeTailSeconds = Configuration.clampDurationSeconds(
+            configuration.minTailCoverageSeconds,
+            min: 0.1,
+            max: Configuration.maxWindowSeconds,
+            fallback: Configuration.defaultMinTailCoverageSeconds
+        )
 
         let windowSamples = max(
             SpeakerEmbeddingMath.minWaveformSamples,
-            Int((configuration.windowDurationSeconds * Double(SpeakerEmbeddingMath.sampleRate16k)).rounded())
+            Int((safeWindowSeconds * Double(SpeakerEmbeddingMath.sampleRate16k)).rounded())
         )
         let strideSamples = max(
             1,
-            Int((configuration.windowStrideSeconds * Double(SpeakerEmbeddingMath.sampleRate16k)).rounded())
+            Int((safeStrideSeconds * Double(SpeakerEmbeddingMath.sampleRate16k)).rounded())
+        )
+        let minTailSamples = max(
+            1,
+            Int((safeTailSeconds * Double(SpeakerEmbeddingMath.sampleRate16k)).rounded())
         )
 
         // Short utterances (< 2000 ms) or waveforms shorter than a single sliding window run one pass.
-        if effectiveVoicedMs < configuration.slidingWindowActivationMs || waveform16k.count <= windowSamples {
+        if overlapCheckDurationMs < configuration.slidingWindowActivationMs || waveform16k.count <= windowSamples {
             guard let embedding = extractEmbedding(waveform16k: waveform16k) else {
                 return nil
             }
@@ -1061,9 +1166,13 @@ public final class SpeakerEmbeddingEngine: @unchecked Sendable {
             return SpeakerWindowAnalysis(
                 primaryEmbedding: embedding,
                 windowCount: 1,
+                expectedWindowCount: 1,
+                hasCompleteWindowCoverage: true,
                 minAdjacentCosine: nil,
                 isMixedSpeaker: false,
                 voicedDurationMs: effectiveVoicedMs,
+                hasVerifiedVoicedDuration: hasVerifiedVoicedDuration,
+                audioDurationMs: audioDurationMs,
                 inferenceMs: elapsedMs
             )
         }
@@ -1072,55 +1181,73 @@ public final class SpeakerEmbeddingEngine: @unchecked Sendable {
             totalSamples: waveform16k.count,
             windowSamples: windowSamples,
             strideSamples: strideSamples,
-            minTailSamples: Int((configuration.minTailCoverageSeconds * Double(SpeakerEmbeddingMath.sampleRate16k)).rounded())
+            minTailSamples: minTailSamples
         )
 
-        var windowEmbeddings: [[Float]] = []
-        windowEmbeddings.reserveCapacity(ranges.count)
+        var slottedEmbeddings: [[Float]?] = []
+        slottedEmbeddings.reserveCapacity(ranges.count)
+        var validEmbeddings: [[Float]] = []
+        validEmbeddings.reserveCapacity(ranges.count)
 
-        lock.lock()
+        inferenceLock.lock()
         for range in ranges {
             let slice = Array(waveform16k[range])
             if let raw = backend.extractEmbedding(waveform16k: slice),
                raw.count == SpeakerEmbeddingMath.embeddingDimension,
                let normalized = SpeakerEmbeddingMath.l2Normalize(raw) {
-                windowEmbeddings.append(normalized)
+                slottedEmbeddings.append(normalized)
+                validEmbeddings.append(normalized)
+            } else {
+                slottedEmbeddings.append(nil)
             }
         }
-        lock.unlock()
+        inferenceLock.unlock()
 
-        guard !windowEmbeddings.isEmpty else {
+        guard !validEmbeddings.isEmpty else {
             return nil
         }
 
+        let hasCompleteCoverage = (validEmbeddings.count == ranges.count)
+
+        // Only compare strictly consecutive window slots `(i, i + 1)` — never bridge across a failed window.
         var minAdjacent: Float?
-        if windowEmbeddings.count >= 2 {
-            var currentMin: Float = 1.0
-            for i in 0..<(windowEmbeddings.count - 1) {
-                let sim = SpeakerEmbeddingMath.cosineSimilarity(windowEmbeddings[i], windowEmbeddings[i + 1])
-                if sim < currentMin {
-                    currentMin = sim
+        if slottedEmbeddings.count >= 2 {
+            for i in 0..<(slottedEmbeddings.count - 1) {
+                guard let left = slottedEmbeddings[i], let right = slottedEmbeddings[i + 1] else {
+                    continue
+                }
+                let sim = SpeakerEmbeddingMath.cosineSimilarity(left, right)
+                if let existing = minAdjacent {
+                    if sim < existing { minAdjacent = sim }
+                } else {
+                    minAdjacent = sim
                 }
             }
-            minAdjacent = currentMin
         }
 
+        let safeOverlapThreshold = configuration.overlapCosineThreshold.isFinite
+            ? min(1.0, max(-1.0, configuration.overlapCosineThreshold))
+            : EnvConfig.defaultSpeakerOverlapCosineThreshold
         let isMixed: Bool = {
             guard let minCos = minAdjacent else { return false }
-            return minCos < configuration.overlapCosineThreshold
+            return minCos < safeOverlapThreshold
         }()
 
-        guard let primary = SpeakerEmbeddingMath.averageEmbeddings(windowEmbeddings) else {
+        guard let primary = SpeakerEmbeddingMath.averageEmbeddings(validEmbeddings) else {
             return nil
         }
 
         let elapsedMs = max(0.0, (CFAbsoluteTimeGetCurrent() - start) * 1000.0)
         return SpeakerWindowAnalysis(
             primaryEmbedding: primary,
-            windowCount: windowEmbeddings.count,
+            windowCount: validEmbeddings.count,
+            expectedWindowCount: ranges.count,
+            hasCompleteWindowCoverage: hasCompleteCoverage,
             minAdjacentCosine: minAdjacent,
             isMixedSpeaker: isMixed,
             voicedDurationMs: effectiveVoicedMs,
+            hasVerifiedVoicedDuration: hasVerifiedVoicedDuration,
+            audioDurationMs: audioDurationMs,
             inferenceMs: elapsedMs
         )
     }

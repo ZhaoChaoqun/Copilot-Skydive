@@ -36,14 +36,16 @@ EMBEDDER_SUBDIR="CamPlusPlus_v2.mlmodelc"
 PREPROCESSOR_DIR="${MODELS_DIR}/${PREPROCESSOR_SUBDIR}"
 EMBEDDER_DIR="${MODELS_DIR}/${EMBEDDER_SUBDIR}"
 
-# Expected SHA-256 digests for LFS binary assets in FluidInference/campplus-coreml (main, v2).
+# Expected SHA-256 digests for verified assets in FluidInference/campplus-coreml (main, v2).
 PREPROCESSOR_WEIGHTS_SHA256="24c77ee75e17819622b3a69eeaccd57c6f6f05b0f5747c807a6540f032d3f1fb"
 PREPROCESSOR_COREMLDATA_SHA256="a455197a14ef8f53a4ef8bc10a0b255660c124618b0c256b8b158896c3bb0e3d"
 PREPROCESSOR_ANALYTICS_SHA256="79a870e41d4cb1681d8a6d971f6df7958c06b7532ff5dfe7a6d554a5c18a775d"
+PREPROCESSOR_MODEL_MIL_SHA256="5361a74b04fc56879ed8cc46dba654658d5b6e409b789c862e4edd5e223d453a"
 
 EMBEDDER_WEIGHTS_SHA256="3e5bafbc3d3faa94aff8c72afd22ffae97ce31d87ce70c000585e055cd776c18"
 EMBEDDER_COREMLDATA_SHA256="6412f16c728165dfbefce470359665ab94e3c0b7784d25febdd58faed035edab"
 EMBEDDER_ANALYTICS_SHA256="d0c5e0bf34974549ebc42431a49122d5cc05222a750a864ae53b9d9f625e0d5a"
+EMBEDDER_MODEL_MIL_SHA256="6f0506e4e7f01a0f8cf68bb9ba5f02f75ed2184b7d79c4264db3b1a734cb0e2a"
 
 FILES=(
     "${PREPROCESSOR_SUBDIR}/coremldata.bin"
@@ -67,6 +69,7 @@ verify_model_bundle() {
     local weights_sha="$2"
     local coremldata_sha="$3"
     local analytics_sha="$4"
+    local model_mil_sha="$5"
 
     [[ -f "${mdir}/coremldata.bin" ]] || return 1
     [[ -f "${mdir}/model.mil" ]] || return 1
@@ -77,6 +80,7 @@ verify_model_bundle() {
     [[ "$(sha256_of "${mdir}/weights/weight.bin")" == "$weights_sha" ]] || return 1
     [[ "$(sha256_of "${mdir}/coremldata.bin")" == "$coremldata_sha" ]] || return 1
     [[ "$(sha256_of "${mdir}/analytics/coremldata.bin")" == "$analytics_sha" ]] || return 1
+    [[ "$(sha256_of "${mdir}/model.mil")" == "$model_mil_sha" ]] || return 1
     return 0
 }
 
@@ -86,13 +90,15 @@ verify_installed() {
         "${root}/${PREPROCESSOR_SUBDIR}" \
         "$PREPROCESSOR_WEIGHTS_SHA256" \
         "$PREPROCESSOR_COREMLDATA_SHA256" \
-        "$PREPROCESSOR_ANALYTICS_SHA256" || return 1
+        "$PREPROCESSOR_ANALYTICS_SHA256" \
+        "$PREPROCESSOR_MODEL_MIL_SHA256" || return 1
 
     verify_model_bundle \
         "${root}/${EMBEDDER_SUBDIR}" \
         "$EMBEDDER_WEIGHTS_SHA256" \
         "$EMBEDDER_COREMLDATA_SHA256" \
-        "$EMBEDDER_ANALYTICS_SHA256" || return 1
+        "$EMBEDDER_ANALYTICS_SHA256" \
+        "$EMBEDDER_MODEL_MIL_SHA256" || return 1
 
     return 0
 }

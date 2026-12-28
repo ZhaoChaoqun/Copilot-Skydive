@@ -11,6 +11,9 @@ public enum AudioDeviceBucket: Hashable, Codable, Sendable, Equatable {
     case airPodsOrBluetoothHFP
     case externalUSB(uid: String)
     case virtualOrOther(uid: String)
+    /// Fail-safe bucket returned whenever CoreAudio route lookup fails or yields an unknown device.
+    /// Never shares calibration with `.builtInMic` so scoring stays `.unknown / .low`.
+    case unknown
 
     /// Stable canonical string key used in JSON persistence and telemetry.
     public var bucketKey: String {
@@ -23,6 +26,8 @@ public enum AudioDeviceBucket: Hashable, Codable, Sendable, Equatable {
             return "external_usb:\(Self.sanitizeUID(uid))"
         case .virtualOrOther(let uid):
             return "other:\(Self.sanitizeUID(uid))"
+        case .unknown:
+            return "unknown_device"
         }
     }
 
@@ -32,8 +37,10 @@ public enum AudioDeviceBucket: Hashable, Codable, Sendable, Equatable {
         transportType: UInt32?,
         uid: String?
     ) -> AudioDeviceBucket {
-        let lowerName = (deviceName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let resolvedUID = Self.sanitizeUID(uid ?? deviceName ?? "unknown")
+        let trimmedName = (deviceName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedUID = (uid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerName = trimmedName.lowercased()
+        let resolvedUID = Self.sanitizeUID(!trimmedUID.isEmpty ? trimmedUID : trimmedName)
 
         if let transport = transportType {
             switch transport {
@@ -67,11 +74,29 @@ public enum AudioDeviceBucket: Hashable, Codable, Sendable, Equatable {
         if lowerName.contains("usb") {
             return .externalUSB(uid: resolvedUID)
         }
+        if trimmedName.isEmpty && trimmedUID.isEmpty {
+            return .unknown
+        }
         return .virtualOrOther(uid: resolvedUID)
     }
 
+    /// Maps a CoreAudio default-input lookup outcome to a bucket.
+    /// Fail-safe: on non-`noErr` status or `kAudioObjectUnknown`, returns `.unknown` (NEVER `.builtInMic`).
+    public static func resolveFromCoreAudioQuery(
+        status: OSStatus,
+        deviceID: AudioDeviceID,
+        deviceName: String?,
+        transportType: UInt32?,
+        uid: String?
+    ) -> AudioDeviceBucket {
+        guard status == noErr, deviceID != AudioDeviceID(kAudioObjectUnknown) else {
+            return .unknown
+        }
+        return classify(deviceName: deviceName, transportType: transportType, uid: uid)
+    }
+
     /// Queries macOS CoreAudio for the current system default input device and maps it to a bucket.
-    /// Falls back cleanly to `.builtInMic` if CoreAudio metadata cannot be queried.
+    /// Fail-safe: returns `.unknown` (never `.builtInMic`) if CoreAudio lookup fails or returns unknown device.
     public static func currentDefaultInputDeviceBucket() -> AudioDeviceBucket {
         var deviceID = AudioDeviceID(kAudioObjectUnknown)
         var propSize = UInt32(MemoryLayout<AudioDeviceID>.size)
@@ -90,7 +115,7 @@ public enum AudioDeviceBucket: Hashable, Codable, Sendable, Equatable {
             &deviceID
         )
         guard status == noErr, deviceID != AudioDeviceID(kAudioObjectUnknown) else {
-            return .builtInMic
+            return .unknown
         }
 
         var transport: UInt32 = 0
@@ -118,7 +143,9 @@ public enum AudioDeviceBucket: Hashable, Codable, Sendable, Equatable {
             selector: kAudioObjectPropertyName
         )
 
-        return classify(
+        return resolveFromCoreAudioQuery(
+            status: status,
+            deviceID: deviceID,
             deviceName: name,
             transportType: transportStatus == noErr ? transport : nil,
             uid: uid
@@ -277,26 +304,33 @@ public final class SpeakerProfileStore: @unchecked Sendable {
     public static let defaultStorageRelativePath = ".copilot-skydive/speaker-profiles.json"
 
     public struct Configuration: Sendable, Equatable {
+        /// Non-weakening hard safety floors enforced at both initialization and decision time.
+        public static let hardFloorMinReliableVoicedMs: Int = 1_000
+        public static let hardFloorAutoEnrollMinVoicedMs: Int = 1_500
+        public static let hardFloorAutoEnrollMinSNRDB: Double = 15.0
+        public static let defaultAutoEnrollConsistencyFloor: Float = 0.55
+
         /// Maximum Owner prototypes retained per `AudioDeviceBucket` (`K = 5`).
         public var maxPrototypesPerDevice: Int
         /// High-confidence Owner cosine similarity threshold (default `0.62`).
         public var ownerHighThreshold: Float
         /// Medium-confidence Owner cosine similarity threshold (default `0.48`).
         public var ownerMediumThreshold: Float
-        /// Upper cosine bound below which a calibrated, long, single-speaker utterance is treated
-        /// as high-confidence non-owner (`other_N`) (default `0.35`).
+        /// Upper cosine bound strictly below `ownerMediumThreshold` under which a calibrated, long,
+        /// complete-coverage, single-speaker utterance is classified as high-confidence non-owner (`other_N`) (default `0.35`).
         public var nonOwnerHighConfidenceUpperBound: Float
-        /// Minimum voiced duration (ms) required before confidence may rise above `.low` (default `1000`).
+        /// Minimum voiced duration (ms) required before confidence may rise above `.low` (hard floor `>= 1000`).
         public var minReliableVoicedMs: Int
-        /// Minimum voiced duration (ms) required for silent auto-enrollment (default `1500`).
+        /// Minimum voiced duration (ms) required for silent auto-enrollment (hard floor `>= 1500`).
         public var autoEnrollMinVoicedMs: Int
-        /// Minimum dynamic SNR (dB) required for silent auto-enrollment (default `15.0`).
+        /// Minimum dynamic SNR (dB) required for silent auto-enrollment (hard floor `>= 15.0`).
         public var autoEnrollMinSNRDB: Double
         /// Cosine threshold above which a new Owner prototype merges via quality-weighted EMA
         /// into the nearest existing prototype instead of consuming a fresh diversity slot (default `0.85`).
         public var prototypeMergeCosineThreshold: Float
         /// Minimum cosine similarity to existing Owner prototypes required before silently adding/updating
-        /// on an already-calibrated bucket, guarding against another speaker poisoning an enrolled profile (default `0.35`).
+        /// on an already-calibrated bucket. Always enforced strictly above `ownerMediumThreshold` and
+        /// `>= max(ownerHighThreshold, 0.55)` so bystanders (e.g. cosine `0.40`) can NEVER poison the Owner profile.
         public var autoEnrollConsistencyThreshold: Float
         /// Cosine threshold for assigning a non-owner utterance to an existing RAM-only `other_N` cluster (default `0.55`).
         public var otherClusterCosineThreshold: Float
@@ -310,28 +344,70 @@ public final class SpeakerProfileStore: @unchecked Sendable {
             ownerHighThreshold: Float = EnvConfig.defaultSpeakerOwnerHighThreshold,
             ownerMediumThreshold: Float = EnvConfig.defaultSpeakerOwnerMediumThreshold,
             nonOwnerHighConfidenceUpperBound: Float = 0.35,
-            minReliableVoicedMs: Int = 1_000,
-            autoEnrollMinVoicedMs: Int = 1_500,
-            autoEnrollMinSNRDB: Double = EnvConfig.defaultSpeakerAutoEnrollMinSNRDB,
+            minReliableVoicedMs: Int = Configuration.hardFloorMinReliableVoicedMs,
+            autoEnrollMinVoicedMs: Int = Configuration.hardFloorAutoEnrollMinVoicedMs,
+            autoEnrollMinSNRDB: Double = Configuration.hardFloorAutoEnrollMinSNRDB,
             prototypeMergeCosineThreshold: Float = 0.85,
-            autoEnrollConsistencyThreshold: Float = 0.35,
+            autoEnrollConsistencyThreshold: Float = EnvConfig.defaultSpeakerOwnerHighThreshold,
             otherClusterCosineThreshold: Float = 0.55,
             maxOtherClustersPerDevice: Int = 16
         ) {
             self.maxPrototypesPerDevice = max(1, maxPrototypesPerDevice)
-            self.ownerHighThreshold = min(1.0, max(0.0, ownerHighThreshold))
-            self.ownerMediumThreshold = min(self.ownerHighThreshold, max(0.0, ownerMediumThreshold))
-            self.nonOwnerHighConfidenceUpperBound = min(
-                self.ownerMediumThreshold,
-                max(-1.0, nonOwnerHighConfidenceUpperBound)
+            let safeHigh = ownerHighThreshold.isFinite
+                ? min(1.0, max(0.0, ownerHighThreshold))
+                : EnvConfig.defaultSpeakerOwnerHighThreshold
+            let safeMedium = ownerMediumThreshold.isFinite
+                ? min(safeHigh, max(0.0, ownerMediumThreshold))
+                : min(safeHigh, EnvConfig.defaultSpeakerOwnerMediumThreshold)
+            self.ownerHighThreshold = safeHigh
+            self.ownerMediumThreshold = safeMedium
+
+            // Mutually exclusive boundary: non-owner high-confidence bound MUST stay strictly < ownerMediumThreshold.
+            let rawNonOwner = nonOwnerHighConfidenceUpperBound.isFinite ? nonOwnerHighConfidenceUpperBound : 0.35
+            self.nonOwnerHighConfidenceUpperBound = Self.clampedNonOwnerUpperBound(
+                rawNonOwner,
+                ownerMediumThreshold: safeMedium
             )
-            self.minReliableVoicedMs = max(0, minReliableVoicedMs)
-            self.autoEnrollMinVoicedMs = max(0, autoEnrollMinVoicedMs)
-            self.autoEnrollMinSNRDB = max(0.0, autoEnrollMinSNRDB)
-            self.prototypeMergeCosineThreshold = min(1.0, max(0.0, prototypeMergeCosineThreshold))
-            self.autoEnrollConsistencyThreshold = min(1.0, max(-1.0, autoEnrollConsistencyThreshold))
-            self.otherClusterCosineThreshold = min(1.0, max(-1.0, otherClusterCosineThreshold))
+
+            // Non-weakening hard safety floors: overrides can only tighten, never loosen.
+            self.minReliableVoicedMs = max(Self.hardFloorMinReliableVoicedMs, minReliableVoicedMs)
+            self.autoEnrollMinVoicedMs = max(Self.hardFloorAutoEnrollMinVoicedMs, autoEnrollMinVoicedMs)
+            let safeSNR = autoEnrollMinSNRDB.isFinite ? autoEnrollMinSNRDB : Self.hardFloorAutoEnrollMinSNRDB
+            self.autoEnrollMinSNRDB = max(Self.hardFloorAutoEnrollMinSNRDB, safeSNR)
+
+            let safeMerge = prototypeMergeCosineThreshold.isFinite ? prototypeMergeCosineThreshold : 0.85
+            self.prototypeMergeCosineThreshold = min(1.0, max(0.0, safeMerge))
+
+            let rawConsistency = autoEnrollConsistencyThreshold.isFinite
+                ? autoEnrollConsistencyThreshold
+                : safeHigh
+            self.autoEnrollConsistencyThreshold = Self.clampedConsistencyThreshold(
+                rawConsistency,
+                ownerHighThreshold: safeHigh,
+                ownerMediumThreshold: safeMedium
+            )
+
+            let safeOther = otherClusterCosineThreshold.isFinite ? otherClusterCosineThreshold : 0.55
+            self.otherClusterCosineThreshold = min(1.0, max(-1.0, safeOther))
             self.maxOtherClustersPerDevice = max(1, maxOtherClustersPerDevice)
+        }
+
+        internal static func clampedNonOwnerUpperBound(
+            _ candidate: Float,
+            ownerMediumThreshold: Float
+        ) -> Float {
+            let strictCeiling = max(-1.0, ownerMediumThreshold.nextDown)
+            return min(strictCeiling, max(-1.0, candidate))
+        }
+
+        internal static func clampedConsistencyThreshold(
+            _ candidate: Float,
+            ownerHighThreshold: Float,
+            ownerMediumThreshold: Float
+        ) -> Float {
+            let strictlyAboveMedium = min(1.0, ownerMediumThreshold.nextUp)
+            let minimumFloor = min(1.0, max(strictlyAboveMedium, max(ownerHighThreshold, Self.defaultAutoEnrollConsistencyFloor)))
+            return min(1.0, max(minimumFloor, candidate))
         }
 
         public static func from(config: EnvConfig) -> Configuration {
@@ -346,7 +422,13 @@ public final class SpeakerProfileStore: @unchecked Sendable {
     public let storageURL: URL
     public let configuration: Configuration
 
-    private let lock = NSLock()
+    /// Microsecond lock protecting in-memory profiles & RAM-only session clusters.
+    /// Disk serialization and `fsync` NEVER run while holding `stateLock`.
+    private let stateLock = NSLock()
+    /// Serializes disk writes and deletes so storage and memory stay strictly atomic and ordered
+    /// without blocking concurrent `score()` calls.
+    private let ioQueue = DispatchQueue(label: "copilot.skydive.audio.speaker-profile-io", qos: .utility)
+
     private var deviceProfiles: [String: PersistedDeviceProfile] = [:]
     // Strictly RAM-only anonymous `other_N` clusters per device bucket (never serialized to disk).
     private var otherClustersByBucket: [String: [SessionOtherCluster]] = [:]
@@ -374,31 +456,33 @@ public final class SpeakerProfileStore: @unchecked Sendable {
 
     /// Returns whether at least one Owner prototype is enrolled for `deviceBucket`.
     public func isCalibrated(for deviceBucket: AudioDeviceBucket) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
+        guard deviceBucket != .unknown else { return false }
+        stateLock.lock()
+        defer { stateLock.unlock() }
         return !(deviceProfiles[deviceBucket.bucketKey]?.prototypes.isEmpty ?? true)
     }
 
     /// Returns all enrolled Owner prototypes for `deviceBucket`.
     public func ownerPrototypes(for deviceBucket: AudioDeviceBucket) -> [OwnerVoicePrototype] {
-        lock.lock()
-        defer { lock.unlock() }
+        guard deviceBucket != .unknown else { return [] }
+        stateLock.lock()
+        defer { stateLock.unlock() }
         return deviceProfiles[deviceBucket.bucketKey]?.prototypes ?? []
     }
 
     /// Returns all device buckets currently holding enrolled Owner prototypes.
     public func calibratedDeviceBuckets() -> [AudioDeviceBucket] {
-        lock.lock()
-        defer { lock.unlock() }
+        stateLock.lock()
+        defer { stateLock.unlock() }
         return deviceProfiles.values
-            .filter { !$0.prototypes.isEmpty }
+            .filter { $0.bucket != .unknown && !$0.prototypes.isEmpty }
             .map(\.bucket)
     }
 
     /// Returns the number of RAM-only session `other_N` clusters currently tracked for `deviceBucket`.
     public func sessionOtherClusterCount(for deviceBucket: AudioDeviceBucket) -> Int {
-        lock.lock()
-        defer { lock.unlock() }
+        stateLock.lock()
+        defer { stateLock.unlock() }
         return otherClustersByBucket[deviceBucket.bucketKey]?.count ?? 0
     }
 
@@ -406,15 +490,18 @@ public final class SpeakerProfileStore: @unchecked Sendable {
 
     /// Evaluates a wake-confirmed candidate utterance for zero-wizard silent Owner enrollment.
     ///
-    /// Enrolls ONLY when ALL quality and safety gates pass:
+    /// Enrolls ONLY when ALL quality, consistency, and durability gates pass:
+    /// - `deviceBucket != .unknown`
     /// - `isWakeConfirmed == true`
-    /// - `voicedMs >= 1500` (configurable via `autoEnrollMinVoicedMs`)
-    /// - `snrDB >= 15.0` (configurable via `autoEnrollMinSNRDB`)
-    /// - `!isMixedSpeaker`
+    /// - `voicedMs >= max(1500, autoEnrollMinVoicedMs)`
+    /// - `snrDB >= max(15.0, autoEnrollMinSNRDB)`
+    /// - `!isMixedSpeaker && hasCompleteWindowCoverage`
     /// - `embedding` is a valid finite 192-d vector
-    /// - When `deviceBucket` is already calibrated, similarity to existing prototypes is `>= autoEnrollConsistencyThreshold`
+    /// - When `deviceBucket` is already calibrated, similarity to existing prototypes is
+    ///   `>= max(autoEnrollConsistencyThreshold, ownerHighThreshold, 0.55)` and strictly `> ownerMediumThreshold`
+    /// - Atomic disk write + `fsync` succeeds BEFORE in-memory state is updated.
     ///
-    /// Returns `true` when the candidate was accepted and persisted to `storageURL`.
+    /// Returns `true` iff the candidate was accepted AND durably committed to `storageURL`.
     @discardableResult
     public func recordAutoEnrollmentCandidate(
         embedding: [Float],
@@ -422,89 +509,168 @@ public final class SpeakerProfileStore: @unchecked Sendable {
         voicedMs: Int,
         snrDB: Double,
         isWakeConfirmed: Bool,
-        isMixedSpeaker: Bool = false
+        isMixedSpeaker: Bool = false,
+        hasCompleteWindowCoverage: Bool = true
     ) -> Bool {
-        guard isWakeConfirmed,
+        let minVoicedMs = max(Configuration.hardFloorAutoEnrollMinVoicedMs, configuration.autoEnrollMinVoicedMs)
+        let minSNRDB = max(
+            Configuration.hardFloorAutoEnrollMinSNRDB,
+            configuration.autoEnrollMinSNRDB.isFinite ? configuration.autoEnrollMinSNRDB : Configuration.hardFloorAutoEnrollMinSNRDB
+        )
+
+        guard deviceBucket != .unknown,
+              isWakeConfirmed,
               !isMixedSpeaker,
-              voicedMs >= configuration.autoEnrollMinVoicedMs,
+              hasCompleteWindowCoverage,
+              voicedMs >= minVoicedMs,
               snrDB.isFinite,
-              snrDB >= configuration.autoEnrollMinSNRDB,
+              snrDB >= minSNRDB,
               embedding.count == SpeakerEmbeddingMath.embeddingDimension,
               let normalized = SpeakerEmbeddingMath.l2Normalize(embedding) else {
             return false
         }
 
         let quality = Self.computeQualityScore(voicedMs: voicedMs, snrDB: snrDB)
+        let safeOwnerHigh = configuration.ownerHighThreshold.isFinite
+            ? min(1.0, max(0.0, configuration.ownerHighThreshold))
+            : EnvConfig.defaultSpeakerOwnerHighThreshold
+        let safeOwnerMedium = configuration.ownerMediumThreshold.isFinite
+            ? min(safeOwnerHigh, max(0.0, configuration.ownerMediumThreshold))
+            : min(safeOwnerHigh, EnvConfig.defaultSpeakerOwnerMediumThreshold)
+        let rawConsistency = configuration.autoEnrollConsistencyThreshold.isFinite
+            ? configuration.autoEnrollConsistencyThreshold
+            : safeOwnerHigh
+        let consistencyFloor = Configuration.clampedConsistencyThreshold(
+            rawConsistency,
+            ownerHighThreshold: safeOwnerHigh,
+            ownerMediumThreshold: safeOwnerMedium
+        )
 
-        lock.lock()
-        defer { lock.unlock() }
+        return ioQueue.sync {
+            stateLock.lock()
+            let snapshot = deviceProfiles
+            stateLock.unlock()
 
-        let key = deviceBucket.bucketKey
-        let existing = deviceProfiles[key]?.prototypes ?? []
-        if !existing.isEmpty {
-            let bestExistingSim = Self.maxSimilarity(normalized, against: existing)
-            guard bestExistingSim >= configuration.autoEnrollConsistencyThreshold else {
+            let key = deviceBucket.bucketKey
+            let existing = snapshot[key]?.prototypes ?? []
+            if !existing.isEmpty {
+                let bestExistingSim = Self.maxSimilarity(normalized, against: existing)
+                guard bestExistingSim >= consistencyFloor else {
+                    return false
+                }
+            }
+
+            var updated = snapshot
+            Self.upsertOwnerPrototype(
+                into: &updated,
+                normalizedEmbedding: normalized,
+                deviceBucket: deviceBucket,
+                qualityScore: quality,
+                configuration: configuration
+            )
+
+            do {
+                try Self.persist(profiles: updated, to: storageURL)
+            } catch {
                 return false
             }
-        }
 
-        upsertOwnerPrototypeLocked(
-            normalizedEmbedding: normalized,
+            stateLock.lock()
+            deviceProfiles = updated
+            stateLock.unlock()
+            return true
+        }
+    }
+
+    /// Convenience overload consuming a `SpeakerWindowAnalysis` directly so partial sliding-window
+    /// coverage or omitted VAD duration can never bypass enrollment safety gates.
+    @discardableResult
+    public func recordAutoEnrollmentCandidate(
+        analysis: SpeakerWindowAnalysis,
+        deviceBucket: AudioDeviceBucket,
+        snrDB: Double,
+        isWakeConfirmed: Bool
+    ) -> Bool {
+        guard analysis.hasVerifiedVoicedDuration else { return false }
+        return recordAutoEnrollmentCandidate(
+            embedding: analysis.primaryEmbedding,
             deviceBucket: deviceBucket,
-            qualityScore: quality
+            voicedMs: analysis.voicedDurationMs,
+            snrDB: snrDB,
+            isWakeConfirmed: isWakeConfirmed,
+            isMixedSpeaker: analysis.isMixedSpeaker,
+            hasCompleteWindowCoverage: analysis.hasCompleteWindowCoverage
         )
-        try? persistLocked()
-        return true
     }
 
     /// Explicitly enrolls a verified Owner prototype into `deviceBucket` (e.g. user-initiated calibration
-    /// or test setup), bypassing silent wake/SNR gates while still validating 192-d L2 normalization.
+    /// or test setup), committing atomically to disk BEFORE updating memory.
+    /// Returns `true` iff enrollment succeeded and was durably persisted.
     @discardableResult
     public func enrollOwnerPrototype(
         embedding: [Float],
         deviceBucket: AudioDeviceBucket,
         qualityScore: Float = 1.0
     ) -> Bool {
-        guard embedding.count == SpeakerEmbeddingMath.embeddingDimension,
+        guard deviceBucket != .unknown,
+              embedding.count == SpeakerEmbeddingMath.embeddingDimension,
               let normalized = SpeakerEmbeddingMath.l2Normalize(embedding) else {
             return false
         }
 
-        lock.lock()
-        defer { lock.unlock() }
+        let clampedQuality = qualityScore.isFinite ? min(1.0, max(0.0, qualityScore)) : 1.0
 
-        upsertOwnerPrototypeLocked(
-            normalizedEmbedding: normalized,
-            deviceBucket: deviceBucket,
-            qualityScore: min(1.0, max(0.0, qualityScore))
-        )
-        try? persistLocked()
-        return true
+        return ioQueue.sync {
+            stateLock.lock()
+            var updated = deviceProfiles
+            stateLock.unlock()
+
+            Self.upsertOwnerPrototype(
+                into: &updated,
+                normalizedEmbedding: normalized,
+                deviceBucket: deviceBucket,
+                qualityScore: clampedQuality,
+                configuration: configuration
+            )
+
+            do {
+                try Self.persist(profiles: updated, to: storageURL)
+            } catch {
+                return false
+            }
+
+            stateLock.lock()
+            deviceProfiles = updated
+            stateLock.unlock()
+            return true
+        }
     }
 
     // MARK: - Soft Scoring
 
     /// Scores an utterance embedding against the Owner prototypes enrolled for `deviceBucket`.
+    /// Never performs disk I/O and never stalls on `ioQueue` (`fsync`).
     ///
-    /// Enforces the mandatory safety invariants:
-    /// - If `!isCalibratedForDevice`, returns `.unknown`, `similarity = 0`, `confidence = .low` (never marks
-    ///   an uncalibrated microphone route such as AirPods HFP as non-owner `.high` confidence).
-    /// - If `voicedMs < 1000` (configurable `minReliableVoicedMs`), `confidence` is ALWAYS capped at `.low`.
-    /// - If `overlapDetected == true`, `confidence` is ALWAYS capped at `.low`.
+    /// Enforces mandatory safety invariants at decision time:
+    /// - If `deviceBucket == .unknown` or `!isCalibratedForDevice`, returns `.unknown`, `similarity = 0`, `confidence = .low`.
+    /// - If `voicedMs < max(1000, minReliableVoicedMs)`, `overlapDetected`, or `!hasCompleteWindowCoverage`,
+    ///   `confidence` is ALWAYS capped at `.low` and session `other_N` clusters are never mutated.
+    /// - Non-owner high-confidence threshold is strictly `< ownerMediumThreshold` (mutually exclusive).
     public func score(
         embedding: [Float],
         deviceBucket: AudioDeviceBucket,
         voicedMs: Int,
         proximity: AcousticProximityMetrics = .unknown,
-        overlapDetected: Bool = false
+        overlapDetected: Bool = false,
+        hasCompleteWindowCoverage: Bool = true
     ) -> SpeakerMatchResult {
-        lock.lock()
-        defer { lock.unlock() }
+        stateLock.lock()
+        defer { stateLock.unlock() }
 
-        let key = deviceBucket.bucketKey
-        let prototypes = deviceProfiles[key]?.prototypes ?? []
-        let isCalibrated = !prototypes.isEmpty
         let sanitizedVoicedMs = max(0, voicedMs)
+        let key = deviceBucket.bucketKey
+        let prototypes = (deviceBucket == .unknown) ? [] : (deviceProfiles[key]?.prototypes ?? [])
+        let isCalibrated = !prototypes.isEmpty
 
         guard isCalibrated else {
             return SpeakerMatchResult(
@@ -534,19 +700,37 @@ public final class SpeakerProfileStore: @unchecked Sendable {
         }
 
         let ownerSimilarity = Self.maxSimilarity(normalized, against: prototypes)
-        let isReliableDuration = sanitizedVoicedMs >= configuration.minReliableVoicedMs
-        let safetyForcesLowConfidence = !isReliableDuration || overlapDetected
+        let effectiveMinReliableMs = max(
+            Configuration.hardFloorMinReliableVoicedMs,
+            configuration.minReliableVoicedMs
+        )
+        let isReliableDuration = sanitizedVoicedMs >= effectiveMinReliableMs
+        let safetyForcesLowConfidence = !isReliableDuration || overlapDetected || !hasCompleteWindowCoverage
+
+        let ownerHigh = configuration.ownerHighThreshold.isFinite
+            ? min(1.0, max(0.0, configuration.ownerHighThreshold))
+            : EnvConfig.defaultSpeakerOwnerHighThreshold
+        let ownerMedium = configuration.ownerMediumThreshold.isFinite
+            ? min(ownerHigh, max(0.0, configuration.ownerMediumThreshold))
+            : min(ownerHigh, EnvConfig.defaultSpeakerOwnerMediumThreshold)
+        let rawNonOwner = configuration.nonOwnerHighConfidenceUpperBound.isFinite
+            ? configuration.nonOwnerHighConfidenceUpperBound
+            : 0.35
+        let nonOwnerUpper = Configuration.clampedNonOwnerUpperBound(
+            rawNonOwner,
+            ownerMediumThreshold: ownerMedium
+        )
 
         let label: SpeakerLabel
         let rawConfidence: SpeakerMatchConfidence
 
-        if ownerSimilarity >= configuration.ownerHighThreshold {
+        if ownerSimilarity >= ownerHigh {
             label = .owner
             rawConfidence = .high
-        } else if ownerSimilarity >= configuration.ownerMediumThreshold {
+        } else if ownerSimilarity >= ownerMedium {
             label = .owner
             rawConfidence = .medium
-        } else if ownerSimilarity <= configuration.nonOwnerHighConfidenceUpperBound {
+        } else if ownerSimilarity <= nonOwnerUpper && ownerSimilarity < ownerMedium {
             if !safetyForcesLowConfidence {
                 let clusterID = assignOrUpdateOtherClusterLocked(
                     normalizedEmbedding: normalized,
@@ -555,12 +739,12 @@ public final class SpeakerProfileStore: @unchecked Sendable {
                 label = .other(clusterID)
                 rawConfidence = .high
             } else {
-                // Do not pollute session `other_N` clusters with short (<1000 ms) or mixed utterances.
+                // Do not pollute session `other_N` clusters with short (<1000 ms), mixed, or incomplete-window utterances.
                 label = .unknown
                 rawConfidence = .low
             }
         } else {
-            // Grey zone between `nonOwnerHighConfidenceUpperBound` and `ownerMediumThreshold`.
+            // Grey zone strictly between `nonOwnerUpper` and `ownerMedium`.
             label = .unknown
             rawConfidence = .low
         }
@@ -579,59 +763,106 @@ public final class SpeakerProfileStore: @unchecked Sendable {
         )
     }
 
+    /// Convenience overload scoring directly from a `SpeakerWindowAnalysis`.
+    public func score(
+        analysis: SpeakerWindowAnalysis,
+        deviceBucket: AudioDeviceBucket,
+        proximity: AcousticProximityMetrics = .unknown
+    ) -> SpeakerMatchResult {
+        score(
+            embedding: analysis.primaryEmbedding,
+            deviceBucket: deviceBucket,
+            voicedMs: analysis.hasVerifiedVoicedDuration ? analysis.voicedDurationMs : 0,
+            proximity: proximity,
+            overlapDetected: analysis.overlapDetected,
+            hasCompleteWindowCoverage: analysis.hasCompleteWindowCoverage
+        )
+    }
+
     // MARK: - Reset & Session Lifecycle
 
     /// Clears RAM-only session anonymous `other_N` clusters while preserving persisted Owner prototypes.
     public func resetSessionClusters() {
-        lock.lock()
-        defer { lock.unlock() }
+        stateLock.lock()
+        defer { stateLock.unlock() }
         otherClustersByBucket.removeAll()
         nextOtherClusterID = 1
     }
 
-    /// One-click reset removing all Owner prototypes across all devices, clearing RAM `other_N` clusters,
-    /// and removing the local persistence file from disk.
-    public func clearAllProfiles() {
-        lock.lock()
-        defer { lock.unlock() }
-        deviceProfiles.removeAll()
-        otherClustersByBucket.removeAll()
-        nextOtherClusterID = 1
-        try? FileManager.default.removeItem(at: storageURL)
-    }
+    /// One-click reset removing the local persistence file from disk FIRST and clearing in-memory
+    /// Owner prototypes & RAM `other_N` clusters ONLY after disk removal succeeds.
+    /// Returns `false` (leaving memory in sync with disk) if the on-disk file cannot be deleted.
+    @discardableResult
+    public func clearAllProfiles() -> Bool {
+        ioQueue.sync {
+            do {
+                try Self.removeStorageFileIfPresent(at: storageURL)
+            } catch {
+                return false
+            }
 
-    /// Removes all Owner prototypes and session `other_N` clusters for a single `AudioDeviceBucket`,
-    /// atomically persisting the remaining device buckets (or removing the file if none remain).
-    public func clearProfiles(forDeviceBucket deviceBucket: AudioDeviceBucket) {
-        lock.lock()
-        defer { lock.unlock() }
-        let key = deviceBucket.bucketKey
-        deviceProfiles.removeValue(forKey: key)
-        otherClustersByBucket.removeValue(forKey: key)
-        if deviceProfiles.isEmpty {
-            try? FileManager.default.removeItem(at: storageURL)
-        } else {
-            try? persistLocked()
+            stateLock.lock()
+            deviceProfiles.removeAll()
+            otherClustersByBucket.removeAll()
+            nextOtherClusterID = 1
+            stateLock.unlock()
+            return true
         }
     }
 
-    /// Explicitly flushes current Owner prototypes to disk with atomic POSIX `0600` permissions.
+    /// Removes all Owner prototypes and session `other_N` clusters for a single `AudioDeviceBucket`,
+    /// committing the disk update/deletion FIRST so memory never diverges from disk on I/O failure.
+    @discardableResult
+    public func clearProfiles(forDeviceBucket deviceBucket: AudioDeviceBucket) -> Bool {
+        ioQueue.sync {
+            let key = deviceBucket.bucketKey
+            stateLock.lock()
+            var updated = deviceProfiles
+            stateLock.unlock()
+
+            updated.removeValue(forKey: key)
+
+            do {
+                if updated.isEmpty {
+                    try Self.removeStorageFileIfPresent(at: storageURL)
+                } else {
+                    try Self.persist(profiles: updated, to: storageURL)
+                }
+            } catch {
+                return false
+            }
+
+            stateLock.lock()
+            deviceProfiles = updated
+            otherClustersByBucket.removeValue(forKey: key)
+            stateLock.unlock()
+            return true
+        }
+    }
+
+    /// Explicitly flushes current Owner prototypes to disk with atomic POSIX `0600` permissions
+    /// without holding `stateLock` across disk I/O or `fsync`.
     public func save() throws {
-        lock.lock()
-        defer { lock.unlock() }
-        try persistLocked()
+        try ioQueue.sync {
+            stateLock.lock()
+            let snapshot = deviceProfiles
+            stateLock.unlock()
+            try Self.persist(profiles: snapshot, to: storageURL)
+        }
     }
 
     // MARK: - Internal Prototype & Cluster Management
 
-    private func upsertOwnerPrototypeLocked(
+    private static func upsertOwnerPrototype(
+        into profiles: inout [String: PersistedDeviceProfile],
         normalizedEmbedding: [Float],
         deviceBucket: AudioDeviceBucket,
-        qualityScore: Float
+        qualityScore: Float,
+        configuration: Configuration
     ) {
         let now = Date().timeIntervalSince1970
         let key = deviceBucket.bucketKey
-        var profile = deviceProfiles[key] ?? PersistedDeviceProfile(
+        var profile = profiles[key] ?? PersistedDeviceProfile(
             bucketKey: key,
             bucket: deviceBucket,
             prototypes: []
@@ -675,7 +906,7 @@ public final class SpeakerProfileStore: @unchecked Sendable {
             )
         }
 
-        deviceProfiles[key] = profile
+        profiles[key] = profile
     }
 
     private func assignOrUpdateOtherClusterLocked(
@@ -788,52 +1019,68 @@ public final class SpeakerProfileStore: @unchecked Sendable {
     // MARK: - Privacy-First Atomic 0600 Persistence
 
     private func loadPersistedProfilesIfPresent() {
-        lock.lock()
-        defer { lock.unlock() }
+        ioQueue.sync {
+            guard FileManager.default.fileExists(atPath: storageURL.path),
+                  let data = try? Data(contentsOf: storageURL),
+                  let payload = try? JSONDecoder().decode(PersistedSpeakerProfilesPayload.self, from: data),
+                  payload.schemaVersion == Self.currentSchemaVersion else {
+                return
+            }
 
-        guard FileManager.default.fileExists(atPath: storageURL.path),
-              let data = try? Data(contentsOf: storageURL),
-              let payload = try? JSONDecoder().decode(PersistedSpeakerProfilesPayload.self, from: data),
-              payload.schemaVersion == Self.currentSchemaVersion else {
-            return
-        }
-
-        var validated: [String: PersistedDeviceProfile] = [:]
-        for (key, profile) in payload.deviceBuckets {
-            let validProtos: [OwnerVoicePrototype] = profile.prototypes.compactMap { proto in
-                guard proto.embedding.count == SpeakerEmbeddingMath.embeddingDimension,
-                      let normalized = SpeakerEmbeddingMath.l2Normalize(proto.embedding) else {
-                    return nil
+            var validated: [String: PersistedDeviceProfile] = [:]
+            for (key, profile) in payload.deviceBuckets where profile.bucket != .unknown {
+                let validProtos: [OwnerVoicePrototype] = profile.prototypes.compactMap { proto in
+                    guard proto.embedding.count == SpeakerEmbeddingMath.embeddingDimension,
+                          let normalized = SpeakerEmbeddingMath.l2Normalize(proto.embedding) else {
+                        return nil
+                    }
+                    return OwnerVoicePrototype(
+                        embedding: normalized,
+                        sampleCount: proto.sampleCount,
+                        qualityScore: proto.qualityScore,
+                        updatedAt: proto.updatedAt
+                    )
                 }
-                return OwnerVoicePrototype(
-                    embedding: normalized,
-                    sampleCount: proto.sampleCount,
-                    qualityScore: proto.qualityScore,
-                    updatedAt: proto.updatedAt
-                )
+                if !validProtos.isEmpty {
+                    let capped = Array(validProtos.prefix(configuration.maxPrototypesPerDevice))
+                    validated[key] = PersistedDeviceProfile(
+                        bucketKey: key,
+                        bucket: profile.bucket,
+                        prototypes: capped
+                    )
+                }
             }
-            if !validProtos.isEmpty {
-                let capped = Array(validProtos.prefix(configuration.maxPrototypesPerDevice))
-                validated[key] = PersistedDeviceProfile(
-                    bucketKey: key,
-                    bucket: profile.bucket,
-                    prototypes: capped
-                )
-            }
+
+            stateLock.lock()
+            deviceProfiles = validated
+            stateLock.unlock()
         }
-        deviceProfiles = validated
     }
 
-    private func persistLocked() throws {
+    private static func persist(
+        profiles: [String: PersistedDeviceProfile],
+        to destinationURL: URL
+    ) throws {
         let payload = PersistedSpeakerProfilesPayload(
             schemaVersion: Self.currentSchemaVersion,
             updatedAt: Date().timeIntervalSince1970,
-            deviceBuckets: deviceProfiles
+            deviceBuckets: profiles
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(payload)
-        try Self.atomicWritePOSIX0600(data: data, to: storageURL)
+        try Self.atomicWritePOSIX0600(data: data, to: destinationURL)
+    }
+
+    private static func removeStorageFileIfPresent(at url: URL) throws {
+        let result = url.path.withCString { Darwin.unlink($0) }
+        if result != 0 {
+            let err = errno
+            if err == ENOENT {
+                return
+            }
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
     }
 
     /// Writes `data` atomically to `destinationURL` ensuring POSIX `0600` permissions from file creation
@@ -889,7 +1136,9 @@ public final class SpeakerProfileStore: @unchecked Sendable {
             if Darwin.fchmod(fd, mode) != 0 {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
-            _ = Darwin.fsync(fd)
+            if Darwin.fsync(fd) != 0 {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
             isClosed = true
             if Darwin.close(fd) != 0 {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)

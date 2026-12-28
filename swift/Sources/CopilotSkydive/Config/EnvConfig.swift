@@ -882,6 +882,7 @@ public struct EnvConfig: Sendable {
 
     /// Minimum dynamic SNR (dB) required for silent Owner voiceprint auto-enrollment
     /// (`SKYDIVE_SPEAKER_AUTO_ENROLL_MIN_SNR_DB`, default `15.0`).
+    /// Overrides can only tighten (raise) the `15.0 dB` safety floor, never weaken it.
     public var speakerAutoEnrollMinSNRDB: Double {
         guard let raw = self["SKYDIVE_SPEAKER_AUTO_ENROLL_MIN_SNR_DB"]?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,
@@ -889,7 +890,7 @@ public struct EnvConfig: Sendable {
               parsed.isFinite else {
             return Self.defaultSpeakerAutoEnrollMinSNRDB
         }
-        return min(60.0, max(0.0, parsed))
+        return min(60.0, max(Self.defaultSpeakerAutoEnrollMinSNRDB, parsed))
     }
 
     /// Extract the Azure resource prefix (e.g. `https://myres.openai.azure.com/` -> `myres`)
