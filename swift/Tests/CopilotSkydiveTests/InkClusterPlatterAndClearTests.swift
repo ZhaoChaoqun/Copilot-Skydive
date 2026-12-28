@@ -718,4 +718,284 @@ final class InkClusterPlatterAndClearTests: XCTestCase {
         XCTAssertFalse(thirdText.contains(DesktopSession.userClearedDesktopAnnotationsNoticeText))
         session.interrupt(playCue: false)
     }
+
+    // MARK: - 5. Round-1 Adversarial Review Regressions (P1-1..P1-5 & P2-1..P2-2)
+
+    @MainActor
+    func testTranscriptionConnectErrorStopVoiceSessionPreservesDesktopAnnotationsAndEmitsNoUserClearNotice() async throws {
+        let displayID: CGDirectDisplayID = 301
+        let (state, session, _, transport, cleanup) = try makeSession(displayID: displayID, screenRect: screenRect2x)
+        defer { cleanup() }
+
+        let commands = [
+            "box 500,120,660,220 red id err_box",
+            "ink pen pink 5 560,260 680,320",
+            "platter 740,120,1040,240 id err_platter",
+            "label 760,150 white id err_lbl : Keep On Error",
+            "ink text1 white 18 520,400:Keep Pill On Error",
+        ]
+        for line in commands {
+            _ = try await session.executeCommandForTesting(
+                try DesktopCommandSyntax.parseCommandLine(line, pictureBounds: pictureBounds)
+            )
+        }
+        session.syncDrawingOverlayToAppStateForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // Simulate transport/transcription connect failure (exact path in DesktopSession.handleRealtimeEvent).
+        session.dispatchEventForTesting(.error("\(RealtimeEvent.transcriptionConnectErrorPrefix) 503"))
+        let stopped = await waitUntil { await MainActor.run { !state.isVoiceActive } }
+        XCTAssertTrue(stopped)
+        session.syncDrawingOverlayToAppStateForTesting()
+
+        XCTAssertTrue(state.drawnShapes.contains(where: { $0.shapeID == "err_box" }))
+        XCTAssertEqual(session.inkLayer.strokes(forDisplay: displayID).count, 1)
+        XCTAssertTrue(state.glassPlatters.contains(where: { $0.id == "err_platter" }))
+        XCTAssertTrue(state.floatingLabels.contains(where: { $0.id == "err_lbl" }))
+        XCTAssertTrue(state.floatingLabels.contains(where: { $0.text == "Keep Pill On Error" }))
+        XCTAssertNil(
+            session.pendingUserClearedAnnotationsNotice,
+            "Error-triggered voice teardown must NEVER fabricate a user-cleared reset notice"
+        )
+
+        session.submitTextPrompt("Check header after transcription error")
+        let sent = await waitUntil { await transport.sentUserTexts.count == 1 }
+        XCTAssertTrue(sent)
+        let payload = await transport.sentUserTexts[0]
+        XCTAssertFalse(payload.contains(DesktopSession.userClearedDesktopAnnotationsNoticeText))
+        session.interrupt(playCue: false)
+    }
+
+    @MainActor
+    func testBusyLocalEscapePlusAsyncEventTapObservationDoesNotArmIdleDoubleEscapeClear() async throws {
+        let displayID: CGDirectDisplayID = 301
+        let (state, session, _, transport, cleanup) = try makeSession(displayID: displayID, screenRect: screenRect2x)
+        defer { cleanup() }
+
+        let menuBar = MenuBarController(state: state, onToggleComposer: {}, onFocusText: {})
+        defer { menuBar.stop() }
+        state.onInterrupt = { [weak session] in session?.interrupt(playCue: false) }
+
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("box 500,120,660,220 red id busy_sync_box", pictureBounds: pictureBounds)
+        )
+        session.syncDrawingOverlayToAppStateForTesting()
+
+        session.submitTextPrompt("Long running task")
+        let sent = await waitUntil { await transport.sentUserTexts.count == 1 }
+        XCTAssertTrue(sent)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("sleep 5000\n"))
+        let running = await waitUntil { await MainActor.run { session.isCommandRunnerActive } }
+        XCTAssertTrue(running)
+        state.phase = .working
+
+        // 1. Synchronous local Esc interrupts the busy task (phase becomes idle).
+        XCTAssertTrue(menuBar.handleLocalKeyDown(keyCode: 53, timestamp: 100.001))
+        XCTAssertFalse(session.isCommandRunnerActive)
+        XCTAssertTrue(state.drawnShapes.contains(where: { $0.shapeID == "busy_sync_box" }))
+
+        // 2. Async EventTap observation of that SAME keypress arrives right after phase flipped idle.
+        XCTAssertFalse(menuBar.handleObservedKeyDown(keyCode: 53, timestamp: 100.000))
+
+        // 3. A single idle Esc 250ms later must NOT pair with the busy Esc or clear desktop annotations.
+        XCTAssertFalse(menuBar.handleObservedKeyDown(keyCode: 53, timestamp: 100.250))
+        XCTAssertTrue(
+            state.drawnShapes.contains(where: { $0.shapeID == "busy_sync_box" }),
+            "Async EventTap echo of a busy Esc must never arm idle Double-Escape clear"
+        )
+
+        // 4. An intentional second idle Esc within the 650ms window now clears desktop annotations.
+        XCTAssertTrue(menuBar.handleObservedKeyDown(keyCode: 53, timestamp: 100.450))
+        XCTAssertFalse(state.hasDesktopAnnotations)
+        XCTAssertTrue(session.drawingOverlay.drawings(forDisplay: displayID).isEmpty)
+    }
+
+    @MainActor
+    func testComposingLocalEscapeResetsDetectorSoPriorAndPostEscDoNotPairToClear() async throws {
+        let displayID: CGDirectDisplayID = 301
+        let (state, session, _, _, cleanup) = try makeSession(displayID: displayID, screenRect: screenRect2x)
+        defer { cleanup() }
+
+        let menuBar = MenuBarController(state: state, onToggleComposer: {}, onFocusText: {})
+        defer { menuBar.stop() }
+
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("box 500,120,660,220 red id compose_guard_box", pictureBounds: pictureBounds)
+        )
+        session.syncDrawingOverlayToAppStateForTesting()
+
+        // Press 1st idle Esc before entering inline text composing.
+        XCTAssertFalse(menuBar.handleObservedKeyDown(keyCode: 53, timestamp: 300.00))
+
+        // Enter composing and press Esc via local monitor -> must reset detector before returning early.
+        state.isTextComposing = true
+        XCTAssertFalse(menuBar.handleLocalKeyDown(keyCode: 53, timestamp: 300.15))
+
+        // Exit composing and press a single Esc within 650ms of the pre-composing Esc -> must NOT clear!
+        state.isTextComposing = false
+        XCTAssertFalse(menuBar.handleObservedKeyDown(keyCode: 53, timestamp: 300.35))
+        XCTAssertTrue(
+            state.drawnShapes.contains(where: { $0.shapeID == "compose_guard_box" }),
+            "Esc while composing must reset Double-Escape detector so pre- and post-composing Esc never pair"
+        )
+    }
+
+    @MainActor
+    func testOverlappingPlatterPreservesLabelAnchoredInPlatterAWithCenterInPlatterB() async throws {
+        let displayID: CGDirectDisplayID = 301
+        let (state, session, _, _, cleanup) = try makeSession(displayID: displayID, screenRect: screenRect2x)
+        defer { cleanup() }
+
+        // Platter A: x=100..300; Platter B: x=200..450 (overlap on 200..300).
+        // `bridge_lbl` is anchored at x=180 (inside A, outside B) with width >120 so its center (midX > 240) lies inside B.
+        let commands = [
+            "platter 100,100,300,300 id platter_a",
+            "platter 200,100,450,300 id platter_b",
+            "label 110,120 white id only_a : A",
+            "label 180,180 white id bridge_lbl : Belongs to Platter B Card",
+        ]
+        for line in commands {
+            _ = try await session.executeCommandForTesting(
+                try DesktopCommandSyntax.parseCommandLine(line, pictureBounds: pictureBounds)
+            )
+        }
+        session.syncDrawingOverlayToAppStateForTesting()
+
+        XCTAssertTrue(state.removeGlassPlatter(id: "platter_a", desktopBounds: screenRect2x))
+        session.syncDrawingOverlayToAppStateForTesting()
+
+        XCTAssertFalse(state.glassPlatters.contains(where: { $0.id == "platter_a" }))
+        XCTAssertFalse(state.floatingLabels.contains(where: { $0.id == "only_a" }))
+        XCTAssertFalse(session.drawingOverlay.drawings(forDisplay: displayID).contains(where: { $0.id == "only_a" }))
+        XCTAssertTrue(
+            state.floatingLabels.contains(where: { $0.id == "bridge_lbl" }),
+            "Canonical DesktopDrawingOverlay must be the single source of truth: label whose center is in surviving Platter B must survive closing Platter A"
+        )
+        XCTAssertTrue(session.drawingOverlay.drawings(forDisplay: displayID).contains(where: { $0.id == "bridge_lbl" }))
+
+        // Closing Platter B now cleanly removes `bridge_lbl` too.
+        XCTAssertTrue(state.removeGlassPlatter(id: "platter_b", desktopBounds: screenRect2x))
+        session.syncDrawingOverlayToAppStateForTesting()
+        XCTAssertFalse(state.floatingLabels.contains(where: { $0.id == "bridge_lbl" }))
+        XCTAssertFalse(session.drawingOverlay.drawings(forDisplay: displayID).contains(where: { $0.id == "bridge_lbl" }))
+    }
+
+    @MainActor
+    func testDiagonalAndDistantStrokeStaySeparateClustersExactSegmentHoverAndHiddenCloseRectDoesNotTrigger() async throws {
+        let display = CGRect(x: 0, y: 0, width: 1280, height: 800)
+        let visible = CGRect(x: 0, y: 38, width: 1280, height: 700)
+
+        let diagonal = DrawnShape(
+            kind: .pen,
+            color: .parse("cyan"),
+            lineWidth: 4,
+            points: [CGPoint(x: 100, y: 100), CGPoint(x: 700, y: 700)],
+            shapeID: "ink_diag0001",
+            displayID: 301
+        )
+        let distantShort = DrawnShape(
+            kind: .pen,
+            color: .parse("yellow"),
+            lineWidth: 4,
+            points: [CGPoint(x: 110, y: 680), CGPoint(x: 135, y: 680)],
+            shapeID: "ink_short001",
+            displayID: 301
+        )
+
+        // 1. Broad-phase AABBs overlap completely, yet exact polyline segment distance (~385pt) >> 36pt -> 2 separate clusters!
+        let clusters = InkCloseHitTester.inkClusters(from: [diagonal, distantShort])
+        XCTAssertEqual(
+            clusters.count,
+            2,
+            "Long diagonal (100,100)->(700,700) and distant stroke (110,680)->(135,680) must NOT false-merge"
+        )
+
+        // 2. Hovering empty space inside diagonal's own AABB returns nil (exact point-to-segment distance).
+        let emptyInsideAABB = InkCloseHitTester.hitTest(
+            cursorCGPoint: CGPoint(x: 150, y: 580),
+            shapes: [diagonal, distantShort],
+            labels: [],
+            displayBounds: display,
+            visibleBounds: visible
+        )
+        XCTAssertNil(emptyInsideAABB, "Empty whitespace inside diagonal stroke AABB must not trigger hover ×")
+
+        // 3. Hovering virtual closeRect while panel is hidden (activeTarget == nil) must NOT trigger hover from scratch!
+        let diagCloseCenter = InkCloseHitTester.closeButtonCenterCG(
+            for: diagonal.screenBounds,
+            displayBounds: display,
+            visibleBounds: visible
+        )
+        let hiddenCloseCornerMiss = InkCloseHitTester.hitTest(
+            cursorCGPoint: diagCloseCenter,
+            shapes: [diagonal, distantShort],
+            labels: [],
+            displayBounds: display,
+            visibleBounds: visible,
+            activeTarget: nil
+        )
+        XCTAssertNil(hiddenCloseCornerMiss, "Hidden virtual closeRect must not conjure hover × out of empty space")
+
+        // 4. Hovering the actual diagonal ink line hits `ink_diag0001`; once active, hovering its closeRect stays active.
+        let diagHit = try XCTUnwrap(
+            InkCloseHitTester.hitTest(
+                cursorCGPoint: CGPoint(x: 400, y: 406),
+                shapes: [diagonal, distantShort],
+                labels: [],
+                displayBounds: display,
+                visibleBounds: visible
+            )
+        )
+        guard case .inkCluster(let diagKey, let diagIDs, _, _) = diagHit else {
+            return XCTFail("Expected .inkCluster hit on diagonal stroke")
+        }
+        XCTAssertEqual(diagKey, "ink_cluster:ink_diag0001")
+        XCTAssertEqual(diagIDs, [diagonal.id])
+
+        let activeCloseCornerHit = InkCloseHitTester.hitTest(
+            cursorCGPoint: diagCloseCenter,
+            shapes: [diagonal, distantShort],
+            labels: [],
+            displayBounds: display,
+            visibleBounds: visible,
+            activeTarget: diagHit
+        )
+        XCTAssertEqual(activeCloseCornerHit, diagHit, "Visible active target's closeRect must stay hit-testable")
+
+        // 5. P2 checks: ink bg-only state is eligible for idle Double-Escape clear, and clearing active streaming ink text1 sets dismissedStreamingText1 = true.
+        let (state, session, _, _, cleanup) = try makeSession(displayID: 301, screenRect: screenRect2x)
+        defer { cleanup() }
+
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink bg on black", pictureBounds: pictureBounds)
+        )
+        XCTAssertTrue(session.inkLayer.background.isOn)
+        XCTAssertEqual(session.handleDoubleEscape(), .clearedDesktopAnnotations)
+        XCTAssertFalse(session.inkLayer.background.isOn, "Idle Double-Escape must also clear ink background tint state")
+
+        let streamID = UUID()
+        let preview = DesktopCommandSyntax.PartialInkText1Preview(
+            color: "white",
+            size: 18,
+            point: SkydiveAppEvent.Point(x: 300, y: 200),
+            text: "Streaming answer..."
+        )
+        XCTAssertTrue(session.projectStreamingInkText1(id: streamID, preview: preview))
+        session.replyState.activeStreamingInkText = DesktopSession.ReplyTurnState.ActiveStreamingInkText(
+            id: streamID,
+            lastText: "Streaming answer...",
+            point: preview.point,
+            color: preview.color,
+            size: preview.size
+        )
+        session.clearDesktopAnnotationsByUser()
+        XCTAssertNil(session.replyState.activeStreamingInkText)
+        XCTAssertTrue(
+            session.replyState.dismissedStreamingText1,
+            "Clearing desktop annotations during streaming ink text1 must latch dismissedStreamingText1 to prevent resurrection"
+        )
+        _ = state
+    }
 }

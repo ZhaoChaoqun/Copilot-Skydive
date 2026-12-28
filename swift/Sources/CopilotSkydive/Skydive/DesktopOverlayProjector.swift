@@ -34,8 +34,8 @@ extension DesktopSession {
             _ = self?.handleDoubleEscape()
         }
 
-        state.onGlassPlatterDismissed = { [weak self] platterID, removedLabelIDs in
-            self?.handleGlassPlatterDismissed(platterID: platterID, removedLabelIDs: removedLabelIDs)
+        state.onGlassPlatterDismissed = { [weak self] platterID in
+            self?.handleGlassPlatterDismissed(platterID: platterID)
         }
 
         state.onGlassPlatterMoved = { [weak self] platterID, newScreenRect, movedLabels in
@@ -457,22 +457,9 @@ extension DesktopSession {
 
     // MARK: - Canonical Overlay / Canvas / Ink -> AppState HUD Projection
 
-    internal func handleGlassPlatterDismissed(platterID: String, removedLabelIDs: [String]) {
+    internal func handleGlassPlatterDismissed(platterID: String) {
         let result = drawingOverlay.removePlatterAndContainedLabels(id: platterID)
         var removedAny = result.removed
-
-        for labelID in removedLabelIDs {
-            if inkLayer.removeText(matchingSyncID: labelID) {
-                removedAny = true
-                if let active = replyState.activeStreamingInkText,
-                   "ink_text_\(active.id.uuidString.prefix(8).lowercased())" == labelID.lowercased() {
-                    replyState.activeStreamingInkText = nil
-                    replyState.dismissedStreamingText1 = true
-                }
-            } else if drawingOverlay.removeDrawing(id: labelID) {
-                removedAny = true
-            }
-        }
 
         if let platterRect = result.platterRect,
            let target = result.target,
@@ -482,11 +469,16 @@ extension DesktopSession {
                 return 0
             }()
             let expandedPlatter = platterRect.insetBy(dx: -4, dy: -4)
+            let pictureSize = inkLayer.pictureSize
             let removedInkTexts = inkLayer.clearTexts(forDisplay: targetDisplayID, allDisplays: false) { entry in
                 guard entry.targetCanvasID == nil else { return true }
-                guard expandedPlatter.contains(entry.anchor) else { return true }
-                let enclosedByOther = result.otherPlatterRects.contains {
-                    $0.insetBy(dx: -4, dy: -4).contains(entry.anchor)
+                let bounds = entry.estimatedPictureBounds(in: pictureSize)
+                let center = CGPoint(x: bounds.midX, y: bounds.midY)
+                let insideRemoved = expandedPlatter.contains(entry.anchor) || expandedPlatter.contains(center)
+                guard insideRemoved else { return true }
+                let enclosedByOther = result.otherPlatterRects.contains { other in
+                    let expandedOther = other.insetBy(dx: -4, dy: -4)
+                    return expandedOther.contains(entry.anchor) || expandedOther.contains(center)
                 }
                 return enclosedByOther
             }

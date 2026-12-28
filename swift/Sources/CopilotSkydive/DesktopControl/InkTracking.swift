@@ -627,7 +627,9 @@ public final class InkLayer: @unchecked Sendable {
                     || state.bgPositionedPoint != nil
                     || state.selectionStartPoint != nil
                     || state.selection.selectionRect != nil
-                    || state.platterCursor.activeTool != nil {
+                    || state.platterCursor.activeTool != nil
+                    || state.background.isOn
+                    || state.bgExplicitlyOff {
                     return true
                 }
             }

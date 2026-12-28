@@ -74,6 +74,7 @@ public final class MenuBarController: NSObject {
 
     // Global hotkeys (CGEventTap primary + Carbon fallback) & Double-Escape monitors
     public static let doubleEscapeWindowSeconds: CFAbsoluteTime = 0.65
+    internal static let busyEscapeSuppressWindowSeconds: CFAbsoluteTime = 0.15
     private let voiceHotKeyID: UInt32 = 1
     private let textHotKeyID: UInt32 = 2
     private var hotKeyManager: GlobalHotKeyManager?
@@ -82,6 +83,7 @@ public final class MenuBarController: NSObject {
     private let shortcutDoubleEscapeDetector = DoubleEscapeDetector(
         windowSeconds: MenuBarController.doubleEscapeWindowSeconds
     )
+    private var lastBusyEscapeInterruptTimestamp: CFAbsoluteTime? = nil
 
     @MainActor
     public init(
@@ -760,18 +762,67 @@ public final class MenuBarController: NSObject {
             shortcutDoubleEscapeDetector.reset()
             return false
         }
+        // Suppress async EventTap delivery of an Escape keypress that already triggered a busy interrupt.
+        if keyCode == DoubleEscapeDetector.escapeKeyCode,
+           let lastBusy = lastBusyEscapeInterruptTimestamp,
+           abs(timestamp - lastBusy) <= Self.busyEscapeSuppressWindowSeconds {
+            shortcutDoubleEscapeDetector.reset()
+            return false
+        }
         guard shortcutDoubleEscapeDetector.recordKeyDown(keyCode: keyCode, timestamp: timestamp) else {
             return false
         }
         shortcutDoubleEscapeDetector.reset()
+        let wasBusyBeforeTrigger = NativeHUDInteraction.isBusyPhase(state.phase)
         if let onDoubleEscape = state.onDoubleEscape {
             onDoubleEscape()
-        } else if NativeHUDInteraction.isBusyPhase(state.phase) {
+        } else if wasBusyBeforeTrigger {
             state.onInterrupt?()
         } else if state.hasDesktopAnnotations {
             state.requestClearDesktopAnnotations()
         }
+        if wasBusyBeforeTrigger {
+            lastBusyEscapeInterruptTimestamp = timestamp
+        }
         return true
+    }
+
+    @MainActor
+    @discardableResult
+    internal func handleLocalKeyDown(
+        keyCode: CGKeyCode,
+        flags: CGEventFlags = [],
+        isAutoRepeat: Bool = false,
+        isSynthetic: Bool = false,
+        timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    ) -> Bool {
+        guard !isSynthetic else { return false }
+        if state.isTextComposing {
+            shortcutDoubleEscapeDetector.reset()
+            return false
+        }
+        // Single Escape while Copilot Skydive itself is focused & busy interrupts immediately.
+        if keyCode == DoubleEscapeDetector.escapeKeyCode, !isAutoRepeat {
+            let relevantMods = flags.intersection(GlobalHotKeyMatcher.relevantModifiers)
+            let phase = state.phase
+            if relevantMods.isEmpty && (phase == .thinking || phase == .working || phase == .responding) {
+                shortcutDoubleEscapeDetector.reset()
+                lastBusyEscapeInterruptTimestamp = timestamp
+                state.onInterrupt?()
+                return true
+            }
+        }
+        // Fallback local Double-Escape when CGEventTap is unavailable so single Esc is never double-counted.
+        if !(hotKeyManager?.isCGEventTapActive ?? false) {
+            _ = handleObservedKeyDown(
+                keyCode: keyCode,
+                flags: flags,
+                isAutoRepeat: isAutoRepeat,
+                isSynthetic: isSynthetic,
+                timestamp: timestamp
+            )
+        }
+        return false
     }
 
     @MainActor
@@ -784,27 +835,13 @@ public final class MenuBarController: NSObject {
             let keyCode = CGKeyCode(event.keyCode)
             let now = CFAbsoluteTimeGetCurrent()
             let intercepted = MainActor.assumeIsolated { () -> Bool in
-                guard !isSynthetic, !self.state.isTextComposing else { return false }
-                // Single Escape while Copilot Skydive itself is focused & busy interrupts immediately.
-                if keyCode == DoubleEscapeDetector.escapeKeyCode {
-                    let phase = self.state.phase
-                    if phase == .thinking || phase == .working || phase == .responding {
-                        self.shortcutDoubleEscapeDetector.reset()
-                        self.state.onInterrupt?()
-                        return true
-                    }
-                }
-                // Fallback local Double-Escape when CGEventTap is unavailable so single Esc is never double-counted.
-                if !(self.hotKeyManager?.isCGEventTapActive ?? false) {
-                    _ = self.handleObservedKeyDown(
-                        keyCode: keyCode,
-                        flags: flags,
-                        isAutoRepeat: isRepeat,
-                        isSynthetic: isSynthetic,
-                        timestamp: now
-                    )
-                }
-                return false
+                self.handleLocalKeyDown(
+                    keyCode: keyCode,
+                    flags: flags,
+                    isAutoRepeat: isRepeat,
+                    isSynthetic: isSynthetic,
+                    timestamp: now
+                )
             }
             return intercepted ? nil : event
         }

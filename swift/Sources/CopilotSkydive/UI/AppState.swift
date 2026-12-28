@@ -273,7 +273,7 @@ public final class AppState: ObservableObject {
     public var onDoubleEscape: (() -> Void)?
     public var onFloatingLabelDismissed: ((String) -> Void)?
     public var onShapeGroupDismissed: ((Set<String>) -> Void)?
-    public var onGlassPlatterDismissed: ((_ platterID: String, _ removedLabelIDs: [String]) -> Void)?
+    public var onGlassPlatterDismissed: ((String) -> Void)?
     public var onGlassPlatterMoved: ((_ platterID: String, _ newScreenRect: CGRect, _ movedLabels: [(id: String, x: Double, y: Double)]) -> Void)?
     public var onFloatingCanvasCleared: ((String) -> Void)?
     public var onFloatingCanvasClosed: ((String) -> Void)?
@@ -1051,38 +1051,48 @@ public final class AppState: ObservableObject {
         let before = glassPlatters.count
         glassPlatters.removeAll { $0.id == normalizedID }
         let didRemove = (glassPlatters.count != before)
-        var removedLabelIDs: [String] = []
+        guard didRemove else { return false }
+
+        // When canonical DesktopSession owns projection, delegate platter + contained-label
+        // ownership exclusively to canonical storage so UI never contradicts canonical rules.
+        if let onGlassPlatterDismissed {
+            onGlassPlatterDismissed(normalizedID)
+            return true
+        }
+
+        // Standalone AppState-only fallback (no DesktopSession attached).
         if !removedDesktopPlatters.isEmpty,
            let bounds = desktopBounds,
            bounds.width > 1, bounds.height > 1 {
             floatingLabels.removeAll { label in
                 guard label.canvasID == nil else { return false }
-                let pt = CGPoint(
+                let anchor = CGPoint(
                     x: bounds.minX + CGFloat(label.x) * bounds.width,
                     y: bounds.minY + CGFloat(label.y) * bounds.height
                 )
+                let labelBounds = InkCloseHitTester.estimatedLabelBounds(for: label, displayBounds: bounds)
+                let center = CGPoint(x: labelBounds.midX, y: labelBounds.midY)
                 let matchingRemoved = removedDesktopPlatters.filter { platter in
                     guard let ld = label.displayID, let pd = platter.displayID else { return true }
                     return ld == pd
                 }
-                let enclosedByRemoved = matchingRemoved.contains { $0.screenRect.insetBy(dx: -4, dy: -4).contains(pt) }
+                let enclosedByRemoved = matchingRemoved.contains {
+                    let expanded = $0.screenRect.insetBy(dx: -4, dy: -4)
+                    return expanded.contains(anchor) || expanded.contains(center)
+                }
                 guard enclosedByRemoved else { return false }
                 let matchingSurviving = survivingDesktopPlatters.filter { platter in
                     guard let ld = label.displayID, let pd = platter.displayID else { return true }
                     return ld == pd
                 }
-                let enclosedByOther = matchingSurviving.contains { $0.screenRect.insetBy(dx: -4, dy: -4).contains(pt) }
-                if enclosedByOther {
-                    return false
+                let enclosedByOther = matchingSurviving.contains {
+                    let expanded = $0.screenRect.insetBy(dx: -4, dy: -4)
+                    return expanded.contains(anchor) || expanded.contains(center)
                 }
-                removedLabelIDs.append(label.id)
-                return true
+                return !enclosedByOther
             }
         }
-        if didRemove {
-            onGlassPlatterDismissed?(normalizedID, removedLabelIDs)
-        }
-        return didRemove
+        return true
     }
 
     public func clearGlassPlatters(canvasID: String? = nil) {

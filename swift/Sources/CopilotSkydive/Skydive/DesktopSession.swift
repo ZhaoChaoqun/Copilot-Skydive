@@ -1068,7 +1068,7 @@ public final class DesktopSession {
             inkTextAttachedPIDByID.removeValue(forKey: entry.id)
             if replyState.activeStreamingInkText?.id == entry.id {
                 replyState.activeStreamingInkText = nil
-                replyState.dismissedStreamingText1 = false
+                replyState.dismissedStreamingText1 = true
             }
         }
 
@@ -4752,11 +4752,16 @@ public final class DesktopSession {
         }
         cancelSpeechStoppedWatchdog()
         if RealtimeEvent.isTranscriptionConnectErrorMessage(message) {
-            // Stop broken voice capture cleanly (preserving any active LLM/desktop command turn)
-            // so subsequent PCM chunks do not trigger a per-frame reconnect storm.
+            // Stop broken voice capture cleanly (preserving any active LLM/desktop command turn
+            // and existing desktop annotations — error teardown must never clear user drawings
+            // or fabricate a user-cleared reset notice).
             let activeTurnRunning = hasActiveTurn
             if state.isVoiceActive || isVoiceLiveActive {
-                stopVoiceSession(triggerConsolidation: false, playCue: false)
+                stopVoiceSession(
+                    triggerConsolidation: false,
+                    playCue: false,
+                    clearDesktopAnnotations: false
+                )
             }
             if activeTurnRunning {
                 state.lastError = message
