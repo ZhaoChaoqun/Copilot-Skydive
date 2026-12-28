@@ -425,9 +425,13 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
         var leakedHoldsPermitsOrTimers = 0
 
         var early400LatenciesMs: [Double] = []
+        var early400DisabledLatenciesMs: [Double] = []
         var standard480LatenciesMs: [Double] = []
+        var standard480DisabledLatenciesMs: [Double] = []
         var guardFlipLatenciesMs: [Double] = []
+        var guardFlipDisabledLatenciesMs: [Double] = []
         var maxSilenceTentativeFastLatenciesMs: [Double] = []
+        var maxSilenceFastDisabledLatenciesMs: [Double] = []
         var maxSilenceTentativeSlowLatenciesMs: [Double] = []
         var maxSilenceDisabledControlLatenciesMs: [Double] = []
         var continuationMergeLatenciesMs: [Double] = []
@@ -440,7 +444,7 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
         _ = NSApplication.shared
         let sharedFrame = try makeRetinaFrame()
 
-        // --- Profile 1: 400ms@0.91 clear endings (PR-B early stepped untouched) ---
+        // --- Profile 1: 400ms@0.91 clear endings (PR-B early stepped untouched; paired real disabled control) ---
         do {
             let clock = JitterMockClock(start: 100.0)
             let collector = JitterEventCollector()
@@ -453,13 +457,27 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
                 collector: collector,
                 telemetry: silentTelemetry
             )
+            let disabledClock = JitterMockClock(start: 150.0)
+            let disabledCollector = JitterEventCollector()
+            let disabledPredictor = JitterSequencePredictor(responses: [], inferenceMs: 6.0)
+            let disabledClient = try await makeReadyClient(
+                config: EnvConfig(values: ["SKYDIVE_SMART_TURN_TENTATIVE_COMMIT_MS": "0"]),
+                vadConfiguration: Self.gateVADConfig,
+                predictor: disabledPredictor,
+                clock: disabledClock,
+                collector: disabledCollector,
+                telemetry: silentTelemetry
+            )
             for run in 0..<runsPerProfile {
                 trialsExecuted += 1
                 collector.reset()
+                disabledCollector.reset()
                 let inferMs = rng.nextDouble(in: 4.0...12.0)
                 let asrMs = rng.nextDouble(in: 280.0...480.0)
                 let speechFrames = rng.nextInt(in: 4...8)
-                predictor.reset(responses: [rng.nextDouble(in: 0.92...0.99)], inferenceMs: inferMs)
+                let prob = rng.nextDouble(in: 0.92...0.99)
+                predictor.reset(responses: [prob], inferenceMs: inferMs)
+                disabledPredictor.reset(responses: [prob], inferenceMs: inferMs)
 
                 for _ in 0..<speechFrames {
                     clock.advance(ms: 40)
@@ -479,7 +497,27 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
                 let finals = collector.completedEntries
                 XCTAssertEqual(finals.count, 1)
                 XCTAssertEqual(finals.first?.transcript, "打开设置")
-                early400LatenciesMs.append((finals[0].timestamp - lastVoicedAt) * 1000.0)
+                let tentativeMs = (finals[0].timestamp - lastVoicedAt) * 1000.0
+                early400LatenciesMs.append(tentativeMs)
+
+                // Paired real disabled run with identical audio, Smart-Turn prob, and ASR RTT
+                for _ in 0..<speechFrames {
+                    disabledClock.advance(ms: 40)
+                    await disabledClient.appendAudioPCM16(Self.gateSpeechNear40ms)
+                }
+                let disabledVoicedAt = disabledClock.now
+                for _ in 0..<10 {
+                    disabledClock.advance(ms: 40)
+                    await disabledClient.appendAudioPCM16(Self.gateNoiseFloor40ms)
+                }
+                disabledClock.advance(ms: asrMs)
+                await disabledClient.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"p1d_\#(run)"}"#)
+                await disabledClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"p1d_\#(run)","transcript":"打开设置"}"#)
+                let disabledFinals = disabledCollector.completedEntries
+                XCTAssertEqual(disabledFinals.count, 1)
+                let disabledMs = (disabledFinals[0].timestamp - disabledVoicedAt) * 1000.0
+                early400DisabledLatenciesMs.append(disabledMs)
+                XCTAssertEqual(tentativeMs, disabledMs, accuracy: 0.01, "400ms@0.91 must match disabled baseline exactly")
 
                 let pendingCount = await client.pendingASRCommits().count
                 let hasChain = await client.hasActiveContinuationStateForTesting()
@@ -490,7 +528,7 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
             }
         }
 
-        // --- Profile 2: 480ms@0.50 standard endings (PR-B standard probe untouched) ---
+        // --- Profile 2: 480ms@0.50 standard endings (PR-B standard probe untouched; paired real disabled control) ---
         do {
             let clock = JitterMockClock(start: 200.0)
             let collector = JitterEventCollector()
@@ -503,16 +541,28 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
                 collector: collector,
                 telemetry: silentTelemetry
             )
+            let disabledClock = JitterMockClock(start: 250.0)
+            let disabledCollector = JitterEventCollector()
+            let disabledPredictor = JitterSequencePredictor(responses: [], inferenceMs: 6.0)
+            let disabledClient = try await makeReadyClient(
+                config: EnvConfig(values: ["SKYDIVE_SMART_TURN_TENTATIVE_COMMIT_MS": "0"]),
+                vadConfiguration: Self.gateVADConfig,
+                predictor: disabledPredictor,
+                clock: disabledClock,
+                collector: disabledCollector,
+                telemetry: silentTelemetry
+            )
             for run in 0..<runsPerProfile {
                 trialsExecuted += 1
                 collector.reset()
+                disabledCollector.reset()
                 let inferMs = rng.nextDouble(in: 4.0...12.0)
                 let asrMs = rng.nextDouble(in: 280.0...480.0)
                 let speechFrames = rng.nextInt(in: 4...8)
-                predictor.reset(
-                    responses: [rng.nextDouble(in: 0.60...0.88), rng.nextDouble(in: 0.55...0.89)],
-                    inferenceMs: inferMs
-                )
+                let probs: [Double?] = [rng.nextDouble(in: 0.60...0.88), rng.nextDouble(in: 0.55...0.89)]
+                predictor.reset(responses: probs, inferenceMs: inferMs)
+                disabledPredictor.reset(responses: probs, inferenceMs: inferMs)
+
                 for _ in 0..<speechFrames {
                     clock.advance(ms: 40)
                     await client.appendAudioPCM16(Self.gateSpeechNear40ms)
@@ -530,7 +580,27 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
 
                 let finals = collector.completedEntries
                 XCTAssertEqual(finals.count, 1)
-                standard480LatenciesMs.append((finals[0].timestamp - lastVoicedAt) * 1000.0)
+                let tentativeMs = (finals[0].timestamp - lastVoicedAt) * 1000.0
+                standard480LatenciesMs.append(tentativeMs)
+
+                // Paired real disabled run
+                for _ in 0..<speechFrames {
+                    disabledClock.advance(ms: 40)
+                    await disabledClient.appendAudioPCM16(Self.gateSpeechNear40ms)
+                }
+                let disabledVoicedAt = disabledClock.now
+                for _ in 0..<12 {
+                    disabledClock.advance(ms: 40)
+                    await disabledClient.appendAudioPCM16(Self.gateNoiseFloor40ms)
+                }
+                disabledClock.advance(ms: asrMs)
+                await disabledClient.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"p2d_\#(run)"}"#)
+                await disabledClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"p2d_\#(run)","transcript":"Open Finder"}"#)
+                let disabledFinals = disabledCollector.completedEntries
+                XCTAssertEqual(disabledFinals.count, 1)
+                let disabledMs = (disabledFinals[0].timestamp - disabledVoicedAt) * 1000.0
+                standard480DisabledLatenciesMs.append(disabledMs)
+                XCTAssertEqual(tentativeMs, disabledMs, accuracy: 0.01, "480ms@0.50 must match disabled baseline exactly")
 
                 let pendingCount = await client.pendingASRCommits().count
                 let hasChain = await client.hasActiveContinuationStateForTesting()
@@ -538,7 +608,7 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
             }
         }
 
-        // --- Profile 3: 800..1200ms Smart-Turn flip (tentative at 800ms -> flip >= 0.50 at 880/960/1040/1120ms) ---
+        // --- Profile 3: 800..1200ms Smart-Turn flip (paired real tentative vs disabled runs) ---
         do {
             let clock = JitterMockClock(start: 300.0)
             let collector = JitterEventCollector()
@@ -553,15 +623,30 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
                 telemetry: silentTelemetry,
                 onOutboundCommit: { hook.fire() }
             )
+            let disabledClock = JitterMockClock(start: 350.0)
+            let disabledCollector = JitterEventCollector()
+            let disabledPredictor = JitterSequencePredictor(responses: [], fallback: 0.10, inferenceMs: 7.0)
+            let disabledHook = JitterCommitHookBox()
+            let disabledClient = try await makeReadyClient(
+                config: EnvConfig(values: ["SKYDIVE_SMART_TURN_TENTATIVE_COMMIT_MS": "0"]),
+                vadConfiguration: Self.gateVADConfig,
+                predictor: disabledPredictor,
+                clock: disabledClock,
+                collector: disabledCollector,
+                telemetry: silentTelemetry,
+                onOutboundCommit: { disabledHook.fire() }
+            )
             for run in 0..<runsPerProfile {
                 trialsExecuted += 1
                 collector.reset()
+                disabledCollector.reset()
                 let inferMs = rng.nextDouble(in: 5.0...13.0)
                 let asrMs = rng.nextDouble(in: 300.0...520.0)
                 let flipIndex = rng.nextInt(in: 0...3) // 0->880ms, 1->960ms, 2->1040ms, 3->1120ms
                 var probs: [Double?] = (0..<(6 + flipIndex)).map { _ in rng.nextDouble(in: 0.05...0.40) }
                 probs.append(rng.nextDouble(in: 0.55...0.95))
                 predictor.reset(responses: probs, fallback: 0.10, inferenceMs: inferMs)
+                disabledPredictor.reset(responses: probs, fallback: 0.10, inferenceMs: inferMs)
 
                 let scheduled = JitterScheduledQueue()
                 let commitCounter = SharedLockedBox<Int>(0)
@@ -607,6 +692,39 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
                 XCTAssertEqual(finals.first?.transcript, "检查日历")
                 guardFlipLatenciesMs.append((finals[0].timestamp - lastVoicedAt) * 1000.0)
 
+                // Paired real disabled run (commits only at flipFrames, NOT 800ms)
+                let disabledScheduled = JitterScheduledQueue()
+                disabledHook.set {
+                    disabledScheduled.append(
+                        fireAt: disabledClock.now + 0.02,
+                        json: #"{"type":"input_audio_buffer.committed","item_id":"p3d_\#(run)"}"#
+                    )
+                    disabledScheduled.append(
+                        fireAt: disabledClock.now + asrMs / 1000.0,
+                        json: #"{"type":"conversation.item.input_audio_transcription.completed","item_id":"p3d_\#(run)","transcript":"检查日历"}"#
+                    )
+                }
+                for _ in 0..<5 {
+                    disabledClock.advance(ms: 40)
+                    await disabledClient.appendAudioPCM16(Self.gateSpeechNear40ms)
+                }
+                let disabledVoicedAt = disabledClock.now
+                for frame in 1...flipFrames {
+                    disabledClock.advance(ms: 40)
+                    await drainDueEvents(disabledScheduled, upTo: disabledClock.now, client: disabledClient)
+                    await disabledClient.appendAudioPCM16(Self.gateNoiseFloor40ms)
+                    if frame == 20 {
+                        XCTAssertEqual(disabledCollector.outboundCommitCount, 0)
+                    }
+                }
+                if let lastDue = disabledScheduled.maxFireAt(), lastDue > disabledClock.now {
+                    disabledClock.advance(ms: (lastDue - disabledClock.now) * 1000.0 + 1.0)
+                }
+                await drainDueEvents(disabledScheduled, upTo: disabledClock.now, client: disabledClient)
+                let disabledFinals = disabledCollector.completedEntries
+                XCTAssertEqual(disabledFinals.count, 1)
+                guardFlipDisabledLatenciesMs.append((disabledFinals[0].timestamp - disabledVoicedAt) * 1000.0)
+
                 let pendingCount = await client.pendingASRCommits().count
                 let hasChain = await client.hasActiveContinuationStateForTesting()
                 let vadTentative = await client.isVADTentativeCommitActiveForTesting()
@@ -614,7 +732,7 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
             }
         }
 
-        // --- Profile 4: Full 1200ms max-silence hesitation, ASR Final arrives BEFORE 1200ms promotion ---
+        // --- Profile 4: Full 1200ms max-silence hesitation, ASR Final arrives BEFORE 1200ms promotion (paired real disabled control) ---
         do {
             let clock = JitterMockClock(start: 400.0)
             let collector = JitterEventCollector()
@@ -629,11 +747,27 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
                 telemetry: silentTelemetry,
                 onOutboundCommit: { hook.fire() }
             )
+            let disabledClock = JitterMockClock(start: 450.0)
+            let disabledCollector = JitterEventCollector()
+            let disabledPredictor = JitterSequencePredictor(responses: [], fallback: 0.10, inferenceMs: 7.0)
+            let disabledHook = JitterCommitHookBox()
+            let disabledClient = try await makeReadyClient(
+                config: EnvConfig(values: ["SKYDIVE_SMART_TURN_TENTATIVE_COMMIT_MS": "0"]),
+                vadConfiguration: Self.gateVADConfig,
+                predictor: disabledPredictor,
+                clock: disabledClock,
+                collector: disabledCollector,
+                telemetry: silentTelemetry,
+                onOutboundCommit: { disabledHook.fire() }
+            )
             for run in 0..<runsPerProfile {
                 trialsExecuted += 1
                 collector.reset()
+                disabledCollector.reset()
                 let asrMs = rng.nextDouble(in: 240.0...380.0) // arrives at 1040..1180ms (< 1200ms!)
-                predictor.reset(responses: [], fallback: rng.nextDouble(in: 0.01...0.35), inferenceMs: 7.0)
+                let holdProb = rng.nextDouble(in: 0.01...0.35)
+                predictor.reset(responses: [], fallback: holdProb, inferenceMs: 7.0)
+                disabledPredictor.reset(responses: [], fallback: holdProb, inferenceMs: 7.0)
                 let scheduled = JitterScheduledQueue()
                 hook.set {
                     scheduled.append(
@@ -667,6 +801,36 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
                 let totalLatencyMs = (finals[0].timestamp - lastVoicedAt) * 1000.0
                 XCTAssertEqual(totalLatencyMs, 1200.0, accuracy: 0.5)
                 maxSilenceTentativeFastLatenciesMs.append(totalLatencyMs)
+
+                // Paired real disabled run (commits only at 1200ms, so Final arrives at 1200ms + asrMs!)
+                let disabledScheduled = JitterScheduledQueue()
+                disabledHook.set {
+                    disabledScheduled.append(
+                        fireAt: disabledClock.now + 0.02,
+                        json: #"{"type":"input_audio_buffer.committed","item_id":"p4d_\#(run)"}"#
+                    )
+                    disabledScheduled.append(
+                        fireAt: disabledClock.now + asrMs / 1000.0,
+                        json: #"{"type":"conversation.item.input_audio_transcription.completed","item_id":"p4d_\#(run)","transcript":"打开计算器"}"#
+                    )
+                }
+                for _ in 0..<5 {
+                    disabledClock.advance(ms: 40)
+                    await disabledClient.appendAudioPCM16(Self.gateSpeechNear40ms)
+                }
+                let disabledVoicedAt = disabledClock.now
+                for _ in 1...30 {
+                    disabledClock.advance(ms: 40)
+                    await drainDueEvents(disabledScheduled, upTo: disabledClock.now, client: disabledClient)
+                    await disabledClient.appendAudioPCM16(Self.gateNoiseFloor40ms)
+                }
+                if let lastDue = disabledScheduled.maxFireAt(), lastDue > disabledClock.now {
+                    disabledClock.advance(ms: (lastDue - disabledClock.now) * 1000.0 + 0.1)
+                }
+                await drainDueEvents(disabledScheduled, upTo: disabledClock.now, client: disabledClient)
+                let disabledFinals = disabledCollector.completedEntries
+                XCTAssertEqual(disabledFinals.count, 1)
+                maxSilenceFastDisabledLatenciesMs.append((disabledFinals[0].timestamp - disabledVoicedAt) * 1000.0)
 
                 let pendingCount = await client.pendingASRCommits().count
                 let hasChain = await client.hasActiveContinuationStateForTesting()
@@ -1303,41 +1467,54 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
             }
         }
 
-        // --- Aggregate Quantitative Jitter Gate Assertions ---
+        // --- Aggregate Quantitative Jitter Gate Assertions (100% real paired measured disabled controls) ---
         let wallElapsedSeconds = ProcessInfo.processInfo.systemUptime - wallStart
 
-        // Compare `max_silence`-bound turns (Tentative 800ms vs Disabled 0ms control)
+        // Compare `max_silence`-bound turns (Tentative 800ms vs real paired Disabled 0ms control)
         let tentativeMaxSilenceAll = maxSilenceTentativeFastLatenciesMs + maxSilenceTentativeSlowLatenciesMs
+        let disabledMaxSilenceAll = maxSilenceFastDisabledLatenciesMs + maxSilenceDisabledControlLatenciesMs
         let tentativeSlowP50 = Self.percentile(maxSilenceTentativeSlowLatenciesMs, 50)
         let tentativeSlowP90 = Self.percentile(maxSilenceTentativeSlowLatenciesMs, 90)
         let tentativeAllP50 = Self.percentile(tentativeMaxSilenceAll, 50)
         let tentativeAllP90 = Self.percentile(tentativeMaxSilenceAll, 90)
-        let controlP50 = Self.percentile(maxSilenceDisabledControlLatenciesMs, 50)
-        let controlP90 = Self.percentile(maxSilenceDisabledControlLatenciesMs, 90)
+        let controlSlowP50 = Self.percentile(maxSilenceDisabledControlLatenciesMs, 50)
+        let controlSlowP90 = Self.percentile(maxSilenceDisabledControlLatenciesMs, 90)
+        let controlAllP50 = Self.percentile(disabledMaxSilenceAll, 50)
+        let controlAllP90 = Self.percentile(disabledMaxSilenceAll, 90)
+        let guardFlipTentativeP90 = Self.percentile(guardFlipLatenciesMs, 90)
+        let guardFlipDisabledP90 = Self.percentile(guardFlipDisabledLatenciesMs, 90)
 
-        let p90ImprovementMatchedMs = controlP90 - tentativeSlowP90
-        let p90ImprovementAllMs = controlP90 - tentativeAllP90
-        let tentativeSpreadMs = tentativeSlowP90 - tentativeSlowP50
-        let controlSpreadMs = controlP90 - controlP50
+        let p90ImprovementMatchedSlowMs = controlSlowP90 - tentativeSlowP90
+        let p90ImprovementAllMaxSilenceMs = controlAllP90 - tentativeAllP90
+        let guardFlipP90ImprovementMs = guardFlipDisabledP90 - guardFlipTentativeP90
 
-        // Mixed session-wide tail spread across endpointed profiles (P1 + P2 + P3 + P4 + P5) vs
-        // hypothetical disabled baseline (+400ms on P4 & P5 and +~200ms on P3)
-        let tentativeSessionAll = early400LatenciesMs + standard480LatenciesMs + guardFlipLatenciesMs + maxSilenceTentativeFastLatenciesMs + maxSilenceTentativeSlowLatenciesMs
-        let controlSessionAll = early400LatenciesMs + standard480LatenciesMs
-            + guardFlipLatenciesMs.map { $0 + 200.0 }
-            + maxSilenceTentativeFastLatenciesMs.map { $0 + 300.0 }
+        // Authentic paired session-wide distribution across ALL 250 endpointed runs (Profiles 1..5 tentative
+        // vs exact paired real disabled runs for Profiles 1..5 — zero synthetic offsets!).
+        let tentativeSessionAll = early400LatenciesMs
+            + standard480LatenciesMs
+            + guardFlipLatenciesMs
+            + maxSilenceTentativeFastLatenciesMs
+            + maxSilenceTentativeSlowLatenciesMs
+        let controlSessionAll = early400DisabledLatenciesMs
+            + standard480DisabledLatenciesMs
+            + guardFlipDisabledLatenciesMs
+            + maxSilenceFastDisabledLatenciesMs
             + maxSilenceDisabledControlLatenciesMs
-        let tentativeSessionSpread = Self.percentile(tentativeSessionAll, 90) - Self.percentile(tentativeSessionAll, 50)
-        let controlSessionSpread = Self.percentile(controlSessionAll, 90) - Self.percentile(controlSessionAll, 50)
+        let tentativeSessionP50 = Self.percentile(tentativeSessionAll, 50)
+        let tentativeSessionP90 = Self.percentile(tentativeSessionAll, 90)
+        let controlSessionP50 = Self.percentile(controlSessionAll, 50)
+        let controlSessionP90 = Self.percentile(controlSessionAll, 90)
+        let tentativeSessionSpread = tentativeSessionP90 - tentativeSessionP50
+        let controlSessionSpread = controlSessionP90 - controlSessionP50
 
         print("""
-        [VoiceLatencyJitterGate 10x50 Summary] trials=\(trialsExecuted) wall=\(String(format: "%.2f", wallElapsedSeconds))s
-          max_silence (matched ASR): tentative P50=\(String(format: "%.1f", tentativeSlowP50))ms P90=\(String(format: "%.1f", tentativeSlowP90))ms (P90-P50=\(String(format: "%.1f", tentativeSpreadMs))ms)
-          max_silence (all fast+slow): tentative P50=\(String(format: "%.1f", tentativeAllP50))ms P90=\(String(format: "%.1f", tentativeAllP90))ms
-          max_silence (control=0):   control   P50=\(String(format: "%.1f", controlP50))ms P90=\(String(format: "%.1f", controlP90))ms (P90-P50=\(String(format: "%.1f", controlSpreadMs))ms)
-          P90 improvement (matched)=\(String(format: "%.1f", p90ImprovementMatchedMs))ms, (all)=\(String(format: "%.1f", p90ImprovementAllMs))ms
-          session-wide (P90-P50) spread: tentative=\(String(format: "%.1f", tentativeSessionSpread))ms vs control=\(String(format: "%.1f", controlSessionSpread))ms
-          guardFlip P90=\(String(format: "%.1f", Self.percentile(guardFlipLatenciesMs, 90)))ms, early400 P50=\(String(format: "%.1f", Self.percentile(early400LatenciesMs, 50)))ms, std480 P50=\(String(format: "%.1f", Self.percentile(standard480LatenciesMs, 50)))ms
+        [VoiceLatencyJitterGate 10x50 Authentic Paired Summary] trials=\(trialsExecuted) (+200 paired disabled controls) wall=\(String(format: "%.2f", wallElapsedSeconds))s
+          max_silence slow (matched ASR): tentative P50=\(String(format: "%.1f", tentativeSlowP50))ms P90=\(String(format: "%.1f", tentativeSlowP90))ms vs control P50=\(String(format: "%.1f", controlSlowP50))ms P90=\(String(format: "%.1f", controlSlowP90))ms (P90 delta=-\(String(format: "%.1f", p90ImprovementMatchedSlowMs))ms)
+          max_silence all (fast+slow):    tentative P50=\(String(format: "%.1f", tentativeAllP50))ms P90=\(String(format: "%.1f", tentativeAllP90))ms vs control P50=\(String(format: "%.1f", controlAllP50))ms P90=\(String(format: "%.1f", controlAllP90))ms (P90 delta=-\(String(format: "%.1f", p90ImprovementAllMaxSilenceMs))ms)
+          guardFlip (800..1200ms flip):   tentative P90=\(String(format: "%.1f", guardFlipTentativeP90))ms vs control P90=\(String(format: "%.1f", guardFlipDisabledP90))ms (P90 delta=-\(String(format: "%.1f", guardFlipP90ImprovementMs))ms)
+          session-wide paired (250 runs): tentative P50=\(String(format: "%.1f", tentativeSessionP50))ms P90=\(String(format: "%.1f", tentativeSessionP90))ms (P90-P50=\(String(format: "%.1f", tentativeSessionSpread))ms)
+                                          control   P50=\(String(format: "%.1f", controlSessionP50))ms P90=\(String(format: "%.1f", controlSessionP90))ms (P90-P50=\(String(format: "%.1f", controlSessionSpread))ms)
+          session-wide spread delta: -\(String(format: "%.1f", controlSessionSpread - tentativeSessionSpread))ms
         """)
 
         XCTAssertEqual(trialsExecuted, 500, "Must execute exactly 10 profiles x 50 runs = 500 trials")
@@ -1346,9 +1523,10 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
         XCTAssertEqual(duplicateServerCommitsOnPromotion, 0, "Gate: 0 duplicate server commits on promotion")
         XCTAssertEqual(farFieldFalseCommits, 0, "Gate: 0 far-field false commits")
         XCTAssertEqual(leakedHoldsPermitsOrTimers, 0, "Gate: 0 leaked holds/permits/timers/tentative state across all 500 trials")
-        XCTAssertGreaterThanOrEqual(p90ImprovementMatchedMs, 300.0, "Gate: >= 300ms P90 improvement on matched max_silence-bound turns")
-        XCTAssertGreaterThanOrEqual(p90ImprovementAllMs, 300.0, "Gate: >= 300ms P90 improvement across all max_silence-bound turns")
-        XCTAssertLessThan(tentativeSessionSpread, controlSessionSpread - 150.0, "Gate: measurable (P90 - P50) tail-latency jitter reduction")
+        XCTAssertGreaterThanOrEqual(p90ImprovementMatchedSlowMs, 300.0, "Gate: >= 300ms P90 improvement on matched slow max_silence turns")
+        XCTAssertGreaterThanOrEqual(p90ImprovementAllMaxSilenceMs, 300.0, "Gate: >= 300ms P90 improvement across all paired max_silence turns")
+        XCTAssertGreaterThanOrEqual(guardFlipP90ImprovementMs, 100.0, "Gate: >= 100ms P90 improvement on real paired 800..1200ms Smart-Turn flips")
+        XCTAssertLessThan(tentativeSessionSpread, controlSessionSpread - 150.0, "Gate: real measured (P90 - P50) tail-latency jitter reduction")
         XCTAssertEqual(continuationMergeLatenciesMs.count, runsPerProfile)
     }
 
@@ -1746,6 +1924,540 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
         XCTAssertTrue(dispatchedClean)
         XCTAssertTrue(responsesCapture.values[2].contains("打开日历"))
         XCTAssertFalse(responsesCapture.values[2].contains("静音前的幽灵指令"))
+        XCTAssertEqual(session.activeVoiceHoldCountForTesting, 0)
+    }
+
+    // MARK: - 6. Focused P1 Concurrency / Ownership Regressions & TTFT-4 Speculative Partial ASR E2E
+
+    /// P1 #1: When a brief noise burst in segment 2 triggers `input_audio_buffer.clear`, the chain must
+    /// remain registered (`.promotingAfterNoiseClear`) across `await sendJSON(clear)` so an arriving
+    /// segment-1 Final during suspension is absorbed into the chain and emitted strictly AFTER `.speechStopped`.
+    func testP1_1SuspendedNoiseClearAbsorbsArrivingSeg1FinalAndPreservesSpeechStoppedOrdering() async throws {
+        let clock = JitterMockClock(start: 2000.0)
+        let collector = JitterEventCollector()
+        let predictor = JitterSequencePredictor(responses: [], fallback: 0.10, inferenceMs: 5.0)
+        let clearEntered = SharedLockedBox<Bool>(false)
+        let clearResume = SharedLockedBox<CheckedContinuation<Void, Error>?>(nil)
+
+        let client = AzureTranscriptionClient(
+            config: EnvConfig(values: [:]),
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: .default,
+                endpoint: "https://example.cognitiveservices.azure.com",
+                idleDormancySeconds: 0,
+                commitFinalTimeoutSeconds: 3.0
+            ),
+            outboundSenderOverride: { raw in
+                collector.recordOutboundJSON(raw)
+                if raw.contains("\"input_audio_buffer.clear\"") {
+                    try await withCheckedThrowingContinuation { cont in
+                        clearResume.mutate { $0 = cont }
+                        clearEntered.mutate { $0 = true }
+                    }
+                }
+            },
+            turnPredictor: predictor,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            nowProvider: { clock.now }
+        )
+        await client.setContextualEventHandler { event, uid in
+            collector.recordEvent(event, telemetryUtteranceID: uid, at: clock.now)
+        }
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"p1_1"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"p1_1","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#)
+
+        // Seg 1 speech + 960ms pause -> tentative commit fires at 800ms
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<24 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        XCTAssertEqual(collector.outboundCommitCount, 1)
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"p1_1_seg1"}"#)
+
+        // Single 40ms noise burst (< 120ms minSpeechMs) + 14 silence frames (560ms)
+        clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms)
+        for _ in 0..<14 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+
+        // 15th silence frame (600ms) triggers `input_audio_buffer.clear` and suspends inside `sendJSON`!
+        let clearTriggerTask = Task {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(Self.noiseFloor40ms)
+        }
+        let suspendedInClear = await waitUntil(pollIntervalNs: 1_000_000) { clearEntered.value }
+        XCTAssertTrue(suspendedInClear, "Must suspend inside sendJSON(clear)")
+
+        // WHILE suspended in `clear`, seg 1's Final arrives! It MUST NOT escape before `.speechStopped`!
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"p1_1_seg1","transcript":"打开终端"}"#)
+        XCTAssertTrue(collector.completedEntries.isEmpty, "Seg-1 Final must NOT escape as standalone .completed during clear suspension")
+        XCTAssertEqual(collector.speechStoppedCount, 0, ".speechStopped must wait until clear completes")
+
+        // Resume `clear` -> chain must promote cleanly with strict ordering: speechStarted -> speechStopped -> completed!
+        var contToResume: CheckedContinuation<Void, Error>?
+        clearResume.mutate { contToResume = $0; $0 = nil }
+        contToResume?.resume()
+        await clearTriggerTask.value
+
+        let kinds: [String] = collector.entries.compactMap { entry in
+            switch entry.event {
+            case .speechStarted: return "started"
+            case .speechStopped: return "stopped"
+            case .completed(_, let t, _): return "completed:\(t)"
+            default: return nil
+            }
+        }
+        XCTAssertEqual(kinds, ["started", "stopped", "completed:打开终端"])
+        let pending = await client.pendingASRCommits().count
+        let hasChain = await client.hasActiveContinuationStateForTesting()
+        XCTAssertEqual(pending, 0)
+        XCTAssertFalse(hasChain)
+    }
+
+    /// P1 #2: When tentative utterance A's `sendJSON(commit)` fails late after a reconnect advances
+    /// `connectionGeneration` and live utterance B has started, A's rollback MUST NOT reset B's VAD,
+    /// `activeTelemetryUtteranceID`, or pending slots.
+    func testP1_2LateTentativeSendFailureAfterReconnectDoesNotCorruptYoungerUtteranceB() async throws {
+        let clock = JitterMockClock(start: 2100.0)
+        let collector = JitterEventCollector()
+        let predictor = JitterSequencePredictor(responses: [], fallback: 0.10, inferenceMs: 5.0)
+        let commitCalls = SharedLockedBox<Int>(0)
+        let firstCommitEntered = SharedLockedBox<Bool>(false)
+        let firstCommitCont = SharedLockedBox<CheckedContinuation<Void, Error>?>(nil)
+
+        let client = AzureTranscriptionClient(
+            config: EnvConfig(values: [:]),
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: .default,
+                endpoint: "https://example.cognitiveservices.azure.com",
+                idleDormancySeconds: 0,
+                commitFinalTimeoutSeconds: 3.0
+            ),
+            outboundSenderOverride: { raw in
+                collector.recordOutboundJSON(raw)
+                if raw.contains("\"input_audio_buffer.commit\"") {
+                    var callNum = 0
+                    commitCalls.mutate { $0 += 1; callNum = $0 }
+                    if callNum == 1 {
+                        try await withCheckedThrowingContinuation { cont in
+                            firstCommitCont.mutate { $0 = cont }
+                            firstCommitEntered.mutate { $0 = true }
+                        }
+                    }
+                }
+            },
+            turnPredictor: predictor,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            nowProvider: { clock.now }
+        )
+        await client.setContextualEventHandler { event, uid in
+            collector.recordEvent(event, telemetryUtteranceID: uid, at: clock.now)
+        }
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"gen1"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"gen1","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#)
+
+        // Utterance A hits 800ms -> tentative commit suspends on gen 1!
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<19 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        let uttATask = Task {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(Self.noiseFloor40ms)
+        }
+        let suspended = await waitUntil(pollIntervalNs: 1_000_000) { firstCommitEntered.value }
+        XCTAssertTrue(suspended)
+
+        // Reconnect into generation 2 while A's old send is still suspended!
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"gen2"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"gen2","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#)
+
+        // Start younger utterance B on generation 2 (speaking actively)
+        predictor.reset(responses: [0.96], fallback: 0.96, inferenceMs: 5.0)
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        let discardsBeforeLateFail = collector.discardedReasons.count
+
+        // NOW fail utterance A's stale gen-1 commit send!
+        var contToFail: CheckedContinuation<Void, Error>?
+        firstCommitCont.mutate { contToFail = $0; $0 = nil }
+        contToFail?.resume(throwing: AzureTranscriptionError.notConnected)
+        await uttATask.value
+
+        // Must NOT emit commitFailed or wipe younger utterance B's VAD/UID!
+        XCTAssertEqual(collector.discardedReasons.count, discardsBeforeLateFail, "Stale gen-1 send failure must not emit commitFailed on gen 2")
+
+        // Finish utterance B (400ms@0.96 -> commits & completes cleanly!)
+        for _ in 0..<10 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"gen2_B"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"gen2_B","transcript":"打开备忘录"}"#)
+
+        XCTAssertEqual(collector.completedEntries.count, 1)
+        XCTAssertEqual(collector.completedEntries.first?.transcript, "打开备忘录")
+    }
+
+    /// P1 #3: Quarantined muted slots MUST be removed from the live unbound FIFO (`pendingCommitSlots`)
+    /// so an un-echoed muted commit A never swallows a live utterance B's Final, while an already-echoed
+    /// muted itemID is dropped cleanly by explicit `itemID` match in `suppressedItemIDs`.
+    func testP1_3MutedUnechoedAndEchoedTentativeCommitsNeverPoisonLiveUtteranceBFIFO() async throws {
+        let clock = JitterMockClock(start: 2200.0)
+        let collector = JitterEventCollector()
+        let predictor = JitterSequencePredictor(responses: [], fallback: 0.10, inferenceMs: 5.0)
+        let client = try await makeReadyClient(
+            config: EnvConfig(values: [:]),
+            predictor: predictor,
+            clock: clock,
+            collector: collector
+        )
+
+        // Part A: Un-echoed muted tentative commit A -> NEVER echoes `committed` -> live B MUST succeed!
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<20 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        XCTAssertEqual(collector.outboundCommitCount, 1)
+        // Mute BEFORE server echoes `input_audio_buffer.committed`
+        try await client.clearAudioBuffer()
+        let pendingAfterMuteA = await client.pendingASRCommits().count
+        XCTAssertEqual(pendingAfterMuteA, 0, "Un-echoed muted commit must be evicted from live FIFO immediately")
+
+        // Live utterance B commits cleanly at 400ms@0.95
+        predictor.reset(responses: [0.95], fallback: 0.95, inferenceMs: 5.0)
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<10 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"live_B1"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"live_B1","transcript":"打开 Safari"}"#)
+        XCTAssertEqual(collector.completedEntries.map(\.transcript), ["打开 Safari"])
+
+        // Part B: Already-echoed muted tentative commit A2 (`item_A2`) -> live B2 commits (unbound) ->
+        // late `completed(item_A2)` MUST be dropped by explicit `suppressedItemIDs` without consuming B2!
+        collector.reset()
+        predictor.reset(responses: [], fallback: 0.10, inferenceMs: 5.0)
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<20 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"muted_A2"}"#)
+        try await client.clearAudioBuffer()
+
+        predictor.reset(responses: [0.95], fallback: 0.95, inferenceMs: 5.0)
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<10 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        // Late Final for muted_A2 arrives BEFORE live_B2 is even echoed!
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"muted_A2","transcript":"静音幽灵"}"#)
+        XCTAssertTrue(collector.completedEntries.isEmpty, "Late muted_A2 Final must be dropped via suppressedItemIDs")
+        let pendingForB2 = await client.pendingASRCommits().count
+        XCTAssertEqual(pendingForB2, 1, "Live B2 slot must remain untouched in pendingCommitSlots")
+
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"live_B2"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"live_B2","transcript":"打开终端"}"#)
+        XCTAssertEqual(collector.completedEntries.map(\.transcript), ["打开终端"])
+    }
+
+    /// P1 #4: Concurrent manual `flushTurnIfSpeaking()` arriving while hop-2's `appendAudioPCM16` is
+    /// suspended in `sendAudioAppend` MUST serialize behind the hop-2 tentative commit so segment B is
+    /// committed & merged alongside segment A (never stranded in the server audio buffer).
+    func testP1_4ConcurrentManualFlushDuringHop2AppendSerializesWithoutStrandingSegB() async throws {
+        let clock = JitterMockClock(start: 2300.0)
+        let collector = JitterEventCollector()
+        let predictor = JitterSequencePredictor(responses: [], fallback: 0.10, inferenceMs: 5.0)
+        let armSuspendNextAppend = SharedLockedBox<Bool>(false)
+        let appendSuspended = SharedLockedBox<Bool>(false)
+        let appendCont = SharedLockedBox<CheckedContinuation<Void, Error>?>(nil)
+
+        let client = AzureTranscriptionClient(
+            config: EnvConfig(values: [:]),
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: .default,
+                endpoint: "https://example.cognitiveservices.azure.com",
+                idleDormancySeconds: 0,
+                commitFinalTimeoutSeconds: 3.0
+            ),
+            outboundSenderOverride: { raw in
+                collector.recordOutboundJSON(raw)
+                if raw.contains("\"input_audio_buffer.append\"") && armSuspendNextAppend.value {
+                    armSuspendNextAppend.mutate { $0 = false }
+                    try await withCheckedThrowingContinuation { cont in
+                        appendCont.mutate { $0 = cont }
+                        appendSuspended.mutate { $0 = true }
+                    }
+                }
+            },
+            turnPredictor: predictor,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            nowProvider: { clock.now }
+        )
+        await client.setContextualEventHandler { event, uid in
+            collector.recordEvent(event, telemetryUtteranceID: uid, at: clock.now)
+        }
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"p1_4"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"p1_4","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#)
+
+        // Hop 1: seg A speech + 960ms pause (tentative commit #1 at 800ms) -> seg B resumes at 960ms
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<24 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        XCTAssertEqual(collector.outboundCommitCount, 1)
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"hop_segA"}"#)
+
+        // Seg B speech + 19 silence frames (760ms)
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<19 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+
+        // Frame 20 (800ms of seg B): triggers hop-2 tentative commit; suspend during its `sendAudioAppend`!
+        armSuspendNextAppend.mutate { $0 = true }
+        let hop2Task = Task {
+            clock.advance(ms: 40)
+            await client.appendAudioPCM16(Self.noiseFloor40ms)
+        }
+        let suspendedInHop2 = await waitUntil(pollIntervalNs: 1_000_000) { appendSuspended.value }
+        XCTAssertTrue(suspendedInHop2)
+
+        // Fire concurrent manual `flushTurnIfSpeaking()` WHILE hop-2 is suspended in `sendAudioAppend`!
+        let flushTask = Task {
+            try await client.flushTurnIfSpeaking()
+        }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        // Must NOT have prematurely promoted seg A alone while hop-2 is suspended!
+        XCTAssertEqual(collector.speechStoppedCount, 0, "Manual flush must serialize behind hop-2 append+commit")
+
+        // Resume hop-2's `sendAudioAppend` -> hop-2 commits seg B, then flush promotes [segA, segB] together!
+        var contToResume: CheckedContinuation<Void, Error>?
+        appendCont.mutate { contToResume = $0; $0 = nil }
+        contToResume?.resume()
+        await hop2Task.value
+        try await flushTask.value
+
+        XCTAssertEqual(collector.outboundCommitCount, 2, "Both seg A and seg B must be committed (zero stranded seg B)")
+        XCTAssertEqual(collector.speechStoppedCount, 1)
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"hop_segB"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"hop_segA","transcript":"第一段"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"hop_segB","transcript":"第二段"}"#)
+        XCTAssertEqual(collector.completedEntries.map(\.transcript), ["第一段第二段"])
+    }
+
+    /// P1 #5: Calling `clearAudioBuffer()` (e.g. on `toggleMute()`) during utterance B MUST cancel ONLY
+    /// active utterance B and MUST preserve an already-promoted finalized utterance A awaiting its Final,
+    /// whereas full teardown (`disconnect()`) cancels finalized chains with explicit `.speechDiscarded`.
+    func testP1_5ClearAudioBufferDuringUtteranceBPreservesPromotedUtteranceAWhileDisconnectDiscardsAll() async throws {
+        let clock = JitterMockClock(start: 2400.0)
+        let collector = JitterEventCollector()
+        let predictor = JitterSequencePredictor(responses: [], fallback: 0.10, inferenceMs: 5.0)
+        let client = try await makeReadyClient(
+            config: EnvConfig(values: [:]),
+            predictor: predictor,
+            clock: clock,
+            collector: collector
+        )
+
+        // Utterance A: tentative at 800ms -> promoted at 1200ms (still awaiting cloud Final!)
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<30 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"utt_A"}"#)
+        XCTAssertEqual(collector.speechStoppedCount, 1)
+        let uidA = collector.entries.compactMap { entry -> String? in
+            if case .speechStopped = entry.event { return entry.telemetryUtteranceID }
+            return nil
+        }.first
+        XCTAssertNotNil(uidA)
+
+        // Utterance B starts speaking and reaches 800ms tentative commit, then user mutes (`clearAudioBuffer`)!
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<20 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"utt_B"}"#)
+        let uidB = collector.entries.reversed().compactMap { entry -> String? in
+            if case .speechStarted = entry.event { return entry.telemetryUtteranceID }
+            return nil
+        }.first
+        XCTAssertNotNil(uidB)
+        XCTAssertNotEqual(uidA, uidB)
+
+        try await client.clearAudioBuffer()
+
+        // Only B should be discarded; A must remain intact in `pendingCommitSlots` and `continuationChains`!
+        let discardedUIDs = collector.entries.compactMap { entry -> String? in
+            if case .speechDiscarded(.cleared) = entry.event { return entry.telemetryUtteranceID }
+            return nil
+        }
+        XCTAssertEqual(discardedUIDs, [uidB!])
+        let pendingAfterMute = await client.pendingASRCommits()
+        XCTAssertEqual(pendingAfterMute.map(\.itemID), ["utt_A"], "Promoted utterance A must survive clearAudioBuffer()")
+
+        // Utterance B's late Final is dropped; Utterance A's Final delivers cleanly!
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"utt_B","transcript":"已取消的B"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"utt_A","transcript":"打开计算器"}"#)
+        XCTAssertEqual(collector.completedEntries.count, 1)
+        XCTAssertEqual(collector.completedEntries.first?.transcript, "打开计算器")
+        XCTAssertEqual(collector.completedEntries.first?.uid, uidA)
+
+        // Now verify full teardown (`disconnect()`) DOES cancel an already-promoted finalized chain C with explicit `.speechDiscarded(.cleared)`!
+        collector.reset()
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.speechNear40ms) }
+        for _ in 0..<30 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"utt_C"}"#)
+        let uidC = collector.entries.compactMap { entry -> String? in
+            if case .speechStopped = entry.event { return entry.telemetryUtteranceID }
+            return nil
+        }.first
+        await client.disconnect()
+        let teardownDiscards = collector.entries.compactMap { entry -> String? in
+            if case .speechDiscarded(.cleared) = entry.event { return entry.telemetryUtteranceID }
+            return nil
+        }
+        XCTAssertEqual(teardownDiscards, [uidC!], "Full disconnect() must explicitly discard cancelled finalized chains")
+        let hasChainAfterDisconnect = await client.hasActiveContinuationStateForTesting()
+        XCTAssertFalse(hasChainAfterDisconnect)
+    }
+
+    /// P2 #7 (TTFT-4): End-to-end `DesktopSession` + `ResponsesVoiceDirectTransport` with
+    /// `SKYDIVE_SPECULATIVE_PARTIAL_ASR=1` enabled verifies:
+    /// 1) Branch A (pre-arrived Final at 1200ms promotion) skips redundant speculative LLM launch and
+    ///    dispatches exactly 1 formal request with clean `unactedVoiceBuffer`.
+    /// 2) Branch B (960ms continuation pause with partials on both segments) launches TTFT-4 speculation
+    ///    on the concatenated `"帮我打开 2048然后玩两轮"` partial at seg-2 stop and promotes cleanly on
+    ///    matching Final without duplicate LLM calls or leaked holds.
+    @MainActor
+    func testDesktopSessionEndToEndWithSpeculativePartialASREnabled() async throws {
+        _ = NSApplication.shared
+        let suiteName = "skydive.pr-d.ttft4.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let envCfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://example.cognitiveservices.azure.com",
+            "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1",
+            "SKYDIVE_POINTER_MARKER": "0",
+            "SKYDIVE_KV_WARMUP": "0",
+        ])
+        let clock = JitterMockClock(start: 3000.0)
+        let collector = JitterEventCollector()
+        // Turn 1 (Branch A): 10 holds -> 1200ms promote
+        // Turn 2 (Branch B): 8 holds across 960ms pause -> seg2 commits at 400ms@0.95
+        let predictor = JitterSequencePredictor(
+            responses: [
+                0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1,
+                0.006, 0.006, 0.006, 0.006, 0.006, 0.006, 0.006, 0.006, 0.95,
+            ],
+            fallback: 0.95,
+            inferenceMs: 6.0
+        )
+        let sttClient = try await makeReadyClient(
+            config: envCfg,
+            predictor: predictor,
+            clock: clock,
+            collector: collector
+        )
+        let responsesCapture = JitterResponsesCaptureBox()
+        let responsesClient = ResponsesClient(
+            config: envCfg,
+            model: "gpt-4.1",
+            instructions: "Test instructions",
+            telemetry: TelemetryLogger(enabledOverride: false),
+            headersProviderOverride: { ["api-key": "test"] },
+            streamExecutorOverride: { request in
+                let rawBody = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
+                responsesCapture.record(rawBody)
+                let sse = """
+                event: response.created
+                data: {"type":"response.created","response":{"id":"resp_ttft4_\(responsesCapture.count)"}}
+
+                event: response.output_text.delta
+                data: {"type":"response.output_text.delta","delta":"stop\\n"}
+
+                event: response.completed
+                data: {"type":"response.completed","response":{"id":"resp_ttft4_\(responsesCapture.count)","status":"completed"}}
+
+                """
+                return ResponsesHTTPStreamResponse(
+                    statusCode: 200,
+                    chunks: AsyncThrowingStream { cont in
+                        cont.yield(Data(sse.utf8))
+                        cont.finish()
+                    }
+                )
+            }
+        )
+        let transport = ResponsesVoiceDirectTransport(
+            config: envCfg,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            transcriptionClient: sttClient,
+            responsesClient: responsesClient
+        )
+        let frame = try makeRetinaFrame()
+        let state = AppState(userDefaults: defaults)
+        let session = DesktopSession(
+            state: state,
+            config: envCfg,
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: .init(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 902) },
+                micPermission: { true },
+                audioStart: {},
+                postActionSleep: { _ in }
+            )
+        )
+        defer { session.stopAll(triggerConsolidation: false, playCue: false) }
+
+        session.startVoiceSession()
+        let voiceReady = await waitUntil { state.isVoiceActive && state.statusText == "正在聆听…" }
+        XCTAssertTrue(voiceReady)
+        try await transport.connectVoiceIfNeeded()
+        await sttClient.handleServerEventJSON(#"{"type":"session.created","session":{"id":"ttft4_e2e"}}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"ttft4_e2e","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#)
+
+        // Scenario 1 (Branch A): partial streams during speech, Final arrives at 1000ms before 1200ms promote.
+        // Fast-path passes empty stoppedPartial -> ZERO speculative request wasted, exactly 1 formal request!
+        for _ in 0..<4 { clock.advance(ms: 40); await sttClient.appendAudioPCM16(Self.speechNear40ms) }
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"ttft4_a","intermediate":"打开计"}"#)
+        for _ in 0..<25 { clock.advance(ms: 40); await sttClient.appendAudioPCM16(Self.noiseFloor40ms) } // 1000ms
+        await sttClient.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"ttft4_a"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"ttft4_a","transcript":"打开计算器"}"#)
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(responsesCapture.count, 0, "Must not launch speculative or formal LLM before 1200ms promote")
+
+        for _ in 0..<5 { clock.advance(ms: 40); await sttClient.appendAudioPCM16(Self.noiseFloor40ms) } // 1200ms
+        let doneA = await waitUntil { responsesCapture.count == 1 && state.phase == .listening }
+        XCTAssertTrue(doneA)
+        XCTAssertEqual(responsesCapture.count, 1, "Branch A pre-arrived Final must send exactly 1 request (no redundant speculation)")
+        XCTAssertTrue(responsesCapture.values[0].contains("打开计算器"))
+        XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
+
+        // Scenario 2 (Branch B): 960ms pause with partials on seg 1 & seg 2.
+        // Seg 1 Final arrives at 900ms (held!); seg 2 streams partial "然后玩两轮" and commits at 400ms@0.95 ->
+        // TTFT-4 speculates on merged "帮我打开 2048然后玩两轮" and promotes cleanly on matching seg 2 Final!
+        for _ in 0..<4 { clock.advance(ms: 40); await sttClient.appendAudioPCM16(Self.speechNear40ms) }
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"ttft4_b1","intermediate":"帮我打开 2048"}"#)
+        for _ in 0..<24 { clock.advance(ms: 40); await sttClient.appendAudioPCM16(Self.noiseFloor40ms) } // 960ms
+        await sttClient.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"ttft4_b1"}"#)
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"ttft4_b1","transcript":"帮我打开 2048"}"#)
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(responsesCapture.count, 1, "Must not speculate or dispatch seg 1 during 960ms continuation pause")
+
+        for _ in 0..<4 { clock.advance(ms: 40); await sttClient.appendAudioPCM16(Self.speechNear40ms) }
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"ttft4_b2","intermediate":"然后玩两轮"}"#)
+        for _ in 0..<10 { clock.advance(ms: 40); await sttClient.appendAudioPCM16(Self.noiseFloor40ms) } // 400ms@0.95 -> seg 2 commit + TTFT-4 speculate!
+        await sttClient.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"ttft4_b2"}"#)
+        // Allow TTFT-4 speculative request to launch on merged partial before seg 2 Final arrives
+        let specLaunched = await waitUntil(timeoutSeconds: 1.0) { responsesCapture.count == 2 }
+        XCTAssertTrue(specLaunched, "TTFT-4 should launch speculative inference on merged partial")
+        XCTAssertTrue(responsesCapture.values[1].contains("帮我打开 2048然后玩两轮"))
+
+        // Matching seg 2 Final arrives -> promotes speculative response with ZERO duplicate formal LLM call!
+        await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"ttft4_b2","transcript":"然后玩两轮"}"#)
+        let doneB = await waitUntil { !session.hasPendingSpeculativeTurnForTesting && state.phase == .listening }
+        XCTAssertTrue(doneB)
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertEqual(responsesCapture.count, 2, "Matching Final must promote speculative turn without sending a duplicate LLM request")
+        XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
         XCTAssertEqual(session.activeVoiceHoldCountForTesting, 0)
     }
 }
