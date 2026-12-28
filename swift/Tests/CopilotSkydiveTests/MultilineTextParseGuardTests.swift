@@ -272,15 +272,20 @@ final class MultilineTextParseGuardTests: XCTestCase {
 
     // MARK: - 3. Tricky Markdown Spill Patterns Immediately After Single-Line `text`
 
-    func testSingleLineTextFollowedByBulletCommandsCodeFenceOrRetiredVerbSentenceRejectsAndLocks() {
+    func testSingleLineTextFollowedByMarkdownSpillPatternsRejectsAndLocks() {
         let spillCases: [(name: String, wire: String)] = [
-            ("markdown bullet resembling command", "text # Guide\n- press enter\npress cmd+s\n"),
-            ("numbered item resembling command", "text # Steps\n1. click\npress cmd+s\n"),
+            ("non-command markdown bullet", "text # Guide\n- Finalize item 1\npress cmd+s\n"),
+            ("non-command numbered item", "text # Steps\n1. Open the settings panel\npress cmd+s\n"),
             ("fenced code block spill", "text # Example\n```swift\nlet x = 1\n```\npress cmd+s\n"),
             ("lowercase retired-verb sentence", "text # Setup\ntype your password carefully\npress cmd+s\n"),
             ("inline prose+command sentence", "text # Summary\nFinished writing notes. stop\npress cmd+s\n"),
             ("non-command JSON line", "text # Schema\n{\"type\":\"object\"}\npress cmd+s\n"),
-            ("wrong heredoc delimiter", "text <<EOF\n# Title\nBody\nEOF\npress cmd+s\n"),
+            ("plain two-line text spill without punctuation", "text line1\nline2\npress cmd+s\n"),
+            ("colon section header", "text Notes\nSummary:\npress cmd+s\n"),
+            ("heading followed by short sentence", "text # Title\nShort sentence.\npress cmd+s\n"),
+            ("blank line followed by short sentence", "text Notes\n\nShort sentence.\npress cmd+s\n"),
+            ("multi-line two-sentence body spill", "text Notes\nFirst sentence.\nSecond sentence.\npress cmd+s\n"),
+            ("indented code continuation line", "text Notes\n    let x = 1.\npress cmd+s\n"),
         ]
 
         for entry in spillCases {
@@ -294,6 +299,61 @@ final class MultilineTextParseGuardTests: XCTestCase {
             } else {
                 XCTFail("Case '\(entry.name)' expected .error, got \(items)")
             }
+        }
+    }
+
+    // MARK: - 3b. Bullet-Recovered Commands & Short Post-Text Narration Preserved
+
+    func testBulletRecoveredCommandsAndShortPostTextNarrationArePreservedAfterSingleLineText() {
+        // Bullet-wrapped DSL command (`33de5daf` Chesterton's Fence) immediately after single-line `text`.
+        let (bulletItems, bulletParser) = feedInChunks("text Guide\n- press enter\n", chunkSize: 5)
+        XCTAssertFalse(bulletParser.rejectRemainingResponse)
+        XCTAssertEqual(bulletItems.count, 2, "Expected [.text, .press], got \(bulletItems)")
+        if case .command(let textCmd) = bulletItems[0], case .command(let pressCmd) = bulletItems[1] {
+            XCTAssertEqual(textCmd.kind, .text)
+            XCTAssertEqual(textCmd.text, "Guide")
+            XCTAssertEqual(pressCmd.kind, .press)
+            XCTAssertEqual(pressCmd.keyToken, "enter")
+        } else {
+            XCTFail("Expected bullet-recovered press enter after text Guide, got \(bulletItems)")
+        }
+
+        // Numbered-wrapped DSL command immediately after single-line `text`.
+        let (numberedItems, numberedParser) = feedInChunks("text Steps\n1. click\n", chunkSize: 6)
+        XCTAssertFalse(numberedParser.rejectRemainingResponse)
+        XCTAssertEqual(numberedItems.count, 2)
+        if case .command(let textCmd) = numberedItems[0], case .command(let clickCmd) = numberedItems[1] {
+            XCTAssertEqual(textCmd.kind, .text)
+            XCTAssertEqual(clickCmd.kind, .click)
+        } else {
+            XCTFail("Expected numbered-recovered click after text Steps, got \(numberedItems)")
+        }
+
+        // Short natural standalone narration line between single-line `text` and trailing command.
+        let (narration1, parser1) = feedInChunks("text draft\nChecking the window.\npress cmd+s\n", chunkSize: 7)
+        XCTAssertFalse(parser1.rejectRemainingResponse)
+        XCTAssertEqual(narration1.count, 3, "Expected [.text, .proseLine, .press], got \(narration1)")
+        if case .command(let textCmd) = narration1[0],
+           case .proseLine(let prose) = narration1[1],
+           case .command(let pressCmd) = narration1[2] {
+            XCTAssertEqual(textCmd.text, "draft")
+            XCTAssertEqual(prose, "Checking the window.")
+            XCTAssertEqual(pressCmd.keyToken, "cmd+s")
+        } else {
+            XCTFail("Expected preserved short narration between text and press cmd+s, got \(narration1)")
+        }
+
+        let (narration2, parser2) = feedInChunks("text Meeting notes\nSaved the title.\npress enter\n", chunkSize: 9)
+        XCTAssertFalse(parser2.rejectRemainingResponse)
+        XCTAssertEqual(narration2.count, 3)
+        if case .command(let textCmd) = narration2[0],
+           case .proseLine(let prose) = narration2[1],
+           case .command(let pressCmd) = narration2[2] {
+            XCTAssertEqual(textCmd.text, "Meeting notes")
+            XCTAssertEqual(prose, "Saved the title.")
+            XCTAssertEqual(pressCmd.keyToken, "enter")
+        } else {
+            XCTFail("Expected preserved short narration between text and press enter, got \(narration2)")
         }
     }
 
@@ -417,9 +477,13 @@ final class MultilineTextParseGuardTests: XCTestCase {
         let malformedWires = [
             "text <<END_TEXT\nEND_TEXT\npress cmd+s\n",
             "text <<END_TEXT\n\nEND_TEXT\npress cmd+s\n",
+            "text <<END_TEXT\n\n\nEND_TEXT\npress cmd+s\n",
+            "text <<END_TEXT\n   \n\t  \nEND_TEXT\npress cmd+s\n",
             "text <<END_TEXT # Inline Title\nBody\nEND_TEXT\npress cmd+s\n",
             "text<<END_TEXT\n# Title\nEND_TEXT\npress cmd+s\n",
             "text <<end_text\n# Title\nend_text\npress cmd+s\n",
+            "text <<EOF\npress enter\nEOF\npress cmd+s\n",
+            "text <<END\npress enter\nEND\npress cmd+s\n",
         ]
         for wire in malformedWires {
             let (items, parser) = feedInChunks(wire, chunkSize: 9)
@@ -430,6 +494,68 @@ final class MultilineTextParseGuardTests: XCTestCase {
             } else {
                 XCTFail("Expected .error for malformed wire:\n\(wire)")
             }
+        }
+
+        // 5g. Indented `END_TEXT` inside a Markdown code example must NOT prematurely close the heredoc
+        // or execute subsequent payload lines (`press cmd+s`) as live commands.
+        let indentedTerminatorWire = """
+        text <<END_TEXT
+        # Heredoc Example
+            END_TEXT
+        \tEND_TEXT
+        press cmd+s
+        END_TEXT   
+        press enter
+        """
+        let (indentedItems, indentedParser) = feedInChunks(indentedTerminatorWire + "\n", chunkSize: 7)
+        XCTAssertFalse(indentedParser.rejectRemainingResponse)
+        XCTAssertEqual(indentedItems.count, 2, "Expected [.text, .press enter], got \(indentedItems)")
+        if case .command(let textCmd) = indentedItems[0], case .command(let pressCmd) = indentedItems[1] {
+            XCTAssertEqual(textCmd.kind, .text)
+            XCTAssertEqual(
+                textCmd.text,
+                "# Heredoc Example\n    END_TEXT\n\tEND_TEXT\npress cmd+s",
+                "Indented END_TEXT must stay verbatim inside payload"
+            )
+            XCTAssertEqual(pressCmd.kind, .press)
+            XCTAssertEqual(pressCmd.keyToken, "enter")
+        } else {
+            XCTFail("Expected indented END_TEXT to remain inside heredoc payload, got \(indentedItems)")
+        }
+    }
+
+    // MARK: - 5b. True Cross-Chunk CR / LF Split Test
+
+    func testTrueCrossChunkCRLFSplitAcrossSeparateFeedCalls() {
+        // Explicit separate feed() calls where CR (`\r`) ends chunk N and LF (`\n`) starts chunk N+1,
+        // avoiding Swift's Character(`\r\n`) grapheme clustering.
+        var parser = DesktopCommandSyntax.ReplyStreamParser(pictureBounds: defaultBounds)
+        let explicitChunks = [
+            "text <<END_TEXT\r",
+            "\n# Line 1\r",
+            "\n    indented\r",
+            "\n\r",
+            "\n- press enter\r",
+            "\nEND_TEXT\r",
+            "\npress cmd+s\r",
+            "\n",
+        ]
+        var items: [DesktopCommandSyntax.StreamItem] = []
+        for chunk in explicitChunks {
+            items.append(contentsOf: parser.feed(chunk))
+            XCTAssertEqual(parser.currentPartialPreview(), .none)
+        }
+        items.append(contentsOf: parser.finish())
+
+        XCTAssertFalse(parser.rejectRemainingResponse)
+        XCTAssertEqual(items.count, 2, "Expected [.text, .press cmd+s], got \(items)")
+        if case .command(let textCmd) = items[0], case .command(let pressCmd) = items[1] {
+            XCTAssertEqual(textCmd.kind, .text)
+            XCTAssertEqual(textCmd.text, "# Line 1\n    indented\n\n- press enter")
+            XCTAssertEqual(pressCmd.kind, .press)
+            XCTAssertEqual(pressCmd.keyToken, "cmd+s")
+        } else {
+            XCTFail("True cross-chunk CRLF split failed: \(items)")
         }
     }
 
@@ -457,14 +583,24 @@ final class MultilineTextParseGuardTests: XCTestCase {
             XCTFail("Expected trailing press cmd+s after valid JSON text")
         }
 
-        // Invalid empty JSON `text` locks remaining response and blocks trailing `press cmd+s`.
-        let (badJSON, badParser) = feedInChunks("{\"command\":\"text\",\"text\":\"\"}\npress cmd+s\n", chunkSize: 15)
-        XCTAssertTrue(badParser.rejectRemainingResponse)
-        XCTAssertEqual(badJSON.count, 1)
-        if case .error = badJSON.first {
-            // Expected
-        } else {
-            XCTFail("Expected .error for empty JSON text")
+        // Invalid empty, truncated, or syntactically malformed JSON `text` locks remaining response
+        // and blocks trailing `press cmd+s` and leaked body lines.
+        let malformedJSONWires = [
+            "{\"command\":\"text\",\"text\":\"\"}\npress cmd+s\n",
+            "{\"command\":\"text\",\"text\":\"oops\"\npress cmd+s\n",
+            "{\"command\":\"text\",\"text\":\"line1\nline2\"}\npress cmd+s\n",
+            "{\"command\": \"text\", \"text\": \"bad\" \"json\"}\npress cmd+s\n",
+            "{\"kind\":\"text\",\"text\":\"unterminated\npress cmd+s\n",
+        ]
+        for wire in malformedJSONWires {
+            let (badJSON, badParser) = feedInChunks(wire, chunkSize: 15)
+            XCTAssertTrue(badParser.rejectRemainingResponse, "Malformed JSON text must lock remaining response:\n\(wire)")
+            XCTAssertEqual(badJSON.count, 1, "Malformed JSON text must emit 1 error and drop trailing cmd+s:\n\(wire) -> \(badJSON)")
+            if case .error = badJSON.first {
+                // Expected
+            } else {
+                XCTFail("Expected .error for malformed JSON text:\n\(wire)")
+            }
         }
     }
 
