@@ -8,6 +8,8 @@ import Foundation
 public enum DesktopCommandSyntax {
 
     public static let maxTextUTF16Length = 4096
+    public static let multilineTextStartToken = "<<END_TEXT"
+    public static let multilineTextEndToken = "END_TEXT"
     public static let allowedDrawingIDCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789_-")
     public static let allowedTaskIDCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 
@@ -2165,14 +2167,35 @@ public enum DesktopCommandSyntax {
     /// Incremental streaming parser for `reply` format responses supporting:
     /// - Line-by-line 31-command dispatch as tokens arrive
     /// - Natural language prose lines (replacing legacy `say`)
+    /// - Explicit delimited multiline text blocks (`text <<END_TEXT` ... `END_TEXT`)
+    /// - Minimal 1-line lookahead after single-line `text` to reject leaked multiline Markdown bodies
     /// - Multi-line `*** Begin Patch` ... `*** End Patch` VFS edit blocks
-    /// - Code fence stripping (``` blocks)
+    /// - Code fence stripping (``` blocks) outside multiline text blocks
     public struct ReplyStreamParser: Sendable {
         public var pictureBounds: PictureBounds?
         private var lineBuffer: String = ""
         private var insidePatch: Bool = false
         private var patchLines: [String] = []
         private var insideCodeFence: Bool = false
+
+        private var insideMultilineText: Bool = false
+        private var multilineTextOpenerLine: String = ""
+        private var multilineTextLines: [String] = []
+        private var multilineTextUTF16Count: Int = 0
+
+        private struct PendingSingleLineText: Sendable {
+            let rawLine: String
+            let command: SkydiveAppEvent.Command
+            var sawBlankLine: Bool = false
+            var bufferedNarration: String? = nil
+        }
+        private var pendingSingleLineText: PendingSingleLineText? = nil
+
+        /// Error-locked state entered when a `text` parse failure, malformed/unclosed/oversized
+        /// `text <<END_TEXT` block, or single-line `text` multiline spill occurs. While `true`,
+        /// all remaining lines in the response are dropped to prevent prose leakage and trailing
+        /// mutating/commit commands (e.g. `press cmd+s`) from executing.
+        public private(set) var rejectRemainingResponse: Bool = false
 
         public init(pictureBounds: PictureBounds? = nil) {
             self.pictureBounds = pictureBounds
@@ -2183,7 +2206,12 @@ public enum DesktopCommandSyntax {
 
         /// Classifies the current incomplete line buffer for safe visual streaming (`ink text1` or prose).
         public func currentPartialPreview() -> PartialLinePreview {
-            DesktopCommandSyntax.classifyPartialLine(
+            guard !rejectRemainingResponse,
+                  !insideMultilineText,
+                  pendingSingleLineText == nil else {
+                return .none
+            }
+            return DesktopCommandSyntax.classifyPartialLine(
                 lineBuffer,
                 pictureBounds: pictureBounds,
                 insidePatch: insidePatch,
@@ -2193,25 +2221,68 @@ public enum DesktopCommandSyntax {
 
         public mutating func feed(_ delta: String) -> [StreamItem] {
             guard !delta.isEmpty else { return [] }
+            if rejectRemainingResponse {
+                lineBuffer = ""
+                return []
+            }
             lineBuffer.append(delta)
             var emitted: [StreamItem] = []
 
-            while let newlineIdx = lineBuffer.firstIndex(of: "\n") {
-                var line = String(lineBuffer[..<newlineIdx])
-                if line.hasSuffix("\r") { line.removeLast() }
-                lineBuffer.removeSubrange(lineBuffer.startIndex...newlineIdx)
+            // Scan `unicodeScalars` rather than `Character` because Swift treats `\r\n` as a
+            // single grapheme cluster that never matches `firstIndex(of: "\n")`.
+            while let newlineScalarIdx = lineBuffer.unicodeScalars.firstIndex(of: "\n") {
+                var line = String(lineBuffer.unicodeScalars[..<newlineScalarIdx])
+                if line.unicodeScalars.last == "\r" {
+                    line.unicodeScalars.removeLast()
+                }
+                let nextScalarIdx = lineBuffer.unicodeScalars.index(after: newlineScalarIdx)
+                lineBuffer = String(lineBuffer.unicodeScalars[nextScalarIdx...])
                 emitted.append(contentsOf: processCompletedLine(line))
+                if rejectRemainingResponse {
+                    lineBuffer = ""
+                    break
+                }
             }
             return emitted
         }
 
         public mutating func finish() -> [StreamItem] {
+            if rejectRemainingResponse {
+                lineBuffer = ""
+                pendingSingleLineText = nil
+                resetMultilineTextState()
+                return []
+            }
             var emitted: [StreamItem] = []
             if !lineBuffer.isEmpty {
                 var tail = lineBuffer
-                if tail.hasSuffix("\r") { tail.removeLast() }
+                if tail.unicodeScalars.last == "\r" {
+                    tail.unicodeScalars.removeLast()
+                }
                 lineBuffer = ""
                 emitted.append(contentsOf: processCompletedLine(tail))
+            }
+            if rejectRemainingResponse {
+                pendingSingleLineText = nil
+                resetMultilineTextState()
+                return emitted
+            }
+            if insideMultilineText {
+                let opener = multilineTextOpenerLine
+                resetMultilineTextState()
+                rejectRemainingResponse = true
+                emitted.append(
+                    .error(
+                        line: opener,
+                        error: .invalidCommandArgument(
+                            "Unterminated text <<END_TEXT block. Close multiline text with a standalone END_TEXT line."
+                        )
+                    )
+                )
+                return emitted
+            }
+            if pendingSingleLineText != nil {
+                emitted.append(contentsOf: flushPendingSingleLineText())
             }
             if insidePatch {
                 // Unterminated patch block
@@ -2223,32 +2294,224 @@ public enum DesktopCommandSyntax {
             return emitted
         }
 
-        /// Discards any unfinalized partial line or unterminated patch block when a response ends
-        /// with `response.incomplete` so truncated half-line commands (e.g. `click right` cut off as `click`)
-        /// are never flushed and executed. Returns the trimmed discarded fragment if non-empty.
+        /// Discards any unfinalized partial line or unterminated patch/multiline-text block when a
+        /// response ends with `response.incomplete` so truncated half-line commands (e.g. `click right`
+        /// cut off as `click`) are never flushed and executed. Returns the trimmed discarded fragment if non-empty.
         @discardableResult
         public mutating func discardIncompleteTrailingBuffer() -> String? {
             let discardedLine = lineBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
             let discardedPatch = insidePatch
                 ? patchLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
                 : ""
+            let discardedMultilineText = insideMultilineText
+                ? ([multilineTextOpenerLine] + multilineTextLines)
+                    .joined(separator: "\n")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                : ""
+            let discardedPendingText = pendingSingleLineText?.rawLine.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
             lineBuffer = ""
             insidePatch = false
             patchLines = []
             insideCodeFence = false
-            if !discardedLine.isEmpty && !discardedPatch.isEmpty {
-                return "\(discardedPatch)\n\(discardedLine)"
+            resetMultilineTextState()
+            pendingSingleLineText = nil
+            rejectRemainingResponse = false
+
+            let parts = [discardedPatch, discardedMultilineText, discardedPendingText, discardedLine]
+                .filter { !$0.isEmpty }
+            return parts.isEmpty ? nil : parts.joined(separator: "\n")
+        }
+
+        private mutating func resetMultilineTextState() {
+            insideMultilineText = false
+            multilineTextOpenerLine = ""
+            multilineTextLines = []
+            multilineTextUTF16Count = 0
+        }
+
+        private mutating func flushPendingSingleLineText() -> [StreamItem] {
+            guard let pending = pendingSingleLineText else { return [] }
+            pendingSingleLineText = nil
+            var out: [StreamItem] = [.command(pending.command)]
+            if let narration = pending.bufferedNarration {
+                out.append(.proseLine(narration))
             }
-            if !discardedLine.isEmpty {
-                return discardedLine
+            return out
+        }
+
+        private mutating func lockResponse(line: String, error: DesktopControlError) -> [StreamItem] {
+            pendingSingleLineText = nil
+            resetMultilineTextState()
+            rejectRemainingResponse = true
+            return [.error(line: line, error: error)]
+        }
+
+        private enum MultilineTextOpenerOutcome {
+            case valid
+            case malformed(String)
+        }
+
+        private static func classifyMultilineTextOpener(_ trimmed: String) -> MultilineTextOpenerOutcome? {
+            let (head, rest) = splitFirstToken(trimmed)
+            let lowerHead = head.lowercased()
+            if lowerHead.hasPrefix("text<<") {
+                return .malformed(
+                    "Use exact text <<END_TEXT on its own line, followed by literal lines and a standalone END_TEXT terminator."
+                )
             }
-            return discardedPatch.isEmpty ? nil : discardedPatch
+            guard lowerHead == "text" else { return nil }
+            let trimmedRest = rest.trimmingCharacters(in: .whitespaces)
+            if trimmedRest == DesktopCommandSyntax.multilineTextStartToken {
+                return .valid
+            }
+            if trimmedRest.hasPrefix("<<") {
+                return .malformed(
+                    "Use exact text <<END_TEXT on its own line, followed by literal lines and a standalone END_TEXT terminator."
+                )
+            }
+            return nil
+        }
+
+        /// Column-0 exact `END_TEXT` match (allowing optional trailing spaces/tabs, never leading indentation).
+        private static func isStandaloneMultilineTextTerminator(_ rawLine: String) -> Bool {
+            var end = rawLine.endIndex
+            while end > rawLine.startIndex {
+                let prev = rawLine.index(before: end)
+                let ch = rawLine[prev]
+                if ch == " " || ch == "\t" {
+                    end = prev
+                } else {
+                    break
+                }
+            }
+            return rawLine[..<end] == DesktopCommandSyntax.multilineTextEndToken
+        }
+
+        private static func isTextCommandLine(_ trimmed: String) -> Bool {
+            let (head, _) = splitFirstToken(trimmed)
+            return head.lowercased() == "text"
+        }
+
+        private static func isJSONTextCommandObject(_ obj: [String: Any]) -> Bool {
+            let rawKind = (obj["command"] as? String) ?? (obj["kind"] as? String) ?? (obj["type"] as? String)
+            return rawKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "text"
+        }
+
+        private static func looksLikeAttemptedJSONTextCommand(_ trimmed: String) -> Bool {
+            guard trimmed.hasPrefix("{") else { return false }
+            let compact = trimmed.filter { $0 != " " && $0 != "\t" }.lowercased()
+            return compact.contains("\"command\":")
+                || compact.contains("\"kind\":\"text")
+                || compact.contains("\"type\":\"text")
+        }
+
+        private static func payloadLooksLikeDocumentStart(_ payload: String) -> Bool {
+            let trimmed = payload.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { return false }
+            if trimmed.hasPrefix("#")
+                || trimmed.hasPrefix("> ")
+                || trimmed.hasPrefix("- ")
+                || trimmed.hasPrefix("* ")
+                || trimmed.hasPrefix("|")
+                || trimmed.hasPrefix("```") {
+                return true
+            }
+            return trimmed.hasSuffix(":") || trimmed.hasSuffix("：") || trimmed.hasSuffix(",")
+        }
+
+        /// Allows at most one brief standalone status-narration sentence directly after a plain
+        /// single-line `text` command while rejecting headings, bullets, numbered lists, indented
+        /// lines, code/JSON/table syntax, colon headers, fragments without terminal punctuation,
+        /// long body paragraphs, or any multi-line body.
+        private static func isShortStandaloneNarrationCandidate(rawLine: String, trimmed: String) -> Bool {
+            guard !trimmed.isEmpty, trimmed.count <= 100 else { return false }
+            if let firstRaw = rawLine.first, firstRaw.isWhitespace { return false }
+            guard let first = trimmed.first, let last = trimmed.last else { return false }
+            if "#-*+•>|`{[".contains(first) { return false }
+            if first.isASCII && first.isNumber {
+                var idx = trimmed.startIndex
+                var digits = 0
+                while idx < trimmed.endIndex && digits < 3 && trimmed[idx].isASCII && trimmed[idx].isNumber {
+                    idx = trimmed.index(after: idx)
+                    digits += 1
+                }
+                if idx < trimmed.endIndex && (trimmed[idx] == "." || trimmed[idx] == ")") {
+                    return false
+                }
+            }
+            if trimmed.contains("**") || trimmed.contains("`") || trimmed.contains("](") {
+                return false
+            }
+            return ".!?。！？".contains(last)
+        }
+
+        private static func enrichTextParseError(_ err: DesktopControlError) -> DesktopControlError {
+            if case .invalidCommandArgument(let msg) = err, msg == "Use text LITERAL." {
+                return .invalidCommandArgument(
+                    "Use text LITERAL. For multiline text, use single-line JSON {\"command\":\"text\",\"text\":\"line1\\nline2\"} or a text <<END_TEXT ... END_TEXT block."
+                )
+            }
+            return err
+        }
+
+        private static func multilineTextSpillError() -> DesktopControlError {
+            .invalidCommandArgument(
+                "Multiline text spill rejected after single-line text. For multiline text, use single-line JSON {\"command\":\"text\",\"text\":\"line1\\nline2\"} or a text <<END_TEXT ... END_TEXT block."
+            )
+        }
+
+        private static func malformedJSONTextError() -> DesktopControlError {
+            .invalidCommandArgument(
+                "Malformed JSON text command. Use valid single-line JSON {\"command\":\"text\",\"text\":\"line1\\nline2\"} or a text <<END_TEXT ... END_TEXT block."
+            )
         }
 
         private mutating func processCompletedLine(_ rawLine: String) -> [StreamItem] {
+            if rejectRemainingResponse {
+                return []
+            }
+
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
 
+            // Inside `text <<END_TEXT` ... `END_TEXT`: preserve every line verbatim (indentation,
+            // blank lines, code fences, bullets, command-like lines, JSON, patch markers) until
+            // a column-0 standalone `END_TEXT` terminator.
+            if insideMultilineText {
+                if Self.isStandaloneMultilineTextTerminator(rawLine) {
+                    let opener = multilineTextOpenerLine
+                    let payload = multilineTextLines.joined(separator: "\n")
+                    resetMultilineTextState()
+                    guard !payload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        return lockResponse(
+                            line: opener,
+                            error: .invalidCommandArgument(
+                                "Empty text <<END_TEXT block. Provide non-whitespace text before END_TEXT."
+                            )
+                        )
+                    }
+                    return [.command(SkydiveAppEvent.Command(kind: .text, rawLine: opener, text: payload))]
+                }
+
+                let separatorUTF16 = multilineTextLines.isEmpty ? 0 : 1
+                let nextUTF16 = multilineTextUTF16Count + separatorUTF16 + rawLine.utf16.count
+                if nextUTF16 > DesktopCommandSyntax.maxTextUTF16Length {
+                    let opener = multilineTextOpenerLine
+                    return lockResponse(line: opener, error: .oversizedTextCommand)
+                }
+                multilineTextLines.append(rawLine)
+                multilineTextUTF16Count = nextUTF16
+                return []
+            }
+
             if trimmed.hasPrefix("```") {
+                if let pending = pendingSingleLineText {
+                    if insideCodeFence && trimmed == "```" {
+                        insideCodeFence = false
+                        return []
+                    }
+                    return lockResponse(line: pending.rawLine, error: Self.multilineTextSpillError())
+                }
                 insideCodeFence.toggle()
                 return []
             }
@@ -2265,24 +2528,66 @@ public enum DesktopCommandSyntax {
             }
 
             if trimmed == "*** Begin Patch" {
+                let emitted = flushPendingSingleLineText()
                 insidePatch = true
                 patchLines = [rawLine]
+                return emitted
+            }
+
+            // Keep `pendingSingleLineText` held across blank lines and mark `sawBlankLine` so
+            // `text # Heading\n\nBody` or `text Title\n\nParagraph.` always detects the spill.
+            guard !trimmed.isEmpty else {
+                pendingSingleLineText?.sawBlankLine = true
                 return []
             }
 
-            guard !trimmed.isEmpty else { return [] }
+            if let openerOutcome = Self.classifyMultilineTextOpener(trimmed) {
+                switch openerOutcome {
+                case .valid:
+                    let emitted = flushPendingSingleLineText()
+                    insideMultilineText = true
+                    multilineTextOpenerLine = trimmed
+                    multilineTextLines = []
+                    multilineTextUTF16Count = 0
+                    return emitted
+                case .malformed(let message):
+                    return lockResponse(line: trimmed, error: .invalidCommandArgument(message))
+                }
+            }
 
-            // Support JSON single-line `appAction` event inside reply stream if emitted.
-            if trimmed.hasPrefix("{"), trimmed.hasSuffix("}"), let data = trimmed.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               obj["command"] is String || obj["kind"] is String || obj["type"] is String {
-                do {
-                    let cmd = try DesktopCommandSyntax.parseAppActionObject(obj, pictureBounds: pictureBounds)
-                    return [.command(cmd)]
-                } catch let err as DesktopControlError {
-                    return [.error(line: trimmed, error: err)]
-                } catch {
-                    return [.error(line: trimmed, error: .invalidCommandArgument(error.localizedDescription))]
+            // Support JSON single-line `appAction` event inside reply stream if emitted, and
+            // fail-closed on truncated or syntactically invalid JSON `text` command lines.
+            if trimmed.hasPrefix("{") {
+                if trimmed.hasSuffix("}"),
+                   let data = trimmed.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   obj["command"] is String || obj["kind"] is String || obj["type"] is String {
+                    do {
+                        let cmd = try DesktopCommandSyntax.parseAppActionObject(obj, pictureBounds: pictureBounds)
+                        var emitted = flushPendingSingleLineText()
+                        emitted.append(.command(cmd))
+                        return emitted
+                    } catch let err as DesktopControlError {
+                        if let pending = pendingSingleLineText {
+                            let line = Self.isJSONTextCommandObject(obj) ? trimmed : pending.rawLine
+                            let outErr = Self.isJSONTextCommandObject(obj) ? err : Self.multilineTextSpillError()
+                            return lockResponse(line: line, error: outErr)
+                        }
+                        if Self.isJSONTextCommandObject(obj) {
+                            return lockResponse(line: trimmed, error: err)
+                        }
+                        return [.error(line: trimmed, error: err)]
+                    } catch {
+                        if let pending = pendingSingleLineText {
+                            return lockResponse(line: pending.rawLine, error: Self.multilineTextSpillError())
+                        }
+                        if Self.isJSONTextCommandObject(obj) {
+                            return lockResponse(line: trimmed, error: .invalidCommandArgument(error.localizedDescription))
+                        }
+                        return [.error(line: trimmed, error: .invalidCommandArgument(error.localizedDescription))]
+                    }
+                } else if Self.looksLikeAttemptedJSONTextCommand(trimmed) {
+                    return lockResponse(line: trimmed, error: Self.malformedJSONTextError())
                 }
             }
 
@@ -2291,16 +2596,59 @@ public enum DesktopCommandSyntax {
                 case .empty:
                     return []
                 case .command(let cmd):
-                    return [.command(cmd)]
+                    var emitted = flushPendingSingleLineText()
+                    if cmd.kind == .text {
+                        pendingSingleLineText = PendingSingleLineText(
+                            rawLine: cmd.rawLine ?? trimmed,
+                            command: cmd
+                        )
+                        return emitted
+                    }
+                    emitted.append(.command(cmd))
+                    return emitted
                 case .prose(let text):
-                    // Tolerate lightweight markdown wrapping emitted by low-reasoning models
-                    // (e.g. `` `hotkey spotlight` ``, `- move 500,300`, `1. press enter`) ONLY when
-                    // the unwrapped candidate cleanly parses as a valid canonical command.
-                    if let unwrapped = Self.unwrapDecoratedCommandCandidate(trimmed),
+                    let allowDecoratedRecovery: Bool
+                    if let pending = pendingSingleLineText {
+                        let payload = pending.command.text ?? ""
+                        allowDecoratedRecovery = !pending.sawBlankLine
+                            && !Self.payloadLooksLikeDocumentStart(payload)
+                    } else {
+                        allowDecoratedRecovery = true
+                    }
+
+                    // Check bullet/backtick-recovered canonical commands BEFORE multiline-spill
+                    // classification (only when not following a document opener or blank line) so
+                    // low-reasoning bullet batches (`text Guide\n- press enter`) remain supported
+                    // while Markdown lists under headings (`text # Guide\n\n- press enter`) lock.
+                    if allowDecoratedRecovery,
+                       let unwrapped = Self.unwrapDecoratedCommandCandidate(trimmed),
                        let parsed = try? DesktopCommandSyntax.parseReplyLine(unwrapped, pictureBounds: pictureBounds),
                        case .command(let cmd) = parsed {
-                        return [.command(cmd)]
+                        var emitted = flushPendingSingleLineText()
+                        if cmd.kind == .text {
+                            pendingSingleLineText = PendingSingleLineText(
+                                rawLine: cmd.rawLine ?? unwrapped,
+                                command: cmd
+                            )
+                            return emitted
+                        }
+                        emitted.append(.command(cmd))
+                        return emitted
                     }
+
+                    if var pending = pendingSingleLineText {
+                        let payload = pending.command.text ?? ""
+                        if !pending.sawBlankLine,
+                           pending.bufferedNarration == nil,
+                           !Self.payloadLooksLikeDocumentStart(payload),
+                           Self.isShortStandaloneNarrationCandidate(rawLine: rawLine, trimmed: trimmed) {
+                            pending.bufferedNarration = text
+                            pendingSingleLineText = pending
+                            return []
+                        }
+                        return lockResponse(line: pending.rawLine, error: Self.multilineTextSpillError())
+                    }
+
                     // Recover when brief narration and the first canonical command are concatenated
                     // onto the same line without a newline separator (e.g. `我先打开应用。hotkey spotlight`
                     // or `Opening now. move 400,200`).
@@ -2313,8 +2661,23 @@ public enum DesktopCommandSyntax {
                     return [.proseLine(text)]
                 }
             } catch let err as DesktopControlError {
+                if let pending = pendingSingleLineText {
+                    if Self.isTextCommandLine(trimmed) {
+                        return lockResponse(line: trimmed, error: Self.enrichTextParseError(err))
+                    }
+                    return lockResponse(line: pending.rawLine, error: Self.multilineTextSpillError())
+                }
+                if Self.isTextCommandLine(trimmed) {
+                    return lockResponse(line: trimmed, error: Self.enrichTextParseError(err))
+                }
                 return [.error(line: trimmed, error: err)]
             } catch {
+                if let pending = pendingSingleLineText {
+                    return lockResponse(line: pending.rawLine, error: Self.multilineTextSpillError())
+                }
+                if Self.isTextCommandLine(trimmed) {
+                    return lockResponse(line: trimmed, error: .invalidCommandArgument(error.localizedDescription))
+                }
                 return [.error(line: trimmed, error: .invalidCommandArgument(error.localizedDescription))]
             }
         }

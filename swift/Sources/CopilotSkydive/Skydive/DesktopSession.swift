@@ -875,11 +875,12 @@ public final class DesktopSession {
         var stoppedByControlCommand = false
         var hungUpByControlCommand = false
         var terminationQueued = false
+        var rejectRemainingResponse = false
         var hasTerminatedByControlCommand: Bool {
             stoppedByControlCommand || hungUpByControlCommand
         }
         var isLockedAgainstFurtherStreamItems: Bool {
-            hasTerminatedByControlCommand || terminationQueued
+            hasTerminatedByControlCommand || terminationQueued || rejectRemainingResponse
         }
         var patchBufferLines: [String] = []
         var insidePatchBlock = false
@@ -924,6 +925,7 @@ public final class DesktopSession {
             stoppedByControlCommand = false
             hungUpByControlCommand = false
             terminationQueued = false
+            rejectRemainingResponse = false
             patchBufferLines.removeAll()
             insidePatchBlock = false
             patchSummaries.removeAll()
@@ -7388,6 +7390,10 @@ public final class DesktopSession {
                 let diag = "Rejected line '\(rawLine)': \(hint)"
                 replyState.errorDiagnostics.append(diag)
                 telemetry.logWireParseError(rawLine: rawLine, error: hint)
+                if replyState.parser.rejectRemainingResponse {
+                    replyState.rejectRemainingResponse = true
+                    replyState.abortedBatchOnError = true
+                }
             }
         }
     }

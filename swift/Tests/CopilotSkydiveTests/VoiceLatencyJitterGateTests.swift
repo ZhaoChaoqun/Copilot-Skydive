@@ -1093,7 +1093,7 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
                 let started = await waitUntil(pollIntervalNs: 500_000) { await mockTransport.userTexts.count > priorRequestCount }
                 XCTAssertTrue(started)
                 session.dispatchEventForTesting(.responseCreated)
-                session.dispatchEventForTesting(.assistantTextDelta("text \"draft\"\n"))
+                session.dispatchEventForTesting(.assistantTextDelta("text \"draft\"\nsleep 10\n"))
                 _ = await waitUntil(pollIntervalNs: 500_000) { !session.effectLedger.isEmpty }
 
                 var probs: [Double?] = Array(repeating: 0.12, count: isContinued ? 8 : 10)
