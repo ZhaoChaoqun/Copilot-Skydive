@@ -20,6 +20,7 @@ public struct SpeechChainTracker: Sendable, Equatable {
         public var claimedLocalPrepBundleIDs: Set<String>
         public var earlyPlannerDispatched: Bool
         public var dispatchedPartialText: String?
+        public var braked: Bool
 
         public init(
             chainID: String,
@@ -30,7 +31,8 @@ public struct SpeechChainTracker: Sendable, Equatable {
             lastSegmentEndedAtMonotonic: TimeInterval? = nil,
             claimedLocalPrepBundleIDs: Set<String> = [],
             earlyPlannerDispatched: Bool = false,
-            dispatchedPartialText: String? = nil
+            dispatchedPartialText: String? = nil,
+            braked: Bool = false
         ) {
             self.chainID = chainID
             self.startedAtMonotonic = startedAtMonotonic
@@ -41,6 +43,7 @@ public struct SpeechChainTracker: Sendable, Equatable {
             self.claimedLocalPrepBundleIDs = claimedLocalPrepBundleIDs
             self.earlyPlannerDispatched = earlyPlannerDispatched
             self.dispatchedPartialText = dispatchedPartialText
+            self.braked = braked
         }
 
         public var hasDeferredBoundary: Bool { !deferredFragments.isEmpty }
@@ -115,18 +118,22 @@ public struct SpeechChainTracker: Sendable, Equatable {
         return (chain, false)
     }
 
-    /// Marks the current VAD segment stopped without destroying the chain so a quick follow-up
+    /// Marks a tracked VAD segment stopped without destroying the chain so a quick follow-up
     /// segment (`<= 1200ms`) can inherit `chainID` and `startedAtMonotonic`.
+    /// Requires explicit tracked UID membership so an unknown or anonymous (`nil`) UID can never hijack the chain.
     public mutating func onSpeechStopped(utteranceID: String?, at now: TimeInterval) {
-        guard var chain = activeChain else { return }
-        if let uid = utteranceID, !uid.isEmpty, !chain.utteranceIDs.contains(uid) {
-            chain.utteranceIDs.append(uid)
+        guard var chain = activeChain,
+              let uid = utteranceID,
+              !uid.isEmpty,
+              chain.utteranceIDs.contains(uid) else {
+            return
         }
         chain.lastSegmentEndedAtMonotonic = now
         activeChain = chain
     }
 
     /// Records a finalized deferred voice fragment (`u024`) onto the active chain.
+    /// Requires a non-empty `utteranceID` and explicit tracked UID membership when an active chain already exists.
     @discardableResult
     public mutating func recordDeferredFinal(
         _ text: String,
@@ -134,18 +141,21 @@ public struct SpeechChainTracker: Sendable, Equatable {
         at now: TimeInterval
     ) -> ActiveChain? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return activeChain }
+        guard !trimmed.isEmpty,
+              let uid = utteranceID,
+              !uid.isEmpty else {
+            return nil
+        }
         if activeChain == nil {
             nextSequence &+= 1
             activeChain = ActiveChain(
                 chainID: "chain_\(nextSequence)",
                 startedAtMonotonic: now,
-                utteranceIDs: utteranceID.flatMap { $0.isEmpty ? nil : [$0] } ?? []
+                utteranceIDs: [uid]
             )
         }
-        guard var chain = activeChain else { return nil }
-        if let uid = utteranceID, !uid.isEmpty, !chain.utteranceIDs.contains(uid) {
-            chain.utteranceIDs.append(uid)
+        guard var chain = activeChain, chain.utteranceIDs.contains(uid) else {
+            return nil
         }
         chain.deferredFragments.append(trimmed)
         if chain.lastSegmentEndedAtMonotonic == nil {
@@ -155,25 +165,26 @@ public struct SpeechChainTracker: Sendable, Equatable {
         return chain
     }
 
-    /// Updates the live streaming partial text on the active chain, creating a chain if needed.
+    /// Updates the live streaming partial text on the active chain for a tracked non-empty `utteranceID`.
+    /// Creates a fresh chain only when `activeChain == nil`; never lets an unknown or anonymous UID hijack an existing chain.
     @discardableResult
     public mutating func updateLivePartial(
         _ text: String,
         utteranceID: String?,
         at now: TimeInterval
-    ) -> ActiveChain {
+    ) -> ActiveChain? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let uid = utteranceID, !uid.isEmpty else { return nil }
         if activeChain == nil {
             nextSequence &+= 1
             activeChain = ActiveChain(
                 chainID: "chain_\(nextSequence)",
                 startedAtMonotonic: now,
-                utteranceIDs: utteranceID.flatMap { $0.isEmpty ? nil : [$0] } ?? []
+                utteranceIDs: [uid]
             )
         }
-        var chain = activeChain!
-        if let uid = utteranceID, !uid.isEmpty, !chain.utteranceIDs.contains(uid) {
-            chain.utteranceIDs.append(uid)
+        guard var chain = activeChain, chain.utteranceIDs.contains(uid) else {
+            return nil
         }
         chain.livePartialText = trimmed
         activeChain = chain
@@ -195,6 +206,13 @@ public struct SpeechChainTracker: Sendable, Equatable {
         activeChain = chain
     }
 
+    /// Marks `chainID` as braked/cancelled so any late in-flight sidecar verdict is discarded.
+    public mutating func markBraked(chainID: String) {
+        guard var chain = activeChain, chain.chainID == chainID else { return }
+        chain.braked = true
+        activeChain = chain
+    }
+
     /// Composes the full Final transcript across any retained deferred segments of `chainID`
     /// plus the arriving `finalSegment`.
     public func composeFinalText(finalSegment: String, forChainID chainID: String) -> String {
@@ -212,13 +230,16 @@ public struct SpeechChainTracker: Sendable, Equatable {
         return AzureTranscriptionClient.joinContinuationSegments(chain.deferredFragments + [trimmed])
     }
 
-    /// Returns whether `utteranceID` (or an anonymous event when `utteranceID == nil`) belongs to `chainID`.
+    /// Returns whether `utteranceID` explicitly belongs to `chainID`.
+    /// Anonymous (`nil` / empty) and untracked UIDs NEVER match an active chain.
     public func matchesChain(utteranceID: String?, chainID: String) -> Bool {
-        guard let chain = activeChain, chain.chainID == chainID else { return false }
-        if let uid = utteranceID, !uid.isEmpty {
-            return chain.utteranceIDs.contains(uid)
+        guard let chain = activeChain,
+              chain.chainID == chainID,
+              let uid = utteranceID,
+              !uid.isEmpty else {
+            return false
         }
-        return true
+        return chain.utteranceIDs.contains(uid)
     }
 
     /// Returns whether a new `speechStarted` at `now` would inherit the active chain.
@@ -280,45 +301,46 @@ public enum EarlyTurnFinalClassification: Equatable, Sendable {
             return .contradictionOrCancel(reason: "cloud_cancel_or_correction", isPureCancel: false)
         }
 
-        // 4. Exact / punctuation-only / whitespace-only match -> no-op (zero duplicate turn).
-        let normPartial = PartialASRShadowEvaluator.normalize(dispatchedPartial)
-        let normFinal = PartialASRShadowEvaluator.normalize(trimmedFinal)
-        if !normPartial.isEmpty && normPartial == normFinal {
-            return .identical
-        }
-        if let strict = PartialASRShadowEvaluator.classifyStrictDiff(partial: dispatchedPartial, final: trimmedFinal) {
-            switch strict {
-            case .identical, .outerWhitespace, .trailingPunctuation, .caseOnly, .internalWhitespace, .internalPunctuation:
-                return .identical
-            case .tailAppend, .tailDelete, .lexicalRewrite:
-                break
-            }
-        } else {
+        // 4. Strict identical-Final dedup: ONLY exact equality after trimming outer whitespace.
+        // Deliberate case revisions (`ABC` -> `abc`) or internal punctuation revisions (`1.5` -> `1,5`)
+        // must NEVER be swallowed as identical.
+        let trimmedPartial = dispatchedPartial.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPartial.isEmpty && trimmedPartial == trimmedFinal {
             return .identical
         }
 
-        // 5. Strict additive tail-append check (also handles internal punctuation insertion such as
-        // `"打开 Safari 搜天气然后"` -> `"打开 Safari 搜天气，然后发给我"` without allowing target rewrites).
-        let mismatchKind = PartialASRShadowEvaluator.classifySpeculativeMismatchKind(
-            partial: dispatchedPartial,
-            final: trimmedFinal
-        )
-        if mismatchKind == .tailAppend {
-            return .additiveContinuation
+        // 5. Strict case-preserving additive tail-append check (also handles CJK clause separator
+        // insertion such as `"打开 Safari 搜天气然后"` -> `"打开 Safari 搜天气，然后发给我"` while
+        // never allowing case/target/punctuation rewrites like `"ABC"` -> `"abc"` or `"1.5"` -> `"1,5"`).
+        if !trimmedPartial.isEmpty
+            && trimmedFinal.hasPrefix(trimmedPartial)
+            && trimmedFinal.count > trimmedPartial.count {
+            let tail = String(trimmedFinal.dropFirst(trimmedPartial.count))
+            return JevClauseDispatcher.containsNegationOrCancel(tail)
+                ? .contradictionOrCancel(reason: "tail_negation", isPureCancel: false)
+                : .additiveContinuation
         }
 
-        let compactPartial = normPartial.replacingOccurrences(of: " ", with: "")
-        let compactFinal = normFinal.replacingOccurrences(of: " ", with: "")
+        let clauseSeparators = CharacterSet.whitespacesAndNewlines
+            .union(CharacterSet(charactersIn: "，。；：、！？"))
+        let stripSeparators: (String) -> String = { text in
+            String(String.UnicodeScalarView(text.unicodeScalars.filter { !clauseSeparators.contains($0) }))
+        }
+        let compactPartial = stripSeparators(trimmedPartial)
+        let compactFinal = stripSeparators(trimmedFinal)
         if !compactPartial.isEmpty
             && compactFinal.hasPrefix(compactPartial)
             && compactFinal.count > compactPartial.count {
             let tail = String(compactFinal.dropFirst(compactPartial.count))
-            if !JevClauseDispatcher.containsNegationOrCancel(tail) {
-                return .additiveContinuation
-            }
-            return .contradictionOrCancel(reason: "tail_negation", isPureCancel: false)
+            return JevClauseDispatcher.containsNegationOrCancel(tail)
+                ? .contradictionOrCancel(reason: "tail_negation", isPureCancel: false)
+                : .additiveContinuation
         }
 
+        let mismatchKind = PartialASRShadowEvaluator.classifySpeculativeMismatchKind(
+            partial: dispatchedPartial,
+            final: trimmedFinal
+        )
         return .contradictionOrCancel(reason: mismatchKind.rawValue, isPureCancel: false)
     }
 }
@@ -452,13 +474,16 @@ private final class DecisionOnceContinuationBox<T: Sendable>: @unchecked Sendabl
         self.continuation = continuation
     }
 
-    func resumeOnce(with value: T) {
+    @discardableResult
+    func resumeOnce(with value: T) -> Bool {
         let cont: CheckedContinuation<T, Never>? = lock.withLock {
             let c = continuation
             continuation = nil
             return c
         }
-        cont?.resume(returning: value)
+        guard let cont else { return false }
+        cont.resume(returning: value)
+        return true
     }
 }
 
@@ -511,10 +536,14 @@ public actor CloudDecisionSidecarClient {
     private let ownsSession: Bool
 
     private var lastWarmOrUsedAt: TimeInterval = -.infinity
-    private var inFlightChainID: String?
+    private var physicalInFlight: Bool = false
+    private var physicalFlightToken: UUID?
     private var pendingSnapshot: CloudDecisionSnapshot?
+    private var pendingFollowUpHandler: (@Sendable (CloudDecisionResult) -> Void)?
     private var lastRequestStartedAtByChain: [String: TimeInterval] = [:]
     private var lastScoredTextByChain: [String: String] = [:]
+    private var latestSubmittedTextByChain: [String: String] = [:]
+    private var chainGenerationByChain: [String: UInt64] = [:]
     private var dispatchedChains: Set<String> = []
     private var endedChains: Set<String> = []
     private var trackedChainOrder: [String] = []
@@ -561,10 +590,19 @@ public actor CloudDecisionSidecarClient {
 
     // MARK: - Endpoint Resolution
 
+    private static let allowedImplicitAzureHostSuffixes: [String] = [
+        ".services.ai.azure.com",
+        ".cognitiveservices.azure.com",
+        ".openai.azure.com",
+    ]
+
     /// Resolves `POST <endpoint>/providers/microsoft/v1/systemone`.
-    /// - Explicit `SKYDIVE_DECISION_ENDPOINT` is honored verbatim (only appending `/providers/microsoft/v1/systemone` if absent).
-    /// - Otherwise derives from `SKYDIVE_RESPONSES_ENDPOINT` / `AZURE_OPENAI_ENDPOINT`, converting
-    ///   `*.cognitiveservices.azure.com` or `*.openai.azure.com` hosts to `*.services.ai.azure.com`.
+    /// - Explicit `SKYDIVE_DECISION_ENDPOINT` requires `https` and preserves its host verbatim
+    ///   (appending `/providers/microsoft/v1/systemone` if absent).
+    /// - Implicit derivation from `SKYDIVE_RESPONSES_ENDPOINT` / `AZURE_OPENAI_ENDPOINT` strictly
+    ///   requires `https` AND a recognized Azure AI host suffix (`.services.ai.azure.com`,
+    ///   `.cognitiveservices.azure.com`, or `.openai.azure.com`), converting the latter two to
+    ///   `.services.ai.azure.com`. Plain `http://` or non-Azure hosts are rejected (`nil`).
     public static func resolveEndpointURL(config: EnvConfig) -> URL? {
         if let explicit = config.decisionEndpoint {
             return buildDecisionURL(from: explicit, convertAzureHost: false)
@@ -580,20 +618,25 @@ public actor CloudDecisionSidecarClient {
         guard !trimmed.isEmpty else { return nil }
         let withScheme = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
         guard var components = URLComponents(string: withScheme),
+              components.scheme?.lowercased() == "https",
+              components.user == nil,
+              components.password == nil,
               let host = components.host,
               !host.isEmpty else {
             return nil
         }
-        if components.scheme == nil || components.scheme?.isEmpty == true {
-            components.scheme = "https"
-        }
+        components.scheme = "https"
         if convertAzureHost {
             let lowerHost = host.lowercased()
-            let suffixes = [".cognitiveservices.azure.com", ".openai.azure.com"]
-            for suffix in suffixes where lowerHost.hasSuffix(suffix) {
-                let prefix = String(host.dropLast(suffix.count))
+            guard let matchedSuffix = allowedImplicitAzureHostSuffixes.first(where: { lowerHost.hasSuffix($0) }) else {
+                return nil
+            }
+            let prefix = String(host.dropLast(matchedSuffix.count))
+            guard !prefix.isEmpty, !prefix.hasSuffix(".") else {
+                return nil
+            }
+            if matchedSuffix != ".services.ai.azure.com" {
                 components.host = "\(prefix).services.ai.azure.com"
-                break
             }
             components.path = decisionPath
             components.query = nil
@@ -677,10 +720,23 @@ public actor CloudDecisionSidecarClient {
     public func endChain(_ speechChainID: String) {
         guard !speechChainID.isEmpty else { return }
         endedChains.insert(speechChainID)
+        chainGenerationByChain[speechChainID, default: 0] &+= 1
         trackChainOrder(speechChainID)
         if pendingSnapshot?.speechChainID == speechChainID {
             pendingSnapshot = nil
         }
+    }
+
+    /// Immediately invalidates any in-flight or pending evaluation for a braked/cancelled chain.
+    public func cancelChain(_ speechChainID: String) {
+        endChain(speechChainID)
+    }
+
+    /// Re-opens a chain after MainActor discarded a stale positive verdict due to a live partial revision
+    /// (e.g. `"Search Alice"` -> `"Search Bob"`), allowing the revised partial to be scored cleanly.
+    public func reopenChainAfterStaleVerdict(_ speechChainID: String) {
+        guard !speechChainID.isEmpty, !endedChains.contains(speechChainID) else { return }
+        dispatchedChains.remove(speechChainID)
     }
 
     /// Marks `speechChainID` as already dispatched/claimed so zero further cloud calls fire for it.
@@ -688,6 +744,7 @@ public actor CloudDecisionSidecarClient {
         guard !speechChainID.isEmpty else { return }
         dispatchedChains.insert(speechChainID)
         endedChains.insert(speechChainID)
+        chainGenerationByChain[speechChainID, default: 0] &+= 1
         trackChainOrder(speechChainID)
         if pendingSnapshot?.speechChainID == speechChainID {
             pendingSnapshot = nil
@@ -695,21 +752,40 @@ public actor CloudDecisionSidecarClient {
     }
 
     public func reset() {
-        inFlightChainID = nil
+        physicalInFlight = false
+        physicalFlightToken = nil
         pendingSnapshot = nil
+        pendingFollowUpHandler = nil
         lastRequestStartedAtByChain.removeAll()
         lastScoredTextByChain.removeAll()
+        latestSubmittedTextByChain.removeAll()
+        chainGenerationByChain.removeAll()
         dispatchedChains.removeAll()
         endedChains.removeAll()
         trackedChainOrder.removeAll()
     }
 
+    /// Returns `true` when `evaluatedText` is still a consistent prefix of `currentText`
+    /// (exact match or pure additive extension; `false` when earlier words or casing were revised,
+    /// e.g. `"Search Alice"` -> `"Search Bob"` or `"Type ABC"` -> `"Type abc"`).
+    public static func isConsistentPrefix(evaluatedText: String, currentText: String) -> Bool {
+        let eval = evaluatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cur = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !eval.isEmpty, !cur.isEmpty else { return false }
+        if cur == eval || cur.hasPrefix(eval) { return true }
+        let trailingPunct = CharacterSet(charactersIn: "。.,，!！?？;；:：、…")
+        let evalTrimmed = eval.trimmingCharacters(in: trailingPunct)
+        guard !evalTrimmed.isEmpty else { return false }
+        return cur.hasPrefix(evalTrimmed)
+    }
+
     // MARK: - 5-Gate ~2.5 Hz Evaluation & Single-Flight Dedup
 
     /// Submits a streaming partial snapshot through all 5 gates.
-    /// - Returns `nil` immediately (0 network calls) when any gate declines or another call is in flight
-    ///   (newer partials overwrite `pendingSnapshot` and drain automatically when the in-flight call finishes
-    ///   when `onFollowUpResult` is supplied).
+    /// - Enforces true physical single-flight: if an HTTP request is still physically running
+    ///   (including after an 850ms logical timeout until the shielded task finishes), overwrites
+    ///   `pendingSnapshot` and returns `nil` without starting an overlapping request.
+    /// - Measures minimum cadence (`>= 400ms`) from actual wall-clock request start time (`monotonicNowProvider()`).
     /// - Never throws; network errors, redirects, malformed JSON, and logical timeouts yield `.abstain`.
     public func evaluate(
         snapshot: CloudDecisionSnapshot,
@@ -724,34 +800,51 @@ public actor CloudDecisionSidecarClient {
             return nil
         }
 
+        // Always record the latest live partial for this chain so an in-flight verdict can detect
+        // mid-flight revisions (`"Search Alice"` -> `"Search Bob"`).
+        latestSubmittedTextByChain[chainID] = snapshot.combinedText
+        trackChainOrder(chainID)
+        if let onFollowUpResult {
+            pendingFollowUpHandler = onFollowUpResult
+        }
+
         // Gate 1: short-turn protection (`chainElapsedMs >= minElapsedMs`, default 1200ms).
         let elapsedMs = max(0.0, (snapshot.timestampMonotonic - snapshot.chainStartedAtMonotonic) * 1000.0)
         guard elapsedMs + 1e-6 >= minElapsedMs else {
             return nil
         }
 
-        // Gate 2: single-flight (`inFlight == nil`); newer partials overwrite `pendingSnapshot`.
-        if inFlightChainID != nil {
+        // Gate 2: true physical single-flight (`!physicalInFlight`); newer partials overwrite `pendingSnapshot`.
+        if physicalInFlight {
             pendingSnapshot = snapshot
             return nil
         }
 
-        guard let deltaChars = checkCadenceAndDeltaGates(for: snapshot) else {
+        guard let deltaChars = checkCadenceAndDeltaGates(for: snapshot, now: monotonicNowProvider()) else {
             return nil
         }
 
         let firstResult = await executeSingleFlightTick(snapshot: snapshot, elapsedMs: elapsedMs, deltaChars: deltaChars)
 
-        // Drain the latest overwritten `pendingSnapshot` (if any) without spawning concurrent requests.
-        while let next = pendingSnapshot {
+        // Only drain synchronously when the physical HTTP task already finished (not still shielded after timeout).
+        if !physicalInFlight {
+            await drainPendingSnapshots(onFollowUpResult: onFollowUpResult ?? pendingFollowUpHandler)
+        }
+
+        return firstResult
+    }
+
+    private func drainPendingSnapshots(onFollowUpResult: (@Sendable (CloudDecisionResult) -> Void)?) async {
+        while !physicalInFlight, let next = pendingSnapshot {
             pendingSnapshot = nil
             guard !dispatchedChains.contains(next.speechChainID),
                   !endedChains.contains(next.speechChainID) else {
                 continue
             }
+            let now = monotonicNowProvider()
             let nextElapsed = max(0.0, (next.timestampMonotonic - next.chainStartedAtMonotonic) * 1000.0)
             guard nextElapsed + 1e-6 >= minElapsedMs,
-                  let nextDeltaChars = checkCadenceAndDeltaGates(for: next) else {
+                  let nextDeltaChars = checkCadenceAndDeltaGates(for: next, now: now) else {
                 continue
             }
             let followUp = await executeSingleFlightTick(
@@ -761,15 +854,20 @@ public actor CloudDecisionSidecarClient {
             )
             onFollowUpResult?(followUp)
         }
-
-        return firstResult
     }
 
-    private func checkCadenceAndDeltaGates(for snapshot: CloudDecisionSnapshot) -> Int? {
+    private func onShieldedPhysicalFlightFinished(token: UUID) async {
+        guard physicalFlightToken == token else { return }
+        physicalInFlight = false
+        physicalFlightToken = nil
+        await drainPendingSnapshots(onFollowUpResult: pendingFollowUpHandler)
+    }
+
+    private func checkCadenceAndDeltaGates(for snapshot: CloudDecisionSnapshot, now: TimeInterval) -> Int? {
         let chainID = snapshot.speechChainID
-        // Gate 3: minimum cadence interval (`>= 400ms`).
+        // Gate 3: minimum cadence interval (`>= 400ms`) measured from actual wall-clock request start time.
         if let lastStart = lastRequestStartedAtByChain[chainID] {
-            let sinceLastMs = max(0.0, (snapshot.timestampMonotonic - lastStart) * 1000.0)
+            let sinceLastMs = max(0.0, (now - lastStart) * 1000.0)
             if sinceLastMs + 1e-6 < cadenceMs {
                 return nil
             }
@@ -789,28 +887,37 @@ public actor CloudDecisionSidecarClient {
         deltaChars: Int
     ) async -> CloudDecisionResult {
         let chainID = snapshot.speechChainID
-        inFlightChainID = chainID
-        lastRequestStartedAtByChain[chainID] = snapshot.timestampMonotonic
+        let flightToken = UUID()
+        let requestChainGen = chainGenerationByChain[chainID] ?? 0
+        let startedAt = monotonicNowProvider()
+
+        physicalInFlight = true
+        physicalFlightToken = flightToken
+        lastRequestStartedAtByChain[chainID] = startedAt
         lastScoredTextByChain[chainID] = snapshot.combinedText
         trackChainOrder(chainID)
-        defer {
-            if inFlightChainID == chainID {
-                inFlightChainID = nil
+
+        func releasePhysicalSlot() {
+            if physicalFlightToken == flightToken {
+                physicalInFlight = false
+                physicalFlightToken = nil
             }
         }
 
         func abstain(
             _ reason: String,
             latencyMs: Double? = nil,
-            metrics: CloudDecisionSessionDelegate.TaskMetrics? = nil
+            metrics: CloudDecisionSessionDelegate.TaskMetrics? = nil,
+            canStartNow: Double? = nil,
+            isCancelOrCorrection: Double? = nil
         ) -> CloudDecisionResult {
             CloudDecisionResult(
                 speechChainID: chainID,
                 evaluatedText: snapshot.combinedText,
                 mode: mode,
                 outcome: .abstain,
-                canStartNow: nil,
-                isCancelOrCorrection: nil,
+                canStartNow: canStartNow,
+                isCancelOrCorrection: isCancelOrCorrection,
                 wouldDispatch: false,
                 elapsedMs: elapsedMs,
                 deltaChars: deltaChars,
@@ -821,15 +928,17 @@ public actor CloudDecisionSidecarClient {
             )
         }
 
-        let startedAt = monotonicNowProvider()
-        guard let endpointURL = resolvedEndpointURL else {
-            return abstain("missing_endpoint", latencyMs: 0)
+        guard let endpointURL = resolvedEndpointURL,
+              endpointURL.scheme?.lowercased() == "https" else {
+            releasePhysicalSlot()
+            return abstain("missing_or_insecure_endpoint", latencyMs: 0)
         }
 
         let headers: [String: String]
         do {
             headers = try await resolveAuthHeaders()
         } catch {
+            releasePhysicalSlot()
             return abstain("auth_failed")
         }
 
@@ -842,6 +951,7 @@ public actor CloudDecisionSidecarClient {
                 activeTurnStatus: snapshot.activeTurnStatus
             )
         } catch {
+            releasePhysicalSlot()
             return abstain("encode_failed")
         }
 
@@ -852,15 +962,24 @@ public actor CloudDecisionSidecarClient {
         for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
         request.httpBody = bodyData
 
-        let httpOutcome = await sendPostWithLogicalTimeout(request: request, logicalTimeoutMs: timeoutMs)
+        let httpOutcome = await sendPostWithLogicalTimeout(
+            request: request,
+            logicalTimeoutMs: timeoutMs,
+            onShieldedPhysicalComplete: { [weak self] in
+                Task { await self?.onShieldedPhysicalFlightFinished(token: flightToken) }
+            }
+        )
         let latencyMs = max(0.0, (monotonicNowProvider() - startedAt) * 1000.0)
 
         switch httpOutcome {
         case .logicalTimeout:
+            // Keep `physicalInFlight == true` until the shielded `URLSessionDataTask` actually drains!
             return abstain("timeout", latencyMs: latencyMs)
         case .transportError(let reason, let metrics):
+            releasePhysicalSlot()
             return abstain(reason, latencyMs: latencyMs, metrics: metrics)
         case .response(let statusCode, let data, let metrics):
+            releasePhysicalSlot()
             if (300..<400).contains(statusCode) {
                 return abstain("redirect_rejected", latencyMs: latencyMs, metrics: metrics)
             }
@@ -868,12 +987,33 @@ public actor CloudDecisionSidecarClient {
                 return abstain("http_\(statusCode)", latencyMs: latencyMs, metrics: metrics)
             }
             lastWarmOrUsedAt = monotonicNowProvider()
+            // Check chain cancellation/brake BEFORE accepting the verdict.
+            guard !endedChains.contains(chainID),
+                  (chainGenerationByChain[chainID] ?? 0) == requestChainGen else {
+                return abstain("chain_cancelled", latencyMs: latencyMs, metrics: metrics)
+            }
             guard let scores = Self.decodeScores(from: data) else {
                 return abstain("malformed_response", latencyMs: latencyMs, metrics: metrics)
             }
 
             let wouldDispatch = scores.canStartNow >= threshold
                 && scores.isCancelOrCorrection <= Self.maxCancelScoreForDispatch
+
+            // P1 #1: If a newer partial revised earlier words while this request was in flight
+            // (e.g. `"Search Alice"` -> `"Search Bob"`), discard this stale positive verdict WITHOUT
+            // marking `dispatchedChains` or dropping `pendingSnapshot` so the revised partial is scored!
+            if wouldDispatch && mode == .active,
+               let latestText = latestSubmittedTextByChain[chainID],
+               !Self.isConsistentPrefix(evaluatedText: snapshot.combinedText, currentText: latestText) {
+                return abstain(
+                    "stale_revised_partial",
+                    latencyMs: latencyMs,
+                    metrics: metrics,
+                    canStartNow: scores.canStartNow,
+                    isCancelOrCorrection: scores.isCancelOrCorrection
+                )
+            }
+
             let outcome: CloudDecisionOutcome
             if scores.isCancelOrCorrection >= Self.minCancelScoreForCorrection {
                 outcome = .cancelOrCorrection
@@ -916,10 +1056,11 @@ public actor CloudDecisionSidecarClient {
     /// Sends the POST request with a logical timeout enforced via `DecisionOnceContinuationBox`:
     /// if `logicalTimeoutMs` expires first, the caller receives `.logicalTimeout` immediately while
     /// the underlying `URLSessionDataTask` is NOT cancelled so it finishes within the 3s hard ceiling
-    /// and returns its warm HTTP/2 connection to the pool.
+    /// and invokes `onShieldedPhysicalComplete` to release `physicalInFlight` and return the warm HTTP/2 connection.
     private func sendPostWithLogicalTimeout(
         request: URLRequest,
-        logicalTimeoutMs: Double
+        logicalTimeoutMs: Double,
+        onShieldedPhysicalComplete: @escaping @Sendable () -> Void
     ) async -> RawHTTPOutcome {
         let session = self.session
         let delegate = self.sessionDelegate
@@ -930,6 +1071,7 @@ public actor CloudDecisionSidecarClient {
             let task = session.dataTask(with: request) { data, response, error in
                 let id = taskIDLock.withLock { $0 }
                 let metrics = delegate.consumeMetrics(forTaskID: id)
+                let outcome: RawHTTPOutcome
                 if let error {
                     let nsErr = error as NSError
                     let reason: String
@@ -942,14 +1084,16 @@ public actor CloudDecisionSidecarClient {
                     } else {
                         reason = "network_error"
                     }
-                    box.resumeOnce(with: .transportError(reason: reason, metrics: metrics))
-                    return
+                    outcome = .transportError(reason: reason, metrics: metrics)
+                } else if let http = response as? HTTPURLResponse {
+                    outcome = .response(statusCode: http.statusCode, data: data ?? Data(), metrics: metrics)
+                } else {
+                    outcome = .transportError(reason: "non_http_response", metrics: metrics)
                 }
-                guard let http = response as? HTTPURLResponse else {
-                    box.resumeOnce(with: .transportError(reason: "non_http_response", metrics: metrics))
-                    return
+                // Atomically release `physicalInFlight` if logical timeout already won the continuation.
+                if !box.resumeOnce(with: outcome) {
+                    onShieldedPhysicalComplete()
                 }
-                box.resumeOnce(with: .response(statusCode: http.statusCode, data: data ?? Data(), metrics: metrics))
             }
             taskIDLock.withLock { $0 = task.taskIdentifier }
             task.resume()
@@ -976,6 +1120,8 @@ public actor CloudDecisionSidecarClient {
                 let evicted = trackedChainOrder.removeFirst()
                 lastRequestStartedAtByChain.removeValue(forKey: evicted)
                 lastScoredTextByChain.removeValue(forKey: evicted)
+                latestSubmittedTextByChain.removeValue(forKey: evicted)
+                chainGenerationByChain.removeValue(forKey: evicted)
                 dispatchedChains.remove(evicted)
                 endedChains.remove(evicted)
             }
