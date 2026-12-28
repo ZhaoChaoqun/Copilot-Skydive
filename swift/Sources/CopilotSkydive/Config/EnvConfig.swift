@@ -811,6 +811,88 @@ public struct EnvConfig: Sendable {
         )
     }
 
+    // MARK: - Speaker Embedding (CAM++ v2 CoreML)
+
+    public static let defaultSpeakerOwnerHighThreshold: Float = 0.62
+    public static let defaultSpeakerOwnerMediumThreshold: Float = 0.48
+    public static let defaultSpeakerOverlapCosineThreshold: Float = 0.35
+    public static let defaultSpeakerAutoEnrollMinSNRDB: Double = 15.0
+
+    /// Enables on-device CoreML CAM++ speaker embedding engine (`SKYDIVE_SPEAKER_EMBEDDING`, default `true`).
+    /// Degrades gracefully (`isAvailable == false`) when model files are absent on disk.
+    public var speakerEmbeddingEnabled: Bool {
+        guard let raw = self["SKYDIVE_SPEAKER_EMBEDDING"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+              !raw.isEmpty else {
+            return true
+        }
+        switch raw {
+        case "0", "false", "off", "no", "disabled":
+            return false
+        case "1", "true", "yes", "on", "enabled":
+            return true
+        default:
+            return true
+        }
+    }
+
+    /// Optional directory containing `CamPlusPreprocessor_v2.mlmodelc` and `CamPlusPlus_v2.mlmodelc`
+    /// (`SKYDIVE_SPEAKER_EMBEDDING_MODELS_DIR`).
+    public var speakerEmbeddingModelsDir: String? {
+        let raw = self["SKYDIVE_SPEAKER_EMBEDDING_MODELS_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw : nil
+    }
+
+    /// High-confidence Owner cosine similarity threshold (`SKYDIVE_SPEAKER_OWNER_HIGH_THRESHOLD`, default `0.62`).
+    public var speakerOwnerHighThreshold: Float {
+        guard let raw = self["SKYDIVE_SPEAKER_OWNER_HIGH_THRESHOLD"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Float(raw),
+              parsed.isFinite else {
+            return Self.defaultSpeakerOwnerHighThreshold
+        }
+        return min(1.0, max(0.0, parsed))
+    }
+
+    /// Medium-confidence Owner cosine similarity threshold (`SKYDIVE_SPEAKER_OWNER_MEDIUM_THRESHOLD`, default `0.48`,
+    /// clamped never to exceed `speakerOwnerHighThreshold`).
+    public var speakerOwnerMediumThreshold: Float {
+        let high = speakerOwnerHighThreshold
+        guard let raw = self["SKYDIVE_SPEAKER_OWNER_MEDIUM_THRESHOLD"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Float(raw),
+              parsed.isFinite else {
+            return min(high, Self.defaultSpeakerOwnerMediumThreshold)
+        }
+        return min(high, max(0.0, parsed))
+    }
+
+    /// Consecutive 1.5 s window cosine threshold below which an utterance is flagged as mixed/overlapping speech
+    /// (`SKYDIVE_SPEAKER_OVERLAP_COSINE_THRESHOLD`, default `0.35`).
+    public var speakerOverlapCosineThreshold: Float {
+        guard let raw = self["SKYDIVE_SPEAKER_OVERLAP_COSINE_THRESHOLD"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Float(raw),
+              parsed.isFinite else {
+            return Self.defaultSpeakerOverlapCosineThreshold
+        }
+        return min(1.0, max(-1.0, parsed))
+    }
+
+    /// Minimum dynamic SNR (dB) required for silent Owner voiceprint auto-enrollment
+    /// (`SKYDIVE_SPEAKER_AUTO_ENROLL_MIN_SNR_DB`, default `15.0`).
+    /// Overrides can only tighten (raise) the `15.0 dB` safety floor, never weaken it.
+    public var speakerAutoEnrollMinSNRDB: Double {
+        guard let raw = self["SKYDIVE_SPEAKER_AUTO_ENROLL_MIN_SNR_DB"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Double(raw),
+              parsed.isFinite else {
+            return Self.defaultSpeakerAutoEnrollMinSNRDB
+        }
+        return min(60.0, max(Self.defaultSpeakerAutoEnrollMinSNRDB, parsed))
+    }
+
     /// Extract the Azure resource prefix (e.g. `https://myres.openai.azure.com/` -> `myres`)
     public var azureResourceHostPrefix: String? {
         guard let ep = azureEndpoint else { return nil }
