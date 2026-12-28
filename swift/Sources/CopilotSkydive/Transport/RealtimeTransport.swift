@@ -207,6 +207,8 @@ public protocol RealtimeTransport: Sendable {
     nonisolated func lastSpeechStoppedItemID() -> String?
     /// Peeks the exact commit-time partial snapshot captured at `.speechStopped` for `utteranceID` (`""` when empty, `nil` when unavailable or mismatched).
     nonisolated func lastSpeechStoppedPartialTranscript(forUtteranceID utteranceID: String) -> String?
+    /// Whether this transport already emits `voice.partial_clause_timeline` telemetry from its underlying ASR client.
+    nonisolated var emitsPartialClauseTimelineTelemetry: Bool { get }
     /// Whether this transport supports isolated speculative responses (`startSpeculativeResponse` / `promoteSpeculativeResponse` / `discardSpeculativeResponse`).
     nonisolated var supportsSpeculativeResponses: Bool { get }
     /// Current transport gate (rate-limit cooldown or retained image count), if speculation should be skipped.
@@ -304,6 +306,7 @@ public extension RealtimeTransport {
     nonisolated func lastSpeechStoppedUtteranceMetrics() -> SpeechUtteranceMetrics? { nil }
     nonisolated func lastSpeechStoppedItemID() -> String? { nil }
     nonisolated func lastSpeechStoppedPartialTranscript(forUtteranceID utteranceID: String) -> String? { nil }
+    nonisolated var emitsPartialClauseTimelineTelemetry: Bool { false }
     nonisolated var supportsSpeculativeResponses: Bool { false }
     nonisolated var speculativeSkipReason: String? { nil }
     nonisolated var rateLimitGate: ResponsesRateLimitGate? { nil }

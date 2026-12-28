@@ -253,6 +253,8 @@ public protocol AzureTranscriptionTransport: Sendable {
     nonisolated func lastSpeechStoppedPartialTranscript(forUtteranceID utteranceID: String) -> String?
     /// Resolves a completed server `item_id` back to the utterance identifier exposed at `.speechStopped`, if mapped.
     nonisolated func resolveUtteranceID(forCompletedItemID itemID: String) -> String?
+    /// Whether this transcription transport emits `voice.partial_clause_timeline` telemetry directly on completion.
+    nonisolated var emitsPartialClauseTimelineTelemetry: Bool { get }
     /// Returns the runtime-active VAD telemetry tag (e.g. `"silero_vad"`, `"silero_vad+smart_turn"`,
     /// `"client_energy"`, `"client_energy+smart_turn"`, `"azure_semantic_vad"`, `"server_vad"`, `"manual"`),
     /// or `nil` when the transport does not expose runtime detector state.
@@ -275,6 +277,7 @@ public extension AzureTranscriptionTransport {
     nonisolated func resolveUtteranceID(forCompletedItemID itemID: String) -> String? {
         itemID.isEmpty ? nil : itemID
     }
+    nonisolated var emitsPartialClauseTimelineTelemetry: Bool { false }
     func activeVADMode() async -> String? { nil }
     func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async {}
 }
@@ -428,7 +431,8 @@ public enum PartialASRStrictDiffKind: String, Sendable, Equatable, CaseIterable 
 }
 
 /// Monotonic timestamps and pre-commit partial ASR state captured for a single utterance
-/// to evaluate zero-cost Shadow Mode partial speculation when the final transcript arrives.
+/// to evaluate zero-cost Shadow Mode partial speculation and continuous mid-utterance partial timelines
+/// when the final transcript arrives.
 public struct PartialASRShadowSnapshot: Sendable, Equatable {
     public let lastVoicedFrameAt: TimeInterval?
     public let smartTurnCommitAt: TimeInterval?
@@ -437,6 +441,12 @@ public struct PartialASRShadowSnapshot: Sendable, Equatable {
     public let firstStablePartial: String?
     public let stoppedLatestPartial: String?
     public let stablePartialRevised: Bool
+    /// Continuous mid-utterance partial tracking fields (populated without requiring 160ms trailing silence).
+    public let speechStartedAt: TimeInterval?
+    public let firstPartialAt: TimeInterval?
+    public let partialRevisionCount: Int
+    public let firstActionableClauseAt: TimeInterval?
+    public let clausePrefixCandidate: String?
 
     public init(
         lastVoicedFrameAt: TimeInterval? = nil,
@@ -445,7 +455,12 @@ public struct PartialASRShadowSnapshot: Sendable, Equatable {
         partialTranscript: String? = nil,
         firstStablePartial: String? = nil,
         stoppedLatestPartial: String? = nil,
-        stablePartialRevised: Bool = false
+        stablePartialRevised: Bool = false,
+        speechStartedAt: TimeInterval? = nil,
+        firstPartialAt: TimeInterval? = nil,
+        partialRevisionCount: Int = 0,
+        firstActionableClauseAt: TimeInterval? = nil,
+        clausePrefixCandidate: String? = nil
     ) {
         self.lastVoicedFrameAt = lastVoicedFrameAt
         self.smartTurnCommitAt = smartTurnCommitAt
@@ -456,6 +471,11 @@ public struct PartialASRShadowSnapshot: Sendable, Equatable {
         self.stoppedLatestPartial = resolvedStopped
         self.partialTranscript = partialTranscript ?? resolvedStable ?? resolvedStopped
         self.stablePartialRevised = stablePartialRevised
+        self.speechStartedAt = speechStartedAt
+        self.firstPartialAt = firstPartialAt
+        self.partialRevisionCount = max(0, partialRevisionCount)
+        self.firstActionableClauseAt = firstActionableClauseAt
+        self.clausePrefixCandidate = clausePrefixCandidate
     }
 
     public func withCommitTimestamp(_ commitAt: TimeInterval) -> PartialASRShadowSnapshot {
@@ -465,8 +485,57 @@ public struct PartialASRShadowSnapshot: Sendable, Equatable {
             firstStablePartialAt: firstStablePartialAt,
             firstStablePartial: firstStablePartial,
             stoppedLatestPartial: stoppedLatestPartial,
-            stablePartialRevised: stablePartialRevised
+            stablePartialRevised: stablePartialRevised,
+            speechStartedAt: speechStartedAt,
+            firstPartialAt: firstPartialAt,
+            partialRevisionCount: partialRevisionCount,
+            firstActionableClauseAt: firstActionableClauseAt,
+            clausePrefixCandidate: clausePrefixCandidate
         )
+    }
+}
+
+/// Phase 0A continuous mid-utterance partial clause timeline emitted as `"voice.partial_clause_timeline"`.
+public struct PartialClauseTimelineEvaluation: Sendable, Equatable {
+    public let partialRevisionCount: Int
+    public let firstPartialAt: TimeInterval?
+    public let firstActionableClauseAt: TimeInterval?
+    /// Accurate acoustic EOS lead: `(lastVoicedFrameAt - firstActionableClauseAt) * 1000` (never inflated by Smart-Turn commit lag).
+    public let firstActionablePrefixBeforeAcousticEOSMs: Double?
+    /// Commit-boundary lead: `(smartTurnCommitAt - firstActionableClauseAt) * 1000`.
+    public let firstActionablePrefixBeforeCommitMs: Double?
+    /// Backwards-compatible summary lead (strictly equals acoustic EOS lead when `lastVoicedFrameAt` is known, else commit lead).
+    public let firstActionablePrefixBeforeEOSMs: Double?
+    public let utteranceDurationMs: Double?
+    public let clausePrefixCandidate: String?
+    public let clausePrefixChars: Int
+    public let clausePrefixMatchedFinal: Bool
+    public let hadStablePartial: Bool
+
+    public init(
+        partialRevisionCount: Int,
+        firstPartialAt: TimeInterval?,
+        firstActionableClauseAt: TimeInterval?,
+        firstActionablePrefixBeforeAcousticEOSMs: Double? = nil,
+        firstActionablePrefixBeforeCommitMs: Double? = nil,
+        firstActionablePrefixBeforeEOSMs: Double?,
+        utteranceDurationMs: Double?,
+        clausePrefixCandidate: String?,
+        clausePrefixChars: Int,
+        clausePrefixMatchedFinal: Bool,
+        hadStablePartial: Bool
+    ) {
+        self.partialRevisionCount = partialRevisionCount
+        self.firstPartialAt = firstPartialAt
+        self.firstActionableClauseAt = firstActionableClauseAt
+        self.firstActionablePrefixBeforeAcousticEOSMs = firstActionablePrefixBeforeAcousticEOSMs
+        self.firstActionablePrefixBeforeCommitMs = firstActionablePrefixBeforeCommitMs
+        self.firstActionablePrefixBeforeEOSMs = firstActionablePrefixBeforeEOSMs
+        self.utteranceDurationMs = utteranceDurationMs
+        self.clausePrefixCandidate = clausePrefixCandidate
+        self.clausePrefixChars = clausePrefixChars
+        self.clausePrefixMatchedFinal = clausePrefixMatchedFinal
+        self.hadStablePartial = hadStablePartial
     }
 }
 
@@ -585,6 +654,90 @@ public enum PartialASRShadowEvaluator {
         if fLower.hasPrefix(pLower) && fLower.count > pLower.count { return .tailAppend }
         if pLower.hasPrefix(fLower) && pLower.count > fLower.count { return .tailDelete }
         return .lexicalRewrite
+    }
+
+    /// Classifies why speculative promotion was declined so TTFT-4.1 distinguishes benign streaming
+    /// `tail_append` continuations (e.g. `"打开 Teams"` -> `"打开 Teams 然后给 Yulin 发消息"`) from
+    /// genuine lexical rewrites or self-correction contradictions.
+    ///
+    /// Pure `.tailAppend` requires:
+    /// 1. Final strictly starts with the speculated partial prefix (allowing only whitespace/case normalization
+    ///    so internal symbol/number rewrites like `"1.5"` -> `"1/5"` are NEVER misclassified as `tail_append`).
+    /// 2. The newly appended tail does NOT contain an explicit cancellation/negation contradiction.
+    public static func classifySpeculativeMismatchKind(
+        partial: String,
+        final: String
+    ) -> PartialASRStrictDiffKind {
+        if let strict = classifyStrictDiff(partial: partial, final: final) {
+            if strict == .tailAppend {
+                let pLower = strictPromotionKey(partial).lowercased()
+                let fLower = strictPromotionKey(final).lowercased()
+                let appendedTail = String(fLower.dropFirst(pLower.count))
+                return JevClauseDispatcher.containsNegationOrCancel(appendedTail)
+                    ? .lexicalRewrite
+                    : .tailAppend
+            }
+            if strict == .lexicalRewrite {
+                let pCompact = stripScalars(in: .whitespacesAndNewlines, from: strictPromotionKey(partial).lowercased())
+                let fCompact = stripScalars(in: .whitespacesAndNewlines, from: strictPromotionKey(final).lowercased())
+                if !pCompact.isEmpty && fCompact.hasPrefix(pCompact) && fCompact.count > pCompact.count {
+                    let appendedTail = String(fCompact.dropFirst(pCompact.count))
+                    return JevClauseDispatcher.containsNegationOrCancel(appendedTail)
+                        ? .lexicalRewrite
+                        : .tailAppend
+                }
+            }
+            return strict
+        }
+        return .lexicalRewrite
+    }
+
+    /// Evaluates Phase 0A continuous mid-utterance partial timeline metrics without requiring trailing silence.
+    /// Separates true acoustic EOS lead (`lastVoicedFrameAt`) from commit-boundary lead (`smartTurnCommitAt`)
+    /// so acoustic EOS lead is never inflated by Smart-Turn trailing silence / commit latency.
+    public static func evaluateClauseTimeline(
+        snapshot: PartialASRShadowSnapshot,
+        finalTranscript: String,
+        finalReceivedAt: TimeInterval
+    ) -> PartialClauseTimelineEvaluation {
+        let acousticEOSAt = snapshot.lastVoicedFrameAt
+        let commitEOSAt = snapshot.smartTurnCommitAt
+        let durationEndAt = acousticEOSAt ?? commitEOSAt ?? finalReceivedAt
+        let startAt = snapshot.speechStartedAt ?? snapshot.firstPartialAt
+        let utteranceDurationMs: Double? = startAt.map { max(0.0, (durationEndAt - $0) * 1000.0) }
+
+        let acousticLeadMs: Double? = {
+            guard let clauseAt = snapshot.firstActionableClauseAt, let voicedAt = acousticEOSAt else { return nil }
+            return max(0.0, (voicedAt - clauseAt) * 1000.0)
+        }()
+        let commitLeadMs: Double? = {
+            guard let clauseAt = snapshot.firstActionableClauseAt, let commitAt = commitEOSAt else { return nil }
+            return max(0.0, (commitAt - clauseAt) * 1000.0)
+        }()
+        let summaryLeadMs: Double? = acousticLeadMs ?? commitLeadMs ?? snapshot.firstActionableClauseAt.map {
+            max(0.0, (finalReceivedAt - $0) * 1000.0)
+        }
+
+        let candidateTrimmed = snapshot.clausePrefixCandidate?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normFinal = normalize(finalTranscript)
+        let normCandidate = candidateTrimmed.map(normalize) ?? ""
+        let matchedFinal = !normCandidate.isEmpty && !normFinal.isEmpty && normFinal.hasPrefix(normCandidate)
+        let hadStablePartial = (snapshot.firstStablePartialAt != nil)
+            && !(snapshot.firstStablePartial?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+
+        return PartialClauseTimelineEvaluation(
+            partialRevisionCount: snapshot.partialRevisionCount,
+            firstPartialAt: snapshot.firstPartialAt,
+            firstActionableClauseAt: snapshot.firstActionableClauseAt,
+            firstActionablePrefixBeforeAcousticEOSMs: acousticLeadMs,
+            firstActionablePrefixBeforeCommitMs: commitLeadMs,
+            firstActionablePrefixBeforeEOSMs: summaryLeadMs,
+            utteranceDurationMs: utteranceDurationMs,
+            clausePrefixCandidate: (candidateTrimmed?.isEmpty == false) ? candidateTrimmed : nil,
+            clausePrefixChars: candidateTrimmed?.count ?? 0,
+            clausePrefixMatchedFinal: matchedFinal,
+            hadStablePartial: hadStablePartial
+        )
     }
 
     private static func stripScalars(in set: CharacterSet, from text: String) -> String {
@@ -859,11 +1012,16 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     }
 
     private struct ActiveUtteranceShadowState: Sendable {
+        var speechStartedAt: TimeInterval?
         var lastVoicedFrameAt: TimeInterval?
         var latestPartialText: String?
         var latestItemID: String?
         var lastPartialNormalized: String?
         var lastPartialChangedAt: TimeInterval?
+        var firstPartialAt: TimeInterval?
+        var partialRevisionCount: Int = 0
+        var firstActionableClauseAt: TimeInterval?
+        var clausePrefixCandidate: String?
         var firstStablePartialAt: TimeInterval?
         var stablePartialText: String?
         var stablePartialNormalized: String?
@@ -871,15 +1029,20 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         var partialBuffer = StreamingPartialTranscriptBuffer()
 
         var hasData: Bool {
-            lastVoicedFrameAt != nil || latestPartialText != nil || !partialBuffer.isEmpty
+            speechStartedAt != nil || lastVoicedFrameAt != nil || latestPartialText != nil || !partialBuffer.isEmpty
         }
 
         mutating func reset() {
+            speechStartedAt = nil
             lastVoicedFrameAt = nil
             latestPartialText = nil
             latestItemID = nil
             lastPartialNormalized = nil
             lastPartialChangedAt = nil
+            firstPartialAt = nil
+            partialRevisionCount = 0
+            firstActionableClauseAt = nil
+            clausePrefixCandidate = nil
             firstStablePartialAt = nil
             stablePartialText = nil
             stablePartialNormalized = nil
@@ -888,8 +1051,12 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
 
         mutating func recordVoicedFrame(at now: TimeInterval) {
+            if speechStartedAt == nil {
+                speechStartedAt = now
+            }
             lastVoicedFrameAt = now
-            // Resuming speech invalidates any earlier mid-sentence pause stability.
+            // Resuming speech invalidates any earlier mid-sentence pause stability
+            // while keeping Phase 0A continuous mid-utterance partial timeline intact.
             firstStablePartialAt = nil
             stablePartialText = nil
             stablePartialNormalized = nil
@@ -906,13 +1073,19 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             _ text: String,
             itemID: String? = nil,
             at now: TimeInterval,
-            trailingSilenceMs: Double
+            trailingSilenceMs: Double,
+            extractClausePrefix: Bool = true
         ) -> String? {
             if let itemID, !itemID.isEmpty {
                 latestItemID = itemID
             }
             let combined = partialBuffer.applyIntermediate(text)
-            return applyPartialText(combined, at: now, trailingSilenceMs: trailingSilenceMs)
+            return applyPartialText(
+                combined,
+                at: now,
+                trailingSilenceMs: trailingSilenceMs,
+                extractClausePrefix: extractClausePrefix
+            )
         }
 
         @discardableResult
@@ -920,13 +1093,19 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             _ delta: String,
             itemID: String? = nil,
             at now: TimeInterval,
-            trailingSilenceMs: Double
+            trailingSilenceMs: Double,
+            extractClausePrefix: Bool = true
         ) -> String? {
             if let itemID, !itemID.isEmpty {
                 latestItemID = itemID
             }
             let combined = partialBuffer.applyDelta(delta)
-            return applyPartialText(combined, at: now, trailingSilenceMs: trailingSilenceMs)
+            return applyPartialText(
+                combined,
+                at: now,
+                trailingSilenceMs: trailingSilenceMs,
+                extractClausePrefix: extractClausePrefix
+            )
         }
 
         @discardableResult
@@ -958,7 +1137,12 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 firstStablePartialAt: firstStablePartialAt,
                 firstStablePartial: stablePartialText,
                 stoppedLatestPartial: latestPartialText,
-                stablePartialRevised: stablePartialRevised
+                stablePartialRevised: stablePartialRevised,
+                speechStartedAt: speechStartedAt,
+                firstPartialAt: firstPartialAt,
+                partialRevisionCount: partialRevisionCount,
+                firstActionableClauseAt: firstActionableClauseAt,
+                clausePrefixCandidate: clausePrefixCandidate
             )
             reset()
             return snapshot
@@ -967,7 +1151,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         private mutating func applyPartialText(
             _ text: String,
             at now: TimeInterval,
-            trailingSilenceMs: Double
+            trailingSilenceMs: Double,
+            extractClausePrefix: Bool
         ) -> String? {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             let normalized = PartialASRShadowEvaluator.normalize(trimmed)
@@ -980,8 +1165,18 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 }
                 return nil
             }
+            if firstPartialAt == nil {
+                firstPartialAt = now
+            }
+            if extractClausePrefix,
+               firstActionableClauseAt == nil,
+               let clausePrefix = JevClauseDispatcher.extractActionableClausePrefix(from: trimmed) {
+                firstActionableClauseAt = now
+                clausePrefixCandidate = clausePrefix
+            }
             latestPartialText = trimmed
             if normalized != lastPartialNormalized {
+                partialRevisionCount += 1
                 lastPartialNormalized = normalized
                 lastPartialChangedAt = now
                 if firstStablePartialAt != nil {
@@ -1087,6 +1282,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
         return itemID.isEmpty ? nil : itemID
     }
+
+    public nonisolated var emitsPartialClauseTimelineTelemetry: Bool { true }
 
     private func allocateUtteranceID(preferredServerItemID: String? = nil) -> String {
         if let preferred = preferredServerItemID?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -2304,7 +2501,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                             intermediateText,
                             itemID: itemID,
                             at: now,
-                            trailingSilenceMs: currentTrailingSilenceMsForShadow(at: now)
+                            trailingSilenceMs: currentTrailingSilenceMsForShadow(at: now),
+                            extractClausePrefix: config.jevMode != .off
                         )
                     }
                     emitEvent(
@@ -2331,7 +2529,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                             deltaText,
                             itemID: itemID,
                             at: now,
-                            trailingSilenceMs: currentTrailingSilenceMsForShadow(at: now)
+                            trailingSilenceMs: currentTrailingSilenceMsForShadow(at: now),
+                            extractClausePrefix: config.jevMode != .off
                         )
                     }
                     emitEvent(
@@ -2407,6 +2606,12 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     finalReceivedAt: completedAt
                 )
                 logPartialShadowEval(shadowEval, telemetryUtteranceID: completedUID)
+                let clauseTimeline = PartialASRShadowEvaluator.evaluateClauseTimeline(
+                    snapshot: snapshot,
+                    finalTranscript: trimmed,
+                    finalReceivedAt: completedAt
+                )
+                logPartialClauseTimeline(clauseTimeline, telemetryUtteranceID: completedUID)
             }
             if let slotToken = removedSlot?.token,
                let slotUtteranceID = removedSlot?.commit.utteranceID,
@@ -4579,6 +4784,46 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             fields["last_voiced_to_final_ms"] = (lastVoicedToFinalMs * 10.0).rounded() / 10.0
         }
         telemetry.logEvent("voice.partial_shadow_eval", fields: fields)
+    }
+
+    private func logPartialClauseTimeline(
+        _ timeline: PartialClauseTimelineEvaluation,
+        telemetryUtteranceID: String? = nil
+    ) {
+        var fields: [String: Any] = [
+            "partial_revision_count": timeline.partialRevisionCount,
+            "had_actionable_clause": timeline.firstActionableClauseAt != nil,
+            "had_stable_partial": timeline.hadStablePartial,
+            "clause_prefix_chars": timeline.clausePrefixChars,
+            "clause_prefix_matched_final": timeline.clausePrefixMatchedFinal,
+        ]
+        if let uid = telemetryUtteranceID, !uid.isEmpty {
+            fields["utterance_id"] = uid
+        }
+        if let firstPartialAt = timeline.firstPartialAt {
+            fields["first_partial_at"] = (firstPartialAt * 1000.0).rounded() / 1000.0
+        }
+        if let firstActionableAt = timeline.firstActionableClauseAt {
+            fields["first_actionable_clause_at"] = (firstActionableAt * 1000.0).rounded() / 1000.0
+        }
+        if let acousticLeadMs = timeline.firstActionablePrefixBeforeAcousticEOSMs {
+            fields["first_actionable_prefix_before_acoustic_eos_ms"] = (acousticLeadMs * 10.0).rounded() / 10.0
+        }
+        if let commitLeadMs = timeline.firstActionablePrefixBeforeCommitMs {
+            fields["first_actionable_prefix_before_commit_ms"] = (commitLeadMs * 10.0).rounded() / 10.0
+        }
+        if let leadBeforeEOSMs = timeline.firstActionablePrefixBeforeEOSMs {
+            fields["first_actionable_prefix_before_eos_ms"] = (leadBeforeEOSMs * 10.0).rounded() / 10.0
+        }
+        if let durationMs = timeline.utteranceDurationMs {
+            fields["utterance_duration_ms"] = (durationMs * 10.0).rounded() / 10.0
+        }
+        if let candidate = timeline.clausePrefixCandidate, !candidate.isEmpty {
+            fields["clause_prefix_candidate"] = telemetry.keepText
+                ? String(candidate.prefix(120))
+                : "<redacted:\(candidate.count)>"
+        }
+        telemetry.logEvent("voice.partial_clause_timeline", fields: fields)
     }
 
     private func logDiscardedUtterance(_ decision: HybridVoiceActivityDetector.Decision, reason: String) {

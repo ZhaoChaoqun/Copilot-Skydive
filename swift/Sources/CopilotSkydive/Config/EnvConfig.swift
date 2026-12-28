@@ -19,6 +19,33 @@ public enum VoicePipelinePreset: String, CaseIterable, Sendable {
     }
 }
 
+/// Runtime mode for the async Jev partial-ASR semantic pre-dispatcher (`SKYDIVE_JEV_MODE`).
+/// - `off`: disabled completely.
+/// - `shadow`: evaluates partials and emits `voice.jev_shadow_eval` / `voice.jev_decision` without local prep or steer coalescing.
+/// - `active` (default): emits shadow & decision telemetry and enables zero-token local app prep + bounded active-turn `STEER_COALESCE`.
+public enum JevMode: String, CaseIterable, Sendable, Equatable {
+    case off = "off"
+    case shadow = "shadow"
+    case active = "active"
+
+    public static func parse(_ raw: String?) -> JevMode {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return .active
+        }
+        switch raw {
+        case "off", "0", "false", "no", "disabled", "none":
+            return .off
+        case "shadow", "observe", "dry_run", "dryrun":
+            return .shadow
+        case "active", "1", "true", "yes", "on", "enabled":
+            return .active
+        default:
+            return .active
+        }
+    }
+}
+
 /// Parsed macOS Carbon global hotkey specification (default `ctrl+opt+space` -> `⌃⌥Space`).
 public struct VoiceHotkeySpec: Equatable, Sendable {
     public static let defaultRaw = "ctrl+opt+space"
@@ -717,6 +744,47 @@ public struct EnvConfig: Sendable {
             return true
         default:
             return true
+        }
+    }
+
+    /// Runtime mode for the async Jev partial-ASR semantic pre-dispatcher (`SKYDIVE_JEV_MODE`: `off` | `shadow` | `active`, default `active`).
+    public var jevMode: JevMode {
+        JevMode.parse(self["SKYDIVE_JEV_MODE"])
+    }
+
+    /// Enables zero-token local `NSWorkspace` app pre-launch during compound mid-utterance partials
+    /// when `jevMode == .active` (`SKYDIVE_JEV_PREP_ENABLED`, default `true`; `"0"` / `"false"` / `"off"` disables).
+    public var jevPrepEnabled: Bool {
+        guard let raw = self["SKYDIVE_JEV_PREP_ENABLED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+              !raw.isEmpty else {
+            return true
+        }
+        switch raw {
+        case "0", "false", "off", "no", "disabled":
+            return false
+        case "1", "true", "yes", "on", "enabled":
+            return true
+        default:
+            return true
+        }
+    }
+
+    /// Opt-in on-device Apple `FoundationModels` `<80ms` SLM disambiguation for ambiguous Jev decisions
+    /// (`SKYDIVE_JEV_SLM_ENABLED`, default `false` so cold SLM warmup adds zero surprise latency unless opted in).
+    public var jevSLMEnabled: Bool {
+        guard let raw = self["SKYDIVE_JEV_SLM_ENABLED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+              !raw.isEmpty else {
+            return false
+        }
+        switch raw {
+        case "1", "true", "yes", "on", "enabled":
+            return true
+        default:
+            return false
         }
     }
 
