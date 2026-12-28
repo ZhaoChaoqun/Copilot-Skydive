@@ -1010,19 +1010,25 @@ public struct VoiceSpeakerUtteranceEvaluation: Sendable, Equatable {
     public let analysis: SpeakerWindowAnalysis?
     public let pcm24kData: Data?
     public let completedAtMonotonic: TimeInterval
+    /// `SpeakerProfileStore.currentProfileGeneration` captured at utterance audio onset (`markSpeechStarted`).
+    /// Prevents a pre-clear audio evaluation whose wake-confirmed Final arrives after `clearAllProfiles`
+    /// from borrowing the post-clear generation and resurrecting deleted voiceprints.
+    public let profileGenerationAtOnset: UInt64
 
     public init(
         utteranceID: String,
         match: SpeakerMatchResult,
         analysis: SpeakerWindowAnalysis?,
         pcm24kData: Data? = nil,
-        completedAtMonotonic: TimeInterval = ProcessInfo.processInfo.systemUptime
+        completedAtMonotonic: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        profileGenerationAtOnset: UInt64 = 0
     ) {
         self.utteranceID = utteranceID
         self.match = match
         self.analysis = analysis
         self.pcm24kData = pcm24kData
         self.completedAtMonotonic = completedAtMonotonic
+        self.profileGenerationAtOnset = profileGenerationAtOnset
     }
 
     internal func strippingPCM() -> VoiceSpeakerUtteranceEvaluation {
@@ -1031,7 +1037,8 @@ public struct VoiceSpeakerUtteranceEvaluation: Sendable, Equatable {
             match: match,
             analysis: analysis,
             pcm24kData: nil,
-            completedAtMonotonic: completedAtMonotonic
+            completedAtMonotonic: completedAtMonotonic,
+            profileGenerationAtOnset: profileGenerationAtOnset
         )
     }
 }
@@ -1085,6 +1092,7 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
     private var preRollBuffer = Data()
     private var activeUtterancePCM = Data()
     private var activeUtteranceID: String?
+    private var activeUtteranceProfileGeneration: UInt64 = 0
     private var isSpeechActive = false
     private var completedByUtteranceID: [String: VoiceSpeakerUtteranceEvaluation] = [:]
     private var completedOrder: [String] = []
@@ -1126,16 +1134,19 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
         }
     }
 
-    /// Marks speech start for `utteranceID`, moving recent pre-roll into the utterance buffer.
+    /// Marks speech start for `utteranceID`, moving recent pre-roll into the utterance buffer
+    /// and binding `profileStore.currentProfileGeneration` at audio onset.
     public func markSpeechStarted(utteranceID: String) {
         guard !utteranceID.isEmpty else { return }
         let expectedGeneration = stateLock.withLock { sessionGeneration }
+        let onsetProfileGen = profileStore.currentProfileGeneration
         queue.async { [weak self] in
             guard let self else { return }
             self.stateLock.withLock {
                 guard self.sessionGeneration == expectedGeneration else { return }
                 self.isSpeechActive = true
                 self.activeUtteranceID = utteranceID
+                self.activeUtteranceProfileGeneration = onsetProfileGen
                 self.activeUtterancePCM = self.preRollBuffer
                 self.preRollBuffer.removeAll(keepingCapacity: true)
             }
@@ -1146,28 +1157,33 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
     public func markSpeechStopped(utteranceID: String, voicedDurationMs: Int?) {
         guard !utteranceID.isEmpty else { return }
         let expectedGeneration = stateLock.withLock { sessionGeneration }
+        let fallbackProfileGen = profileStore.currentProfileGeneration
         queue.async { [weak self] in
             guard let self else { return }
-            let capturedPCM: Data? = self.stateLock.withLock {
+            let captured: (pcm: Data, profileGen: UInt64)? = self.stateLock.withLock {
                 guard self.sessionGeneration == expectedGeneration else { return nil }
                 if let current = self.activeUtteranceID, current != utteranceID {
                     return nil
                 }
+                let profileGen = (self.activeUtteranceID == utteranceID)
+                    ? self.activeUtteranceProfileGeneration
+                    : fallbackProfileGen
                 self.isSpeechActive = false
                 self.activeUtteranceID = nil
                 let pcm = self.activeUtterancePCM
                 self.activeUtterancePCM.removeAll(keepingCapacity: true)
-                return pcm
+                return (pcm, profileGen)
             }
-            guard let capturedPCM else { return }
+            guard let captured else { return }
 
             let evalTask = Task.detached(priority: .utility) { [weak self] () -> VoiceSpeakerUtteranceEvaluation? in
                 guard let self else { return nil }
                 return await self.evaluateCapturedPCM(
                     utteranceID: utteranceID,
-                    pcm24kData: capturedPCM,
+                    pcm24kData: captured.pcm,
                     voicedDurationMs: voicedDurationMs,
-                    expectedGeneration: expectedGeneration
+                    expectedGeneration: expectedGeneration,
+                    profileGenerationAtOnset: captured.profileGen
                 )
             }
 
@@ -1311,7 +1327,8 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
         utteranceID: String,
         pcm24kData: Data,
         voicedDurationMs: Int?,
-        expectedGeneration: UInt64
+        expectedGeneration: UInt64,
+        profileGenerationAtOnset: UInt64
     ) async -> VoiceSpeakerUtteranceEvaluation? {
         guard !Task.isCancelled,
               stateLock.withLock({ sessionGeneration == expectedGeneration }) else {
@@ -1370,7 +1387,8 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
             match: match,
             analysis: analysis,
             pcm24kData: retainedPCM,
-            completedAtMonotonic: completedAt
+            completedAtMonotonic: completedAt,
+            profileGenerationAtOnset: profileGenerationAtOnset
         )
 
         let published: Bool = stateLock.withLock {

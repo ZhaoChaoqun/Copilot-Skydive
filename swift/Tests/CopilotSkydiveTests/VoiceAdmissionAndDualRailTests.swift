@@ -1732,4 +1732,151 @@ final class VoiceAdmissionAndDualRailTests: XCTestCase {
         XCTAssertFalse(sent.contains("[Recent ambient"), "Ambient entries > 15s old must be pruned at consumption time and never leak into Tier-2")
         XCTAssertFalse(sent.contains("中午去哪吃啊"))
     }
+
+    // MARK: - 12. Playbook B Round-2 Delta Hardening Tests
+
+    @MainActor
+    func testPushToTalkRejectsUtteranceStartedWhileUnpressedEvenIfKeyPressedBeforeFinal() async throws {
+        let (state, cleanupState) = try makeIsolatedState()
+        defer { cleanupState() }
+
+        let config = EnvConfig(values: ["SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0"])
+        let mockTransport = AdmissionMockRealtimeTransport()
+        let frame = try makeSolidFrame()
+        let session = DesktopSession(
+            state: state,
+            config: config,
+            realtime: mockTransport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(captureFrame: { _ in frame })
+        )
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.setVoiceInteractionMode(.pushToTalk, persist: false)
+
+        // Bystander starts speaking while PTT is NOT held (`isPushToTalkActive == false`).
+        XCTAssertFalse(session.isPushToTalkActive)
+        await mockTransport.emit(.speechStarted, utteranceID: "utt_bystander_pre_ptt")
+
+        // Before the bystander's late Final arrives, Owner presses PTT (`isPushToTalkActive = true`).
+        session.setPushToTalkActive(true)
+        XCTAssertTrue(session.isPushToTalkActive)
+
+        // Bystander's late Final arrives while PTT is now held -> MUST STILL BE REJECTED by strict onset-only binding!
+        await mockTransport.emit(
+            .userTranscript("打开 Chrome", isFinal: true, utteranceMetrics: nil, itemID: "item_pre_ptt"),
+            utteranceID: "utt_bystander_pre_ptt"
+        )
+        try await Task.sleep(nanoseconds: 60_000_000)
+        let sentAfterBystander = await mockTransport.sentUserTexts.count
+        XCTAssertEqual(
+            sentAfterBystander,
+            0,
+            "Utterance started with PTT unpressed must NEVER be admitted just because PTT was pressed before its Final arrived"
+        )
+
+        // Unknown / nil UID Final while PTT is held must also fail closed (`false`).
+        await mockTransport.emit(
+            .userTranscript("打开 Safari", isFinal: true, utteranceMetrics: nil, itemID: "item_unknown_uid"),
+            utteranceID: "utt_unregistered_uid"
+        )
+        try await Task.sleep(nanoseconds: 60_000_000)
+        let sentAfterUnknown = await mockTransport.sentUserTexts.count
+        XCTAssertEqual(sentAfterUnknown, 0, "Unregistered UID must default to onset PTT=false")
+    }
+
+    @MainActor
+    func testPreClearAudioEvaluationWithPostClearWakeConfirmedFinalNeverResurrectsDeletedProfile() async throws {
+        let (state, cleanupState) = try makeIsolatedState()
+        defer { cleanupState() }
+        let (tempDir, cleanupDir) = try makeTempDir()
+        defer { cleanupDir() }
+
+        let profileURL = tempDir.appendingPathComponent("round2-clear-race.json")
+        let store = SpeakerProfileStore(storageURL: profileURL, loadFromDisk: false)
+        let emb = [Float](repeating: 0.0, count: SpeakerEmbeddingMath.embeddingDimension).enumerated().map {
+            $0.offset == 0 ? Float(1.0) : 0
+        }
+        let engine = SpeakerEmbeddingEngine(backend: ClosureSpeakerEmbeddingBackend { _ in emb })
+        let mockTransport = AdmissionMockRealtimeTransport()
+        let frame = try makeSolidFrame()
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0"]),
+            realtime: mockTransport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(captureFrame: { _ in frame }),
+            speakerEmbeddingEngine: engine,
+            speakerProfileStore: store,
+            speakerDeviceBucketProvider: { .builtInMic }
+        )
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+
+        // Build realistic high-SNR near-field 24 kHz mono PCM16 (2 seconds @ ~0.12 RMS over 0.002 floor).
+        let sampleCount = 24_000 * 2
+        var pcm = Data(capacity: sampleCount * 2)
+        for i in 0..<sampleCount {
+            let phase = 2.0 * Double.pi * 320.0 * Double(i) / 24_000.0
+            let sample = Int16(clamping: Int((0.18 * sin(phase) * 32768.0).rounded()))
+            var le = sample.littleEndian
+            withUnsafeBytes(of: &le) { pcm.append(contentsOf: $0) }
+        }
+
+        // 1. Pre-clear utterance audio is captured & evaluated BEFORE clearAllProfilesAsync runs.
+        let genAtOnset = store.currentProfileGeneration
+        session.speakerAudioTap.markSpeechStarted(utteranceID: "utt_pre_clear_race")
+        session.speakerAudioTap.appendPCM24kChunk(pcm)
+        session.speakerAudioTap.markSpeechStopped(utteranceID: "utt_pre_clear_race", voicedDurationMs: 2_000)
+
+        let evalReady = await waitUntil {
+            session.speakerAudioTap.latestEvaluation(forUtteranceID: "utt_pre_clear_race") != nil
+        }
+        XCTAssertTrue(evalReady)
+        let evalBeforeClear = try XCTUnwrap(
+            session.speakerAudioTap.latestEvaluation(forUtteranceID: "utt_pre_clear_race")
+        )
+        XCTAssertEqual(evalBeforeClear.profileGenerationAtOnset, genAtOnset)
+
+        // 2. Race window A: `clearAllProfilesAsync` finishes directly on store (even BEFORE tap reset runs!).
+        let clearDone = AdmissionTestLockedBox<Bool?>(nil)
+        store.clearAllProfilesAsync { ok in clearDone.value = ok }
+        let cleared = await waitUntil { clearDone.value == true }
+        XCTAssertTrue(cleared)
+        XCTAssertGreaterThan(store.currentProfileGeneration, genAtOnset)
+
+        // Wake-confirmed Final arrives AFTER clear while pre-clear evaluation is still cached in tap ->
+        // `eval.profileGenerationAtOnset` (stale) MUST fence off auto-enrollment!
+        await mockTransport.emit(
+            .userTranscript(
+                "Skydive 打开 Chrome",
+                isFinal: true,
+                utteranceMetrics: SpeechUtteranceMetrics(peakRMS: 0.18, meanRMS: 0.12, speechDurationMs: 2_000, frameCount: 50),
+                itemID: "item_post_clear_final"
+            ),
+            utteranceID: "utt_pre_clear_race"
+        )
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertFalse(
+            store.isCalibrated(for: .builtInMic),
+            "Pre-clear audio evaluation whose wake-confirmed Final arrives after clearAllProfilesAsync must NEVER resurrect voiceprint"
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: profileURL.path))
+
+        // 3. Layer B: `state.onClearSpeakerProfiles` also invalidates/clears cached tap evaluations on success!
+        session.speakerAudioTap.markSpeechStarted(utteranceID: "utt_to_invalidate")
+        session.speakerAudioTap.appendPCM24kChunk(pcm)
+        session.speakerAudioTap.markSpeechStopped(utteranceID: "utt_to_invalidate", voicedDurationMs: 2_000)
+        let secondReady = await waitUntil {
+            session.speakerAudioTap.latestEvaluation(forUtteranceID: "utt_to_invalidate") != nil
+        }
+        XCTAssertTrue(secondReady)
+
+        state.onClearSpeakerProfiles?()
+        let invalidated = await waitUntil {
+            session.speakerAudioTap.latestEvaluation(forUtteranceID: "utt_to_invalidate") == nil
+        }
+        XCTAssertTrue(invalidated, "Successful onClearSpeakerProfiles must invalidate cached speakerAudioTap evaluations")
+    }
 }

@@ -693,7 +693,6 @@ public final class DesktopSession {
     public var isPushToTalkActive: Bool = false
     private var pttActiveAtSpeechStartByUID: [String: Bool] = [:]
     private var pttActiveAtSpeechStartOrder: [String] = []
-    private var latestSpeechStartPTTActive: Bool? = nil
     internal var speakerMatchOverrideForTesting: ((_ utteranceID: String?, _ transcript: String) -> SpeakerMatchResult?)? = nil
     private var jevEvalTasksByUtterance: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     private var jevPrepTasksByUtterance: [String: (token: UUID, task: Task<Void, Never>)] = [:]
@@ -1454,6 +1453,7 @@ public final class DesktopSession {
                     if cleared {
                         self.recentAmbientBuffer.clear()
                         self.pendingVoiceAdmissionContext = nil
+                        self.speakerAudioTap.reset()
                         if !self.hasActiveTurn {
                             self.state.statusText = "已清除本机声纹"
                         }
@@ -1479,32 +1479,25 @@ public final class DesktopSession {
     }
 
     private func recordSpeechStartPTTBinding(uid: String?, active: Bool) {
-        if let uid, !uid.isEmpty {
-            pttActiveAtSpeechStartByUID[uid] = active
-            pttActiveAtSpeechStartOrder.removeAll { $0 == uid }
-            pttActiveAtSpeechStartOrder.append(uid)
-            while pttActiveAtSpeechStartOrder.count > 16 {
-                let evicted = pttActiveAtSpeechStartOrder.removeFirst()
-                pttActiveAtSpeechStartByUID.removeValue(forKey: evicted)
-            }
-        } else {
-            latestSpeechStartPTTActive = active
+        guard let uid, !uid.isEmpty else { return }
+        pttActiveAtSpeechStartByUID[uid] = active
+        pttActiveAtSpeechStartOrder.removeAll { $0 == uid }
+        pttActiveAtSpeechStartOrder.append(uid)
+        while pttActiveAtSpeechStartOrder.count > 16 {
+            let evicted = pttActiveAtSpeechStartOrder.removeFirst()
+            pttActiveAtSpeechStartByUID.removeValue(forKey: evicted)
         }
     }
 
-    private func consumeSpeechStartPTTBinding(uid: String?) -> Bool? {
-        if let uid, !uid.isEmpty {
-            pttActiveAtSpeechStartOrder.removeAll { $0 == uid }
-            return pttActiveAtSpeechStartByUID.removeValue(forKey: uid)
-        }
-        defer { latestSpeechStartPTTActive = nil }
-        return latestSpeechStartPTTActive
+    private func consumeSpeechStartPTTBinding(uid: String?) -> Bool {
+        guard let uid, !uid.isEmpty else { return false }
+        pttActiveAtSpeechStartOrder.removeAll { $0 == uid }
+        return pttActiveAtSpeechStartByUID.removeValue(forKey: uid) ?? false
     }
 
     private func clearSpeechStartPTTBindings() {
         pttActiveAtSpeechStartByUID.removeAll()
         pttActiveAtSpeechStartOrder.removeAll()
-        latestSpeechStartPTTActive = nil
     }
 
     /// Renders the Tier-2 `[Voice admission]` + `[Recent ambient]` header at exact consumption time,
@@ -1540,8 +1533,9 @@ public final class DesktopSession {
     ) -> (shouldProceed: Bool, pendingContext: PendingVoiceAdmissionContext?) {
         let admissionMode = config.speakerAdmissionMode
         let interactionMode = state.voiceInteractionMode
-        let onsetPTT = consumeSpeechStartPTTBinding(uid: utteranceID)
-        let effectivePTTActive = (onsetPTT ?? false) || isPushToTalkActive
+        // Strict onset-only PTT binding: unknown/nil UID or unpressed onset defaults to `false`
+        // (prevents a late Final from a pre-PTT bystander from passing after the user later presses PTT).
+        let effectivePTTActive = consumeSpeechStartPTTBinding(uid: utteranceID)
 
         // Honor explicit Push-to-Talk privacy mode even when speakerAdmissionMode == .off.
         if admissionMode == .off {
@@ -1602,7 +1596,9 @@ public final class DesktopSession {
             let isWakeConfirmed = !isNonOwnerLabel && VoiceAdmissionPolicy.containsWakeWord(finalPrompt)
             if isWakeConfirmed {
                 let store = self.speakerProfileStore
-                let enrollGeneration = store.currentProfileGeneration
+                // Use the generation captured at audio capture onset (NOT at Final arrival) so a pre-clear
+                // audio evaluation whose Final arrives right after `clearAllProfilesAsync` can never resurrect profiles.
+                let enrollGeneration = eval.profileGenerationAtOnset
                 let bucket = eval.match.deviceBucket
                 let snrDB = eval.match.proximity.snrDB
                 DispatchQueue.global(qos: .utility).async {
@@ -5539,10 +5535,10 @@ public final class DesktopSession {
             return
         }
 
-        // Always honor Push-to-Talk mode independently of `speakerAdmissionMode`, checking onset-bound PTT state.
+        // Always honor Push-to-Talk mode independently of `speakerAdmissionMode`, strictly using onset-bound PTT state.
         if state.voiceInteractionMode == .pushToTalk {
-            let onsetHeld = resolvedUID.flatMap { pttActiveAtSpeechStartByUID[$0] } ?? latestSpeechStartPTTActive ?? false
-            if !(onsetHeld || isPushToTalkActive) && !VoiceAdmissionPolicy.isUrgentBrakePhrase(partialText) {
+            let onsetHeld = resolvedUID.flatMap { pttActiveAtSpeechStartByUID[$0] } ?? false
+            if !onsetHeld && !VoiceAdmissionPolicy.isUrgentBrakePhrase(partialText) {
                 logSpeculativeSkipped(reason: "push_to_talk_not_held", utteranceID: resolvedUID)
                 return
             }
