@@ -270,6 +270,7 @@ public final class AgentCursorPanelController {
     private let anchorPanel: UserCursorAnchorPanel
     private let visibilityGuard: SystemCursorVisibilityGuard
     private let physicalMonitor: PhysicalInputMonitor
+    private let ownWindowRegistry: SkydiveOwnWindowRegistry
     private let cursorLocationProvider: @MainActor () -> CGPoint
     private let warpHardwareCursor: @MainActor (CGPoint) -> Void
     private let onPhysicalTakeover: (@MainActor () -> Void)?
@@ -302,6 +303,7 @@ public final class AgentCursorPanelController {
         state: AppState,
         visibilityGuard: SystemCursorVisibilityGuard = .shared,
         physicalMonitor: PhysicalInputMonitor = .shared,
+        ownWindowRegistry: SkydiveOwnWindowRegistry? = nil,
         cursorLocationProvider: @escaping @MainActor () -> CGPoint = { VirtualInput.currentCursor() },
         warpHardwareCursor: (@MainActor (CGPoint) -> Void)? = nil,
         onPhysicalTakeover: (@MainActor () -> Void)? = nil
@@ -309,6 +311,7 @@ public final class AgentCursorPanelController {
         self.state = state
         self.visibilityGuard = visibilityGuard
         self.physicalMonitor = physicalMonitor
+        self.ownWindowRegistry = ownWindowRegistry ?? physicalMonitor.ownWindowRegistry
         self.cursorLocationProvider = cursorLocationProvider
         self.warpHardwareCursor = warpHardwareCursor ?? { point in
             VirtualInput.warpHardwareCursorPositionWithoutEvent(to: point)
@@ -528,6 +531,47 @@ public final class AgentCursorPanelController {
         anchorPanel.orderOut(nil)
     }
 
+    /// Returns `true` when a local mouse event targets one of Copilot Skydive's own interactive
+    /// auxiliary windows or occurs while inline text composing is active, so physical takeover
+    /// detection ignores it instead of killing the active turn.
+    @MainActor
+    internal func shouldIgnoreLocalMouseEventForTakeover(windowNumber: Int) -> Bool {
+        if state.isTextComposing { return true }
+        if windowNumber > 0 && ownWindowRegistry.contains(windowNumber: windowNumber) {
+            return true
+        }
+        return false
+    }
+
+    @MainActor
+    @discardableResult
+    internal func handleObservedLocalMouseEvent(
+        at cgPoint: CGPoint,
+        isMouseButtonDown: Bool,
+        isSyntheticEvent: Bool,
+        deltaX: CGFloat = 0.0,
+        deltaY: CGFloat = 0.0,
+        windowNumber: Int,
+        timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    ) -> Bool {
+        guard !shouldIgnoreLocalMouseEventForTakeover(windowNumber: windowNumber) else {
+            return false
+        }
+        if physicalMonitor.recordObservedMouseEvent(
+            at: cgPoint,
+            isMouseButtonDown: isMouseButtonDown,
+            timestamp: timestamp,
+            isSyntheticEvent: isSyntheticEvent,
+            deltaX: deltaX,
+            deltaY: deltaY,
+            targetWindowNumber: windowNumber > 0 ? windowNumber : nil
+        ) {
+            handlePhysicalTakeover()
+            return true
+        }
+        return false
+    }
+
     @MainActor
     private func installPhysicalMouseMonitorsIfLive() {
         guard !SystemCursorVisibilityGuard.isXCTestEnvironment else { return }
@@ -541,7 +585,14 @@ public final class AgentCursorPanelController {
         ]
         let monitor = physicalMonitor
 
-        let handleEvent: (NSEvent) -> Void = { [weak self] event in
+        let extractMouseInfo: (NSEvent) -> (
+            cgPoint: CGPoint,
+            isButtonDown: Bool,
+            isSynthetic: Bool,
+            deltaX: CGFloat,
+            deltaY: CGFloat,
+            windowNumber: Int
+        ) = { event in
             let cgEvent = event.cgEvent
             let isSynthetic = cgEvent?.getIntegerValueField(.eventSourceUserData) == VirtualInput.syntheticEventUserData
             let isButtonDown = (event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown)
@@ -552,22 +603,41 @@ public final class AgentCursorPanelController {
             let deltaY: CGFloat = event.deltaY != 0
                 ? event.deltaY
                 : CGFloat(cgEvent?.getDoubleValueField(.mouseEventDeltaY) ?? 0)
+            let resolvedWindowNumber: Int = {
+                if let winNum = event.window?.windowNumber, winNum > 0 { return winNum }
+                return event.windowNumber
+            }()
+            return (cgPoint, isButtonDown, isSynthetic, deltaX, deltaY, resolvedWindowNumber)
+        }
+
+        let globalToken = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+            let info = extractMouseInfo(event)
             if monitor.recordObservedMouseEvent(
-                at: cgPoint,
-                isMouseButtonDown: isButtonDown,
-                isSyntheticEvent: isSynthetic,
-                deltaX: deltaX,
-                deltaY: deltaY
+                at: info.cgPoint,
+                isMouseButtonDown: info.isButtonDown,
+                isSyntheticEvent: info.isSynthetic,
+                deltaX: info.deltaX,
+                deltaY: info.deltaY,
+                targetWindowNumber: info.windowNumber > 0 ? info.windowNumber : nil
             ) {
                 Task { @MainActor [weak self] in
                     self?.handlePhysicalTakeover()
                 }
             }
         }
-
-        let globalToken = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: handleEvent)
-        let localToken = NSEvent.addLocalMonitorForEvents(matching: mask) { event in
-            handleEvent(event)
+        let localToken = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            guard let self else { return event }
+            let info = extractMouseInfo(event)
+            MainActor.assumeIsolated {
+                _ = self.handleObservedLocalMouseEvent(
+                    at: info.cgPoint,
+                    isMouseButtonDown: info.isButtonDown,
+                    isSyntheticEvent: info.isSynthetic,
+                    deltaX: info.deltaX,
+                    deltaY: info.deltaY,
+                    windowNumber: info.windowNumber
+                )
+            }
             return event
         }
 

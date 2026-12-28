@@ -1078,9 +1078,11 @@ public final class ComposerPanelController {
 
         bindState()
         centerAtTop()
+        syncOwnAuxiliaryWindows()
     }
 
     deinit {
+        SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
         reconcileTask?.cancel()
         transitionEnvelopeTask?.cancel()
         let mainPanelRef = panel
@@ -1095,6 +1097,13 @@ public final class ComposerPanelController {
         }
     }
 
+    private func syncOwnAuxiliaryWindows() {
+        SkydiveOwnWindowRegistry.shared.setWindowNumbers(
+            [panel.windowNumber, statusControlsPanel.windowNumber],
+            for: ObjectIdentifier(self)
+        )
+    }
+
     public func show() {
         let wasHidden = !panel.isVisible && !isAwaitingRevealFlight
         let wasFlyingToDock = (flightController.activeDirection == .toDock)
@@ -1102,6 +1111,7 @@ public final class ComposerPanelController {
 
         repositionToActiveScreenIfNeeded(animated: false)
         applyOverlaySharingType(to: panel)
+        syncOwnAuxiliaryWindows()
 
         let shouldAnimateReveal = !reduceMotion
             && !state.isTextComposing

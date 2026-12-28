@@ -2130,7 +2130,7 @@ public final class DesktopSession {
         resetTurnLatencyMilestones()
         clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: discardSpeechHolds && !wasActive)
         _ = commandExecutor.releaseAllHeldInputs()
-        _ = appSession.cancelPendingReview()
+        _ = appSession.invalidatePendingReview(reason: "turn_interrupted")
         dismissAgentCursor(physicalTakeover: effectivePhysicalTakeover)
         PhysicalInputMonitor.shared.reset()
         responseInFlight = false
@@ -2581,6 +2581,7 @@ public final class DesktopSession {
         cancelAllStreamingInkTexts()
         finishVisualActions(interrupted: true)
         _ = commandExecutor.releaseAllHeldInputs()
+        _ = appSession.invalidatePendingReview(reason: "turn_swapped")
         dismissAgentCursor(physicalTakeover: PhysicalInputMonitor.shared.isInterrupted())
         if let oldPromotedID = activePromotedSpeculativeID {
             activePromotedSpeculativeID = nil
@@ -2828,10 +2829,12 @@ public final class DesktopSession {
         guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering else { return false }
         guard let permit = ExecutionPermit.current else { return true }
         guard !permit.isRevoked else { return false }
-        guard VoiceCommitRisk.requiresBarrier(command, activeModifierFlags: commandExecutor.state.activeModifierFlags)
-        else { return true }
+        let requiresCommit = VoiceCommitRisk.requiresBarrier(command, activeModifierFlags: commandExecutor.state.activeModifierFlags)
+        let isExternalOSAction = Self.externalOSActionCommands.contains(command.kind)
+        let shouldWaitForBlocker = requiresCommit || (isExternalOSAction && permit.blocksAllInteractiveDispatches)
+        guard shouldWaitForBlocker else { return true }
 
-        if permit.isHeld {
+        if permit.blocksDispatch(commit: requiresCommit) {
             let baseline = holdFocusBaseline ?? focusBaseline ?? captureFocusSnapshot()
             guard await permit.waitForCommit(), !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering else {
                 return false
@@ -2845,7 +2848,7 @@ public final class DesktopSession {
             return true
         }
 
-        if focusDriftedDuringVoiceHold {
+        if requiresCommit && focusDriftedDuringVoiceHold {
             abortForFocusChangedDuringSpeech(currentCommand: command)
             return false
         }
@@ -5437,7 +5440,7 @@ public final class DesktopSession {
                 unactedVoiceBuffer.clear()
             }
             if isExternalOSAction || isVisualAction
-                || [.taskActivate, .taskDismiss, .taskFinish, .confirm, .confirmCancel].contains(cmd.kind) {
+                || [.taskActivate, .taskDismiss, .taskFinish, .confirmCancel].contains(cmd.kind) {
                 recordEffect(cmdDescription, isExternalAction: isExternalOSAction, isVisualAction: isVisualAction)
             }
             if isSpotlightHotkey {
@@ -5461,7 +5464,11 @@ public final class DesktopSession {
             if completed.dismissedAnnotation {
                 replyState.dismissedAnnotationInTurn = true
             }
-            replyState.confirmedSummaries.append("\(cmd.kind.rawValue): \(completed.summary)")
+            // Starting a review countdown is NOT a user-approved or completed external command;
+            // pending review status is surfaced separately via `Review:` in the Tier 2 header.
+            if cmd.kind != .confirm {
+                replyState.confirmedSummaries.append("\(cmd.kind.rawValue): \(completed.summary)")
+            }
 
             // Track formal visual on-screen replies (`platter`, `label`, and `ink text1`) for turn completion,
             // narration auto-dismiss dwell selection, conversation notes, EvalRunner, and telemetry.
@@ -6148,6 +6155,7 @@ public final class DesktopSession {
             yieldingResponseGeneration = nil
             executionPermit.revoke()
             executionPermit = ExecutionPermit()
+            _ = appSession.invalidatePendingReview(reason: "voice_steering_redirect")
             focusDriftedDuringVoiceHold = false
             if !voiceHolds.isEmpty {
                 if holdFocusBaseline == nil { holdFocusBaseline = captureFocusSnapshot() }
@@ -6259,6 +6267,7 @@ public final class DesktopSession {
         resetSteering(discardSpeech: false)
         releaseVoiceHolds(discard: false)
         executionPermit = ExecutionPermit()
+        _ = appSession.invalidatePendingReview(reason: "turn_completed")
         hasActiveTurn = false
         responseInFlight = false
         activePromotedSpeculativeID = nil
@@ -6453,6 +6462,7 @@ public final class DesktopSession {
         state.isStreamingAnswer = false
         state.blossomStatus.clearTaskTitle()
         _ = commandExecutor.releaseAllHeldInputs()
+        _ = appSession.invalidatePendingReview(reason: "turn_failed")
         dismissAgentCursor(physicalTakeover: PhysicalInputMonitor.shared.isInterrupted())
         state.lastError = message
         state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
@@ -6499,8 +6509,29 @@ public final class DesktopSession {
             return "\(front.name) (\(front.bundleID))"
         }()
 
-        let reviewSummary: String? = appSession.currentPendingReview.map { rev in
-            String(format: "confirm pending at (%d,%d), %.0fms", Int(rev.screenPoint.x), Int(rev.screenPoint.y), rev.durationMs)
+        let reviewSummary: String? = appSession.evaluatePendingReview().map { rev in
+            switch rev.phase {
+            case .awaitingUser:
+                return String(
+                    format: "confirm pending (%@) at (%d,%d), %.0fms",
+                    rev.mode.rawValue,
+                    Int(rev.screenPoint.x),
+                    Int(rev.screenPoint.y),
+                    rev.durationMs
+                )
+            case .expired:
+                return String(
+                    format: "confirm expired (fail-closed) at (%d,%d); request confirm again or confirm.cancel",
+                    Int(rev.screenPoint.x),
+                    Int(rev.screenPoint.y)
+                )
+            case .elapsed:
+                return String(
+                    format: "confirm elapsed at (%d,%d)",
+                    Int(rev.screenPoint.x),
+                    Int(rev.screenPoint.y)
+                )
+            }
         }
 
         let geometry = frameOverride?.geometry ?? lastCapturedGeometry

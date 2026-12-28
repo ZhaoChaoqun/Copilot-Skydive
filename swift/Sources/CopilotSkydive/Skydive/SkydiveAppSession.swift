@@ -57,24 +57,77 @@ public final class SkydiveAppSession: @unchecked Sendable {
         }
     }
 
+    public enum ActionReviewMode: String, Codable, Equatable, Sendable {
+        case softPacing = "soft_pacing"
+        case hardApproval = "hard_approval"
+    }
+
+    public enum ActionReviewResolution: Equatable, Sendable {
+        case approved(source: String)
+        case cancelled(source: String)
+        case expired
+        case invalidated(reason: String)
+    }
+
+    public struct ActionReviewOutcome: Equatable, Sendable {
+        public let reviewID: UUID
+        public let mode: ActionReviewMode
+        public let resolution: ActionReviewResolution
+        public let resolvedAtMonotonic: Double
+
+        public init(
+            reviewID: UUID,
+            mode: ActionReviewMode,
+            resolution: ActionReviewResolution,
+            resolvedAtMonotonic: Double
+        ) {
+            self.reviewID = reviewID
+            self.mode = mode
+            self.resolution = resolution
+            self.resolvedAtMonotonic = resolvedAtMonotonic
+        }
+    }
+
     public struct PendingConfirmReview: Equatable, Sendable {
+        public enum Phase: String, Codable, Equatable, Sendable {
+            case awaitingUser
+            case elapsed
+            case expired
+        }
+
         public let id: UUID
         public let durationMs: Double
         public let screenPoint: CGPoint
         public let startedAtMonotonic: Double
+        public let mode: ActionReviewMode
+        public var phase: Phase
         public var deadlineMonotonic: Double { startedAtMonotonic + durationMs / 1000.0 }
 
-        public init(id: UUID = UUID(), durationMs: Double, screenPoint: CGPoint, startedAtMonotonic: Double) {
+        public init(
+            id: UUID = UUID(),
+            durationMs: Double,
+            screenPoint: CGPoint,
+            startedAtMonotonic: Double,
+            mode: ActionReviewMode = .hardApproval,
+            phase: Phase = .awaitingUser
+        ) {
             self.id = id
             self.durationMs = durationMs
             self.screenPoint = screenPoint
             self.startedAtMonotonic = startedAtMonotonic
+            self.mode = mode
+            self.phase = phase
+        }
+
+        public func isPastDeadline(at nowMonotonic: Double) -> Bool {
+            nowMonotonic >= deadlineMonotonic
         }
     }
 
     private let lock = NSLock()
     private var tasks: [TaskItem] = []
     private var pendingReview: PendingConfirmReview?
+    private var lastReviewOutcome: ActionReviewOutcome?
     private var lastInspection: Inspection?
     private var lastPicture: Picture?
 
@@ -180,57 +233,190 @@ public final class SkydiveAppSession: @unchecked Sendable {
         lock.withLock { pendingReview }
     }
 
+    public var latestReviewOutcome: ActionReviewOutcome? {
+        lock.withLock { lastReviewOutcome }
+    }
+
     public func startConfirmReview(
         durationMs: Double,
         screenPoint: CGPoint,
+        mode: ActionReviewMode = .hardApproval,
         nowMonotonic: Double = ProcessInfo.processInfo.systemUptime
     ) throws -> PendingConfirmReview {
         guard durationMs.isFinite, durationMs > 0 else {
             throw DesktopControlError.confirmRequiresPositiveDuration
         }
         return try lock.withLock {
-            if pendingReview != nil {
-                throw DesktopControlError.reviewPending
+            if let existing = pendingReview {
+                let isLive = existing.phase == .awaitingUser && !existing.isPastDeadline(at: nowMonotonic)
+                if isLive {
+                    throw DesktopControlError.reviewPending
+                }
+                // Stale/expired/elapsed prior review must not wedge a fresh confirm request.
+                if lastReviewOutcome?.reviewID != existing.id {
+                    let priorResolution: ActionReviewResolution = (existing.mode == .hardApproval)
+                        ? .expired
+                        : .approved(source: "soft_pacing_elapsed")
+                    lastReviewOutcome = ActionReviewOutcome(
+                        reviewID: existing.id,
+                        mode: existing.mode,
+                        resolution: priorResolution,
+                        resolvedAtMonotonic: nowMonotonic
+                    )
+                }
+                pendingReview = nil
             }
             let review = PendingConfirmReview(
                 durationMs: durationMs,
                 screenPoint: screenPoint,
-                startedAtMonotonic: nowMonotonic
+                startedAtMonotonic: nowMonotonic,
+                mode: mode,
+                phase: .awaitingUser
             )
             pendingReview = review
             return review
         }
     }
 
-    /// Guard called before executing interactive desktop commands while a review overlay is still active.
-    public func ensureNoPendingReview(nowMonotonic: Double = ProcessInfo.processInfo.systemUptime) throws {
-        try lock.withLock {
-            guard let review = pendingReview else { return }
-            if nowMonotonic >= review.deadlineMonotonic {
-                pendingReview = nil
-                return
+    /// Evaluates deadline transitions on the active review without silently allowing `.hardApproval`
+    /// execution. Returns the updated review if one remains tracked.
+    @discardableResult
+    public func evaluatePendingReview(
+        nowMonotonic: Double = ProcessInfo.processInfo.systemUptime
+    ) -> PendingConfirmReview? {
+        lock.withLock {
+            guard var review = pendingReview else { return nil }
+            if review.phase == .awaitingUser && review.isPastDeadline(at: nowMonotonic) {
+                switch review.mode {
+                case .hardApproval:
+                    review.phase = .expired
+                    pendingReview = review
+                    lastReviewOutcome = ActionReviewOutcome(
+                        reviewID: review.id,
+                        mode: .hardApproval,
+                        resolution: .expired,
+                        resolvedAtMonotonic: nowMonotonic
+                    )
+                case .softPacing:
+                    review.phase = .elapsed
+                    pendingReview = review
+                }
             }
-            throw DesktopControlError.reviewPending
+            return review
         }
     }
 
-    /// Completes or approves the pending review (e.g. user pressed Tab / clicked, or countdown elapsed).
+    /// Guard called before executing interactive desktop commands while a review is active.
+    /// - `.hardApproval` is strictly fail-closed: expiry transitions to `.expired` and throws
+    ///   `DesktopControlError.reviewExpired` until explicitly cancelled, invalidated, or superseded.
+    /// - `.softPacing` transitions cleanly through `.elapsed` once the countdown finishes.
+    public func ensureNoPendingReview(nowMonotonic: Double = ProcessInfo.processInfo.systemUptime) throws {
+        try lock.withLock {
+            guard var review = pendingReview else { return }
+            switch review.mode {
+            case .hardApproval:
+                if review.phase == .expired || review.isPastDeadline(at: nowMonotonic) {
+                    review.phase = .expired
+                    pendingReview = review
+                    if lastReviewOutcome?.reviewID != review.id {
+                        lastReviewOutcome = ActionReviewOutcome(
+                            reviewID: review.id,
+                            mode: .hardApproval,
+                            resolution: .expired,
+                            resolvedAtMonotonic: nowMonotonic
+                        )
+                    }
+                    throw DesktopControlError.reviewExpired
+                }
+                throw DesktopControlError.reviewPending
+
+            case .softPacing:
+                if review.phase == .elapsed || review.isPastDeadline(at: nowMonotonic) {
+                    pendingReview = nil
+                    lastReviewOutcome = ActionReviewOutcome(
+                        reviewID: review.id,
+                        mode: .softPacing,
+                        resolution: .approved(source: "soft_pacing_elapsed"),
+                        resolvedAtMonotonic: nowMonotonic
+                    )
+                    return
+                }
+                throw DesktopControlError.reviewPending
+            }
+        }
+    }
+
+    /// Explicitly approves the pending review (e.g. user clicked Approve or pressed Tab).
+    /// Fail-closed for expired `.hardApproval` reviews: returns `false` once expired.
     @discardableResult
-    public func approvePendingReview() -> Bool {
+    public func approvePendingReview(
+        source: String = "user",
+        nowMonotonic: Double = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
         lock.withLock {
-            guard pendingReview != nil else { return false }
+            guard var review = pendingReview else { return false }
+            if review.mode == .hardApproval && (review.phase == .expired || review.isPastDeadline(at: nowMonotonic)) {
+                review.phase = .expired
+                pendingReview = review
+                if lastReviewOutcome?.reviewID != review.id {
+                    lastReviewOutcome = ActionReviewOutcome(
+                        reviewID: review.id,
+                        mode: .hardApproval,
+                        resolution: .expired,
+                        resolvedAtMonotonic: nowMonotonic
+                    )
+                }
+                return false
+            }
             pendingReview = nil
+            lastReviewOutcome = ActionReviewOutcome(
+                reviewID: review.id,
+                mode: review.mode,
+                resolution: .approved(source: source),
+                resolvedAtMonotonic: nowMonotonic
+            )
             return true
         }
     }
 
-    /// Cancels the pending review via `confirm cancel`.
+    /// Cancels the pending review via `confirm cancel` or explicit user cancellation.
     @discardableResult
-    public func cancelPendingReview() -> String {
+    public func cancelPendingReview(
+        source: String = "command",
+        nowMonotonic: Double = ProcessInfo.processInfo.systemUptime
+    ) -> String {
         lock.withLock {
-            let had = pendingReview != nil
+            guard let review = pendingReview else {
+                return "No pending review to cancel."
+            }
             pendingReview = nil
-            return had ? "Cancelled pending review." : "No pending review to cancel."
+            lastReviewOutcome = ActionReviewOutcome(
+                reviewID: review.id,
+                mode: review.mode,
+                resolution: .cancelled(source: source),
+                resolvedAtMonotonic: nowMonotonic
+            )
+            return "Cancelled pending review."
+        }
+    }
+
+    /// Invalidates any leftover pending review across turn boundaries (normal completion,
+    /// turn failure, silent turn swap, interruption, or steering redirect).
+    @discardableResult
+    public func invalidatePendingReview(
+        reason: String,
+        nowMonotonic: Double = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        lock.withLock {
+            guard let review = pendingReview else { return false }
+            pendingReview = nil
+            lastReviewOutcome = ActionReviewOutcome(
+                reviewID: review.id,
+                mode: review.mode,
+                resolution: .invalidated(reason: reason),
+                resolvedAtMonotonic: nowMonotonic
+            )
+            return true
         }
     }
 

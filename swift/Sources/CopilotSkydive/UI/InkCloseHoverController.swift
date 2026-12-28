@@ -620,9 +620,11 @@ internal final class InkCloseHoverController {
             )
         )
         DesktopCanvasPanelController.attach(hostingView: closeHost, to: panel)
+        SkydiveOwnWindowRegistry.shared.setWindowNumbers([panel.windowNumber], for: ObjectIdentifier(self))
     }
 
     deinit {
+        SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
         hideTask?.cancel()
         if let monitor = globalMouseMonitor {
             NSEvent.removeMonitor(monitor)
@@ -641,6 +643,7 @@ internal final class InkCloseHoverController {
     internal func show() {
         isShown = true
         applyOverlaySharingType(to: panel)
+        SkydiveOwnWindowRegistry.shared.setWindowNumbers([panel.windowNumber], for: ObjectIdentifier(self))
         syncMonitor()
     }
 

@@ -70,11 +70,13 @@ public final class NotesWindowController {
         win.center()
         hostingView = hosting
         window = win
+        SkydiveOwnWindowRegistry.shared.setWindowNumbers([win.windowNumber], for: ObjectIdentifier(self))
         return win
     }
 
     public func show() {
         let win = ensureWindow()
+        SkydiveOwnWindowRegistry.shared.setWindowNumbers([win.windowNumber], for: ObjectIdentifier(self))
         Task { @MainActor [weak self] in
             await self?.refreshMemoryFromDisk()
         }
@@ -84,6 +86,7 @@ public final class NotesWindowController {
     public func close() { window?.close() }
 
     deinit {
+        SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
         let winRef = window
         if Thread.isMainThread {
             MainActor.assumeIsolated {
@@ -607,18 +610,21 @@ public final class PermissionsWindowController {
         win.center()
         hostingView = hosting
         window = win
+        SkydiveOwnWindowRegistry.shared.setWindowNumbers([win.windowNumber], for: ObjectIdentifier(self))
         return win
     }
 
     public func show() {
         state.refreshPermissions()
         let win = ensureWindow()
+        SkydiveOwnWindowRegistry.shared.setWindowNumbers([win.windowNumber], for: ObjectIdentifier(self))
         orderOverlayPanelKeyOrBack(win, activateApp: true)
     }
 
     public func close() { window?.close() }
 
     deinit {
+        SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
         let winRef = window
         if Thread.isMainThread {
             MainActor.assumeIsolated {

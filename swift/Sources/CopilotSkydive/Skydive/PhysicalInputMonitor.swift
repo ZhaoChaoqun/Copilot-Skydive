@@ -56,6 +56,95 @@ public final class DoubleEscapeDetector: @unchecked Sendable {
     }
 }
 
+/// Thread-safe registry of Copilot Skydive's own interactive auxiliary window numbers
+/// (`ComposerPanel`, `InkCloseHoverController`, `NarrationCapsulePanel`, floating canvases,
+/// glass platters, auxiliary windows, and future `ConfirmReviewHUD`).
+///
+/// Checked by `PhysicalInputMonitor` and `AgentCursorPanelController` so clicking or moving
+/// over our own auxiliary UI never triggers a false physical takeover that kills an active turn.
+public final class SkydiveOwnWindowRegistry: @unchecked Sendable {
+    public static let shared = SkydiveOwnWindowRegistry()
+
+    private let lock = NSLock()
+    private var standaloneWindowNumbers: Set<Int> = []
+    private var windowNumbersByOwner: [ObjectIdentifier: Set<Int>] = [:]
+    private var cachedAllWindowNumbers: Set<Int> = []
+
+    public init() {}
+
+    public func register(windowNumber: Int) {
+        guard windowNumber > 0 else { return }
+        lock.withLock {
+            if standaloneWindowNumbers.insert(windowNumber).inserted {
+                cachedAllWindowNumbers.insert(windowNumber)
+            }
+        }
+    }
+
+    public func unregister(windowNumber: Int) {
+        guard windowNumber > 0 else { return }
+        lock.withLock {
+            var changed = standaloneWindowNumbers.remove(windowNumber) != nil
+            for key in Array(windowNumbersByOwner.keys) {
+                if windowNumbersByOwner[key]?.remove(windowNumber) != nil {
+                    changed = true
+                    if windowNumbersByOwner[key]?.isEmpty == true {
+                        windowNumbersByOwner.removeValue(forKey: key)
+                    }
+                }
+            }
+            if changed {
+                rebuildCacheLocked()
+            }
+        }
+    }
+
+    /// Atomically replaces the registered window numbers for `owner`.
+    /// Passing an empty set unregisters all window numbers previously owned by `owner`.
+    public func setWindowNumbers(_ numbers: Set<Int>, for owner: ObjectIdentifier) {
+        let valid = Set(numbers.filter { $0 > 0 })
+        lock.withLock {
+            let previous = windowNumbersByOwner[owner] ?? []
+            guard previous != valid else { return }
+            if valid.isEmpty {
+                windowNumbersByOwner.removeValue(forKey: owner)
+            } else {
+                windowNumbersByOwner[owner] = valid
+            }
+            rebuildCacheLocked()
+        }
+    }
+
+    public func unregisterAll(for owner: ObjectIdentifier) {
+        setWindowNumbers([], for: owner)
+    }
+
+    public func contains(windowNumber: Int) -> Bool {
+        guard windowNumber > 0 else { return false }
+        return lock.withLock { cachedAllWindowNumbers.contains(windowNumber) }
+    }
+
+    public var registeredWindowNumbers: Set<Int> {
+        lock.withLock { cachedAllWindowNumbers }
+    }
+
+    public func reset() {
+        lock.withLock {
+            standaloneWindowNumbers.removeAll()
+            windowNumbersByOwner.removeAll()
+            cachedAllWindowNumbers.removeAll()
+        }
+    }
+
+    private func rebuildCacheLocked() {
+        var merged = standaloneWindowNumbers
+        for set in windowNumbersByOwner.values {
+            merged.formUnion(set)
+        }
+        cachedAllWindowNumbers = merged
+    }
+}
+
 /// Monitors physical user input interrupts (double-Escape emergency brake, physical mouse takeover,
 /// and programmatic warp filtering so agent/restore warps are never mistaken for user input).
 public final class PhysicalInputMonitor: @unchecked Sendable {
@@ -81,6 +170,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     }
 
     public let escapeDetector: DoubleEscapeDetector
+    public let ownWindowRegistry: SkydiveOwnWindowRegistry
     private let programmaticWarpWindowSeconds: CFAbsoluteTime
     private let programmaticWarpTolerancePoints: CGFloat
     private let physicalMoveDeadbandPoints: CGFloat
@@ -96,11 +186,13 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
 
     public init(
         escapeDetector: DoubleEscapeDetector = DoubleEscapeDetector(),
+        ownWindowRegistry: SkydiveOwnWindowRegistry = .shared,
         programmaticWarpWindowSeconds: CFAbsoluteTime = PhysicalInputMonitor.defaultProgrammaticWarpWindowSeconds,
         programmaticWarpTolerancePoints: CGFloat = PhysicalInputMonitor.defaultProgrammaticWarpTolerancePoints,
         physicalMoveDeadbandPoints: CGFloat = PhysicalInputMonitor.defaultPhysicalMoveDeadbandPoints
     ) {
         self.escapeDetector = escapeDetector
+        self.ownWindowRegistry = ownWindowRegistry
         self.programmaticWarpWindowSeconds = max(0.01, programmaticWarpWindowSeconds)
         self.programmaticWarpTolerancePoints = max(0.0, programmaticWarpTolerancePoints)
         self.physicalMoveDeadbandPoints = max(0.0, physicalMoveDeadbandPoints)
@@ -185,7 +277,8 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     ///   `physicalMoveDeadbandPoints`.
     /// - Zero-delta coordinate events suppress OS warp echoes via `recentProgrammaticWarps` and
     ///   evaluate displacement against `baselineCursorPoint`.
-    /// - Synthetic `VirtualInput` events (`isSyntheticEvent == true`) are always ignored.
+    /// - Synthetic `VirtualInput` events (`isSyntheticEvent == true`) and events targeting a registered
+    ///   own-app auxiliary window (`ownWindowRegistry.contains(windowNumber:)`) are always ignored.
     @discardableResult
     public func recordObservedMouseEvent(
         at point: CGPoint,
@@ -193,9 +286,13 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(),
         isSyntheticEvent: Bool = false,
         deltaX: CGFloat = 0.0,
-        deltaY: CGFloat = 0.0
+        deltaY: CGFloat = 0.0,
+        targetWindowNumber: Int? = nil
     ) -> Bool {
         if isSyntheticEvent { return false }
+        if let windowNumber = targetWindowNumber, ownWindowRegistry.contains(windowNumber: windowNumber) {
+            return false
+        }
         var callback: (@Sendable () -> Void)?
         lock.lock()
         if !isMouseButtonDown {

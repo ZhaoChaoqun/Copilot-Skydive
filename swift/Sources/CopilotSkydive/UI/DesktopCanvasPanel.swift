@@ -180,6 +180,7 @@ public final class DesktopCanvasPanelController {
 
     deinit {
         CaptureVisibleOverlayWindowRegistry.shared.setWindowNumbers([], for: ObjectIdentifier(self))
+        SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
         if let token = workspaceActivationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(token)
         }
@@ -221,6 +222,7 @@ public final class DesktopCanvasPanelController {
     public func hide() {
         isShown = false
         CaptureVisibleOverlayWindowRegistry.shared.setWindowNumbers([], for: ObjectIdentifier(self))
+        SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
         narrationCapsuleController.hide()
         inkCloseController.hide()
         inkOverlayPanel.orderOut(nil)
@@ -525,7 +527,23 @@ public final class DesktopCanvasPanelController {
         }
     }
 
+    private func syncOwnAuxiliaryWindows() {
+        guard isShown else {
+            SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
+            return
+        }
+        var numbers = Set<Int>()
+        for panel in platterPanels.values where panel.windowNumber > 0 {
+            numbers.insert(panel.windowNumber)
+        }
+        for entry in canvasPanels.values where entry.panel.windowNumber > 0 {
+            numbers.insert(entry.panel.windowNumber)
+        }
+        SkydiveOwnWindowRegistry.shared.setWindowNumbers(numbers, for: ObjectIdentifier(self))
+    }
+
     private func syncCaptureWindows() {
+        syncOwnAuxiliaryWindows()
         guard isShown else { return }
         // Boards and glass backings have their own surfaces. Their desktop labels and
         // drawings share the ink window; highlights and click feedback never do.

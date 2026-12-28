@@ -479,11 +479,13 @@ public final class NarrationCapsulePanelController {
             }
         )
         Self.attach(hostingView: NSHostingView(rootView: closeView), to: closePanel)
+        SkydiveOwnWindowRegistry.shared.setWindowNumbers([closePanel.windowNumber], for: ObjectIdentifier(self))
 
         bindState()
     }
 
     deinit {
+        SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
         scheduleTask?.cancel()
         hoverLeaveGraceTask?.cancel()
         if let monitor = globalMouseMonitor {
@@ -535,6 +537,7 @@ public final class NarrationCapsulePanelController {
         isHostShown = true
         applyOverlaySharingType(to: panel)
         applyOverlaySharingType(to: closeButtonPanel)
+        SkydiveOwnWindowRegistry.shared.setWindowNumbers([closeButtonPanel.windowNumber], for: ObjectIdentifier(self))
         syncFromAppState()
     }
 
