@@ -128,8 +128,11 @@ public final class DesktopCanvasPanelController {
         platterPanels[id]
     }
 
-    internal func dismissInkCloseTargetForTesting(_ target: InkCloseTarget, displayID: CGDirectDisplayID? = nil) {
-        inkCloseController.dismiss(target, displayID: displayID)
+    internal func dismissInkCloseTargetForTesting(_ target: InkCloseTarget) {
+        if !isShown && inkCloseController.activeTargetForTesting == nil {
+            inkCloseController.setActiveTargetForTesting(target, displayID: state.activeCapturedDisplayID)
+        }
+        inkCloseController.dismiss(target)
     }
 
     internal var activeInkCloseTargetForTesting: InkCloseTarget? {

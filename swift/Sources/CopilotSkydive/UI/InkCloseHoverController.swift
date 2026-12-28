@@ -714,8 +714,9 @@ internal final class InkCloseHoverController {
             return platters.contains(where: { $0.id == id })
         case .inkCluster(let key, _, _, _):
             return InkCloseHitTester.inkClusters(from: shapes).contains(where: { $0.key == key })
-        case .shapeGroup(let key, _, _):
-            return shapes.contains(where: { !InkCloseHitTester.isSpatialInkStroke($0) && InkCloseHitTester.clusterKey(for: $0) == key })
+        case .shapeGroup(let key, let ids, _):
+            let idSet = Set(ids)
+            return shapes.contains(where: { idSet.contains($0.id) || InkCloseHitTester.clusterKey(for: $0) == key })
         }
     }
 
@@ -759,13 +760,16 @@ internal final class InkCloseHoverController {
         syncOwnAuxiliaryWindow()
     }
 
-    internal func dismiss(_ target: InkCloseTarget, displayID overrideDisplayID: CGDirectDisplayID? = nil) {
-        let boundDisplayID = overrideDisplayID ?? model.targetDisplayID
-        guard isTargetStillLiveOnDesktop(target, displayID: boundDisplayID) else {
+    internal func dismiss(_ target: InkCloseTarget) {
+        let currentDisplayID = state.activeCapturedDisplayID
+        guard let liveTarget = model.target,
+              liveTarget == target,
+              (currentDisplayID == 0 || (model.targetDisplayID != 0 && model.targetDisplayID == currentDisplayID)),
+              isTargetStillLiveOnDesktop(target, displayID: model.targetDisplayID) else {
             hideImmediately()
             return
         }
-        let effectiveDisplayID = boundDisplayID != 0 ? boundDisplayID : state.activeCapturedDisplayID
+        let effectiveDisplayID = model.targetDisplayID
         switch target {
         case .inkCluster(_, let ids, _, _), .shapeGroup(_, let ids, _):
             let uuidSet = Set(ids)
@@ -945,6 +949,7 @@ internal final class InkCloseHoverController {
                     self.panel.orderOut(nil)
                     self.panel.alphaValue = 1.0
                     self.model.target = nil
+                    self.model.targetDisplayID = 0
                     self.syncOwnAuxiliaryWindow()
                 }
             })

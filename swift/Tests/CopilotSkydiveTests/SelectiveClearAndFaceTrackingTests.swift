@@ -1376,20 +1376,28 @@ final class SelectiveClearAndFaceTrackingTests: XCTestCase {
         XCTAssertNotNil(panel.activeInkCloseTargetForTesting)
 
         // Switch to Display B (which ALSO has `shared_tag`!): Display A's hover target must invalidate
-        // AND a stale dismiss carrying Display A's target/displayID must NEVER delete Display B's `shared_tag`!
+        // AND a late default production `dismiss(oldTarget)` (with targetDisplayID reset to 0, no manual displayID)
+        // must NEVER fall back to Display B or delete Display B's `shared_tag`!
+        let oldDisplayATarget = InkCloseTarget.label(id: "shared_tag", bounds: CGRect(x: 400, y: 180, width: 120, height: 30))
         frameBox.value = frameB
         _ = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
         panel.syncInkCloseMonitorForTesting()
         XCTAssertNil(panel.activeInkCloseTargetForTesting, "Display switch must invalidate Display A's hover target even when Display B has same-named item")
 
-        panel.dismissInkCloseTargetForTesting(
-            .label(id: "shared_tag", bounds: CGRect(x: 400, y: 180, width: 120, height: 30)),
-            displayID: displayA
-        )
+        panel.dismissInkCloseTargetForTesting(oldDisplayATarget)
         XCTAssertTrue(
             session.drawingOverlay.drawings(forDisplay: displayB).contains(where: { $0.id == "shared_tag" }),
-            "Stale Display A hover dismissal must NEVER delete Display B's identically named annotation"
+            "Late production dismiss(oldTarget) after targetDisplayID reset to 0 must NEVER fall back to Display B"
         )
+        XCTAssertTrue(state.visibleDesktopLabels.contains(where: { $0.id == "shared_tag" && $0.displayID == displayB }))
+
+        // Also verify even when `model.target` is still bound to Display A (or unset displayID 0) on Display B,
+        // default `dismiss(oldDisplayATarget)` refuses to touch Display B's `shared_tag`.
+        panel.setInkCloseTargetForTesting(oldDisplayATarget, displayID: displayA)
+        panel.dismissInkCloseTargetForTesting(oldDisplayATarget)
+        panel.setInkCloseTargetForTesting(oldDisplayATarget, displayID: 0)
+        panel.dismissInkCloseTargetForTesting(oldDisplayATarget)
+        XCTAssertTrue(session.drawingOverlay.drawings(forDisplay: displayB).contains(where: { $0.id == "shared_tag" }))
         XCTAssertTrue(state.visibleDesktopLabels.contains(where: { $0.id == "shared_tag" && $0.displayID == displayB }))
     }
 
