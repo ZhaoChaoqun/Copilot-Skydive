@@ -43,9 +43,10 @@ public final class MenuBarController: NSObject {
         alert.alertStyle = .warning
         alert.messageText = "重置引导与系统权限（TCC）？"
         alert.informativeText = "将重置 Copilot Skydive 的首次引导状态，并通过 macOS tccutil 清除当前应用的所有系统权限记录，随后自动重新打开应用以重新授权。"
-        alert.addButton(withTitle: "重置并重启")
         alert.addButton(withTitle: "取消")
-        return alert.runModal() == .alertFirstButtonReturn
+        let resetButton = alert.addButton(withTitle: "重置并重启")
+        resetButton.hasDestructiveAction = true
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     @MainActor

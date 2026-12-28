@@ -47,6 +47,8 @@ public struct SkydiveOnboardingView: View {
             microphoneView(palette: palette)
         case .ready:
             readyView(palette: palette)
+        case .verifying:
+            verifyingView(palette: palette)
         case .recovery(let missing):
             recoveryView(missing: missing, palette: palette)
         case .running:
@@ -60,7 +62,8 @@ public struct SkydiveOnboardingView: View {
         assessment: InstallLocationAssessment,
         palette: GlassPalette
     ) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let installedReady = coordinator.installedApplicationsCopyPath != nil
+        return VStack(alignment: .leading, spacing: 14) {
             headerBadge(systemName: "folder.badge.gearshape", color: palette.accentAmber, palette: palette)
 
             Text("请先将 Copilot Skydive 移至「应用程序」文件夹")
@@ -88,28 +91,57 @@ public struct SkydiveOnboardingView: View {
                         .strokeBorder(palette.controlBorder, lineWidth: 1)
                 )
 
+            if let notice = coordinator.installHandoffNotice {
+                recoveryCallout(message: notice, palette: palette)
+            }
+
             Spacer()
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Button("在 Finder 中显示") {
                     let url = URL(fileURLWithPath: assessment.bundlePath)
                     NSWorkspace.shared.activateFileViewerSelecting([url])
                 }
                 .buttonStyle(.bordered)
 
-                Button("打开「应用程序」文件夹") {
+                Button("打开「应用程序」") {
                     NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications", isDirectory: true))
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
 
                 Spacer()
 
-                Button("重新检测") {
-                    coordinator.recheckInstallLocation()
+                if installedReady {
+                    Button("从「应用程序」重新打开") {
+                        _ = coordinator.relaunchFromInstalledApplicationsCopy()
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else {
+                    Button("从「应用程序」重新打开") {
+                        _ = coordinator.relaunchFromInstalledApplicationsCopy()
+                    }
+                    .buttonStyle(.bordered)
                 }
-                .buttonStyle(.bordered)
             }
         }
+    }
+
+    private func verifyingView(palette: GlassPalette) -> some View {
+        VStack(alignment: .center, spacing: 14) {
+            Spacer()
+            ProgressView()
+                .controlSize(.large)
+            Text("正在验证屏幕录制权限…")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(palette.primaryText)
+            Text("正在确认系统屏幕录制授权有效，验证通过后将自动进入 Copilot Skydive。")
+                .font(.system(size: 12.5))
+                .foregroundStyle(palette.secondaryText)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 360)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func installLocationExplanation(for assessment: InstallLocationAssessment) -> String {

@@ -12,6 +12,7 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
         case screenRestartPending
         case microphone
         case ready
+        case verifying
         case running
         case recovery(missing: Set<PermissionKind>)
     }
@@ -23,6 +24,8 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
 
     public nonisolated static let staleScreenRecordingRecoveryMessage =
         "检查系统设置「屏幕与系统音频录制」中勾选的是否为当前这份 Copilot Skydive 副本；若仍被拦截，请退出并重新打开，或使用菜单栏「重置引导与系统权限」。"
+    public nonisolated static let unavailableScreenRecordingRecoveryMessage =
+        "当前未能完成屏幕录制实时画面验证（可能无可用显示器或 ScreenCaptureKit 暂时不可用）。请确认显示器与权限后点击「重新检查」。"
 
     @Published public private(set) var step: OnboardingStep = .welcome
     @Published public private(set) var permissions: PermissionStatus
@@ -31,12 +34,16 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
     @Published public private(set) var screenCaptureVerified: Bool = false
     @Published public private(set) var screenCaptureRecoveryMessage: String? = nil
     @Published public private(set) var lastScreenCaptureErrorCode: Int? = nil
+    @Published public private(set) var installHandoffNotice: String? = nil
     @Published public private(set) var microphoneAuthStatus: AVAuthorizationStatus
     @Published public private(set) var voiceSkippedForTextOnly: Bool = false
     @Published public private(set) var autoScreenRelaunchCount: Int = 0
     @Published public private(set) var didOpenScreenRecordingSettings: Bool = false
     @Published public private(set) var didOpenAccessibilitySettings: Bool = false
     @Published public private(set) var macOSEra: MacOSPermissionEra
+    public private(set) var isOnboardingBypassed: Bool = false
+    public private(set) var onboardingGeneration: UInt64 = 0
+    public private(set) var verificationGeneration: UInt64 = 0
 
     public let config: EnvConfig
     public let settingsCoordinator: SystemSettingsAccessCoordinator
@@ -45,6 +52,7 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
     public var onPresentOnboarding: (() -> Void)?
     public var onBecameRunning: (() -> Void)?
     public var onAccessibilityGranted: (() -> Void)?
+    public var onMicrophoneRevoked: (() -> Void)?
     public var onRevocationStopActiveWork: (() -> Void)?
 
     private let state: AppState
@@ -53,8 +61,10 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
     private let microphoneAuthStatusProvider: @MainActor () -> AVAuthorizationStatus
     private let microphoneRequester: @Sendable () async -> Bool
     private let installLocationProvider: @MainActor () -> InstallLocationAssessment
+    private let installedApplicationPathProvider: @MainActor () -> String?
     private let liveScreenCaptureVerifier: @Sendable () async -> ScreenCaptureVerificationResult
     private let relauncher: @MainActor (PermissionRelauncher.RelaunchAction) -> Bool
+    private var isShutdown: Bool = false
 
     public init(
         state: AppState,
@@ -71,6 +81,9 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
         },
         installLocationProvider: @escaping @MainActor () -> InstallLocationAssessment = {
             SkydivePermissions.assessInstallLocation()
+        },
+        installedApplicationPathProvider: @escaping @MainActor () -> String? = {
+            InstallLocationAssessment.installedApplicationPath()
         },
         liveScreenCaptureVerifier: @escaping @Sendable () async -> ScreenCaptureVerificationResult = {
             await SkydivePermissions.verifyLiveScreenCapture()
@@ -89,6 +102,7 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
         self.microphoneAuthStatusProvider = microphoneAuthStatusProvider
         self.microphoneRequester = microphoneRequester
         self.installLocationProvider = installLocationProvider
+        self.installedApplicationPathProvider = installedApplicationPathProvider
         self.liveScreenCaptureVerifier = liveScreenCaptureVerifier
         self.relauncher = relauncher
 
@@ -122,6 +136,8 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
     }
 
     public func shutdown() {
+        isShutdown = true
+        advanceOnboardingGeneration()
         monitor.stop()
         settingsCoordinator.stopGuiding()
     }
@@ -135,11 +151,15 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
     }
 
     public var isOnboardingBlockingActive: Bool {
-        isOnboardingPresented && step != .running
+        step != .running
     }
 
     public var voiceHotkeyDisplayLabel: String {
         config.voiceHotkeyDisplayLabel
+    }
+
+    public var installedApplicationsCopyPath: String? {
+        installedApplicationPathProvider()
     }
 
     /// Highlights Screen Recording first when both desktop permissions are missing because it may need a relaunch,
@@ -155,15 +175,35 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
         return nil
     }
 
+    // MARK: - Generation Helpers
+
+    private func advanceOnboardingGeneration() {
+        onboardingGeneration &+= 1
+        invalidateScreenVerification()
+    }
+
+    private func invalidateScreenVerification() {
+        verificationGeneration &+= 1
+        isVerifyingScreenCapture = false
+        screenCaptureVerified = false
+    }
+
     // MARK: - Startup Entry Point
 
     public func start(launchContext: PermissionRelauncher.LaunchContext = .parse()) {
+        isShutdown = false
+        advanceOnboardingGeneration()
+        installHandoffNotice = nil
+        screenCaptureRecoveryMessage = nil
+        lastScreenCaptureErrorCode = nil
+
         let currentStatus = statusProvider()
         permissions = currentStatus
         microphoneAuthStatus = microphoneAuthStatusProvider()
         state.permissions = currentStatus
 
         if launchContext.shouldSkipOnboarding {
+            isOnboardingBypassed = true
             screenCaptureVerified = currentStatus.screenRecording
             step = .running
             isOnboardingPresented = false
@@ -172,6 +212,8 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
             onBecameRunning?()
             return
         }
+
+        isOnboardingBypassed = false
 
         let location = installLocationProvider()
         if location.requiresMoveToApplications {
@@ -202,13 +244,14 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
 
         if hasCompletedOnboarding {
             if currentStatus.canControlDesktop {
-                screenCaptureVerified = true
-                step = .running
+                // Returning users MUST pass live 1-frame capture verification in `.verifying`
+                // before transitioning to `.running` or warming up `ScreenCaptureManager`.
+                screenCaptureVerified = false
+                step = .verifying
                 isOnboardingPresented = false
                 monitor.switchToRunningMonitor()
-                onBecameRunning?()
                 Task { @MainActor [weak self] in
-                    await self?.verifyScreenCaptureWhileRunning()
+                    await self?.verifyReturningUserScreenCapture()
                 }
             } else {
                 screenCaptureVerified = false
@@ -234,12 +277,35 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
     // MARK: - User Actions
 
     public func recheckInstallLocation() {
+        installHandoffNotice = nil
         let location = installLocationProvider()
         if location.requiresMoveToApplications {
             step = .installLocationRequired(location)
             return
         }
         start(launchContext: PermissionRelauncher.LaunchContext(isAfterTCCRestart: false, shouldSkipOnboarding: false))
+    }
+
+    /// Launches the copy already installed under `/Applications` (or `~/Applications`) and quits
+    /// the current DMG / AppTranslocation copy cleanly so the installed copy never bounces back.
+    @discardableResult
+    public func relaunchFromInstalledApplicationsCopy() -> Bool {
+        guard let installedPath = installedApplicationPathProvider() else {
+            installHandoffNotice = "未在「应用程序」中找到 Copilot Skydive.app，请先将应用拖入「应用程序」文件夹。"
+            return false
+        }
+        installHandoffNotice = nil
+        settingsCoordinator.stopGuiding()
+        let wasPolling = monitor.isOnboardingPollingActive
+        monitor.stop()
+        let launched = relauncher(.launchInstalledApp(targetPath: installedPath))
+        if !launched {
+            installHandoffNotice = "无法启动「应用程序」中的 Copilot Skydive.app，请退出当前窗口后手动从「应用程序」打开。"
+            if wasPolling {
+                monitor.startOnboardingPolling()
+            }
+        }
+        return launched
     }
 
     public func beginSetup() {
@@ -285,10 +351,11 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
 
     /// Triggers Screen Recording relaunch capped at 1 automatic attempt per onboarding flow.
     /// Set `manualOverride = true` only for explicit user clicks inside `.recovery` guidance.
+    /// Rolls back persisted UserDefaults and restores monitor polling if helper launch fails.
     @discardableResult
     public func requestScreenPermissionRelaunch(manualOverride: Bool = false) -> Bool {
         if !manualOverride && autoScreenRelaunchCount >= Self.maxAutoScreenRelaunches {
-            screenCaptureVerified = false
+            invalidateScreenVerification()
             screenCaptureRecoveryMessage = Self.staleScreenRecordingRecoveryMessage
             var missing = permissions.missingDesktopPermissions
             missing.insert(.screenRecording)
@@ -297,11 +364,30 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
             return false
         }
 
-        autoScreenRelaunchCount = max(autoScreenRelaunchCount + 1, Self.maxAutoScreenRelaunches)
+        let previousCount = autoScreenRelaunchCount
+        let previousPendingValue = userDefaults.object(forKey: Self.pendingScreenRestartKey)
+        let previousStoredCount = userDefaults.object(forKey: Self.screenRestartAttemptCountKey)
+
+        let nextCount = max(previousCount + 1, Self.maxAutoScreenRelaunches)
+        autoScreenRelaunchCount = nextCount
         userDefaults.set(true, forKey: Self.pendingScreenRestartKey)
-        userDefaults.set(autoScreenRelaunchCount, forKey: Self.screenRestartAttemptCountKey)
+        userDefaults.set(nextCount, forKey: Self.screenRestartAttemptCountKey)
         settingsCoordinator.stopGuiding()
-        return relauncher(.screenPermission)
+
+        let launched = relauncher(.screenPermission)
+        if launched {
+            advanceOnboardingGeneration()
+            return true
+        }
+
+        // Roll back persisted state cleanly if Process.run() failed.
+        autoScreenRelaunchCount = previousCount
+        restoreUserDefaultsValue(previousPendingValue, forKey: Self.pendingScreenRestartKey)
+        restoreUserDefaultsValue(previousStoredCount, forKey: Self.screenRestartAttemptCountKey)
+        if step != .running {
+            monitor.startOnboardingPolling()
+        }
+        return false
     }
 
     public func requestMicrophonePermission() async {
@@ -321,7 +407,9 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
             }
 
         case .notDetermined:
+            let capturedGen = onboardingGeneration
             let granted = await microphoneRequester()
+            guard !isShutdown, onboardingGeneration == capturedGen else { return }
             microphoneAuthStatus = microphoneAuthStatusProvider()
             var updated = statusProvider()
             if granted {
@@ -354,8 +442,12 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
     }
 
     public func completeOnboarding() {
-        guard permissions.canControlDesktop, screenCaptureVerified else {
-            var missing = permissions.missingDesktopPermissions
+        let latest = statusProvider()
+        permissions = latest
+        state.permissions = latest
+        guard latest.canControlDesktop, screenCaptureVerified else {
+            invalidateScreenVerification()
+            var missing = latest.missingDesktopPermissions
             if !screenCaptureVerified {
                 missing.insert(.screenRecording)
             }
@@ -375,6 +467,12 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
 
     public func refreshPermissionsNow() {
         _ = monitor.pollNow(force: true)
+        if step == .verifying {
+            Task { @MainActor [weak self] in
+                await self?.verifyReturningUserScreenCapture()
+            }
+            return
+        }
         if permissions.screenRecording && !screenCaptureVerified && step != .welcome && step != .ready {
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -392,7 +490,7 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
         microphoneAuthStatus = microphoneAuthStatusProvider()
         state.permissions = currentStatus
 
-        if step == .running && !currentStatus.canControlDesktop {
+        if !isOnboardingBypassed && step == .running && !currentStatus.canControlDesktop {
             enterRecoveryForRevocation(
                 missing: currentStatus.missingDesktopPermissions,
                 recoveryMessage: nil
@@ -400,7 +498,7 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
             return
         }
 
-        if step != .running {
+        if step != .running && step != .verifying {
             monitor.startOnboardingPolling()
         }
         presentOnboardingWindow()
@@ -408,22 +506,24 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
 
     public func handleWindowClosed() {
         settingsCoordinator.stopGuiding()
-        if step == .running {
+        if step == .running || step == .verifying {
             isOnboardingPresented = false
         }
     }
 
     /// Resets onboarding completion state WITHOUT touching macOS TCC grants.
     public func resetOnboardingOnly() {
+        isOnboardingBypassed = false
+        advanceOnboardingGeneration()
         userDefaults.removeObject(forKey: Self.onboardingCompletedKey)
         userDefaults.removeObject(forKey: Self.pendingScreenRestartKey)
         userDefaults.removeObject(forKey: Self.screenRestartAttemptCountKey)
         autoScreenRelaunchCount = 0
         didOpenScreenRecordingSettings = false
         didOpenAccessibilitySettings = false
-        screenCaptureVerified = false
         screenCaptureRecoveryMessage = nil
         lastScreenCaptureErrorCode = nil
+        installHandoffNotice = nil
         voiceSkippedForTextOnly = false
         settingsCoordinator.resetPromptHistory()
         settingsCoordinator.stopGuiding()
@@ -435,27 +535,71 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
     }
 
     /// Invoked ONLY after explicit user confirmation from the MenuBar support submenu.
+    /// Rolls back persisted defaults and restores monitor polling if helper launch fails.
     @discardableResult
     public func resetOnboardingAndSystemTCC() -> Bool {
+        let previousCompleted = userDefaults.object(forKey: Self.onboardingCompletedKey)
+        let previousPending = userDefaults.object(forKey: Self.pendingScreenRestartKey)
+        let previousCount = userDefaults.object(forKey: Self.screenRestartAttemptCountKey)
+        let previousStep = step
+
         userDefaults.removeObject(forKey: Self.onboardingCompletedKey)
         userDefaults.removeObject(forKey: Self.pendingScreenRestartKey)
         userDefaults.removeObject(forKey: Self.screenRestartAttemptCountKey)
         settingsCoordinator.stopGuiding()
         monitor.stop()
-        return relauncher(.resetOnboardingAndTCC)
+
+        let launched = relauncher(.resetOnboardingAndTCC)
+        if launched {
+            advanceOnboardingGeneration()
+            return true
+        }
+
+        // Roll back persisted keys and restore monitor if relaunch failed.
+        restoreUserDefaultsValue(previousCompleted, forKey: Self.onboardingCompletedKey)
+        restoreUserDefaultsValue(previousPending, forKey: Self.pendingScreenRestartKey)
+        restoreUserDefaultsValue(previousCount, forKey: Self.screenRestartAttemptCountKey)
+        if previousStep == .running {
+            monitor.switchToRunningMonitor()
+        } else if !isOnboardingBypassed {
+            monitor.startOnboardingPolling()
+        }
+        return false
+    }
+
+    private func restoreUserDefaultsValue(_ value: Any?, forKey key: String) {
+        if let value {
+            userDefaults.set(value, forKey: key)
+        } else {
+            userDefaults.removeObject(forKey: key)
+        }
     }
 
     // MARK: - Runtime Revocation & Live Screen Capture Verification
 
     public func handleRuntimePermissionFailure(kind: PermissionKind, errorCode: Int? = nil) {
-        guard kind != .microphone else { return }
-        if kind == .screenRecording {
-            screenCaptureVerified = false
-            lastScreenCaptureErrorCode = errorCode
-        }
         let currentStatus = statusProvider()
         permissions = currentStatus
+        microphoneAuthStatus = microphoneAuthStatusProvider()
         state.permissions = currentStatus
+
+        if kind == .microphone {
+            onMicrophoneRevoked?()
+            return
+        }
+
+        if kind == .screenRecording {
+            invalidateScreenVerification()
+            lastScreenCaptureErrorCode = errorCode
+        }
+
+        if isOnboardingBypassed {
+            TelemetryLogger.shared.logError(
+                "Permission failure (\(kind.rawValue), code: \(errorCode.map(String.init) ?? "none")) observed while onboarding is bypassed",
+                context: "permissions_bypass"
+            )
+            return
+        }
 
         var missing = currentStatus.missingDesktopPermissions
         missing.insert(kind)
@@ -465,26 +609,68 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
         enterRecoveryForRevocation(missing: missing, recoveryMessage: message)
     }
 
-    public func verifyScreenCaptureWhileRunning() async {
-        guard step == .running else { return }
+    /// Blocking live verification for returning users before `.running` and before `ScreenCaptureManager.warmUp()`.
+    public func verifyReturningUserScreenCapture() async {
+        guard !isShutdown, !isOnboardingBypassed, step == .verifying else { return }
+        guard !isVerifyingScreenCapture else { return }
+
+        let capturedOnboardingGen = onboardingGeneration
+        let capturedVerificationGen = verificationGeneration
+        isVerifyingScreenCapture = true
+
         let result = await liveScreenCaptureVerifier()
-        guard step == .running else { return }
+
+        guard !isShutdown,
+              onboardingGeneration == capturedOnboardingGen,
+              verificationGeneration == capturedVerificationGen,
+              step == .verifying else {
+            return
+        }
+        isVerifyingScreenCapture = false
+
+        let latestStatus = statusProvider()
+        permissions = latestStatus
+        microphoneAuthStatus = microphoneAuthStatusProvider()
+        state.permissions = latestStatus
+
+        guard latestStatus.canControlDesktop else {
+            invalidateScreenVerification()
+            enterRecoveryForRevocation(
+                missing: latestStatus.missingDesktopPermissions,
+                recoveryMessage: nil
+            )
+            return
+        }
+
         switch result {
         case .verified:
             screenCaptureVerified = true
             screenCaptureRecoveryMessage = nil
             lastScreenCaptureErrorCode = nil
+            step = .running
+            isOnboardingPresented = false
+            monitor.switchToRunningMonitor()
+            onBecameRunning?()
+
         case .denied(let code):
-            screenCaptureVerified = false
+            invalidateScreenVerification()
             lastScreenCaptureErrorCode = code
-            var missing = permissions.missingDesktopPermissions
+            var missing = latestStatus.missingDesktopPermissions
             missing.insert(.screenRecording)
             enterRecoveryForRevocation(
                 missing: missing,
                 recoveryMessage: Self.staleScreenRecordingRecoveryMessage
             )
+
         case .noDisplay, .unavailable:
-            break
+            // Do NOT falsely mark screenCaptureVerified = true or enter `.running`.
+            invalidateScreenVerification()
+            var missing = latestStatus.missingDesktopPermissions
+            missing.insert(.screenRecording)
+            enterRecoveryForRevocation(
+                missing: missing,
+                recoveryMessage: Self.unavailableScreenRecordingRecoveryMessage
+            )
         }
     }
 
@@ -492,8 +678,9 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
         afterRestart: Bool,
         preflightWasAlreadyGranted: Bool = false
     ) async {
+        guard !isShutdown, !isOnboardingBypassed else { return }
         guard permissions.screenRecording else {
-            screenCaptureVerified = false
+            invalidateScreenVerification()
             if case .recovery = step {
                 step = .recovery(missing: permissions.missingDesktopPermissions)
             }
@@ -501,10 +688,33 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
         }
         guard !isVerifyingScreenCapture else { return }
 
+        let capturedOnboardingGen = onboardingGeneration
+        let capturedVerificationGen = verificationGeneration
         isVerifyingScreenCapture = true
-        defer { isVerifyingScreenCapture = false }
 
         let result = await liveScreenCaptureVerifier()
+
+        guard !isShutdown,
+              onboardingGeneration == capturedOnboardingGen,
+              verificationGeneration == capturedVerificationGen else {
+            return
+        }
+        isVerifyingScreenCapture = false
+
+        let latestStatus = statusProvider()
+        permissions = latestStatus
+        microphoneAuthStatus = microphoneAuthStatusProvider()
+        state.permissions = latestStatus
+
+        guard latestStatus.screenRecording else {
+            invalidateScreenVerification()
+            let missing = latestStatus.missingDesktopPermissions
+            if case .recovery = step {
+                step = .recovery(missing: missing.isEmpty ? [.screenRecording] : missing)
+            }
+            return
+        }
+
         switch result {
         case .verified:
             screenCaptureVerified = true
@@ -514,13 +724,13 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
             advanceAfterDesktopPermissionChange(fromRecoveryOrRestart: afterRestart || isRecoveryStep)
 
         case .denied(let errorCode):
-            screenCaptureVerified = false
+            invalidateScreenVerification()
             lastScreenCaptureErrorCode = errorCode
             if afterRestart
                 || autoScreenRelaunchCount >= Self.maxAutoScreenRelaunches
                 || preflightWasAlreadyGranted {
                 screenCaptureRecoveryMessage = Self.staleScreenRecordingRecoveryMessage
-                var missing = permissions.missingDesktopPermissions
+                var missing = latestStatus.missingDesktopPermissions
                 missing.insert(.screenRecording)
                 step = .recovery(missing: missing)
             } else {
@@ -529,9 +739,9 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
             }
 
         case .noDisplay, .unavailable:
-            screenCaptureVerified = false
-            screenCaptureRecoveryMessage = Self.staleScreenRecordingRecoveryMessage
-            var missing = permissions.missingDesktopPermissions
+            invalidateScreenVerification()
+            screenCaptureRecoveryMessage = Self.unavailableScreenRecordingRecoveryMessage
+            var missing = latestStatus.missingDesktopPermissions
             missing.insert(.screenRecording)
             step = .recovery(missing: missing)
         }
@@ -551,11 +761,37 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
         }
 
         let screenPreflightFlippedOn = !previousStatus.screenRecording && newStatus.screenRecording
+        let screenWasRevoked = previousStatus.screenRecording && !newStatus.screenRecording
+        let micWasRevoked = previousStatus.microphone && !newStatus.microphone
+
+        if screenWasRevoked {
+            invalidateScreenVerification()
+        }
+
+        if isOnboardingBypassed {
+            if micWasRevoked {
+                onMicrophoneRevoked?()
+            }
+            return
+        }
 
         switch step {
         case .running:
             if !newStatus.canControlDesktop {
-                screenCaptureVerified = newStatus.screenRecording ? screenCaptureVerified : false
+                if !newStatus.screenRecording {
+                    invalidateScreenVerification()
+                }
+                enterRecoveryForRevocation(
+                    missing: newStatus.missingDesktopPermissions,
+                    recoveryMessage: nil
+                )
+            } else if micWasRevoked {
+                onMicrophoneRevoked?()
+            }
+
+        case .verifying:
+            if !newStatus.canControlDesktop {
+                invalidateScreenVerification()
                 enterRecoveryForRevocation(
                     missing: newStatus.missingDesktopPermissions,
                     recoveryMessage: nil
@@ -564,7 +800,7 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
 
         case .corePermissions:
             if !newStatus.screenRecording {
-                screenCaptureVerified = false
+                invalidateScreenVerification()
                 return
             }
             if !screenCaptureVerified {
@@ -583,13 +819,13 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
 
         case .screenRestartPending:
             if !newStatus.screenRecording {
-                screenCaptureVerified = false
+                invalidateScreenVerification()
                 step = .corePermissions
             }
 
         case .recovery:
             if !newStatus.screenRecording {
-                screenCaptureVerified = false
+                invalidateScreenVerification()
                 let missing = newStatus.missingDesktopPermissions
                 if !missing.isEmpty {
                     step = .recovery(missing: missing)
@@ -617,13 +853,34 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
             }
 
         case .microphone:
+            if !newStatus.canControlDesktop {
+                if !newStatus.screenRecording {
+                    invalidateScreenVerification()
+                }
+                step = .recovery(missing: newStatus.missingDesktopPermissions)
+                monitor.startOnboardingPolling()
+                return
+            }
             if newStatus.microphone {
                 voiceSkippedForTextOnly = false
                 settingsCoordinator.stopGuiding()
                 step = .ready
             }
 
-        case .installLocationRequired, .welcome, .ready:
+        case .ready:
+            if !newStatus.canControlDesktop {
+                if !newStatus.screenRecording {
+                    invalidateScreenVerification()
+                }
+                step = .recovery(missing: newStatus.missingDesktopPermissions)
+                monitor.startOnboardingPolling()
+                return
+            }
+            if micWasRevoked {
+                onMicrophoneRevoked?()
+            }
+
+        case .installLocationRequired, .welcome:
             break
         }
     }
@@ -668,6 +925,7 @@ public final class PermissionOnboardingCoordinator: ObservableObject {
         missing: Set<PermissionKind>,
         recoveryMessage: String?
     ) {
+        guard !isOnboardingBypassed else { return }
         onRevocationStopActiveWork?()
         settingsCoordinator.stopGuiding()
         screenCaptureRecoveryMessage = recoveryMessage

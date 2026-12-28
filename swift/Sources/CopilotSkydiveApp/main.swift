@@ -50,7 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if !isQAMode && demoVariant == nil {
-            if !PermissionRelauncher.enforceSingleInstance(isAfterTCCRestart: launchContext.isAfterTCCRestart) {
+            if !PermissionRelauncher.enforceSingleInstance() {
                 NSApp.terminate(nil)
                 return
             }
@@ -91,12 +91,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.composerPanel.show()
             self.canvasPanel.show()
             self.canvasPanel.alignToActiveScreen()
-            if self.state.permissions.screenRecording {
+            if self.onboardingCoordinator.screenCaptureVerified || (self.onboardingCoordinator.isOnboardingBypassed && self.state.permissions.screenRecording) {
                 ScreenCaptureManager.shared.warmUp()
             }
         }
         onboardingCoordinator.onAccessibilityGranted = { [weak self] in
             self?.menuBar?.refreshHotKeyTapIfNeeded()
+        }
+        onboardingCoordinator.onMicrophoneRevoked = { [weak self] in
+            guard let self else { return }
+            if self.state.isVoiceActive {
+                self.session.stopVoiceSession(playCue: false)
+            }
         }
         onboardingCoordinator.onRevocationStopActiveWork = { [weak self] in
             guard let self else { return }

@@ -65,14 +65,59 @@ hdiutil create \
     -format UDZO \
     "$DMG_PATH"
 
-# Sign the DMG itself when the app was signed with a non-adhoc certificate
-APP_AUTHORITY="$(codesign -dvvv "$STAGE_APP" 2>&1 | sed -nE 's/^Authority=(.+)$/\1/p' | head -n 1 || true)"
-if [[ -n "${SKYDIVE_SIGN_IDENTITY:-}" && "$SKYDIVE_SIGN_IDENTITY" != "-" ]]; then
-    echo "Signing DMG with SKYDIVE_SIGN_IDENTITY..."
-    codesign --force --sign "$SKYDIVE_SIGN_IDENTITY" --timestamp "$DMG_PATH"
-elif [[ -n "$APP_AUTHORITY" ]]; then
-    echo "Signing DMG with detected authority: $APP_AUTHORITY"
-    codesign --force --sign "$APP_AUTHORITY" --timestamp "$DMG_PATH"
+# Sign the DMG itself using an unambiguous 40-char SHA-1 identity (matching build_swift_app.sh).
+# Only pass --timestamp for Developer ID (or SKYDIVE_HARDENED_RUNTIME=1) so local/offline dev DMG builds succeed.
+pick_identity_sha1() {
+    local identities="$1"
+    local pattern="$2"
+    local chosen_line=""
+    chosen_line="$(printf '%s\n' "$identities" | grep -E "$pattern" | head -n 1 || true)"
+    if [[ -z "$chosen_line" ]]; then
+        return 1
+    fi
+    printf '%s\n' "$chosen_line" | sed -nE 's/^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-Fa-f]{40})[[:space:]].*/\1/p'
+}
+
+select_dmg_sign_identity() {
+    if [[ -n "${SKYDIVE_SIGN_IDENTITY:-}" ]]; then
+        printf '%s\n' "$SKYDIVE_SIGN_IDENTITY"
+        return 0
+    fi
+    local identities=""
+    identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    local sha1=""
+    if sha1="$(pick_identity_sha1 "$identities" '"Developer ID Application:')" && [[ -n "$sha1" ]]; then
+        printf '%s\n' "$sha1"
+        return 0
+    fi
+    if sha1="$(pick_identity_sha1 "$identities" '"Apple Development:')" && [[ -n "$sha1" ]]; then
+        printf '%s\n' "$sha1"
+        return 0
+    fi
+    printf '%s\n' ""
+}
+
+is_developer_id_identity() {
+    local candidate="$1"
+    if [[ "$candidate" == "Developer ID Application:"* ]]; then
+        return 0
+    fi
+    if [[ "$candidate" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+        local match=""
+        match="$(security find-identity -v -p codesigning 2>/dev/null | grep -i "$candidate" | grep -F "Developer ID Application:" || true)"
+        [[ -n "$match" ]] && return 0
+    fi
+    return 1
+}
+
+DMG_SIGN_ID="$(select_dmg_sign_identity)"
+if [[ -n "$DMG_SIGN_ID" && "$DMG_SIGN_ID" != "-" ]]; then
+    DMG_CODESIGN_ARGS=(--force --sign "$DMG_SIGN_ID")
+    if is_developer_id_identity "$DMG_SIGN_ID" || [[ "${SKYDIVE_HARDENED_RUNTIME:-0}" == "1" ]]; then
+        DMG_CODESIGN_ARGS+=(--timestamp)
+    fi
+    echo "Signing DMG with identity: $DMG_SIGN_ID"
+    codesign "${DMG_CODESIGN_ARGS[@]}" "$DMG_PATH"
 fi
 
 # Optional Apple notarization + stapling when SKYDIVE_NOTARY_PROFILE is configured

@@ -1557,7 +1557,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
         let handler: (@Sendable (Int) -> Void)? = lock.withLock {
-            if self.stream === stream { _ = detachStreamLocked() }
+            guard self.stream === stream else { return nil }
+            _ = detachStreamLocked()
             return permissionDeniedHandler
         }
         let nsError = error as NSError

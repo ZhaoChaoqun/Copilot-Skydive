@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import CoreGraphics
+import Darwin
 import Foundation
 import XCTest
 @testable import CopilotSkydive
@@ -524,10 +525,15 @@ final class PermissionOnboardingTests: XCTestCase {
         coordinator.onRevocationStopActiveWork = { stopActiveWorkCount += 1 }
         coordinator.onBecameRunning = { becameRunningCount += 1 }
 
-        // Returning onboarded user with valid permissions launches straight into .running with zero friction
+        // Returning onboarded user enters `.verifying` first, then transitions to `.running` once live probe succeeds.
         coordinator.start(launchContext: .init())
-        XCTAssertEqual(coordinator.step, .running)
+        XCTAssertEqual(coordinator.step, .verifying)
+        XCTAssertEqual(becameRunningCount, 0, "Must not enter .running before live 1-frame capture verifies")
+
+        let enteredRunning = await waitUntil { await MainActor.run { coordinator.step == .running } }
+        XCTAssertTrue(enteredRunning)
         XCTAssertFalse(coordinator.isOnboardingPresented)
+        XCTAssertTrue(coordinator.screenCaptureVerified)
         XCTAssertEqual(becameRunningCount, 1)
 
         // Revoke Accessibility mid-session -> stops voice/capture cleanly & enters .recovery
@@ -548,7 +554,210 @@ final class PermissionOnboardingTests: XCTestCase {
     }
 
     @MainActor
-    func testSkipOnboardingEnvironmentAndQAControlSocketBypassOnboardingUI() throws {
+    func testReturningUserStaysInVerifyingUntilLiveCaptureSucceedsAndRecoversOn3801WithoutCallingOnBecameRunning() async throws {
+        let (state, defaults, cleanup) = try makeIsolatedFixtures()
+        defer { cleanup() }
+
+        defaults.set(true, forKey: PermissionOnboardingCoordinator.onboardingCompletedKey)
+        let probeGate = AsyncProbeGate()
+        var becameRunningCount = 0
+
+        let coordinator = PermissionOnboardingCoordinator(
+            state: state,
+            userDefaults: defaults,
+            statusProvider: { PermissionStatus(accessibility: true, screenRecording: true, microphone: true) },
+            microphoneAuthStatusProvider: { .authorized },
+            installLocationProvider: { self.stableAppAssessment() },
+            liveScreenCaptureVerifier: { await probeGate.wait() }
+        )
+        defer { coordinator.shutdown() }
+        coordinator.onBecameRunning = { becameRunningCount += 1 }
+
+        coordinator.start(launchContext: .init())
+        let startedVerifying = await waitUntil { await MainActor.run { coordinator.isVerifyingScreenCapture } }
+        XCTAssertTrue(startedVerifying)
+        XCTAssertEqual(coordinator.step, .verifying)
+        XCTAssertFalse(coordinator.screenCaptureVerified)
+        XCTAssertEqual(becameRunningCount, 0)
+
+        // Resolve live capture with stale -3801 -> must transition to `.recovery` and NEVER call onBecameRunning
+        probeGate.resolve(.denied(errorCode: -3801))
+        let enteredRecovery = await waitUntil {
+            await MainActor.run {
+                if case .recovery(let missing) = coordinator.step {
+                    return missing.contains(.screenRecording)
+                }
+                return false
+            }
+        }
+        XCTAssertTrue(enteredRecovery)
+        XCTAssertFalse(coordinator.screenCaptureVerified)
+        XCTAssertEqual(becameRunningCount, 0)
+        XCTAssertEqual(
+            coordinator.screenCaptureRecoveryMessage,
+            PermissionOnboardingCoordinator.staleScreenRecordingRecoveryMessage
+        )
+    }
+
+    @MainActor
+    func testReturningUserUnavailableCaptureDoesNotFalselyMarkVerifiedOrEnterRunning() async throws {
+        let (state, defaults, cleanup) = try makeIsolatedFixtures()
+        defer { cleanup() }
+
+        defaults.set(true, forKey: PermissionOnboardingCoordinator.onboardingCompletedKey)
+        var becameRunningCount = 0
+
+        let coordinator = PermissionOnboardingCoordinator(
+            state: state,
+            userDefaults: defaults,
+            statusProvider: { PermissionStatus(accessibility: true, screenRecording: true, microphone: true) },
+            microphoneAuthStatusProvider: { .authorized },
+            installLocationProvider: { self.stableAppAssessment() },
+            liveScreenCaptureVerifier: { .unavailable }
+        )
+        defer { coordinator.shutdown() }
+        coordinator.onBecameRunning = { becameRunningCount += 1 }
+
+        coordinator.start(launchContext: .init())
+        let settled = await waitUntil { await MainActor.run { coordinator.step != .verifying } }
+        XCTAssertTrue(settled)
+        XCTAssertFalse(coordinator.screenCaptureVerified, "Unavailable capture must NEVER mark screenCaptureVerified = true")
+        XCTAssertEqual(becameRunningCount, 0, "Unavailable capture must NEVER enter .running")
+        if case .recovery(let missing) = coordinator.step {
+            XCTAssertTrue(missing.contains(.screenRecording))
+        } else {
+            XCTFail("Expected .recovery when returning user probe returns .unavailable, got \(coordinator.step)")
+        }
+    }
+
+    @MainActor
+    func testStaleAsyncCaptureProbeAcrossResetAndRevocationIsIgnoredByGeneration() async throws {
+        let (state, defaults, cleanup) = try makeIsolatedFixtures()
+        defer { cleanup() }
+
+        // Case A: Stale probe ignored across resetOnboardingOnly()
+        let resetGate = AsyncProbeGate()
+        let permsA = LockedValue(PermissionStatus(accessibility: true, screenRecording: true, microphone: true))
+        let coordinatorA = PermissionOnboardingCoordinator(
+            state: state,
+            userDefaults: defaults,
+            statusProvider: { permsA.value },
+            microphoneAuthStatusProvider: { .authorized },
+            installLocationProvider: { self.stableAppAssessment() },
+            liveScreenCaptureVerifier: { await resetGate.wait() }
+        )
+        defer { coordinatorA.shutdown() }
+
+        coordinatorA.start(launchContext: .init())
+        coordinatorA.beginSetup()
+        let probeStartedA = await waitUntil { await MainActor.run { coordinatorA.isVerifyingScreenCapture } }
+        XCTAssertTrue(probeStartedA)
+
+        let genBeforeReset = coordinatorA.onboardingGeneration
+        coordinatorA.resetOnboardingOnly()
+        XCTAssertGreaterThan(coordinatorA.onboardingGeneration, genBeforeReset)
+        XCTAssertEqual(coordinatorA.step, .welcome)
+
+        // Late `.verified` result from pre-reset probe must be discarded completely
+        resetGate.resolve(.verified)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(coordinatorA.step, .welcome)
+        XCTAssertFalse(coordinatorA.screenCaptureVerified)
+
+        // Case B: Stale probe ignored across mid-flight Screen Recording revocation
+        let revokeGate = AsyncProbeGate()
+        let permsB = LockedValue(PermissionStatus(accessibility: true, screenRecording: false, microphone: false))
+        let coordinatorB = PermissionOnboardingCoordinator(
+            state: state,
+            userDefaults: defaults,
+            statusProvider: { permsB.value },
+            microphoneAuthStatusProvider: { .notDetermined },
+            installLocationProvider: { self.stableAppAssessment() },
+            liveScreenCaptureVerifier: { await revokeGate.wait() }
+        )
+        defer { coordinatorB.shutdown() }
+
+        coordinatorB.start(launchContext: .init())
+        coordinatorB.beginSetup()
+        permsB.mutate { $0.screenRecording = true }
+        coordinatorB.handlePermissionUpdate(permsB.value)
+        let probeStartedB = await waitUntil { await MainActor.run { coordinatorB.isVerifyingScreenCapture } }
+        XCTAssertTrue(probeStartedB)
+
+        let verGenBeforeRevoke = coordinatorB.verificationGeneration
+        permsB.mutate { $0.screenRecording = false }
+        coordinatorB.handlePermissionUpdate(permsB.value)
+        XCTAssertGreaterThan(coordinatorB.verificationGeneration, verGenBeforeRevoke)
+
+        revokeGate.resolve(.verified)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(coordinatorB.step, .corePermissions)
+        XCTAssertFalse(coordinatorB.screenCaptureVerified, "Revoked screen permission must discard stale .verified probe")
+
+        // Case C: Screen Recording revoked while in .microphone / .ready invalidates verification immediately
+        let permsC = LockedValue(PermissionStatus(accessibility: true, screenRecording: true, microphone: false))
+        let coordinatorC = PermissionOnboardingCoordinator(
+            state: state,
+            userDefaults: defaults,
+            statusProvider: { permsC.value },
+            microphoneAuthStatusProvider: { .notDetermined },
+            installLocationProvider: { self.stableAppAssessment() },
+            liveScreenCaptureVerifier: { .verified }
+        )
+        defer { coordinatorC.shutdown() }
+
+        coordinatorC.start(launchContext: .init())
+        coordinatorC.beginSetup()
+        let reachedMic = await waitUntil { await MainActor.run { coordinatorC.step == .microphone } }
+        XCTAssertTrue(reachedMic)
+        XCTAssertTrue(coordinatorC.screenCaptureVerified)
+
+        permsC.mutate { $0.screenRecording = false }
+        coordinatorC.handlePermissionUpdate(permsC.value)
+        XCTAssertFalse(coordinatorC.screenCaptureVerified)
+        XCTAssertEqual(coordinatorC.step, .recovery(missing: [.screenRecording]))
+    }
+
+    @MainActor
+    func testStandaloneMicrophoneRevocationFiresCallbackWithoutEnteringRecovery() async throws {
+        let (state, defaults, cleanup) = try makeIsolatedFixtures()
+        defer { cleanup() }
+
+        defaults.set(true, forKey: PermissionOnboardingCoordinator.onboardingCompletedKey)
+        var currentPerms = PermissionStatus(accessibility: true, screenRecording: true, microphone: true)
+        var micRevokedCount = 0
+        var stopAllCount = 0
+
+        let coordinator = PermissionOnboardingCoordinator(
+            state: state,
+            userDefaults: defaults,
+            statusProvider: { currentPerms },
+            microphoneAuthStatusProvider: { currentPerms.microphone ? .authorized : .denied },
+            installLocationProvider: { self.stableAppAssessment() },
+            liveScreenCaptureVerifier: { .verified }
+        )
+        defer { coordinator.shutdown() }
+        coordinator.onMicrophoneRevoked = { micRevokedCount += 1 }
+        coordinator.onRevocationStopActiveWork = { stopAllCount += 1 }
+
+        coordinator.start(launchContext: .init())
+        let running = await waitUntil { await MainActor.run { coordinator.step == .running } }
+        XCTAssertTrue(running)
+
+        // Revoke Microphone while Accessibility + Screen Recording remain granted
+        currentPerms.microphone = false
+        coordinator.handlePermissionUpdate(currentPerms)
+
+        XCTAssertEqual(micRevokedCount, 1, "Standalone mic revocation must invoke onMicrophoneRevoked")
+        XCTAssertEqual(stopAllCount, 0, "Standalone mic revocation must not trigger full desktop recovery teardown")
+        XCTAssertEqual(coordinator.step, .running, "Text-only mode must remain .running when mic is revoked")
+        XCTAssertFalse(coordinator.isOnboardingPresented)
+        XCTAssertTrue(coordinator.permissions.canControlDesktop)
+        XCTAssertFalse(coordinator.permissions.canUseVoice)
+    }
+
+    @MainActor
+    func testSkipOnboardingEnvironmentAndQAControlSocketBypassPersistsOnRuntime3801() throws {
         let envSkip = PermissionRelauncher.LaunchContext.parse(
             arguments: ["CopilotSkydive"],
             environment: ["SKYDIVE_SKIP_ONBOARDING": "1"]
@@ -573,6 +782,7 @@ final class PermissionOnboardingTests: XCTestCase {
         defer { cleanup() }
 
         var becameRunning = false
+        var presentedOnboarding = false
         let coordinator = PermissionOnboardingCoordinator(
             state: state,
             userDefaults: defaults,
@@ -588,11 +798,41 @@ final class PermissionOnboardingTests: XCTestCase {
         )
         defer { coordinator.shutdown() }
         coordinator.onBecameRunning = { becameRunning = true }
+        coordinator.onPresentOnboarding = { presentedOnboarding = true }
 
         coordinator.start(launchContext: qaSocketSkip)
         XCTAssertEqual(coordinator.step, .running)
+        XCTAssertTrue(coordinator.isOnboardingBypassed)
         XCTAssertFalse(coordinator.isOnboardingPresented)
         XCTAssertTrue(becameRunning)
+
+        // Runtime -3801 during QA bypass must record error code without popping onboarding/recovery UI
+        coordinator.handleRuntimePermissionFailure(kind: .screenRecording, errorCode: -3801)
+        XCTAssertEqual(coordinator.lastScreenCaptureErrorCode, -3801)
+        XCTAssertEqual(coordinator.step, .running)
+        XCTAssertFalse(coordinator.isOnboardingPresented)
+        XCTAssertFalse(presentedOnboarding)
+    }
+
+    func testClassifyScreenCaptureErrorDistinguishes3801DeniedFrom3803Unavailable() {
+        let userDeclined = NSError(
+            domain: "com.apple.ScreenCaptureKit.SCStreamErrorDomain",
+            code: -3801
+        )
+        XCTAssertEqual(
+            SkydivePermissions.classifyScreenCaptureError(userDeclined),
+            .denied(errorCode: -3801)
+        )
+
+        let failedToStart = NSError(
+            domain: "com.apple.ScreenCaptureKit.SCStreamErrorDomain",
+            code: -3803
+        )
+        XCTAssertEqual(
+            SkydivePermissions.classifyScreenCaptureError(failedToStart),
+            .unavailable,
+            "Non-permission SCStreamErrorDomain code -3803 must classify as .unavailable, not .denied"
+        )
     }
 
     // MARK: - 5. CGWindowList Resolver, Coordinate Flip, Dock Placement & Auth Dialog Dodge
@@ -683,7 +923,11 @@ final class PermissionOnboardingTests: XCTestCase {
     func testAuthenticationDialogDetectionDodgesAndTriggersImmediateRecheckOnDismissal() {
         let settingsPID: pid_t = 5000
         let authPID: pid_t = 6000
+        let otherAppPID: pid_t = 7000
+        let ownPID: pid_t = 8000
         var authPresent = false
+        var frontmostPID: pid_t = settingsPID
+        var occludingWindowPresent = false
         var authDismissedCallbackCount = 0
 
         let guideController = PermissionGuidePanelController()
@@ -693,9 +937,15 @@ final class PermissionOnboardingTests: XCTestCase {
             promptAccessibilityAction: {},
             openPaneAction: { _ in },
             windowSnapshotProvider: {
-                var list: [SystemSettingsAccessCoordinator.WindowSnapshot] = [
+                var list: [SystemSettingsAccessCoordinator.WindowSnapshot] = []
+                if occludingWindowPresent {
+                    list.append(
+                        .init(windowNumber: 12, ownerPID: otherAppPID, layer: 0, boundsCG: CGRect(x: 180, y: 100, width: 900, height: 650))
+                    )
+                }
+                list.append(
                     .init(windowNumber: 10, ownerPID: settingsPID, layer: 0, boundsCG: CGRect(x: 200, y: 120, width: 720, height: 560))
-                ]
+                )
                 if authPresent {
                     list.append(
                         .init(windowNumber: 11, ownerPID: authPID, layer: 100, boundsCG: CGRect(x: 420, y: 240, width: 360, height: 220))
@@ -704,7 +954,9 @@ final class PermissionOnboardingTests: XCTestCase {
                 return list
             },
             systemSettingsPIDProvider: { settingsPID },
-            authDialogPIDsProvider: { [authPID] }
+            authDialogPIDsProvider: { [authPID] },
+            frontmostApplicationPIDProvider: { frontmostPID },
+            ownPID: ownPID
         )
         defer { coordinator.stopGuiding() }
 
@@ -726,17 +978,33 @@ final class PermissionOnboardingTests: XCTestCase {
         coordinator.tickTracking()
         XCTAssertTrue(guideController.panelForTesting.isVisible)
         XCTAssertEqual(authDismissedCallbackCount, 1)
+
+        // User switches to another foreground app (e.g. Chrome/Teams) -> guide panel hides immediately
+        frontmostPID = otherAppPID
+        coordinator.tickTracking()
+        XCTAssertFalse(guideController.panelForTesting.isVisible)
+
+        // Returning focus to our own app (during drag/click) while System Settings is unoccluded keeps guide visible
+        frontmostPID = ownPID
+        coordinator.tickTracking()
+        XCTAssertTrue(guideController.panelForTesting.isVisible)
+
+        // Another normal app window occluding System Settings -> hides guide panel
+        occludingWindowPresent = true
+        coordinator.tickTracking()
+        XCTAssertFalse(guideController.panelForTesting.isVisible)
     }
 
     @MainActor
-    func testDraggableAppBadgeCreatesFileURLDraggingItemAndReturnsOutsideOps() {
+    func testDraggableAppBadgeAcceptsFirstMouseAndCreatesFileURLDraggingItem() {
         let appURL = URL(fileURLWithPath: "/Applications/Copilot Skydive.app")
         let badge = DraggableAppBadgeNSView(bundleURL: appURL, appName: "Copilot Skydive")
+        XCTAssertTrue(badge.acceptsFirstMouse(for: nil), "DraggableAppBadgeNSView must accept first mouse click-drag")
         let item = badge.makeDraggingItem(centeredAt: NSPoint(x: 40, y: 24))
         XCTAssertEqual(item.item as? URL, appURL)
     }
 
-    // MARK: - 6. PermissionRelauncher Space-Safe Arguments & Zero Silent TCC Reset
+    // MARK: - 6. PermissionRelauncher Space-Safe Arguments, Fail-Closed Timeout, Single-Instance & Rollback
 
     func testPermissionRelauncherSafelyHandlesSpacesAndNeverCallsTCCUtilForScreenPermission() {
         let spacedPath = "/Applications/Copilot Skydive.app"
@@ -756,6 +1024,7 @@ final class PermissionOnboardingTests: XCTestCase {
             "Shell script must reference \"$2\" instead of interpolating app path"
         )
         XCTAssertTrue(screenSpec.arguments[1].contains("--skydive-after-tcc-restart"))
+        XCTAssertTrue(screenSpec.arguments[1].contains("exit 1"))
         XCTAssertFalse(
             screenSpec.arguments.joined(separator: " ").contains("tccutil"),
             ".screenPermission relaunch must NEVER invoke tccutil"
@@ -773,6 +1042,102 @@ final class PermissionOnboardingTests: XCTestCase {
         XCTAssertEqual(resetSpec.arguments[4], spacedPath)
         XCTAssertEqual(resetSpec.arguments[5], "com.copilot.skydive")
         XCTAssertTrue(resetSpec.arguments[1].contains("/usr/bin/tccutil reset All \"$bundle_id\""))
+        XCTAssertTrue(resetSpec.arguments[1].contains("exit 1"))
+    }
+
+    func testRelaunchScriptFailsClosedWithNonZeroExitWhenOldPIDSurvivesTimeout() throws {
+        // Point at current live test process PID with maxWaitIterations = 1 (~50ms);
+        // script MUST abort with exit status 1 and NEVER run `open` or `tccutil`.
+        let livePID = ProcessInfo.processInfo.processIdentifier
+        for action: PermissionRelauncher.RelaunchAction in [
+            .screenPermission,
+            .resetOnboardingAndTCC,
+            .launchInstalledApp(targetPath: "/nonexistent/Copilot Skydive.app")
+        ] {
+            let spec = PermissionRelauncher.buildCommandSpec(
+                action: action,
+                currentPID: livePID,
+                appBundlePath: "/nonexistent/Copilot Skydive.app",
+                bundleIdentifier: "com.copilot.skydive.nonexistent",
+                maxWaitIterations: 1
+            )
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: spec.executablePath)
+            proc.arguments = spec.arguments
+            proc.standardOutput = Pipe()
+            proc.standardError = Pipe()
+            try proc.run()
+            proc.waitUntilExit()
+            XCTAssertEqual(
+                proc.terminationStatus,
+                1,
+                "Relaunch script for \(action) must fail closed (exit 1) when old PID remains alive"
+            )
+        }
+    }
+
+    @MainActor
+    func testSingleInstanceFileLockPreventsDualInstancesAndRelaunchFailureRollsBackState() throws {
+        // 1. Process-level flock prevents acquiring a second exclusive lock on the same file
+        let lockURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-lock-test-\(UUID().uuidString).lock")
+        defer { try? FileManager.default.removeItem(at: lockURL) }
+
+        let firstFD = try XCTUnwrap(PermissionRelauncher.acquireInstanceFileLock(at: lockURL))
+        defer {
+            _ = flock(firstFD, LOCK_UN)
+            close(firstFD)
+        }
+        XCTAssertNil(
+            PermissionRelauncher.acquireInstanceFileLock(at: lockURL),
+            "Second exclusive lock acquisition must fail while first instance holds the lock"
+        )
+
+        // 2. Failed Process.run() rolls back persisted pending/count & restores monitor polling
+        let (state, defaults, cleanup) = try makeIsolatedFixtures()
+        defer { cleanup() }
+
+        let coordinator = PermissionOnboardingCoordinator(
+            state: state,
+            userDefaults: defaults,
+            statusProvider: { PermissionStatus(accessibility: false, screenRecording: true, microphone: false) },
+            installLocationProvider: { self.stableAppAssessment() },
+            liveScreenCaptureVerifier: { .denied(errorCode: -3801) },
+            relauncher: { _ in false }
+        )
+        defer { coordinator.shutdown() }
+
+        coordinator.start(launchContext: .init())
+        coordinator.beginSetup()
+        XCTAssertFalse(coordinator.requestScreenPermissionRelaunch())
+        XCTAssertFalse(coordinator.isPendingScreenPermissionRestart, "Failed relaunch must roll back pending flag")
+        XCTAssertEqual(coordinator.autoScreenRelaunchCount, 0, "Failed relaunch must roll back attempt counter")
+        XCTAssertTrue(coordinator.monitor.isOnboardingPollingActive, "Failed relaunch must keep onboarding polling active")
+
+        // 3. DMG handoff invokes .launchInstalledApp with /Applications/Copilot Skydive.app
+        var launchedTargets: [PermissionRelauncher.RelaunchAction] = []
+        let dmgLocation = InstallLocationAssessment.assess(
+            bundlePath: "/Volumes/Copilot Skydive/Copilot Skydive.app",
+            homeDirectory: "/Users/tester",
+            isVolumeReadOnly: { _ in true }
+        )
+        let dmgCoordinator = PermissionOnboardingCoordinator(
+            state: state,
+            userDefaults: defaults,
+            statusProvider: { PermissionStatus(accessibility: false, screenRecording: false, microphone: false) },
+            installLocationProvider: { dmgLocation },
+            installedApplicationPathProvider: { "/Applications/Copilot Skydive.app" },
+            relauncher: { action in
+                launchedTargets.append(action)
+                return true
+            }
+        )
+        defer { dmgCoordinator.shutdown() }
+
+        dmgCoordinator.start(launchContext: .init())
+        XCTAssertEqual(dmgCoordinator.step, .installLocationRequired(dmgLocation))
+        XCTAssertTrue(dmgCoordinator.relaunchFromInstalledApplicationsCopy())
+        XCTAssertEqual(launchedTargets, [.launchInstalledApp(targetPath: "/Applications/Copilot Skydive.app")])
     }
 
     // MARK: - 7. MenuBar Support Submenu Confirmation & Packaging Script Contracts
@@ -834,6 +1199,11 @@ final class PermissionOnboardingTests: XCTestCase {
         XCTAssertTrue(buildScript.contains("SKYDIVE_REQUIRE_DEVELOPER_ID"))
         XCTAssertTrue(buildScript.contains("Developer ID Application:"))
         XCTAssertTrue(buildScript.contains("--options runtime"))
+        XCTAssertTrue(
+            buildScript.contains("com.apple.security.device.audio-input"),
+            "Hardened Runtime signing must include com.apple.security.device.audio-input entitlement"
+        )
+        XCTAssertTrue(buildScript.contains("--entitlements"))
         XCTAssertFalse(buildScript.contains("LSUIElement"))
 
         let dmgScript = try String(
@@ -841,12 +1211,45 @@ final class PermissionOnboardingTests: XCTestCase {
             encoding: .utf8
         )
         XCTAssertTrue(dmgScript.contains("SKYDIVE_DISTRIBUTION_BUILD=1"))
+        XCTAssertTrue(dmgScript.contains("pick_identity_sha1"))
+        XCTAssertTrue(dmgScript.contains("is_developer_id_identity"))
         XCTAssertTrue(dmgScript.contains("ln -s /Applications"))
         XCTAssertTrue(dmgScript.contains("README-内测安装说明.txt"))
         XCTAssertTrue(dmgScript.contains("xattr -dr com.apple.quarantine"))
         XCTAssertTrue(dmgScript.contains("SKYDIVE_NOTARY_PROFILE"))
         XCTAssertTrue(dmgScript.contains("xcrun notarytool submit"))
         XCTAssertTrue(dmgScript.contains("xcrun stapler staple"))
+    }
+}
+
+private final class AsyncProbeGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<ScreenCaptureVerificationResult, Never>?
+    private var pendingResult: ScreenCaptureVerificationResult?
+
+    func wait() async -> ScreenCaptureVerificationResult {
+        await withCheckedContinuation { cont in
+            lock.withLock {
+                if let result = pendingResult {
+                    pendingResult = nil
+                    cont.resume(returning: result)
+                } else {
+                    continuation = cont
+                }
+            }
+        }
+    }
+
+    func resolve(_ result: ScreenCaptureVerificationResult) {
+        let cont: CheckedContinuation<ScreenCaptureVerificationResult, Never>? = lock.withLock {
+            if let existing = continuation {
+                continuation = nil
+                return existing
+            }
+            pendingResult = result
+            return nil
+        }
+        cont?.resume(returning: result)
     }
 }
 

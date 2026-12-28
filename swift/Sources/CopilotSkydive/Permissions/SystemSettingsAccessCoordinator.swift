@@ -110,6 +110,41 @@ public final class SystemSettingsAccessCoordinator {
         }
     }
 
+    /// Returns `true` only when System Settings (or our own app during click/drag interaction) is
+    /// frontmost AND no other normal application window significantly occludes System Settings.
+    public nonisolated static func isSystemSettingsForegroundAndUnoccluded(
+        windows: [WindowSnapshot],
+        systemSettingsPID: pid_t,
+        settingsRectCG: CGRect,
+        frontmostPID: pid_t?,
+        ownPID: pid_t
+    ) -> Bool {
+        guard systemSettingsPID > 0 else { return false }
+        guard let frontmostPID,
+              frontmostPID == systemSettingsPID || frontmostPID == ownPID else {
+            return false
+        }
+
+        let settingsArea = max(1, settingsRectCG.width * settingsRectCG.height)
+        for window in windows {
+            guard window.isOnScreen, window.alpha > 0.05 else { continue }
+            if window.ownerPID == systemSettingsPID && window.layer == 0 && window.boundsCG == settingsRectCG {
+                // Reached System Settings itself in front-to-back order without occlusion.
+                return true
+            }
+            if window.layer == 0 && window.ownerPID != systemSettingsPID && window.ownerPID != ownPID {
+                let overlap = window.boundsCG.intersection(settingsRectCG)
+                if !overlap.isNull && !overlap.isEmpty {
+                    let ratio = (overlap.width * overlap.height) / settingsArea
+                    if ratio >= 0.35 {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+
     /// Converts CoreGraphics top-left display coordinates into AppKit bottom-left coordinates using primary screen height.
     public nonisolated static func cgRectToAppKit(_ cgRect: CGRect, primaryScreenHeight: CGFloat) -> CGRect {
         CGRect(
@@ -266,6 +301,8 @@ public final class SystemSettingsAccessCoordinator {
     private let windowSnapshotProvider: () -> [WindowSnapshot]
     private let systemSettingsPIDProvider: () -> pid_t?
     private let authDialogPIDsProvider: () -> Set<pid_t>
+    private let frontmostApplicationPIDProvider: () -> pid_t?
+    private let ownPID: pid_t
 
     private var promptedKinds: Set<PermissionKind> = []
     private var trackingTimer: Timer?
@@ -292,7 +329,11 @@ public final class SystemSettingsAccessCoordinator {
                 }
             }
             return pids
-        }
+        },
+        frontmostApplicationPIDProvider: @escaping () -> pid_t? = {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier
+        },
+        ownPID: pid_t = ProcessInfo.processInfo.processIdentifier
     ) {
         self.guidePanelController = guidePanelController ?? PermissionGuidePanelController()
         self.promptScreenRecordingAction = promptScreenRecordingAction
@@ -301,6 +342,8 @@ public final class SystemSettingsAccessCoordinator {
         self.windowSnapshotProvider = windowSnapshotProvider
         self.systemSettingsPIDProvider = systemSettingsPIDProvider
         self.authDialogPIDsProvider = authDialogPIDsProvider
+        self.frontmostApplicationPIDProvider = frontmostApplicationPIDProvider
+        self.ownPID = ownPID
     }
 
     deinit {
@@ -396,7 +439,14 @@ public final class SystemSettingsAccessCoordinator {
         }
 
         guard let settingsPID = systemSettingsPIDProvider(),
-              let settingsRectCG = Self.resolveMainWindowRectCG(from: windows, systemSettingsPID: settingsPID) else {
+              let settingsRectCG = Self.resolveMainWindowRectCG(from: windows, systemSettingsPID: settingsPID),
+              Self.isSystemSettingsForegroundAndUnoccluded(
+                  windows: windows,
+                  systemSettingsPID: settingsPID,
+                  settingsRectCG: settingsRectCG,
+                  frontmostPID: frontmostApplicationPIDProvider(),
+                  ownPID: ownPID
+              ) else {
             guidePanelController.hide(animated: true)
             return
         }

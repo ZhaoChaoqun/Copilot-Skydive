@@ -36,12 +36,16 @@ done
 
 # 2. Package BrandIcon.png, AppIcon.icns, and Assets.car using macOS native tools only (sips + iconutil + actool)
 ICON_TMP_DIR=""
-cleanup_icon_tmp() {
+ENTITLEMENTS_TMP_FILE=""
+cleanup_tmp() {
     if [[ -n "$ICON_TMP_DIR" && -d "$ICON_TMP_DIR" ]]; then
         rm -rf "$ICON_TMP_DIR"
     fi
+    if [[ -n "$ENTITLEMENTS_TMP_FILE" && -f "$ENTITLEMENTS_TMP_FILE" ]]; then
+        rm -f "$ENTITLEMENTS_TMP_FILE"
+    fi
 }
-trap cleanup_icon_tmp EXIT
+trap cleanup_tmp EXIT
 
 # A full-color app tile cannot double as a monochrome status item (or vice versa).
 BRAND_MARK_SRC="$PROJECT_DIR/assets/brand_mark.png"
@@ -279,8 +283,29 @@ is_developer_id_identity() {
 
 if [[ "$DISTRIBUTION_BUILD" == "1" ]]; then
     CODESIGN_ARGS=(--force --sign "$SIGN_ID")
+    APP_CODESIGN_ARGS=(--force --sign "$SIGN_ID")
     if [[ "$SIGN_ID" != "-" ]] && { is_developer_id_identity "$SIGN_ID" || [[ "${SKYDIVE_HARDENED_RUNTIME:-0}" == "1" ]]; }; then
         CODESIGN_ARGS+=(--options runtime --timestamp)
+        APP_CODESIGN_ARGS+=(--options runtime --timestamp)
+
+        # Hardened Runtime requires explicit audio-input entitlement for microphone capture
+        # (NSMicrophoneUsageDescription alone is insufficient under --options runtime).
+        ENTITLEMENTS_PLIST="${SKYDIVE_ENTITLEMENTS_PLIST:-}"
+        if [[ -z "$ENTITLEMENTS_PLIST" ]]; then
+            ENTITLEMENTS_TMP_FILE="$(mktemp "${TMPDIR:-/tmp}/skydive-entitlements.XXXXXX.plist")"
+            cat > "$ENTITLEMENTS_TMP_FILE" <<'ENTITLEMENTS'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
+</dict>
+</plist>
+ENTITLEMENTS
+            ENTITLEMENTS_PLIST="$ENTITLEMENTS_TMP_FILE"
+        fi
+        APP_CODESIGN_ARGS+=(--entitlements "$ENTITLEMENTS_PLIST")
     fi
 
     # Sign inside-out for distribution builds:
@@ -302,9 +327,9 @@ if [[ "$DISTRIBUTION_BUILD" == "1" ]]; then
         fi
     done < <(find "$RES_DIR" -maxdepth 2 -name "*.bundle" -print0)
 
-    # 3) Main Mach-O executable and outer .app bundle (sealing Info.plist, .mlmodelc, and Resources)
-    codesign "${CODESIGN_ARGS[@]}" "$MACOS_DIR/CopilotSkydive"
-    codesign "${CODESIGN_ARGS[@]}" "$APP_DIR"
+    # 3) Main Mach-O executable and outer .app bundle (sealing Info.plist, .mlmodelc, Resources, and Hardened Runtime entitlements)
+    codesign "${APP_CODESIGN_ARGS[@]}" "$MACOS_DIR/CopilotSkydive"
+    codesign "${APP_CODESIGN_ARGS[@]}" "$APP_DIR"
     codesign --verify --deep --strict "$APP_DIR"
 else
     codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"

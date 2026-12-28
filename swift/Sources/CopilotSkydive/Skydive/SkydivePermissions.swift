@@ -137,8 +137,27 @@ public struct InstallLocationAssessment: Equatable, Sendable {
         self.bundlePath = bundlePath
     }
 
+    public static let standardApplicationsBundlePath = "/Applications/Copilot Skydive.app"
+
     public var requiresMoveToApplications: Bool {
         !isStableApplicationLocation || isAppTranslocated || isReadOnlyVolumeOrDMG
+    }
+
+    public static func installedApplicationPath(
+        homeDirectory: String = NSHomeDirectory(),
+        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> String? {
+        if fileExists(standardApplicationsBundlePath) {
+            return standardApplicationsBundlePath
+        }
+        let normalizedHome = URL(fileURLWithPath: homeDirectory).standardizedFileURL.path
+        let userAppPath = normalizedHome.hasSuffix("/")
+            ? "\(normalizedHome)Applications/Copilot Skydive.app"
+            : "\(normalizedHome)/Applications/Copilot Skydive.app"
+        if fileExists(userAppPath) {
+            return userAppPath
+        }
+        return nil
     }
 
     public static func assess(
@@ -243,6 +262,16 @@ public enum SkydivePermissions {
         return await performLiveScreenCaptureProbe()
     }
 
+    public static func classifyScreenCaptureError(_ error: NSError) -> ScreenCaptureVerificationResult {
+        if error.code == -3801 || error.code == SCStreamError.userDeclined.rawValue {
+            return .denied(errorCode: error.code)
+        }
+        if error.code == SCStreamError.noDisplayList.rawValue {
+            return .noDisplay
+        }
+        return .unavailable
+    }
+
     private static func performLiveScreenCaptureProbe() async -> ScreenCaptureVerificationResult {
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -260,16 +289,7 @@ public enum SkydivePermissions {
             _ = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
             return .verified
         } catch let error as NSError {
-            if error.code == -3801 || error.code == SCStreamError.userDeclined.rawValue {
-                return .denied(errorCode: error.code)
-            }
-            if error.code == SCStreamError.noDisplayList.rawValue {
-                return .noDisplay
-            }
-            if error.domain == SCStreamErrorDomain {
-                return .denied(errorCode: error.code)
-            }
-            return .unavailable
+            return classifyScreenCaptureError(error)
         }
     }
 
