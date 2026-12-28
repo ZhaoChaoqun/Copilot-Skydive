@@ -915,8 +915,9 @@ public enum DesktopCommandSyntax {
             throw DesktopControlError.drawingSyntax(kind: "label")
         }
         let header = String(rest[..<colonIdx]).trimmingCharacters(in: .whitespaces)
-        let textPayload = String(rest[rest.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces)
-        guard !textPayload.isEmpty else {
+        let rawTextPayload = String(rest[rest.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces)
+        let textPayload = unescapeSingleLineDisplayText(rawTextPayload)
+        guard !textPayload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DesktopControlError.drawingSyntax(kind: "label")
         }
 
@@ -1148,6 +1149,43 @@ public enum DesktopCommandSyntax {
         return (color: color, size: size, point: points[0])
     }
 
+    /// Unescapes `\n` into a real newline and `\\` into a literal backslash in a single left-to-right scan,
+    /// leaving all other backslash sequences (e.g. `C:\foo\bar`, `\t`, `\U`) intact.
+    /// When `holdBackTrailingBackslash` is true (streaming partial preview), an unpaired trailing `\` is held
+    /// back until the next token arrives so chunked `\n` / `\\` sequences remain prefix-monotonic.
+    public static func unescapeSingleLineDisplayText(
+        _ raw: String,
+        holdBackTrailingBackslash: Bool = false
+    ) -> String {
+        guard raw.contains("\\") else { return raw }
+        var result = String()
+        result.reserveCapacity(raw.utf8.count)
+        var i = raw.startIndex
+        while i < raw.endIndex {
+            let ch = raw[i]
+            if ch == "\\" {
+                let next = raw.index(after: i)
+                if next < raw.endIndex {
+                    let nextCh = raw[next]
+                    if nextCh == "n" {
+                        result.append("\n")
+                        i = raw.index(after: next)
+                        continue
+                    } else if nextCh == "\\" {
+                        result.append("\\")
+                        i = raw.index(after: next)
+                        continue
+                    }
+                } else if holdBackTrailingBackslash {
+                    break
+                }
+            }
+            result.append(ch)
+            i = raw.index(after: i)
+        }
+        return result
+    }
+
     private static func parseInkText1(
         rest: String,
         rawLine: String,
@@ -1157,7 +1195,8 @@ public enum DesktopCommandSyntax {
             throw DesktopControlError.invalidText1Syntax
         }
         let header = String(rest[..<colonIdx]).trimmingCharacters(in: .whitespaces)
-        let textPayload = String(rest[rest.index(after: colonIdx)...])
+        let rawTextPayload = String(rest[rest.index(after: colonIdx)...])
+        let textPayload = unescapeSingleLineDisplayText(rawTextPayload)
         guard !textPayload.isEmpty else {
             throw DesktopControlError.invalidText1Syntax
         }
@@ -1909,7 +1948,8 @@ public enum DesktopCommandSyntax {
 
         guard let colonIdx = text1Rest.firstIndex(of: ":") else { return nil }
         let header = String(text1Rest[..<colonIdx]).trimmingCharacters(in: .whitespaces)
-        let textPayload = String(text1Rest[text1Rest.index(after: colonIdx)...])
+        let rawTextPayload = String(text1Rest[text1Rest.index(after: colonIdx)...])
+        let textPayload = unescapeSingleLineDisplayText(rawTextPayload, holdBackTrailingBackslash: true)
 
         guard let parsed = try? parseInkText1Header(header, pictureBounds: pictureBounds) else {
             return nil

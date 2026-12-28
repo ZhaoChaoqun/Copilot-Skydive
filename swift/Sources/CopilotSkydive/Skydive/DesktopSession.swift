@@ -5865,6 +5865,9 @@ public final class DesktopSession {
     ) async {
         await transportCancellation?.value
         guard !Task.isCancelled, epoch == turnEpoch else { return }
+        // Clear any prior finished command action title (e.g. "Pressing key") immediately
+        // before post-action settle, fresh capture, or waiting on remote `response.created`.
+        state.blossomStatus.beginResponseTurn()
 
         // A pre-stop screenshot may predate the wait, UI transition, or partial drawing before error self-heal.
         var attachments = (!steering && recheck == nil && !stopErrorSelfHeal) ? Self.selectBatchScreenshots(
@@ -6089,6 +6092,7 @@ public final class DesktopSession {
         activeResponseGeneration = continuationGen
         turnPromptSentAt = CFAbsoluteTimeGetCurrent()
         responseInFlight = true
+        state.blossomStatus.beginResponseTurn()
         state.phase = .thinking
         state.statusText = "继续执行…"
 

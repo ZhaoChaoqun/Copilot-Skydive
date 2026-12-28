@@ -256,4 +256,64 @@ final class Issue78TransitionRecheckTests: XCTestCase {
         XCTAssertEqual(checks.compactMap { $0["reason"] as? String }, ["spotlight_unresolved", "trailing_soft_sleep"])
         XCTAssertEqual(checks.compactMap { $0["recheck_index"] as? Int }, [1, 2])
     }
+
+    @MainActor
+    func testContinuationAndRecheckClearStalePressingKeyStatusTitleBeforeResponseCreated() async throws {
+        // 1. Regular continuation after `press` + `sleep` must clear stale "Pressing key"
+        //    immediately when `sendContinuationTurn` dispatches, before `response.created` arrives.
+        let contRun = Scenario()
+        await contRun.startTurn("Navigate right")
+        contRun.session.dispatchEventForTesting(.responseCreated)
+        contRun.session.dispatchEventForTesting(.assistantTextDelta("press right\nsleep 200\n"))
+        let sawPressing = await waitUntil { contRun.session.state.blossomStatus.taskTitle == "Pressing key" }
+        XCTAssertTrue(sawPressing, "Executing `press` must set BlossomStatusPill taskTitle to 'Pressing key'")
+
+        contRun.session.dispatchEventForTesting(.responseDone)
+        let sentContinuation = await waitUntil { await contRun.transport.userTexts.count == 2 }
+        XCTAssertTrue(sentContinuation)
+        XCTAssertEqual(
+            contRun.session.state.blossomStatus.taskTitle,
+            "",
+            "Dispatching continuation turn must clear stale 'Pressing key' before response.created arrives"
+        )
+        XCTAssertEqual(contRun.session.state.phase, .thinking)
+        let contPresentation = BlossomStatusPillPresentation.resolve(
+            hudMode: SkydiveHUDMode.resolve(for: contRun.session.state),
+            isMuted: contRun.session.state.isMuted,
+            taskTitle: contRun.session.state.blossomStatus.taskTitle,
+            hasError: contRun.session.state.lastError != nil
+        )
+        XCTAssertEqual(contPresentation.mode, .working)
+        XCTAssertEqual(contPresentation.label, "Working")
+
+        // 2. Transition recheck after `press enter` + `sleep 800` + `stop` must also clear
+        //    stale "Pressing key" before the recheck response's `response.created` arrives.
+        let recheckRun = Scenario()
+        await recheckRun.startTurn("Submit the form")
+        recheckRun.session.dispatchEventForTesting(.responseCreated)
+        recheckRun.session.dispatchEventForTesting(.assistantTextDelta("press enter\nsleep 800\nstop\n"))
+        let sawRecheckPressing = await waitUntil { recheckRun.session.state.blossomStatus.taskTitle == "Pressing key" }
+        XCTAssertTrue(sawRecheckPressing)
+
+        recheckRun.session.dispatchEventForTesting(.responseDone)
+        let sentRecheck = await waitUntil { await recheckRun.transport.userTexts.count == 2 }
+        XCTAssertTrue(sentRecheck)
+        let lastRecheckRequest = await recheckRun.transport.userTexts.last
+        let recheckRequest = try XCTUnwrap(lastRecheckRequest)
+        XCTAssertTrue(recheckRequest.text.contains("[Transition recheck]"))
+        XCTAssertEqual(
+            recheckRun.session.state.blossomStatus.taskTitle,
+            "",
+            "Dispatching transition recheck must clear stale 'Pressing key' before response.created arrives"
+        )
+        XCTAssertEqual(recheckRun.session.state.phase, .thinking)
+        let recheckPresentation = BlossomStatusPillPresentation.resolve(
+            hudMode: SkydiveHUDMode.resolve(for: recheckRun.session.state),
+            isMuted: recheckRun.session.state.isMuted,
+            taskTitle: recheckRun.session.state.blossomStatus.taskTitle,
+            hasError: recheckRun.session.state.lastError != nil
+        )
+        XCTAssertEqual(recheckPresentation.mode, .working)
+        XCTAssertEqual(recheckPresentation.label, "Working")
+    }
 }
