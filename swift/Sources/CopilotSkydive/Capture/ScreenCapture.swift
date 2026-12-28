@@ -507,9 +507,11 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     /// Pure state machine for SCStream 32×20 motion-stabilized early capture.
     /// Evaluates successive 32×20 luma thumbnails via local `max-block diff` (`4×4` tiles):
     /// - When frame `sequence` is provided (live 15 fps `SCStream`), repeated polls of the exact same
-    ///   `sequence` do NOT count as new stable frames; stabilization requires either `requiredStableFrames`
-    ///   new distinct sequences below `settleThreshold`, or a full no-damage quiet window (`noDamageQuietMs`,
-    ///   default `95ms`) after `sawMotion || elapsedMs >= minFloorMs`.
+    ///   `sequence` do NOT count as new stable frames.
+    /// - Fast `requiredStableFrames` (default `1` distinct quiet sequence) early exit triggers ONLY
+    ///   after actual visual motion was observed (`sawMotion == true`) and then settled.
+    /// - When `sawMotion == false`, stabilization requires the full quiet window (`max(minFloorMs, noDamageQuietMs)`,
+    ///   default `95ms`) so a stray low-diff frame at ~32ms before an action renders never cuts capture short.
     /// - When `sequence` is `nil` (unsequenced test double), each poll counts as an independent frame.
     public struct MotionStabilizationDetector: Sendable {
         public static let defaultPollIntervalMs: Double = 16.0
@@ -519,8 +521,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         public static let defaultMotionThreshold: Double = 4.0
         public static let defaultSettleThreshold: Double = 3.0
         /// Calibrated for live 15 fps `SCStream` (~66.7ms/frame): requiring 1 distinct quiet
-        /// sequence after `sawMotion || elapsedMs >= minFloorMs` allows genuine early settle
-        /// within `defaultMaxWaitMs` (120ms), whereas 2 sequences (~133ms) always hit the cap.
+        /// sequence after `sawMotion == true` allows genuine early settle within `defaultMaxWaitMs`
+        /// (120ms), whereas 2 sequences (~133ms) always hit the cap.
         public static let defaultRequiredStableFrames: Int = 1
 
         public enum StepResult: Equatable, Sendable {
@@ -582,11 +584,14 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             currentThumb: [UInt8],
             sequence: UInt64? = nil
         ) -> StepResult {
+            let staticQuietFloorMs = max(minFloorMs, noDamageQuietMs)
+
             // Live 15 fps SCStream mode: ignore repeated polls of the exact same sequence buffer
             // until either a new distinct sequence arrives or a full no-damage quiet window elapses.
             if let seq = sequence, let prevSeq = lastSequence, seq == prevSeq {
-                if (sawMotion || elapsedMs >= minFloorMs),
-                   (elapsedMs - lastSequenceChangeElapsedMs) >= noDamageQuietMs {
+                let quietElapsed = sawMotion ? (elapsedMs - lastSequenceChangeElapsedMs) : elapsedMs
+                let requiredQuiet = sawMotion ? noDamageQuietMs : staticQuietFloorMs
+                if quietElapsed >= requiredQuiet {
                     lastMaxBlockMAD = 0.0
                     return .stabilizedEarly
                 }
@@ -613,7 +618,12 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
                 lastSequenceChangeElapsedMs = elapsedMs
             }
 
-            if consecutiveStableFrames >= requiredStableFrames && (sawMotion || elapsedMs >= minFloorMs) {
+            // Fast 1-frame settle requires observed visual motion; without motion, enforce the
+            // full no-damage quiet window so a stray low-diff frame before render never cuts short.
+            if sawMotion && consecutiveStableFrames >= requiredStableFrames {
+                return .stabilizedEarly
+            }
+            if !sawMotion && consecutiveStableFrames >= requiredStableFrames && elapsedMs >= staticQuietFloorMs {
                 return .stabilizedEarly
             }
             if elapsedMs >= maxWaitMs {

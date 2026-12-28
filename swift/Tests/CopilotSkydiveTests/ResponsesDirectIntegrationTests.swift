@@ -941,7 +941,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let clickEntry = try XCTUnwrap(executed.first(where: { $0.name == "click" }))
         XCTAssertTrue(clickEntry.ok)
 
-        XCTAssertNil(session.lastOutboundAnnotatedJPEG, "PointerMarkerAnnotator removed (#121): outbound JPEG must remain raw and unannotated")
         XCTAssertEqual(extractLastInputImageJPEG(from: bodies[1]), postOriginalBytes, "Post-click outbound JPEG must stay raw without red crosshair re-encoding")
         XCTAssertEqual(postFrame.jpegData, postOriginalBytes, "Original CapturedFrame must stay unmutated")
 
@@ -1107,7 +1106,6 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let decodedContinuation = try decodeRGBABytes(fromJPEG: continuationJPEG)
         let redPixels = countRedPixels(in: decodedContinuation, around: 640, centerY: 360, radius: 18)
         XCTAssertEqual(redPixels, 0, "Continuation screenshot sent to Responses must not contain a baked red crosshair marker")
-        XCTAssertNil(session.lastOutboundAnnotatedJPEG)
 
         // Verify telemetry recorded all 4 `responses.usage` entries with locked effort="none"
         let records = try readTelemetryRecords(from: eventsURL)

@@ -153,7 +153,8 @@ final class CaptureAndOverlayHardeningTests: XCTestCase {
         frontmostBox: COHLockedBox<(name: String, bundleID: String, pid: pid_t)>? = nil,
         frameBox: COHLockedBox<CapturedFrame>? = nil,
         transport: COHMockTransport = COHMockTransport(),
-        envValues: [String: String] = [:]
+        envValues: [String: String] = [:],
+        faceAnchorTracker: FaceAnchorTracker? = nil
     ) throws -> (
         state: AppState,
         session: DesktopSession,
@@ -186,7 +187,8 @@ final class CaptureAndOverlayHardeningTests: XCTestCase {
             audio: AudioCaptureEngine(),
             telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
             actionGate: ActionGate(),
-            environment: env
+            environment: env,
+            faceAnchorTracker: faceAnchorTracker
         )
         session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: initialFrame.geometry))
         session.drawingOverlay.pictureSize = CGSize(width: initialFrame.geometry.imageWidth, height: initialFrame.geometry.imageHeight)
@@ -245,7 +247,6 @@ final class CaptureAndOverlayHardeningTests: XCTestCase {
 
         let cont1 = await transport.sentTurns[1]
         XCTAssertEqual(cont1.attachedImages.first?.jpegData, rawBytes, "Outbound JPEG must remain raw without red crosshair re-encoding")
-        XCTAssertNil(session.lastOutboundAnnotatedJPEG)
         XCTAssertTrue(
             cont1.text.contains("Last pointer: click at (320,180) in picture px"),
             "Picture-pixel text hint must be preserved after PointerMarkerAnnotator removal; got:\n\(cont1.text)"
@@ -717,5 +718,355 @@ final class CaptureAndOverlayHardeningTests: XCTestCase {
             pictureSize: pictureSize
         )
         XCTAssertEqual(nonOverlapping, CGPoint(x: 180, y: 120))
+    }
+
+    // MARK: - 6. Round-1 Adversarial Review Negative Controls & Hardening
+
+    func testIssue46QuietFrameWithoutMotionNeverSettlesPrematurelyAt32msWhilePostMotionSettlesInOneFrame() async {
+        let f0 = makeThumbnail(base: 80)
+        // Sub-threshold stray jitter (diff = 1.0 < settleThreshold 3.0 and < motionThreshold 4.0).
+        let fStrayQuiet = makeThumbnail(base: 80, patches: [(x: 0..<4, y: 0..<4, value: 81)])
+        let fMotion = makeThumbnail(base: 80, patches: [(x: 8..<16, y: 4..<12, value: 165)])
+
+        // Direct state-machine negative control: stray quiet new sequence at 32ms with sawMotion == false
+        // MUST return .keepWaiting (never premature .stabilizedEarly!).
+        var detector = ScreenCaptureManager.MotionStabilizationDetector(
+            baselineThumb: f0,
+            initialSequence: 10
+        )
+        XCTAssertEqual(detector.observe(elapsedMs: 16.0, currentThumb: f0, sequence: 10), .keepWaiting)
+        XCTAssertEqual(
+            detector.observe(elapsedMs: 32.0, currentThumb: fStrayQuiet, sequence: 11),
+            .keepWaiting,
+            "Stray quiet 15fps frame at 32ms with sawMotion==false must NOT prematurely settle"
+        )
+        XCTAssertFalse(detector.sawMotion)
+        XCTAssertEqual(detector.observe(elapsedMs: 64.0, currentThumb: fStrayQuiet, sequence: 11), .keepWaiting)
+        // Once real motion arrives at 48-80ms (seq=12), 1 distinct quiet frame (seq=13) settles immediately!
+        XCTAssertEqual(detector.observe(elapsedMs: 80.0, currentThumb: fMotion, sequence: 12), .keepWaiting)
+        XCTAssertTrue(detector.sawMotion)
+        XCTAssertEqual(
+            detector.observe(elapsedMs: 112.0, currentThumb: fMotion, sequence: 13),
+            .stabilizedEarly,
+            "After sawMotion==true, 1 distinct quiet sequence must settle early"
+        )
+
+        // End-to-end async waiter negative control: stray quiet seq=11 at 32ms with no subsequent motion
+        // waits the full 95ms quiet window instead of exiting at 32ms.
+        let clock = COHLockedBox<Double>(0.0)
+        let outcome = await ScreenCaptureManager.waitForMotionStabilization(
+            sampleFrame: {
+                let t = clock.value
+                return t < 32.0 ? (f0, 10) : (fStrayQuiet, 11)
+            },
+            nowMs: { clock.value },
+            sleepNs: { ns in
+                clock.mutate { $0 += Double(ns) / 1_000_000.0 }
+                return true
+            }
+        )
+        XCTAssertEqual(outcome.reason, .stabilizedEarly)
+        XCTAssertFalse(outcome.sawMotion)
+        XCTAssertGreaterThanOrEqual(
+            outcome.elapsedMs,
+            ScreenCaptureManager.MotionStabilizationDetector.defaultNoDamageQuietMs,
+            "Without observed motion, stray quiet frame at 32ms must still wait full 95ms quiet window"
+        )
+        XCTAssertLessThan(outcome.elapsedMs, 120.0)
+    }
+
+    @MainActor
+    func testIssue95PerDisplayCapacityIsolationCanvasSemanticKeyZeroNormalizationAndFaceTrackerSwitchOrder() async throws {
+        let displayA: CGDirectDisplayID = 801
+        let displayB: CGDirectDisplayID = 802
+
+        // 1. normalizedDisplayID maps 0 and nil identically to nil.
+        XCTAssertNil(normalizedDisplayID(nil))
+        XCTAssertNil(normalizedDisplayID(0))
+        XCTAssertEqual(normalizedDisplayID(displayA), displayA)
+
+        // 2. Per-display capacity isolation: 48 labels on inactive display 802 MUST NOT evict
+        //    a brand-new label on active display 801 (even when sorted earlier in desired array!).
+        let suiteName = "skydive.test.coh.cap.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let capState = AppState(userDefaults: defaults)
+
+        var desiredLabels: [FloatingLabel] = [
+            FloatingLabel(id: "active_d801", text: "Active Label", x: 0.2, y: 0.2, displayID: displayA, source: .drawing)
+        ]
+        for idx in 0..<AppState.maxFloatingLabels {
+            desiredLabels.append(
+                FloatingLabel(id: "d802_lbl_\(idx)", text: "Inactive \(idx)", x: 0.5, y: 0.5, displayID: displayB, source: .drawing)
+            )
+        }
+        // Also verify FloatingLabelSemanticKey isolates same-ID labels across canvas_1, canvas_2, and desktop (displayID == nil).
+        desiredLabels.append(contentsOf: [
+            FloatingLabel(id: "shared_title", text: "Canvas 1 Title", x: 0.1, y: 0.1, canvasID: "canvas_1", source: .drawing),
+            FloatingLabel(id: "shared_title", text: "Canvas 2 Title", x: 0.1, y: 0.1, canvasID: "canvas_2", source: .drawing),
+            FloatingLabel(id: "shared_title", text: "Desktop Title", x: 0.1, y: 0.1, canvasID: nil, displayID: nil, source: .drawing),
+        ])
+        capState.reconcileFloatingLabels(desiredLabels)
+
+        XCTAssertTrue(
+            capState.labels(forDisplay: displayA).contains(where: { $0.id == "active_d801" }),
+            "48 labels on display 802 must NEVER evict active display 801's label"
+        )
+        XCTAssertEqual(capState.labels(forDisplay: displayB).count, AppState.maxFloatingLabels)
+        XCTAssertEqual(capState.labels(forCanvas: "canvas_1").map(\.text), ["Canvas 1 Title"])
+        XCTAssertEqual(capState.labels(forCanvas: "canvas_2").map(\.text), ["Canvas 2 Title"])
+        XCTAssertEqual(capState.labels(forDisplay: 0).map(\.text), ["Desktop Title"])
+
+        // Same per-display isolation for GlassPlatters (16 on display 802 must not evict 1 on display 801).
+        var desiredPlatters: [GlassPlatter] = [
+            GlassPlatter(id: "d801_card", screenRect: CGRect(x: 10, y: 10, width: 200, height: 100), displayID: displayA)
+        ]
+        for idx in 0..<AppState.maxGlassPlatters {
+            desiredPlatters.append(
+                GlassPlatter(id: "d802_card_\(idx)", screenRect: CGRect(x: 10, y: 10, width: 200, height: 100), displayID: displayB)
+            )
+        }
+        capState.reconcileGlassPlatters(desiredPlatters)
+        XCTAssertEqual(capState.platters(forDisplay: displayA).map(\.id), ["d801_card"])
+        XCTAssertEqual(capState.platters(forDisplay: displayB).count, AppState.maxGlassPlatters)
+
+        // 3. Display-switch FaceAnchorTracker order + zero Optional(0) projection:
+        let frameA = try makeSolidFrame(displayID: displayA, screenRect: display1Rect, imageWidth: 1280, imageHeight: 720, luminance: 0.2)
+        let frameB = try makeSolidFrame(displayID: displayB, screenRect: display2Rect, imageWidth: 1440, imageHeight: 900, luminance: 0.8)
+        let frameBox = COHLockedBox(frameA)
+        let tracker = FaceAnchorTracker(
+            faceDetector: { _ in [] },
+            streamControl: { _, _, _, _ in },
+            nowProvider: { 10.0 }
+        )
+        let (state, session, _, cleanup) = try makeSession(
+            displayID: displayA,
+            screenRect: display1Rect,
+            frameBox: frameBox,
+            faceAnchorTracker: tracker
+        )
+        defer { cleanup() }
+
+        // Place a face-tracked label on Display A and another on Display B.
+        _ = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine(
+                "label 320,180 white id face_a track=face : Face A",
+                pictureBounds: DesktopCommandSyntax.PictureBounds(width: 1280, height: 720)
+            )
+        )
+        XCTAssertEqual(tracker.currentTrackStates().map(\.anchorID), ["face_a"])
+        XCTAssertEqual(tracker.currentTrackStates().first?.displayID, displayA)
+
+        frameBox.value = frameB
+        _ = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine(
+                "label 360,225 white id face_b track=face : Face B",
+                pictureBounds: DesktopCommandSyntax.PictureBounds(width: 1440, height: 900)
+            )
+        )
+        XCTAssertEqual(tracker.currentTrackStates().map(\.anchorID), ["face_b"])
+        XCTAssertEqual(tracker.currentTrackStates().first?.displayID, displayB)
+
+        // Switching back to Display A via ONE captureLatestFrameForTesting call MUST immediately reconcile
+        // FaceAnchorTracker with Display A's `face_a` (NOT stale Display B's `face_b`!).
+        frameBox.value = frameA
+        _ = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
+        XCTAssertEqual(state.activeCapturedDisplayID, displayA)
+        XCTAssertEqual(tracker.currentTrackStates().map(\.anchorID), ["face_a"])
+        XCTAssertEqual(tracker.currentTrackStates().first?.displayID, displayA)
+
+        // Legacy displayID == 0 must project as nil (never Optional(0)).
+        session.drawingOverlay.setActiveDisplay(0)
+        session.inkLayer.setActiveDisplay(0)
+        _ = try session.drawingOverlay.apply(
+            command: try DesktopCommandSyntax.parseCommandLine("box 40,40,140,120 red id legacy_zero_box", pictureBounds: pictureBounds),
+            target: .desktop
+        )
+        session.syncDrawingOverlayToAppStateForTesting()
+        let legacyZero = try XCTUnwrap(state.drawnShapes.first(where: { $0.shapeID == "legacy_zero_box" }))
+        XCTAssertNil(legacyZero.displayID, "Legacy displayID 0 must normalize to nil, never Optional(0)")
+    }
+
+    @MainActor
+    func testIssue95MultiDisplaySameIDGlassPlatterRenderKeyDragAndCoordinateCachePruning() async throws {
+        let displayA: CGDirectDisplayID = 801
+        let displayB: CGDirectDisplayID = 802
+        let frameA = try makeSolidFrame(displayID: displayA, screenRect: display1Rect, imageWidth: 1280, imageHeight: 720, luminance: 0.2)
+        let frameB = try makeSolidFrame(displayID: displayB, screenRect: display2Rect, imageWidth: 1440, imageHeight: 900, luminance: 0.8)
+        let frameBox = COHLockedBox(frameA)
+        let (state, session, _, cleanup) = try makeSession(displayID: displayA, screenRect: display1Rect, frameBox: frameBox)
+        defer { cleanup() }
+
+        let panelController = DesktopCanvasPanelController(state: state)
+        panelController.show()
+        defer { panelController.hide() }
+
+        // Display A: shared_card (tint red, radius 12) + label inside.
+        _ = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("platter 100,100,400,260 tint red radius 12 id shared_card", pictureBounds: pictureBounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 120,130 white id shared_lbl : Card A", pictureBounds: pictureBounds)
+        )
+        let panelA = try XCTUnwrap(panelController.glassPlatterPanelForTesting(id: "shared_card", displayID: displayA))
+        XCTAssertEqual(panelA.contentView?.layer?.cornerRadius ?? 0, 12.0, accuracy: 0.5)
+
+        // Display B: same ID `shared_card` (tint blue, radius 26) + label inside.
+        frameBox.value = frameB
+        _ = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
+        let dBBounds = DesktopCommandSyntax.PictureBounds(width: 1440, height: 900)
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("platter 200,150,600,350 tint blue radius 26 id shared_card", pictureBounds: dBBounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 220,180 white id shared_lbl : Card B", pictureBounds: dBBounds)
+        )
+        let panelB = try XCTUnwrap(panelController.glassPlatterPanelForTesting(id: "shared_card", displayID: displayB))
+        XCTAssertFalse(panelA === panelB, "Display B same-ID platter must own its own distinct panel key")
+        XCTAssertEqual(panelB.contentView?.layer?.cornerRadius ?? 0, 26.0, accuracy: 0.5)
+
+        let dAPlatterBefore = try XCTUnwrap(session.drawingOverlay.drawings(forDisplay: displayA).first(where: { $0.id == "shared_card" })?.rect)
+        let dALabelBefore = try XCTUnwrap(session.drawingOverlay.drawings(forDisplay: displayA).first(where: { $0.id == "shared_lbl" })?.rect?.origin)
+
+        // Drag Display B's `shared_card` by (+100, +80) in Display B screen coords:
+        // must update ONLY Display B's canonical platter & label, never Display A's!
+        let dBPlatterState = try XCTUnwrap(state.platters(forDisplay: displayB).first(where: { $0.id == "shared_card" }))
+        let movedOriginB = CGPoint(x: dBPlatterState.screenRect.minX + 100, y: dBPlatterState.screenRect.minY + 80)
+        state.moveGlassPlatter(id: "shared_card", toScreenOrigin: movedOriginB, desktopBounds: display2Rect, displayID: displayB)
+
+        let dAPlatterAfter = try XCTUnwrap(session.drawingOverlay.drawings(forDisplay: displayA).first(where: { $0.id == "shared_card" })?.rect)
+        let dALabelAfter = try XCTUnwrap(session.drawingOverlay.drawings(forDisplay: displayA).first(where: { $0.id == "shared_lbl" })?.rect?.origin)
+        let dBPlatterAfter = try XCTUnwrap(session.drawingOverlay.drawings(forDisplay: displayB).first(where: { $0.id == "shared_card" })?.rect)
+
+        XCTAssertEqual(dAPlatterAfter, dAPlatterBefore, "Dragging Display B's shared_card must NOT mutate Display A's shared_card")
+        XCTAssertEqual(dALabelAfter, dALabelBefore, "Dragging Display B's shared_card must NOT mutate Display A's shared_lbl")
+        XCTAssertEqual(dBPlatterAfter.minX, 300.0, accuracy: 1.0)
+        XCTAssertEqual(dBPlatterAfter.minY, 230.0, accuracy: 1.0)
+
+        // Coordinate-space cache pruning on screen parameter change & full clearAll().
+        XCTAssertNotNil(session.drawingOverlay.coordinateSpace(forDisplay: displayA))
+        XCTAssertNotNil(session.drawingOverlay.coordinateSpace(forDisplay: displayB))
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        XCTAssertNil(session.drawingOverlay.coordinateSpace(forDisplay: displayA), "Screen parameter change must invalidate cached display spaces")
+        XCTAssertNil(session.drawingOverlay.coordinateSpace(forDisplay: displayB))
+
+        session.drawingOverlay.recordCoordinateSpace(DisplayCoordinateSpace(geometry: frameA.geometry), forDisplay: displayA)
+        session.drawingOverlay.clearAll()
+        XCTAssertNil(session.drawingOverlay.coordinateSpace(forDisplay: displayA), "Full clearAll() must clear coordinateSpacesByDisplay")
+    }
+
+    @MainActor
+    func testIssue104SameIDSameRectStyleUpsertPreservesLabelsAndCrossPIDHiddenPlatterNeverBlocksCleanup() async throws {
+        let displayID: CGDirectDisplayID = 801
+        let frontmostBox = COHLockedBox<(name: String, bundleID: String, pid: pid_t)>(("AppA", "com.example.appa", 6100))
+        let (state, session, _, cleanup) = try makeSession(displayID: displayID, frontmostBox: frontmostBox)
+        defer { cleanup() }
+
+        // 1. Same-ID same-rect pure style update (tint + cornerRadius) MUST preserve contained labels!
+        for line in [
+            "platter 120,130,880,280 tint black radius 14 id keep_card",
+            "label 140,150 white id keep_lbl_1 : Line 1 preserved on style upsert",
+            "label 140,185 white id keep_lbl_2 : Line 2 preserved on style upsert",
+        ] {
+            _ = try await session.executeCommandForTesting(
+                try DesktopCommandSyntax.parseCommandLine(line, pictureBounds: pictureBounds)
+            )
+        }
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("platter 120,130,880,280 tint blue radius 24 id keep_card", pictureBounds: pictureBounds)
+        )
+        session.syncDrawingOverlayToAppStateForTesting()
+
+        XCTAssertEqual(state.platters(forDisplay: displayID).first(where: { $0.id == "keep_card" })?.cornerRadius ?? 0, 24.0, accuracy: 0.5)
+        XCTAssertTrue(state.labels(forDisplay: displayID).contains(where: { $0.id == "keep_lbl_1" }))
+        XCTAssertTrue(state.labels(forDisplay: displayID).contains(where: { $0.id == "keep_lbl_2" }))
+
+        // Moving/resizing the SAME ID to a different rect DOES replace its old labels cleanly.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("platter 120,130,900,320 tint black radius 16 id keep_card", pictureBounds: pictureBounds)
+        )
+        session.syncDrawingOverlayToAppStateForTesting()
+        XCTAssertFalse(state.labels(forDisplay: displayID).contains(where: { $0.id == "keep_lbl_1" }))
+        XCTAssertFalse(state.labels(forDisplay: displayID).contains(where: { $0.id == "keep_lbl_2" }))
+
+        // 2. Cross-PID hidden platter at the EXACT same rect MUST NOT block cleanup of App A's old labels!
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 140,150 white id app_a_old_lbl : App A Old Answer", pictureBounds: pictureBounds)
+        )
+
+        // Switch to App B (pid 7200) and place a hidden overlapping platter + App B label at the exact same coords.
+        frontmostBox.value = ("AppB", "com.example.appb", 7200)
+        state.activeExternalAppPID = 7200
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("platter 120,130,900,320 tint black radius 16 id app_b_hidden_card", pictureBounds: pictureBounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 140,150 white id app_b_lbl : App B Answer", pictureBounds: pictureBounds)
+        )
+
+        // Switch back to App A (pid 6100) and replace App A's answer card with a new anonymous platter:
+        // App B's hidden platter at the same coordinates must NOT protect `app_a_old_lbl`,
+        // AND App B's platter + `app_b_lbl` must remain completely intact!
+        frontmostBox.value = ("AppA", "com.example.appa", 6100)
+        state.activeExternalAppPID = 6100
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("platter 120,130,910,330 tint black radius 16 id app_a_new_card", pictureBounds: pictureBounds)
+        )
+        session.syncDrawingOverlayToAppStateForTesting()
+
+        let drawings = session.drawingOverlay.drawings(forDisplay: displayID)
+        XCTAssertFalse(drawings.contains(where: { $0.id == "keep_card" }), "Old App A platter must be replaced")
+        XCTAssertFalse(drawings.contains(where: { $0.id == "app_a_old_lbl" }), "App B's hidden platter must NOT block cleanup of App A's old label")
+        XCTAssertTrue(drawings.contains(where: { $0.id == "app_a_new_card" }))
+        XCTAssertTrue(drawings.contains(where: { $0.id == "app_b_hidden_card" }), "App B's platter must remain untouched")
+        XCTAssertTrue(drawings.contains(where: { $0.id == "app_b_lbl" }), "App B's label must remain untouched")
+    }
+
+    @MainActor
+    func testIssue104MultipleUnnamedInkText1PillsInsidePlatterStackCleanlyAndStreamingDoesNotFlipSides() async throws {
+        let displayID: CGDirectDisplayID = 801
+        let (_, session, _, cleanup) = try makeSession(displayID: displayID)
+        defer { cleanup() }
+
+        let platterRect = CGRect(x: 105, y: 104, width: 836, height: 321) // y = 104..425
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("platter 105,104,941,425 tint black radius 16 id q2_card", pictureBounds: pictureBounds)
+        )
+
+        // Emit TWO unnamed `.turnReply` `ink text1` pills at the exact same colliding coordinate inside the platter.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 14 180,130:第一条简短确认", pictureBounds: pictureBounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 14 180,130:第二条补充说明", pictureBounds: pictureBounds)
+        )
+
+        let texts = session.inkLayer.texts(forDisplay: displayID)
+        XCTAssertEqual(texts.count, 2, "Second relocated ephemeral pill must stack cleanly instead of colliding with and deleting the first pill")
+        let first = try XCTUnwrap(texts.first(where: { $0.text == "第一条简短确认" }))
+        let second = try XCTUnwrap(texts.first(where: { $0.text == "第二条补充说明" }))
+        let picSize = CGSize(width: 1280, height: 720)
+        let b1 = first.estimatedPictureBounds(in: picSize)
+        let b2 = second.estimatedPictureBounds(in: picSize)
+
+        XCTAssertFalse(b1.intersects(platterRect), "First pill must stay clear of active platter")
+        XCTAssertFalse(b2.intersects(platterRect), "Second pill must stay clear of active platter")
+        XCTAssertFalse(b1.intersects(b2), "Relocated pills must not overlap each other")
+        XCTAssertGreaterThan(b2.minY, b1.maxY, "Second pill must stack cleanly below the first relocated pill")
+
+        // Streaming stability check: growing an existing streaming pill in place preserves its anchor/side
+        // when it still fits with zero overlap.
+        let streamID = UUID()
+        let p1 = try XCTUnwrap(DesktopCommandSyntax.parsePartialInkText1("ink text1 white 14 500,130:正在", pictureBounds: pictureBounds))
+        XCTAssertTrue(session.projectStreamingInkText1(id: streamID, preview: p1))
+        let anchor1 = try XCTUnwrap(session.inkLayer.texts(forDisplay: displayID).first(where: { $0.id == streamID })?.anchor)
+
+        let p2 = try XCTUnwrap(DesktopCommandSyntax.parsePartialInkText1("ink text1 white 14 500,130:正在为你整理要点与示例", pictureBounds: pictureBounds))
+        XCTAssertTrue(session.projectStreamingInkText1(id: streamID, preview: p2))
+        let anchor2 = try XCTUnwrap(session.inkLayer.texts(forDisplay: displayID).first(where: { $0.id == streamID })?.anchor)
+        XCTAssertEqual(anchor2, anchor1, "In-flight streaming pill must retain its resolved anchor/side as text grows when overlap-free")
     }
 }

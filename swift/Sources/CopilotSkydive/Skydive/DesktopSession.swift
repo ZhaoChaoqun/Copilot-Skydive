@@ -418,7 +418,6 @@ public final class DesktopSession {
     public internal(set) var lastFullScreenGeometry: DisplayGeometry?
     public internal(set) var lastMultiDisplayLayout: MultiDisplayLayout?
     public private(set) var lastPointerScreenPoint: CGPoint?
-    public internal(set) var lastOutboundAnnotatedJPEG: Data?
 
     internal var latestFrame: CapturedFrame?
     private var lastSentScreen: (epoch: UInt64, snapshot: SleepScreenSnapshot)?
@@ -1322,10 +1321,12 @@ public final class DesktopSession {
             }
 
         let thumbSource = self.thumbnailSource
+        let overlayForScreenParams = self.drawingOverlay
         self.screenParametersCancellable = NotificationCenter.default
             .publisher(for: NSApplication.didChangeScreenParametersNotification)
             .sink { [weak self] _ in
                 thumbSource.invalidateAll()
+                overlayForScreenParams.clearCoordinateSpaces()
                 Task { @MainActor [weak self] in
                     self?.lastObservedDisplayTopology = nil
                 }
@@ -9669,10 +9670,7 @@ public final class DesktopSession {
                         now: monotonicNowProvider()
                     )
                 }
-                let outboundJPEG = annotateOutboundJPEGIfNeeded(
-                    for: frame,
-                    pointerScreenPoint: replyState.lastPointerAction?.screenPoint
-                )
+                let outboundJPEG = frame.jpegData
                 let actionLabel: String
                 if steering {
                     actionLabel = "voice_steering"

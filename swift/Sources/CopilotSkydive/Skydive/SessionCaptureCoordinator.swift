@@ -2063,13 +2063,22 @@ extension DesktopSession {
             let displayChanged = (drawingOverlay.activeDisplayID != capturedDisplayID)
                 || (inkLayer.activeDisplayID != capturedDisplayID)
                 || (canvasWindows.activeDisplayID != capturedDisplayID)
+                || (state.activeCapturedDisplayID != capturedDisplayID)
             drawingOverlay.setActiveDisplay(capturedDisplayID)
             inkLayer.setActiveDisplay(capturedDisplayID)
             canvasWindows.setActiveDisplay(capturedDisplayID)
             if displayChanged {
-                syncDrawingOverlayToAppState()
+                // Reconcile AppState arrays BEFORE publishing `activeCapturedDisplayID` so synchronous
+                // `$activeCapturedDisplayID` observers see fresh geometry/contrast/overlays for the new
+                // display, while deferring `overlayDidChange` and `syncFaceTrackingAnchors()` until
+                // `activeCapturedDisplayID` is committed so `visibleDesktop*` and `FaceAnchorTracker`
+                // read the new display's anchors in the new display's coordinate space.
+                state.withOverlayUpdates {
+                    reconcileDrawingOverlayProjectionIntoAppState()
+                    state.activeCapturedDisplayID = capturedDisplayID
+                }
+                syncFaceTrackingAnchors()
             }
-            state.activeCapturedDisplayID = capturedDisplayID
         }
 
         return finalFrame
@@ -2410,14 +2419,6 @@ extension DesktopSession {
         let x = min(max(0, Int(imgPt.x.rounded())), geometry.imageWidth - 1)
         let y = min(max(0, Int(imgPt.y.rounded())), geometry.imageHeight - 1)
         return "\(action.rawValue) at (\(x),\(y)) in picture px"
-    }
-
-    internal func annotateOutboundJPEGIfNeeded(
-        for frame: CapturedFrame,
-        pointerScreenPoint: CGPoint?
-    ) -> Data {
-        _ = pointerScreenPoint
-        return frame.jpegData
     }
 
     /// Captures and records a mid-batch post-action screenshot when multi-frame debug capture

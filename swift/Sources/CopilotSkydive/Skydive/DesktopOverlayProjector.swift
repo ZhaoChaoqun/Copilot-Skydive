@@ -54,9 +54,16 @@ extension DesktopSession {
             self?.handleGlassPlatterDismissed(platterID: platterID, displayID: displayID)
         }
 
-        state.onGlassPlatterMoved = { [weak self] platterID, newScreenRect, movedLabels in
+        let moveDesktopPlatter: (String, CGDirectDisplayID, CGRect, [(id: String, x: Double, y: Double)]) -> Void = { [weak self] platterID, displayID, newScreenRect, movedLabels in
             guard let self else { return }
-            let space = self.commandExecutor.coordinateSpace
+            let activeDisplayID = self.currentEffectiveDisplayID()
+            let targetDisplayID = displayID != 0 ? displayID : activeDisplayID
+            let space = self.resolveProjectionCoordinateSpace(
+                forDisplay: targetDisplayID,
+                activeDisplayID: activeDisplayID,
+                fallback: self.commandExecutor.coordinateSpace
+            )
+            let drawingTarget: DesktopDrawingOverlay.Target? = displayID != 0 ? .display(displayID) : nil
             let scaleX = CGFloat(max(1e-6, space.scaleX))
             let scaleY = CGFloat(max(1e-6, space.scaleY))
             let picOrigin = CoordinateResolver.cgPointToFramePixel(newScreenRect.origin, in: space)
@@ -66,7 +73,7 @@ extension DesktopSession {
                 width: newScreenRect.width / scaleX,
                 height: newScreenRect.height / scaleY
             )
-            _ = self.drawingOverlay.updatePlatterRect(id: platterID, rect: picRect)
+            _ = self.drawingOverlay.updatePlatterRect(id: platterID, rect: picRect, target: drawingTarget)
 
             let picW = CGFloat(max(1.0, space.frameWidth))
             let picH = CGFloat(max(1.0, space.frameHeight))
@@ -76,10 +83,14 @@ extension DesktopSession {
                     y: CGFloat(moved.y) * picH
                 )
                 if !self.inkLayer.updateTextAnchor(matchingSyncID: moved.id, anchor: picPoint) {
-                    _ = self.drawingOverlay.updateLabelOrigin(id: moved.id, origin: picPoint)
+                    _ = self.drawingOverlay.updateLabelOrigin(id: moved.id, origin: picPoint, target: drawingTarget)
                 }
             }
         }
+        state.onGlassPlatterMoved = { platterID, newScreenRect, movedLabels in
+            moveDesktopPlatter(platterID, 0, newScreenRect, movedLabels)
+        }
+        state.onGlassPlatterMovedOnDisplay = moveDesktopPlatter
 
         state.onFloatingCanvasCleared = { [weak self] canvasID in
             guard let self else { return }
@@ -434,12 +445,17 @@ extension DesktopSession {
     internal nonisolated static let defaultInkPlatterAvoidanceGapPx: CGFloat = 12.0
 
     /// Pure deterministic placement resolver that shifts an ephemeral `.turnReply` `ink text1`
-    /// pill cleanly below (or above / beside) overlapping active desktop answer-card platters,
-    /// clamped inside `safePictureRect` (`visibleFrame` in picture coordinates) and `pictureSize`.
+    /// pill cleanly below (or above / beside) overlapping active desktop answer-card platters and
+    /// any already-present ephemeral pills (`additionalObstacleRects`), clamped inside
+    /// `safePictureRect` (`visibleFrame` in picture coordinates) and `pictureSize`.
+    /// When `preferredExistingAnchor` is supplied (an in-flight streaming pill growing in place),
+    /// preserves its current side & anchor as long as it remains overlap-free and inside `safePictureRect`.
     internal nonisolated static func resolvePlatterAvoidingText1Anchor(
         requestedAnchor: CGPoint,
         pillSize: CGSize,
         platterRects: [CGRect],
+        additionalObstacleRects: [CGRect] = [],
+        preferredExistingAnchor: CGPoint? = nil,
         safePictureRect: CGRect,
         pictureSize: CGSize,
         gap: CGFloat = defaultInkPlatterAvoidanceGapPx
@@ -463,6 +479,11 @@ extension DesktopSession {
             return requestedAnchor
         }
 
+        let allObstacles = platterRects + additionalObstacleRects
+        func overlappingObstacles(for rect: CGRect) -> [CGRect] {
+            allObstacles.filter { $0.insetBy(dx: -pad, dy: -pad).intersects(rect) }
+        }
+
         let minSafeX = max(0.0, safePictureRect.minX)
         let maxSafeX = max(minSafeX, min(pictureSize.width, safePictureRect.maxX) - w)
         let minSafeY = max(0.0, safePictureRect.minY)
@@ -477,14 +498,27 @@ extension DesktopSession {
             )
         }
 
-        let clusterUnion = initialCollisions.dropFirst().reduce(initialCollisions[0]) { $0.union($1) }
+        // Preserve an in-flight streaming pill's resolved anchor while it stays clear of all obstacles
+        // and inside safePictureRect so token growth never causes mid-stream side flips or jitter.
+        if let existing = preferredExistingAnchor,
+           existing.x.isFinite, existing.y.isFinite,
+           existing.x >= minSafeX - 0.5, existing.x <= maxSafeX + 0.5,
+           existing.y >= minSafeY - 0.5, existing.y <= maxSafeY + 0.5 {
+            let existingRect = CGRect(x: existing.x, y: existing.y, width: w, height: h)
+            if overlappingObstacles(for: existingRect).isEmpty {
+                return clampPoint(existing)
+            }
+        }
 
-        // 1. Prefer placing cleanly below the active answer card (keeps opening lines 100% clear).
+        let clusterUnion = initialCollisions.dropFirst().reduce(initialCollisions[0]) { $0.union($1) }
+        let maxSteps = max(1, allObstacles.count + 1)
+
+        // 1. Prefer placing cleanly below the active answer card (stepping past any prior relocated pills).
         var belowY = clusterUnion.maxY + gap
-        for _ in 0..<platterRects.count {
+        for _ in 0..<maxSteps {
             guard belowY <= maxSafeY else { break }
             let probe = CGRect(x: clampedX, y: belowY, width: w, height: h)
-            let hits = overlappingPlatters(for: probe)
+            let hits = overlappingObstacles(for: probe)
             if hits.isEmpty {
                 return clampPoint(CGPoint(x: clampedX, y: belowY))
             }
@@ -495,12 +529,12 @@ extension DesktopSession {
             }
         }
 
-        // 2. Fallback above the answer card when the card sits near the bottom Dock / visibleFrame edge.
+        // 2. Fallback above the answer card when below overflows visibleFrame/Dock.
         var aboveY = clusterUnion.minY - gap - h
-        for _ in 0..<platterRects.count {
+        for _ in 0..<maxSteps {
             guard aboveY >= minSafeY else { break }
             let probe = CGRect(x: clampedX, y: aboveY, width: w, height: h)
-            let hits = overlappingPlatters(for: probe)
+            let hits = overlappingObstacles(for: probe)
             if hits.isEmpty {
                 return clampPoint(CGPoint(x: clampedX, y: aboveY))
             }
@@ -515,31 +549,36 @@ extension DesktopSession {
         let rightX = clusterUnion.maxX + gap
         if rightX <= maxSafeX {
             let probe = CGRect(x: rightX, y: clampedY, width: w, height: h)
-            if overlappingPlatters(for: probe).isEmpty {
+            if overlappingObstacles(for: probe).isEmpty {
                 return clampPoint(CGPoint(x: rightX, y: clampedY))
             }
         }
         let leftX = clusterUnion.minX - gap - w
         if leftX >= minSafeX {
             let probe = CGRect(x: leftX, y: clampedY, width: w, height: h)
-            if overlappingPlatters(for: probe).isEmpty {
+            if overlappingObstacles(for: probe).isEmpty {
                 return clampPoint(CGPoint(x: leftX, y: clampedY))
             }
         }
 
-        // 4. Last resort (screen completely blanketed by platters): pick clamped bottom or top with least overlap.
+        // 4. Last resort (screen completely blanketed): minimize platter overlap first, then obstacle overlap.
         let fallbackBottom = CGPoint(x: clampedX, y: maxSafeY)
         let fallbackTop = CGPoint(x: clampedX, y: minSafeY)
-        func totalOverlapArea(at origin: CGPoint) -> CGFloat {
+        func overlapScore(at origin: CGPoint, against rects: [CGRect]) -> CGFloat {
             let probe = CGRect(origin: origin, size: CGSize(width: w, height: h))
-            return platterRects.reduce(0.0) { acc, r in
+            return rects.reduce(0.0) { acc, r in
                 let inter = probe.intersection(r)
                 return acc + (inter.isNull ? 0.0 : inter.width * inter.height)
             }
         }
-        let bottomOverlap = totalOverlapArea(at: fallbackBottom)
-        let topOverlap = totalOverlapArea(at: fallbackTop)
-        return clampPoint(bottomOverlap <= topOverlap ? fallbackBottom : fallbackTop)
+        let bottomPlatter = overlapScore(at: fallbackBottom, against: platterRects)
+        let topPlatter = overlapScore(at: fallbackTop, against: platterRects)
+        if abs(bottomPlatter - topPlatter) > 0.5 {
+            return clampPoint(bottomPlatter < topPlatter ? fallbackBottom : fallbackTop)
+        }
+        let bottomAll = overlapScore(at: fallbackBottom, against: allObstacles)
+        let topAll = overlapScore(at: fallbackTop, against: allObstacles)
+        return clampPoint(bottomAll <= topAll ? fallbackBottom : fallbackTop)
     }
 
     private func activeDesktopPlatterRectsForText1Avoidance(
@@ -596,7 +635,8 @@ extension DesktopSession {
         color: String?,
         size: Double?,
         displayID: CGDirectDisplayID,
-        ownerPID: pid_t?
+        ownerPID: pid_t?,
+        existingStreamingID: UUID? = nil
     ) -> SkydiveAppEvent.Point? {
         let pictureSize = inkLayer.pictureSize
         guard pictureSize.width > 0, pictureSize.height > 0 else { return point }
@@ -632,11 +672,30 @@ extension DesktopSession {
             width: max(estimated.width, resolvedFont * 3.0),
             height: max(estimated.height, resolvedFont * 1.35 + 4.0)
         )
+        let effectivePID: pid_t? = (ownerPID ?? 0) > 0 ? ownerPID : nil
+        let existingTexts = inkLayer.texts(forDisplay: displayID)
+        let otherEphemeralRects: [CGRect] = existingTexts.compactMap { entry -> CGRect? in
+            guard entry.targetCanvasID == nil,
+                  entry.persistence == .turnReply,
+                  !entry.isStreaming,
+                  entry.id != existingStreamingID else {
+                return nil
+            }
+            if let ePID = entry.ownerPID, let tPID = effectivePID, ePID != tPID {
+                return nil
+            }
+            return entry.estimatedPictureBounds(in: pictureSize)
+        }
+        let preferredExistingAnchor: CGPoint? = existingStreamingID.flatMap { sid in
+            existingTexts.first(where: { $0.id == sid })?.anchor
+        }
         let safeRect = safePictureRectForActiveDisplay(displayID: displayID)
         let adjusted = Self.resolvePlatterAvoidingText1Anchor(
             requestedAnchor: requestedAnchor,
             pillSize: pillSize,
             platterRects: platters,
+            additionalObstacleRects: otherEphemeralRects,
+            preferredExistingAnchor: preferredExistingAnchor,
             safePictureRect: safeRect,
             pictureSize: pictureSize
         )
@@ -849,7 +908,8 @@ extension DesktopSession {
                       color: ink.color,
                       size: ink.size,
                       displayID: activeDisplayID,
-                      ownerPID: ownerPID
+                      ownerPID: ownerPID,
+                      existingStreamingID: streamingID
                   ),
                   adjustedPt != ink.points.first else {
                 return ink
@@ -948,7 +1008,8 @@ extension DesktopSession {
                       color: preview.color,
                       size: preview.size,
                       displayID: activeDisplayID,
-                      ownerPID: ownerPID
+                      ownerPID: ownerPID,
+                      existingStreamingID: id
                   ) else {
                 return preview.point
             }
@@ -1124,7 +1185,8 @@ extension DesktopSession {
         if let recorded = drawingOverlay.coordinateSpace(forDisplay: displayID) {
             return recorded
         }
-        if let matched = onlineDisplaysProvider?().first(where: { $0.displayID == displayID }) {
+        let onlineDisplays = onlineDisplaysProvider?() ?? DisplayDescriptor.currentOnlineDisplays()
+        if let matched = onlineDisplays.first(where: { $0.displayID == displayID }) {
             let pixelSize = ScreenCaptureManager.computeCapturePixelSize(
                 logicalWidth: Int(matched.bounds.width.rounded()),
                 logicalHeight: Int(matched.bounds.height.rounded()),
@@ -1165,14 +1227,14 @@ extension DesktopSession {
             switch target {
             case .desktop:
                 canvasID = nil
-                targetDisplayID = activeDisplayID
+                targetDisplayID = normalizedDisplayID(activeDisplayID)
                 displaySpace = space
             case .display(let id):
                 // Project desktop drawings across ALL displays that own overlays (Issue #95),
                 // preserving each item's `displayID` and projecting in its own display coordinate space
                 // so transient cross-display focus drift never wipes or hides overlays on another display.
                 canvasID = nil
-                targetDisplayID = id
+                targetDisplayID = normalizedDisplayID(id)
                 displaySpace = resolveProjectionCoordinateSpace(
                     forDisplay: id,
                     activeDisplayID: activeDisplayID,
@@ -1378,19 +1440,23 @@ extension DesktopSession {
         return (desiredShapes, desiredLabels, desiredPlatters)
     }
 
-    internal func syncDrawingOverlayToAppState() {
+    internal func reconcileDrawingOverlayProjectionIntoAppState() {
         recordActiveDisplayCoordinateSpace()
         let drawing = buildDesiredDrawingOverlayProjection()
         let ink = buildDesiredInkProjection()
 
-        state.withOverlayUpdates {
-            state.inkBackgroundOn = ink.backgroundOn
-            state.inkBackgroundColor = ink.backgroundColor
-            state.inkBackgroundCanvasID = ink.backgroundCanvasID
+        state.inkBackgroundOn = ink.backgroundOn
+        state.inkBackgroundColor = ink.backgroundColor
+        state.inkBackgroundCanvasID = ink.backgroundCanvasID
 
-            state.reconcileShapes(drawing.shapes + ink.strokes)
-            state.reconcileFloatingLabels(drawing.labels + ink.labels)
-            state.reconcileGlassPlatters(drawing.platters)
+        state.reconcileShapes(drawing.shapes + ink.strokes)
+        state.reconcileFloatingLabels(drawing.labels + ink.labels)
+        state.reconcileGlassPlatters(drawing.platters)
+    }
+
+    internal func syncDrawingOverlayToAppState() {
+        state.withOverlayUpdates {
+            reconcileDrawingOverlayProjectionIntoAppState()
         }
         syncFaceTrackingAnchors()
     }
@@ -1556,7 +1622,7 @@ extension DesktopSession {
                     shapeID: idKey,
                     canvasID: targetCanvas?.id,
                     attachedAppPID: isDesktopTracked ? stroke.ownerPID : nil,
-                    displayID: (targetCanvas == nil && dispID != 0) ? dispID : nil,
+                    displayID: targetCanvas == nil ? normalizedDisplayID(dispID) : nil,
                     trackFace: isDesktopTracked,
                     faceAnchorID: isDesktopTracked ? idKey : nil
                 ))
@@ -1631,7 +1697,7 @@ extension DesktopSession {
                     anchorTopLeft: true,
                     canvasID: targetCanvas?.id,
                     attachedAppPID: resolvedAttachedPID,
-                    displayID: (targetCanvas == nil && dispID != 0) ? dispID : nil,
+                    displayID: targetCanvas == nil ? normalizedDisplayID(dispID) : nil,
                     isStreaming: entry.isStreaming,
                     source: .ink,
                     persistentName: entry.name,
@@ -1676,11 +1742,11 @@ extension DesktopSession {
 
         var descriptors: [FaceTrackedAnchorDescriptor] = []
         let inkUUIDBySyncID: [String: UUID] = Dictionary(
-            inkLayer.texts.map { ($0.syncID, $0.id) },
+            inkLayer.texts(forDisplay: activeDisplayID).map { ($0.syncID, $0.id) },
             uniquingKeysWith: { _, latest in latest }
         )
 
-        for label in state.visibleDesktopLabels where label.trackFace {
+        for label in state.visibleDesktopLabels(forDisplay: activeDisplayID) where label.trackFace {
             guard let anchorID = label.resolvedFaceAnchorID else { continue }
             let dispID = label.displayID ?? activeDisplayID
             let targetKind: FaceTrackedAnchorDescriptor.TargetKind
@@ -1698,7 +1764,7 @@ extension DesktopSession {
             ))
         }
 
-        for shape in state.visibleDesktopShapes where shape.trackFace {
+        for shape in state.visibleDesktopShapes(forDisplay: activeDisplayID) where shape.trackFace {
             guard let anchorID = shape.resolvedFaceAnchorID else { continue }
             let dispID = shape.displayID ?? activeDisplayID
             let sb = shape.screenBounds

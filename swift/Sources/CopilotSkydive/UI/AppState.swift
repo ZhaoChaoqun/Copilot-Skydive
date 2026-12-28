@@ -305,6 +305,7 @@ public final class AppState: ObservableObject {
     public var onGlassPlatterDismissed: ((String) -> Void)?
     public var onGlassPlatterDismissedOnDisplay: ((String, CGDirectDisplayID) -> Void)?
     public var onGlassPlatterMoved: ((_ platterID: String, _ newScreenRect: CGRect, _ movedLabels: [(id: String, x: Double, y: Double)]) -> Void)?
+    public var onGlassPlatterMovedOnDisplay: ((_ platterID: String, _ displayID: CGDirectDisplayID, _ newScreenRect: CGRect, _ movedLabels: [(id: String, x: Double, y: Double)]) -> Void)?
     public var onFloatingCanvasCleared: ((String) -> Void)?
     public var onFloatingCanvasClosed: ((String) -> Void)?
     public var onFloatingCanvasMoved: ((_ canvasID: String, _ newScreenRect: CGRect) -> Void)?
@@ -440,38 +441,29 @@ public final class AppState: ObservableObject {
         itemDisplayID: CGDirectDisplayID?,
         activeDisplayID: CGDirectDisplayID
     ) -> Bool {
-        guard activeDisplayID != 0, let itemDisplayID, itemDisplayID != 0 else { return true }
-        return itemDisplayID == activeDisplayID
+        guard let active = normalizedDisplayID(activeDisplayID),
+              let item = normalizedDisplayID(itemDisplayID) else {
+            return true
+        }
+        return item == active
     }
 
     public var visibleDesktopShapes: [DrawnShape] {
-        drawnShapes.filter {
-            $0.canvasID == nil
-                && Self.isDisplayVisible(itemDisplayID: $0.displayID, activeDisplayID: activeCapturedDisplayID)
-                && Self.isAttachmentVisible(attachedAppPID: $0.attachedAppPID, activeExternalAppPID: activeExternalAppPID)
-        }
+        visibleDesktopShapes(forDisplay: activeCapturedDisplayID)
     }
 
     public var visibleDesktopLabels: [FloatingLabel] {
-        floatingLabels.filter {
-            $0.canvasID == nil
-                && Self.isDisplayVisible(itemDisplayID: $0.displayID, activeDisplayID: activeCapturedDisplayID)
-                && Self.isAttachmentVisible(attachedAppPID: $0.attachedAppPID, activeExternalAppPID: activeExternalAppPID)
-        }
+        visibleDesktopLabels(forDisplay: activeCapturedDisplayID)
     }
 
     public var visibleDesktopPlatters: [GlassPlatter] {
-        glassPlatters.filter {
-            $0.canvasID == nil
-                && Self.isDisplayVisible(itemDisplayID: $0.displayID, activeDisplayID: activeCapturedDisplayID)
-                && Self.isAttachmentVisible(attachedAppPID: $0.attachedAppPID, activeExternalAppPID: activeExternalAppPID)
-        }
+        visibleDesktopPlatters(forDisplay: activeCapturedDisplayID)
     }
 
     public func visibleDesktopShapes(forDisplay displayID: CGDirectDisplayID) -> [DrawnShape] {
         drawnShapes.filter {
             $0.canvasID == nil
-                && $0.displayID == displayID
+                && Self.isDisplayVisible(itemDisplayID: $0.displayID, activeDisplayID: displayID)
                 && Self.isAttachmentVisible(attachedAppPID: $0.attachedAppPID, activeExternalAppPID: activeExternalAppPID)
         }
     }
@@ -479,7 +471,7 @@ public final class AppState: ObservableObject {
     public func visibleDesktopLabels(forDisplay displayID: CGDirectDisplayID) -> [FloatingLabel] {
         floatingLabels.filter {
             $0.canvasID == nil
-                && $0.displayID == displayID
+                && Self.isDisplayVisible(itemDisplayID: $0.displayID, activeDisplayID: displayID)
                 && Self.isAttachmentVisible(attachedAppPID: $0.attachedAppPID, activeExternalAppPID: activeExternalAppPID)
         }
     }
@@ -487,7 +479,7 @@ public final class AppState: ObservableObject {
     public func visibleDesktopPlatters(forDisplay displayID: CGDirectDisplayID) -> [GlassPlatter] {
         glassPlatters.filter {
             $0.canvasID == nil
-                && $0.displayID == displayID
+                && Self.isDisplayVisible(itemDisplayID: $0.displayID, activeDisplayID: displayID)
                 && Self.isAttachmentVisible(attachedAppPID: $0.attachedAppPID, activeExternalAppPID: activeExternalAppPID)
         }
     }
@@ -515,15 +507,58 @@ public final class AppState: ObservableObject {
     }
 
     public func shapes(forDisplay displayID: CGDirectDisplayID) -> [DrawnShape] {
-        drawnShapes.filter { $0.canvasID == nil && $0.displayID == displayID }
+        let target = normalizedDisplayID(displayID)
+        return drawnShapes.filter { $0.canvasID == nil && normalizedDisplayID($0.displayID) == target }
     }
 
     public func labels(forDisplay displayID: CGDirectDisplayID) -> [FloatingLabel] {
-        floatingLabels.filter { $0.canvasID == nil && $0.displayID == displayID }
+        let target = normalizedDisplayID(displayID)
+        return floatingLabels.filter { $0.canvasID == nil && normalizedDisplayID($0.displayID) == target }
     }
 
     public func platters(forDisplay displayID: CGDirectDisplayID) -> [GlassPlatter] {
-        glassPlatters.filter { $0.canvasID == nil && $0.displayID == displayID }
+        let target = normalizedDisplayID(displayID)
+        return glassPlatters.filter { $0.canvasID == nil && normalizedDisplayID($0.displayID) == target }
+    }
+
+    private enum OverlayCapacityBucket: Hashable {
+        case desktop(CGDirectDisplayID?)
+        case canvas(String)
+    }
+
+    private nonisolated static func capacityBucket(
+        canvasID: String?,
+        displayID: CGDirectDisplayID?
+    ) -> OverlayCapacityBucket {
+        if let cid = canvasID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !cid.isEmpty {
+            return .canvas(cid)
+        }
+        return .desktop(normalizedDisplayID(displayID))
+    }
+
+    /// Deduplicates `desired` by semantic key (keeping each key's latest occurrence in canonical z-order)
+    /// and caps capacity independently per display / canvas bucket so an inactive display never starves
+    /// or evicts items on the active display.
+    private nonisolated static func deduplicatedAndCappedPerBucket<Item, Key: Hashable>(
+        _ desired: [Item],
+        maxPerBucket: Int,
+        key: (Item) -> Key,
+        bucket: (Item) -> OverlayCapacityBucket
+    ) -> [Item] {
+        var seenKeys = Set<Key>()
+        seenKeys.reserveCapacity(desired.count)
+        var countByBucket: [OverlayCapacityBucket: Int] = [:]
+        var keptReversed: [Item] = []
+        keptReversed.reserveCapacity(desired.count)
+        for item in desired.reversed() {
+            guard seenKeys.insert(key(item)).inserted else { continue }
+            let b = bucket(item)
+            let count = countByBucket[b, default: 0]
+            guard count < maxPerBucket else { continue }
+            countByBucket[b] = count + 1
+            keptReversed.append(item)
+        }
+        return Array(keptReversed.reversed())
     }
 
     public func addShape(_ shape: DrawnShape) {
@@ -578,20 +613,12 @@ public final class AppState: ObservableObject {
     /// animations; same-ID edits reuse `UUID` while adopting `desired`'s canonical z-order;
     /// capacity capping is deterministic and strictly idempotent.
     public func reconcileShapes(_ desired: [DrawnShape]) {
-        // Deduplicate `desired` keeping each key's latest occurrence at its canonical z-order position.
-        var seenKeys = Set<DrawnShapeSemanticKey>()
-        seenKeys.reserveCapacity(desired.count)
-        var dedupedReversed: [DrawnShape] = []
-        dedupedReversed.reserveCapacity(desired.count)
-        for item in desired.reversed() {
-            if seenKeys.insert(item.semanticKey).inserted {
-                dedupedReversed.append(item)
-            }
-        }
-        let dedupedDesired = Array(dedupedReversed.reversed())
-        let effectiveSlice = dedupedDesired.count > Self.maxDrawnShapes
-            ? dedupedDesired.suffix(Self.maxDrawnShapes)
-            : dedupedDesired[...]
+        let effectiveSlice = Self.deduplicatedAndCappedPerBucket(
+            desired,
+            maxPerBucket: Self.maxDrawnShapes,
+            key: \.semanticKey,
+            bucket: { Self.capacityBucket(canvasID: $0.canvasID, displayID: $0.displayID) }
+        )
 
         var existingByKey: [DrawnShapeSemanticKey: DrawnShape] = [:]
         existingByKey.reserveCapacity(drawnShapes.count)
@@ -825,22 +852,15 @@ public final class AppState: ObservableObject {
     }
 
     /// Incrementally reconciles `floatingLabels` against `desired` keyed by `FloatingLabelSemanticKey`
-    /// (`source` + `id`), preserving canonical z-order, keeping same-ID cross-source labels isolated,
-    /// and guaranteeing strict idempotency at capacity cap.
+    /// (`source` + `id` + `canvasID` + `displayID`), preserving canonical z-order, keeping same-ID
+    /// cross-source / cross-canvas / cross-display labels isolated, and enforcing per-bucket capacity.
     public func reconcileFloatingLabels(_ desired: [FloatingLabel]) {
-        var seenKeys = Set<FloatingLabelSemanticKey>()
-        seenKeys.reserveCapacity(desired.count)
-        var dedupedReversed: [FloatingLabel] = []
-        dedupedReversed.reserveCapacity(desired.count)
-        for item in desired.reversed() {
-            if seenKeys.insert(item.semanticKey).inserted {
-                dedupedReversed.append(item)
-            }
-        }
-        let dedupedDesired = Array(dedupedReversed.reversed())
-        let effectiveSlice = dedupedDesired.count > Self.maxFloatingLabels
-            ? dedupedDesired.suffix(Self.maxFloatingLabels)
-            : dedupedDesired[...]
+        let effectiveSlice = Self.deduplicatedAndCappedPerBucket(
+            desired,
+            maxPerBucket: Self.maxFloatingLabels,
+            key: \.semanticKey,
+            bucket: { Self.capacityBucket(canvasID: $0.canvasID, displayID: $0.displayID) }
+        )
 
         var existingByKey: [FloatingLabelSemanticKey: FloatingLabel] = [:]
         existingByKey.reserveCapacity(floatingLabels.count)
@@ -1044,21 +1064,14 @@ public final class AppState: ObservableObject {
     public static let maxGlassPlatters = 16
 
     /// Incrementally reconciles `glassPlatters` against `desired` keyed by `GlassPlatterSemanticKey`
-    /// (`id` + `canvasID` + `displayID`), preserving untouched platters across displays and adopting canonical z-order.
+    /// (`id` + `canvasID` + `displayID`), enforcing per-bucket capacity while preserving untouched platters.
     public func reconcileGlassPlatters(_ desired: [GlassPlatter]) {
-        var seenKeys = Set<GlassPlatterSemanticKey>()
-        seenKeys.reserveCapacity(desired.count)
-        var dedupedReversed: [GlassPlatter] = []
-        dedupedReversed.reserveCapacity(desired.count)
-        for item in desired.reversed() {
-            if seenKeys.insert(item.semanticKey).inserted {
-                dedupedReversed.append(item)
-            }
-        }
-        let dedupedDesired = Array(dedupedReversed.reversed())
-        let effectiveSlice = dedupedDesired.count > Self.maxGlassPlatters
-            ? dedupedDesired.suffix(Self.maxGlassPlatters)
-            : dedupedDesired[...]
+        let effectiveSlice = Self.deduplicatedAndCappedPerBucket(
+            desired,
+            maxPerBucket: Self.maxGlassPlatters,
+            key: \.semanticKey,
+            bucket: { Self.capacityBucket(canvasID: $0.canvasID, displayID: $0.displayID) }
+        )
 
         var existingByKey: [GlassPlatterSemanticKey: GlassPlatter] = [:]
         existingByKey.reserveCapacity(glassPlatters.count)
@@ -1118,20 +1131,33 @@ public final class AppState: ObservableObject {
     public func moveGlassPlatter(
         id rawID: String,
         toScreenOrigin origin: CGPoint,
-        desktopBounds: CGRect? = nil
+        desktopBounds: CGRect? = nil,
+        displayID: CGDirectDisplayID = 0
     ) {
         let normalizedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let idx = glassPlatters.firstIndex(where: {
-            $0.id == normalizedID
-                && $0.canvasID == nil
-                && Self.isDisplayVisible(itemDisplayID: $0.displayID, activeDisplayID: activeCapturedDisplayID)
-        }) ?? glassPlatters.firstIndex(where: { $0.id == normalizedID })
+        let effectiveDisplayID = displayID != 0 ? displayID : activeCapturedDisplayID
+        let idx: Int?
+        if let targetDisplay = normalizedDisplayID(effectiveDisplayID) {
+            idx = glassPlatters.firstIndex(where: {
+                $0.id == normalizedID
+                    && $0.canvasID == nil
+                    && normalizedDisplayID($0.displayID) == targetDisplay
+            }) ?? glassPlatters.firstIndex(where: {
+                $0.id == normalizedID
+                    && $0.canvasID == nil
+                    && Self.isDisplayVisible(itemDisplayID: $0.displayID, activeDisplayID: targetDisplay)
+            })
+        } else {
+            idx = glassPlatters.firstIndex(where: { $0.id == normalizedID && $0.canvasID == nil })
+                ?? glassPlatters.firstIndex(where: { $0.id == normalizedID })
+        }
         guard let idx else { return }
         let oldRect = glassPlatters[idx].screenRect
         var updated = glassPlatters[idx]
         updated.screenRect.origin = origin
         glassPlatters[idx] = updated
 
+        let platterDisplayID = normalizedDisplayID(updated.displayID) ?? normalizedDisplayID(effectiveDisplayID)
         var movedLabels: [(id: String, x: Double, y: Double)] = []
         if updated.canvasID == nil,
            let bounds = desktopBounds,
@@ -1140,7 +1166,9 @@ public final class AppState: ObservableObject {
             let dyNorm = Double((origin.y - oldRect.origin.y) / bounds.height)
             let hitRect = oldRect.insetBy(dx: -4, dy: -4)
             for i in floatingLabels.indices where floatingLabels[i].canvasID == nil {
-                if let pd = updated.displayID, let ld = floatingLabels[i].displayID, pd != ld {
+                if let pd = platterDisplayID,
+                   let ld = normalizedDisplayID(floatingLabels[i].displayID),
+                   pd != ld {
                     continue
                 }
                 let lx = bounds.minX + CGFloat(floatingLabels[i].x) * bounds.width
@@ -1153,7 +1181,11 @@ public final class AppState: ObservableObject {
             }
         }
         if updated.canvasID == nil {
-            onGlassPlatterMoved?(normalizedID, updated.screenRect, movedLabels)
+            if let scoped = onGlassPlatterMovedOnDisplay {
+                scoped(normalizedID, platterDisplayID ?? 0, updated.screenRect, movedLabels)
+            } else {
+                onGlassPlatterMoved?(normalizedID, updated.screenRect, movedLabels)
+            }
         }
     }
 

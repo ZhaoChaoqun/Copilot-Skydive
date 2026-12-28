@@ -572,7 +572,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let outboundJPEG = try XCTUnwrap(continuation.attachedJPEG)
         XCTAssertEqual(postFrame.jpegData, postOriginalBytes, "DesktopSession must NEVER mutate stored frame JPEG")
         XCTAssertEqual(outboundJPEG, postOriginalBytes, "PointerMarkerAnnotator removed (#121): outbound JPEG must remain raw and unannotated")
-        XCTAssertNil(session.lastOutboundAnnotatedJPEG)
         XCTAssertTrue(
             continuation.text.contains("Last pointer: click at (220,140) in picture px"),
             "Expected picture-pixel pointer hint in continuation header, got:\n\(continuation.text)"
@@ -899,7 +898,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
 
         let cont1 = await transport.userTexts[1]
         XCTAssertEqual(cont1.attachedJPEG, rawOriginalBytes, "Default pointerMarkerEnabled=false must send raw unannotated JPEG")
-        XCTAssertNil(session.lastOutboundAnnotatedJPEG)
         XCTAssertTrue(
             cont1.text.contains("Last pointer: click at (220,140) in picture px"),
             "Expected exact picture-pixel hint in continuation header, got:\n\(cont1.text)"
@@ -1003,7 +1001,6 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let cont1 = await transport.userTexts[1]
         let outboundJPEG = try XCTUnwrap(cont1.attachedJPEG)
         XCTAssertEqual(outboundJPEG, postClickOriginalBytes, "PointerMarkerAnnotator removed (#121): outbound JPEG must remain unannotated")
-        XCTAssertNil(session.lastOutboundAnnotatedJPEG)
         XCTAssertTrue(cont1.text.contains("Last pointer: click at (220,140) in picture px"))
 
         // Batch 2: sleep-only batch on unchanged screen MUST deduplicate even though Batch 1 JPEG was annotated!
@@ -1204,10 +1201,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(display1Rect.contains(ptrOnDisplay1))
         XCTAssertFalse(display2Rect.contains(ptrOnDisplay1))
 
-        // Direct guard check: even with an explicit pointer screen point and `SKYDIVE_POINTER_MARKER=1`,
-        // an out-of-bounds pointer on Display 1 must never be clamped onto Display 2's edge.
-        let unannotatedDisplay2 = session.annotateOutboundJPEGIfNeeded(for: frame2, pointerScreenPoint: ptrOnDisplay1)
-        XCTAssertEqual(unannotatedDisplay2, frame2OriginalBytes, "Out-of-bounds pointer must not draw a clamped edge crosshair")
+        // Direct guard check: an out-of-bounds pointer on Display 1 must never produce a clamped Display 2 hint
+        // and Display 2's raw JPEG stays unmutated.
+        XCTAssertEqual(frame2.jpegData, frame2OriginalBytes)
         XCTAssertNil(
             DesktopSession.formatLastPointerHint(
                 action: .click,

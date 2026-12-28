@@ -609,7 +609,6 @@ final class Issue2ContinuationAndPacingTests: XCTestCase {
         XCTAssertEqual(continuation.attachedImages.count, 1)
 
         // Picture-pixel pointer hint must still be preserved across trailing `press` commands while keeping raw JPEG unannotated (#121).
-        XCTAssertNil(session.lastOutboundAnnotatedJPEG)
         XCTAssertEqual(continuation.attachedImages[0].jpegData, frame.jpegData)
         XCTAssertTrue(
             continuation.text.contains("Last pointer: click at (220,140) in picture px"),
