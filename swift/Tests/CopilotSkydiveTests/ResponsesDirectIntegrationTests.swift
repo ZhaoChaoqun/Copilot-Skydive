@@ -328,8 +328,8 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         for rawBackend in ["responses-direct", "responses", "azure-responses", "responses-direct", "  RESPONSES-DIRECT  ", ""] {
             let cfg = EnvConfig(values: rawBackend.isEmpty ? [:] : ["SKYDIVE_BACKEND": rawBackend])
             XCTAssertEqual(cfg.backend, "responses-direct", "Expected \(rawBackend) to resolve to responses-direct")
-            // Keep red crosshair enabled by default
-            XCTAssertTrue(cfg.pointerMarkerEnabled)
+            // Default red crosshair to false; SKYDIVE_POINTER_MARKER=1 enables opt-in A/B mode
+            XCTAssertFalse(cfg.pointerMarkerEnabled)
             // Responses & transcription defaults (append-only screenshots by default for Prompt Cache)
             XCTAssertEqual(cfg.responsesModel, "gpt-4.1")
             XCTAssertEqual(cfg.responsesReasoningEffort, .none)

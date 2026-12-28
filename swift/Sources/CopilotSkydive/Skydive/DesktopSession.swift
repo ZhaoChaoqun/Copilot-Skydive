@@ -626,9 +626,11 @@ public final class DesktopSession {
         var executedCommandEntries: [SkydiveAppEvent.Command] = []
         var batchExecutedCount: Int = 0
         var batchScreenshots: [BatchScreenshot] = []
+        var batchScreenshotFrames: [(outboundJPEG: Data, frame: CapturedFrame)] = []
         var lastExecutedCommand: SkydiveAppEvent.Command? = nil
         var lastExecutedCommandAt: CFAbsoluteTime? = nil
-        var hadPointerCommandInBatch = false
+        var lastPointerCommandKind: SkydiveAppEvent.Command.Kind? = nil
+        var hadPointerCommandInBatch: Bool { lastPointerCommandKind != nil }
         var abortedBatchOnError = false
         var awaitingSpotlightVerification = false
         var preHotkeySpotlightSnapshot: SpotlightWindowSnapshot? = nil
@@ -672,9 +674,10 @@ public final class DesktopSession {
             executedCommandEntries.removeAll()
             batchExecutedCount = 0
             batchScreenshots.removeAll()
+            batchScreenshotFrames.removeAll()
             lastExecutedCommand = nil
             lastExecutedCommandAt = nil
-            hadPointerCommandInBatch = false
+            lastPointerCommandKind = nil
             abortedBatchOnError = false
             awaitingSpotlightVerification = savedAwaitingSpotlight
             preHotkeySpotlightSnapshot = savedPreHotkeySnapshot
@@ -4555,8 +4558,11 @@ public final class DesktopSession {
                 let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
                 replyState.lastExecutedCommand = cmd
                 replyState.lastExecutedCommandAt = CFAbsoluteTimeGetCurrent()
-                if [.move, .click, .hold].contains(cmd.kind) {
-                    replyState.hadPointerCommandInBatch = true
+                let isRealPointerCommand = Self.isPointerMarkerCommand(cmd)
+                    && completed.telemetryNote != "thumbnail_pointer"
+                    && completed.telemetryNote != "thumbnail_peek"
+                if isRealPointerCommand {
+                    replyState.lastPointerCommandKind = cmd.kind
                 }
                 if completed.dismissedAnnotation {
                     replyState.dismissedAnnotationInTurn = true
@@ -4597,7 +4603,8 @@ public final class DesktopSession {
                 guard let postCapture = await captureMidBatchPostStepScreenshotIfNeeded(
                     cmd: cmd,
                     rawLine: rawLine,
-                    epoch: epoch
+                    epoch: epoch,
+                    annotatePointer: isRealPointerCommand
                 ) else { return }
                 let screenChanged = postCapture.screenChanged
                 let postScreenshotName = postCapture.screenshotName
@@ -4622,7 +4629,7 @@ public final class DesktopSession {
                     error: nil
                 )
                 onToolExecuted?(record)
-                let loggedScreenPoint: CGPoint? = [.move, .click, .hold, .confirm].contains(cmd.kind)
+                let loggedScreenPoint: CGPoint? = (Self.isPointerMarkerCommand(cmd) || cmd.kind == .confirm)
                     ? lastPointerScreenPoint
                     : nil
                 let composerHasFocus = state.isTextComposing || (state.isComposerHoldingKeyboardFocus?() ?? false)
@@ -4702,7 +4709,7 @@ public final class DesktopSession {
                     error: hint
                 )
                 onToolExecuted?(record)
-                let loggedScreenPoint: CGPoint? = [.move, .click, .hold, .confirm].contains(cmd.kind)
+                let loggedScreenPoint: CGPoint? = (Self.isPointerMarkerCommand(cmd) || cmd.kind == .confirm)
                     ? lastPointerScreenPoint
                     : nil
                 let composerHasFocusErr = state.isTextComposing || (state.isComposerHoldingKeyboardFocus?() ?? false)
@@ -5174,6 +5181,9 @@ public final class DesktopSession {
             replyState.batchScreenshots,
             maxCount: batchScreenshotLimit
         ) : []
+        var attachedFrame: CapturedFrame? = attachments.last.flatMap { last in
+            replyState.batchScreenshotFrames.last(where: { $0.outboundJPEG == last.jpegData })?.frame
+        }
         var continuationScreenshotName: String? = attachments.isEmpty ? nil : replyState.batchScreenshots.last?.screenshotName
         var continuationPictureW: Int? = attachments.isEmpty ? nil : replyState.batchScreenshots.last?.pictureWidth
         var continuationPictureH: Int? = attachments.isEmpty ? nil : replyState.batchScreenshots.last?.pictureHeight
@@ -5231,6 +5241,7 @@ public final class DesktopSession {
                 continuationPictureH = frame.geometry.imageHeight
                 continuationEncodedW = frame.cgImage.width
                 continuationEncodedH = frame.cgImage.height
+                attachedFrame = frame
                 attachments = [ScreenImageAttachment(jpegData: outboundJPEG)]
             } else if recheck != nil {
                 failActiveTurn("无法获取操作后的屏幕画面，已暂停验证。")
@@ -5238,9 +5249,21 @@ public final class DesktopSession {
             }
         }
 
-        let screen = latestFrame.flatMap { frame in
-            attachments.last?.jpegData == frame.jpegData ? SleepScreenSnapshot(frame) : nil
-        }
+        // Decouple snapshot identity from raw JPEG byte equality so optional pointer-marker
+        // re-encoding (`SKYDIVE_POINTER_MARKER=1`) never breaks subsequent sleep deduplication.
+        let screen = attachments.isEmpty ? nil : attachedFrame.flatMap(SleepScreenSnapshot.init)
+        let lastPointerHint: String? = {
+            guard let action = replyState.lastPointerCommandKind,
+                  let ptrScreen = lastPointerScreenPoint,
+                  let geometry = attachedFrame?.geometry else {
+                return nil
+            }
+            return Self.formatLastPointerHint(
+                action: action,
+                screenPoint: ptrScreen,
+                geometry: geometry
+            )
+        }()
         let canOmitScreenshot = recheck == nil && !stopErrorSelfHeal && !replyState.executedCommands.isEmpty
             && replyState.executedCommands.allSatisfy { $0 == .sleep }
             && replyState.patchSummaries.isEmpty
@@ -5254,7 +5277,8 @@ public final class DesktopSession {
         var header = buildTier2TurnHeader(
             confirmedCommands: confirmed,
             errorDiagnostics: replyState.errorDiagnostics,
-            inputSource: currentTurnInputSource
+            inputSource: currentTurnInputSource,
+            lastPointerHint: lastPointerHint
         )
         if let recheck {
             checkedTransitions.insert(recheck)
@@ -5572,7 +5596,8 @@ public final class DesktopSession {
         interruptedActionsSummary: String? = nil,
         targetAppOverride: AppIdentity? = nil,
         frameOverride: CapturedFrame? = nil,
-        consumePendingNotices: Bool = true
+        consumePendingNotices: Bool = true,
+        lastPointerHint: String? = nil
     ) -> String {
         let now = Date()
         let dateFormatter = DateFormatter()
@@ -5631,6 +5656,7 @@ public final class DesktopSession {
             heldKeys: inputState.heldRegularKeyNames,
             heldMouseButtons: inputState.heldMouseButtonNames,
             confirmedCommands: confirmedCommands,
+            lastPointerHint: lastPointerHint,
             focusedContextSummary: focusedSummary,
             activeTaskSummary: appSession.taskSummaryLine(),
             displayChangeNotice: displayChangeNotice,
