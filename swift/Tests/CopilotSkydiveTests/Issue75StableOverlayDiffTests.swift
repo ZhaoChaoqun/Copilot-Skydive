@@ -704,9 +704,10 @@ final class Issue75StableOverlayDiffTests: XCTestCase {
         XCTAssertEqual(state.drawnShapes[1].id, uuidA, "Updated shape_a must reuse its UUID while moving topmost")
         XCTAssertEqual(state.drawnShapes[1].color.name, "green")
 
-        // Hover hit-testing at the shared overlap point must now hit topmost `shape_a`.
+        // Under Issue #88 unified spatial clustering, two overlapping ungrouped desktop boxes merge
+        // into one spatial cluster containing both UUIDs (with topmost updated `shape_a` last).
         let overlapCG = CGPoint(x: 300.0 * 2.0, y: 300.0 * 2.0)
-        let hit = try XCTUnwrap(
+        let unifiedHit = try XCTUnwrap(
             InkCloseHitTester.hitTest(
                 cursorCGPoint: overlapCG,
                 shapes: state.visibleDesktopShapes,
@@ -714,10 +715,29 @@ final class Issue75StableOverlayDiffTests: XCTestCase {
                 displayBounds: screenRect
             )
         )
-        guard case .shapeGroup(let key, let ids, _) = hit else {
-            return XCTFail("Expected .shapeGroup hit at overlap")
+        guard case .inkCluster(_, let unifiedIDs, _, _) = unifiedHit else {
+            return XCTFail("Expected unified .inkCluster for overlapping ungrouped desktop boxes")
         }
-        XCTAssertEqual(key, "id:shape_a", "Topmost updated shape_a must win reverse z-order hit testing")
+        XCTAssertEqual(unifiedIDs, [uuidB, uuidA])
+
+        // When shapes belong to distinct explicit groups, reverse z-order hit-testing at the overlap
+        // point still selects topmost updated `shape_a`.
+        var explicitlyGrouped = state.visibleDesktopShapes
+        for idx in explicitlyGrouped.indices {
+            explicitlyGrouped[idx].group = explicitlyGrouped[idx].shapeID == "shape_a" ? "grp_a" : "grp_b"
+        }
+        let groupedHit = try XCTUnwrap(
+            InkCloseHitTester.hitTest(
+                cursorCGPoint: overlapCG,
+                shapes: explicitlyGrouped,
+                labels: [],
+                displayBounds: screenRect
+            )
+        )
+        guard case .shapeGroup(let key, let ids, _) = groupedHit else {
+            return XCTFail("Expected .shapeGroup hit at overlap for distinct explicit groups")
+        }
+        XCTAssertEqual(key, "group:grp_a", "Topmost updated shape_a must win reverse z-order hit testing")
         XCTAssertEqual(ids, [uuidA])
     }
 

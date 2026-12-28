@@ -55,6 +55,14 @@ extension DesktopSession {
             !legacySpotlightWindowIDs.isEmpty || !campoOverlayWindowIDs.isEmpty
         }
 
+        public var allVisibleWindowIDs: Set<Int> {
+            legacySpotlightWindowIDs.union(campoOverlayWindowIDs)
+        }
+
+        public func containsVisibleWindow(id: Int) -> Bool {
+            id > 0 && (legacySpotlightWindowIDs.contains(id) || campoOverlayWindowIDs.contains(id))
+        }
+
         public var overlayState: SpotlightOverlayState {
             SpotlightInputPolicy.classify(self)
         }
@@ -205,9 +213,15 @@ extension DesktopSession {
 
     /// Snapshots all currently visible Spotlight search overlay window IDs from the live WindowServer.
     /// Returns `nil` when `CGWindowListCopyWindowInfo` fails transiently (distinct from an empty snapshot).
+    /// - Parameters:
+    ///   - identifyFocusedQuery: When `true`, probes the system-wide AX focused element (50ms timeout)
+    ///     to verify editable query field focus (Gate 1 / Gate 3). Keep `false` for Gate 2 in-flight checks.
+    ///   - includeResultDigest: When `true` (and `identifyFocusedQuery == true`), runs the 24-node AX
+    ///     children walk for Spotlight hot-reuse `QueryRevision` verification (Gate 3 hot-reuse only).
     public nonisolated static func visibleSpotlightWindowSnapshotLive(
         screenFrames: [CGRect]? = nil,
-        identifyFocusedQuery: Bool = false
+        identifyFocusedQuery: Bool = false,
+        includeResultDigest: Bool = false
     ) -> SpotlightWindowSnapshot? {
         let spotlightPIDs = Set(
             NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Spotlight")
@@ -247,7 +261,11 @@ extension DesktopSession {
                spotlightPIDs.contains(pid) || campoPIDs.contains(pid),
                let rawBounds = entry[kCGWindowBounds as String] as? [String: Any],
                let bounds = CGRect(dictionaryRepresentation: rawBounds as CFDictionary),
-               let queryProbe = probeFocusedSpotlightQuery(ownerPID: pid, bounds: bounds) {
+               let queryProbe = probeFocusedSpotlightQuery(
+                   ownerPID: pid,
+                   bounds: bounds,
+                   includeResultDigest: includeResultDigest
+               ) {
                 focusedQueryWindowID = match.windowID
                 focusedQueryText = queryProbe.queryText
                 focusedResultDigest = queryProbe.resultDigest
@@ -260,18 +278,20 @@ extension DesktopSession {
         snapshot.queryFocus = focusedQueryWindowID.map(SpotlightWindowSnapshot.QueryFocus.window)
         snapshot.queryText = focusedQueryText
         snapshot.resultDigest = focusedResultDigest
-        if identifyFocusedQuery, let liveThumb = ScreenCaptureManager.shared.latestStreamThumbnail() {
+        if identifyFocusedQuery && includeResultDigest,
+           let liveThumb = ScreenCaptureManager.shared.latestStreamThumbnail() {
             snapshot.visualDigest = SpotlightInputPolicy.spotlightResultRegionDigest(thumbnail: liveThumb)
         }
         return snapshot
     }
 
     // Spotlight is a nonactivating overlay: the frontmost app can still be the underlying editor.
-    // Require a focused editable query field inside this exact overlay window; also read query text
-    // and best-effort result digest for hot-reuse `QueryRevision` verification.
+    // Require a focused editable query field inside this exact overlay window; optionally read
+    // best-effort result digest ONLY when `includeResultDigest == true` (Gate 3 hot-reuse).
     private nonisolated static func probeFocusedSpotlightQuery(
         ownerPID: pid_t,
-        bounds: CGRect
+        bounds: CGRect,
+        includeResultDigest: Bool = false
     ) -> (queryText: String?, resultDigest: String?)? {
         let field: LiveAXUIElement? = SecureInputFocus.withSystemWideAXElement(timeout: 0.05) { systemWide in
             var raw: CFTypeRef?
@@ -288,7 +308,9 @@ extension DesktopSession {
             return nil
         }
         let queryText = field.valueText
-        let resultDigest = bestEffortSpotlightResultDigest(ownerPID: ownerPID, excludingQueryText: queryText)
+        let resultDigest = includeResultDigest
+            ? bestEffortSpotlightResultDigest(ownerPID: ownerPID, excludingQueryText: queryText)
+            : nil
         return (queryText: queryText, resultDigest: resultDigest)
     }
 
@@ -365,7 +387,8 @@ extension DesktopSession {
     internal func shouldVerifySpotlightFocus() -> Bool {
         if env.isSpotlightVisible != nil
             || spotlightWindowSnapshotProvider != nil
-            || liveSpotlightSnapshotProbeForTesting != nil {
+            || liveSpotlightSnapshotProbeForTesting != nil
+            || liveSpotlightLiveQueryForTesting != nil {
             return true
         }
         return commandExecutor.settings.postEvents
@@ -380,11 +403,12 @@ extension DesktopSession {
         guard shouldVerifySpotlightFocus() else { return false }
         if let check = env.isSpotlightVisible { return check() }
         if let provider = spotlightWindowSnapshotProvider { return provider()?.isVisible == true }
+        if let liveQuery = liveSpotlightLiveQueryForTesting { return liveQuery(false, false)?.isVisible == true }
         if let liveProbe = liveSpotlightSnapshotProbeForTesting { return liveProbe()?.isVisible == true }
         return Self.isSpotlightOverlayVisibleLive()
     }
 
-    internal func spotlightPreflight() -> SpotlightWindowSnapshot? {
+    internal func spotlightPreflight(includeResultDigest: Bool = false) -> SpotlightWindowSnapshot? {
         if let check = env.isSpotlightVisible {
             var snapshot = SpotlightWindowSnapshot()
             if check() { snapshot.queryFocus = .injected }
@@ -394,8 +418,22 @@ extension DesktopSession {
             return snapshot
         }
         if let provider = spotlightWindowSnapshotProvider { return provider() }
+        if let liveQuery = liveSpotlightLiveQueryForTesting { return liveQuery(true, includeResultDigest) }
         if let liveProbe = liveSpotlightSnapshotProbeForTesting { return liveProbe() }
-        return Self.visibleSpotlightWindowSnapshotLive(identifyFocusedQuery: true)
+        return Self.visibleSpotlightWindowSnapshotLive(
+            identifyFocusedQuery: true,
+            includeResultDigest: includeResultDigest
+        )
+    }
+
+    internal func spotlightWindowVisibilitySnapshotForContinuation() -> SpotlightWindowSnapshot? {
+        if let provider = spotlightWindowSnapshotProvider { return provider() }
+        if let liveQuery = liveSpotlightLiveQueryForTesting { return liveQuery(false, false) }
+        if let liveProbe = liveSpotlightSnapshotProbeForTesting { return liveProbe() }
+        return Self.visibleSpotlightWindowSnapshotLive(
+            identifyFocusedQuery: false,
+            includeResultDigest: false
+        )
     }
 
     internal func checkSpotlightReuse(
@@ -416,15 +454,18 @@ extension DesktopSession {
         let verified: Bool
         let observedState: SpotlightOverlayState
         let verifiedFocus: SpotlightWindowSnapshot.QueryFocus?
+        let visibleWindowIDs: Set<Int>
 
         init(
             verified: Bool,
             observedState: SpotlightOverlayState,
-            verifiedFocus: SpotlightWindowSnapshot.QueryFocus? = nil
+            verifiedFocus: SpotlightWindowSnapshot.QueryFocus? = nil,
+            visibleWindowIDs: Set<Int> = []
         ) {
             self.verified = verified
             self.observedState = observedState
             self.verifiedFocus = verifiedFocus
+            self.visibleWindowIDs = visibleWindowIDs
         }
     }
 
@@ -437,7 +478,12 @@ extension DesktopSession {
             let current = spotlightPreflight()
             let state = SpotlightInputPolicy.classify(current)
             let ok = (state == .queryReady && current?.queryFocus == focus)
-            return SpotlightVerificationOutcome(verified: ok, observedState: state, verifiedFocus: ok ? focus : nil)
+            return SpotlightVerificationOutcome(
+                verified: ok,
+                observedState: state,
+                verifiedFocus: ok ? focus : nil,
+                visibleWindowIDs: ok ? (current?.allVisibleWindowIDs ?? []) : []
+            )
         }
         let pollIntervalNs = Self.spotlightVerificationPollIntervalNs
         let timeoutNs = Self.spotlightVerificationTimeoutNs
@@ -478,9 +524,12 @@ extension DesktopSession {
             return SpotlightVerificationOutcome(verified: false, observedState: .closed)
         }
 
+        let liveQuery = self.liveSpotlightLiveQueryForTesting
         let liveProbe = self.liveSpotlightSnapshotProbeForTesting
         let snapshotCheck: @Sendable () -> SpotlightWindowSnapshot? = spotlightWindowSnapshotProvider ?? {
-            liveProbe?() ?? Self.visibleSpotlightWindowSnapshotLive(identifyFocusedQuery: true)
+            liveQuery?(true, false)
+                ?? liveProbe?()
+                ?? Self.visibleSpotlightWindowSnapshotLive(identifyFocusedQuery: true, includeResultDigest: false)
         }
         var remainingPreCampoIDs = preHotkeySnapshot?.campoOverlayWindowIDs ?? []
         var lastObservedState: SpotlightOverlayState = .closed
@@ -510,7 +559,8 @@ extension DesktopSession {
                     return SpotlightVerificationOutcome(
                         verified: true,
                         observedState: .queryReady,
-                        verifiedFocus: current.queryFocus
+                        verifiedFocus: current.queryFocus,
+                        visibleWindowIDs: current.allVisibleWindowIDs
                     )
                 }
             } else if !useSimulatedClock && monotonicNowProvider() > deadlineMonotonic {
@@ -574,7 +624,7 @@ extension DesktopSession {
                 elapsedNs = UInt64(min(Double(UInt64.max), sec * 1_000_000_000.0))
             }
 
-            let snapshot = spotlightPreflight()
+            let snapshot = spotlightPreflight(includeResultDigest: true)
             lastObservedState = SpotlightInputPolicy.classify(snapshot)
             // Post-probe monotonic deadline check: a slow synchronous AX probe finishing past
             // the 350ms deadline must never authorize stale dispatch.
@@ -666,6 +716,7 @@ extension DesktopSession {
                 replyState.abortedBatchOnError = true
                 replyState.activeKeyboardTransaction = nil
                 replyState.spotlightHotReuseState = nil
+                spotlightOpenedByCurrentTurn = nil
                 replyState.errorDiagnostics.append(
                     "\(Self.spotlightVerificationFailureDiagnostic) (spotlight_state=\(outcome.observedState.rawValue), delivery_state=\(deliveryState.rawValue))"
                 )
@@ -694,11 +745,25 @@ extension DesktopSession {
                 return false
             }
             replyState.lastVerifiedSpotlightQueryFocus = outcome.verifiedFocus
+            replyState.lastVerifiedSpotlightWindowIDs = outcome.visibleWindowIDs.isEmpty ? nil : outcome.visibleWindowIDs
+            if let verifiedFocus = outcome.verifiedFocus {
+                let underlyingPID = replyState.spotlightLaunchUnderlyingAppPID
+                    ?? spotlightOpenedByCurrentTurn?.underlyingAppPID
+                spotlightOpenedByCurrentTurn = TurnOpenedSpotlightState(
+                    turnEpoch: epoch,
+                    verifiedFocus: verifiedFocus,
+                    underlyingAppPID: underlyingPID
+                )
+            }
+            if !replyState.awaitingSpotlightVerification {
+                replyState.spotlightLaunchUnderlyingAppPID = nil
+            }
         } else if replyState.awaitingSpotlightVerification,
                   [.click, .confirm, .stop, .hangup].contains(cmd.kind)
                     || (cmd.kind == .hotkey && cmd.hotkeyName.flatMap(SymbolicHotKey.parse) != .spotlight) {
             replyState.awaitingSpotlightVerification = false
             replyState.preHotkeySpotlightSnapshot = nil
+            replyState.spotlightLaunchUnderlyingAppPID = nil
         }
         return true
     }
@@ -743,6 +808,113 @@ extension DesktopSession {
         )
     }
 
+    internal func isUnderlyingAppUnchangedForSpotlight(_ expectedUnderlyingPID: pid_t?) -> Bool {
+        guard let expectedUnderlyingPID, expectedUnderlyingPID > 0 else { return true }
+        let front = currentFrontmostIdentity()
+        guard front.pid > 0 else { return true }
+        let lowerBundle = front.bundleID.lowercased()
+        if lowerBundle == "com.apple.spotlight" || lowerBundle == "com.apple.campo" {
+            return true
+        }
+        if FocusDisposition.isPassiveOverlayCandidate(bundleID: front.bundleID, name: front.name) {
+            return true
+        }
+        if ExternalAppTracker.shared.isSelfApp(pid: front.pid, bundleID: front.bundleID, name: front.name) {
+            return true
+        }
+        return front.pid == expectedUnderlyingPID
+    }
+
+    /// Checks whether the Spotlight overlay opened by `hotkey spotlight` earlier in this SAME turn
+    /// (`spotlightOpenedByCurrentTurn`) is STILL visibly open over the same underlying app.
+    /// Automatically clears `spotlightOpenedByCurrentTurn` when the turn epoch changes, target app
+    /// switches, or the agent-opened Spotlight window closes/swaps.
+    @discardableResult
+    internal func refreshAgentOpenedSpotlightIfStillActive(epoch: UInt64) -> Bool {
+        guard let opened = spotlightOpenedByCurrentTurn, opened.turnEpoch == epoch else {
+            spotlightOpenedByCurrentTurn = nil
+            return false
+        }
+        guard isUnderlyingAppUnchangedForSpotlight(opened.underlyingAppPID) else {
+            spotlightOpenedByCurrentTurn = nil
+            return false
+        }
+
+        if let customProbes = keyboardTargetGuardProbes {
+            let obs = customProbes.observeTarget()
+            let lowerBundle = obs.process.bundleID.lowercased()
+            if obs.process.pid > 0,
+               lowerBundle != "com.apple.spotlight",
+               lowerBundle != "com.apple.campo",
+               !FocusDisposition.isPassiveOverlayCandidate(bundleID: obs.process.bundleID, name: obs.process.appName),
+               let expectedPID = opened.underlyingAppPID,
+               obs.process.pid != expectedPID {
+                spotlightOpenedByCurrentTurn = nil
+                return false
+            }
+            switch opened.verifiedFocus {
+            case .window(let wid):
+                if let idsProbe = customProbes.spotlightVisibleWindowIDs {
+                    guard let liveIDs = idsProbe(), liveIDs.contains(wid) else {
+                        spotlightOpenedByCurrentTurn = nil
+                        return false
+                    }
+                }
+                if let winProbe = customProbes.spotlightWindowVisible {
+                    guard winProbe(wid) else {
+                        spotlightOpenedByCurrentTurn = nil
+                        return false
+                    }
+                    return true
+                }
+                let spotState = obs.spotlightState ?? customProbes.spotlightState?() ?? .closed
+                let spotFocus = obs.spotlightFocus ?? customProbes.spotlightFocus?()
+                guard spotState == .queryReady, spotFocus == nil || spotFocus == .window(wid) else {
+                    spotlightOpenedByCurrentTurn = nil
+                    return false
+                }
+                return true
+            case .injected:
+                let spotState = obs.spotlightState ?? customProbes.spotlightState?() ?? .closed
+                guard spotState == .queryReady else {
+                    spotlightOpenedByCurrentTurn = nil
+                    return false
+                }
+                return true
+            }
+        }
+
+        if let boolCheck = env.isSpotlightVisible {
+            guard opened.verifiedFocus == .injected, boolCheck() else {
+                spotlightOpenedByCurrentTurn = nil
+                return false
+            }
+            return true
+        }
+
+        guard shouldVerifySpotlightFocus() else {
+            spotlightOpenedByCurrentTurn = nil
+            return false
+        }
+
+        switch opened.verifiedFocus {
+        case .window(let wid):
+            guard let snap = spotlightWindowVisibilitySnapshotForContinuation(),
+                  snap.containsVisibleWindow(id: wid) else {
+                spotlightOpenedByCurrentTurn = nil
+                return false
+            }
+            if let focus = snap.queryFocus, focus != .window(wid) {
+                spotlightOpenedByCurrentTurn = nil
+                return false
+            }
+            return true
+        case .injected:
+            spotlightOpenedByCurrentTurn = nil
+            return false
+        }
+    }
+
     internal func establishExpectedKeyboardTarget(intent: ExpectedKeyboardTarget.Intent) {
         if intent == .spotlightHotkey {
             expectedKeyboardTarget = .spotlight(intent: .spotlightHotkey)
@@ -754,10 +926,9 @@ extension DesktopSession {
         if FocusDisposition.isPassiveOverlayCandidate(bundleID: front.bundleID, name: front.name) {
             return
         }
+        // Never allow non-Spotlight intents (`turnContext`, `click`, `focusShortcut`, `appSwitchShortcut`)
+        // to adopt an externally opened Spotlight/Campo window or any sensitive system overlay.
         if FocusDisposition.isInteractiveOrSensitiveSystemApp(bundleID: front.bundleID, name: front.name) {
-            if front.bundleID.lowercased() == "com.apple.spotlight" || front.bundleID.lowercased() == "com.apple.campo" {
-                expectedKeyboardTarget = .spotlight(intent: intent)
-            }
             return
         }
         let hasMockFrontmost = (env.frontmostAppProvider != nil || env.frontmostApp != nil || focusObservationProvider != nil)
@@ -771,7 +942,8 @@ extension DesktopSession {
 
     internal func makeKeyboardTargetGuard(
         preverifiedSpotlightState: SpotlightOverlayState? = nil,
-        preverifiedSpotlightFocus: SpotlightWindowSnapshot.QueryFocus? = nil
+        preverifiedSpotlightFocus: SpotlightWindowSnapshot.QueryFocus? = nil,
+        preverifiedSpotlightWindowIDs: Set<Int>? = nil
     ) -> KeyboardTargetGuard {
         if let customProbes = keyboardTargetGuardProbes {
             return KeyboardTargetGuard(probes: customProbes)
@@ -814,6 +986,18 @@ extension DesktopSession {
             ?? (preverifiedSpotlightFocus != nil ? .queryReady : probedSpotlightSnap.map { SpotlightInputPolicy.classify($0) })
         let resolvedSpotlightFocus: SpotlightWindowSnapshot.QueryFocus? = preverifiedSpotlightFocus
             ?? probedSpotlightSnap?.queryFocus
+        let baselineSpotlightWindowIDs: Set<Int>? = {
+            if let pre = preverifiedSpotlightWindowIDs, !pre.isEmpty {
+                return pre
+            }
+            if let probed = probedSpotlightSnap, !probed.allVisibleWindowIDs.isEmpty {
+                return probed.allVisibleWindowIDs
+            }
+            if case .window(let wid) = resolvedSpotlightFocus {
+                return [wid]
+            }
+            return nil
+        }()
 
         let windowIDClosure: (@Sendable (pid_t) -> CGWindowID?)?
         if let injectedWin = self.liveWindowIDProbeForTesting {
@@ -844,6 +1028,7 @@ extension DesktopSession {
             axContext: axContext,
             spotlightState: resolvedSpotlightState,
             spotlightFocus: resolvedSpotlightFocus,
+            spotlightVisibleWindowIDs: baselineSpotlightWindowIDs,
             hasFocusedModalSheet: initialHasModalSheet,
             isComposerFocused: isComposerFocusedSnapshot,
             isSecureInputActive: isSecureInputSnapshot,
@@ -866,29 +1051,69 @@ extension DesktopSession {
         }
         let spotlightClosure: (@Sendable () -> SpotlightOverlayState)?
         let spotlightFocusClosure: (@Sendable () -> SpotlightWindowSnapshot.QueryFocus?)?
+        let spotlightWindowVisibleClosure: (@Sendable (Int) -> Bool)?
         if expected?.isSpotlight == true && shouldVerifySpotlightFocus() {
             if let boolCheck = env.isSpotlightVisible {
                 spotlightClosure = { boolCheck() ? .queryReady : .closed }
                 spotlightFocusClosure = { boolCheck() ? .injected : nil }
+                spotlightWindowVisibleClosure = nil
             } else if let provider = self.spotlightWindowSnapshotProvider {
                 spotlightClosure = { SpotlightInputPolicy.classify(provider()) }
                 spotlightFocusClosure = { provider()?.queryFocus }
+                spotlightWindowVisibleClosure = { expectedWID in
+                    guard let snap = provider(), snap.containsVisibleWindow(id: expectedWID) else {
+                        return false
+                    }
+                    if let initialIDs = baselineSpotlightWindowIDs,
+                       !snap.allVisibleWindowIDs.isSubset(of: initialIDs) {
+                        return false
+                    }
+                    if let focus = snap.queryFocus, focus != .window(expectedWID) {
+                        return false
+                    }
+                    return true
+                }
             } else {
-                // Production Gate 2 live Spotlight/Campo probe: catches both non-activating Campo
-                // dismissal AND Campo Window A -> B swap mid-typing even with unchanged app PID.
+                // Gate 1 / Gate 3 verify editable AX query focus (`identifyFocusedQuery: true`, without
+                // the 24-node AX digest walk). Gate 2 (`in_flight` mid-typing into an already Gate-1-verified
+                // Spotlight window) uses `spotlightWindowVisible` (`identifyFocusedQuery: false`, pure
+                // CGWindowList) verifying BOTH that `expectedWID` remains visible AND that NO brand-new
+                // Spotlight/Campo window appeared alongside it (`currentIDs ⊆ initialIDs`).
+                let liveQuery = self.liveSpotlightLiveQueryForTesting
                 let liveProbe = self.liveSpotlightSnapshotProbeForTesting
                 spotlightClosure = {
-                    let snap = liveProbe?() ?? Self.visibleSpotlightWindowSnapshotLive(identifyFocusedQuery: true)
+                    let snap = liveQuery?(true, false)
+                        ?? liveProbe?()
+                        ?? Self.visibleSpotlightWindowSnapshotLive(identifyFocusedQuery: true, includeResultDigest: false)
                     return SpotlightInputPolicy.classify(snap)
                 }
                 spotlightFocusClosure = {
-                    let snap = liveProbe?() ?? Self.visibleSpotlightWindowSnapshotLive(identifyFocusedQuery: true)
+                    let snap = liveQuery?(true, false)
+                        ?? liveProbe?()
+                        ?? Self.visibleSpotlightWindowSnapshotLive(identifyFocusedQuery: true, includeResultDigest: false)
                     return snap?.queryFocus
+                }
+                spotlightWindowVisibleClosure = { expectedWID in
+                    let snap = liveQuery?(false, false)
+                        ?? liveProbe?()
+                        ?? Self.visibleSpotlightWindowSnapshotLive(identifyFocusedQuery: false, includeResultDigest: false)
+                    guard let snap, snap.containsVisibleWindow(id: expectedWID) else {
+                        return false
+                    }
+                    if let initialIDs = baselineSpotlightWindowIDs,
+                       !snap.allVisibleWindowIDs.isSubset(of: initialIDs) {
+                        return false
+                    }
+                    if let focus = snap.queryFocus, focus != .window(expectedWID) {
+                        return false
+                    }
+                    return true
                 }
             }
         } else {
             spotlightClosure = nil
             spotlightFocusClosure = nil
+            spotlightWindowVisibleClosure = nil
         }
 
         let monitor = self.physicalMonitor
@@ -900,6 +1125,7 @@ extension DesktopSession {
             isComposerFocused: { isComposerFocusedSnapshot || monitor.isTextComposing },
             spotlightState: spotlightClosure,
             spotlightFocus: spotlightFocusClosure,
+            spotlightWindowVisible: spotlightWindowVisibleClosure,
             frontmostWindowID: windowIDClosure,
             hasModalSheet: modalSheetClosure
         )
@@ -912,6 +1138,7 @@ extension DesktopSession {
         let baselineGeneration: UInt64
         let baselineHasModalSheet: Bool
         let baselineSpotlightFocus: SpotlightWindowSnapshot.QueryFocus?
+        let baselineSpotlightWindowIDs: Set<Int>?
         let expected: ExpectedKeyboardTarget?
 
         init(
@@ -920,6 +1147,7 @@ extension DesktopSession {
             baselineGeneration: UInt64,
             baselineHasModalSheet: Bool = false,
             baselineSpotlightFocus: SpotlightWindowSnapshot.QueryFocus? = nil,
+            baselineSpotlightWindowIDs: Set<Int>? = nil,
             expected: ExpectedKeyboardTarget?
         ) {
             self.allowed = allowed
@@ -927,6 +1155,7 @@ extension DesktopSession {
             self.baselineGeneration = baselineGeneration
             self.baselineHasModalSheet = baselineHasModalSheet
             self.baselineSpotlightFocus = baselineSpotlightFocus
+            self.baselineSpotlightWindowIDs = baselineSpotlightWindowIDs
             self.expected = expected
         }
     }
@@ -939,8 +1168,26 @@ extension DesktopSession {
         epoch: UInt64
     ) async -> KeyboardPreflightResult {
         let preverifiedSpotlightFocus = replyState.lastVerifiedSpotlightQueryFocus
+        let preverifiedSpotlightWindowIDs = replyState.lastVerifiedSpotlightWindowIDs
         let preverifiedSpotlight: SpotlightOverlayState? = preverifiedSpotlightFocus != nil ? .queryReady : nil
         replyState.lastVerifiedSpotlightQueryFocus = nil
+        replyState.lastVerifiedSpotlightWindowIDs = nil
+
+        // Multi-round Spotlight continuation: if a previous round in this SAME turn opened Spotlight
+        // via `hotkey spotlight` and that exact Spotlight window is still visibly open over the same
+        // underlying app, preserve `.spotlightHotkey` intent for follow-up `press` / `text` commands
+        // instead of treating our own Spotlight overlay as a hostile `sensitive_overlay_active`.
+        if expectedKeyboardTarget?.isSpotlight != true,
+           (cmd.kind == .text || (cmd.kind == .press
+               && !SpotlightInputPolicy.isCoupledCommitKey(cmd, activeModifierFlags: commandExecutor.state.activeModifierFlags)
+               && SpotlightInputPolicy.targetIntentForPress(cmd) == nil
+               && {
+                   let raw = cmd.keyToken?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                   return raw != "esc" && raw != "escape"
+               }())),
+           refreshAgentOpenedSpotlightIfStillActive(epoch: epoch) {
+            expectedKeyboardTarget = .spotlight(intent: .spotlightHotkey)
+        }
 
         // Gate 1 (Preflight) for `text`
         if cmd.kind == .text {
@@ -1015,10 +1262,46 @@ extension DesktopSession {
 
             let guardInstance = makeKeyboardTargetGuard(
                 preverifiedSpotlightState: preverifiedSpotlight,
-                preverifiedSpotlightFocus: preverifiedSpotlightFocus
+                preverifiedSpotlightFocus: preverifiedSpotlightFocus,
+                preverifiedSpotlightWindowIDs: preverifiedSpotlightWindowIDs
             )
-            let (validation, observed) = guardInstance.preflight(expected: expectedKeyboardTarget)
+            var (validation, observed) = guardInstance.preflight(expected: expectedKeyboardTarget)
+            if expectedKeyboardTarget?.isSpotlight == true, validation.isAllowed {
+                if replyState.awaitingSpotlightVerification && !shouldVerifySpotlightFocus() {
+                    // Immediate post-`hotkey spotlight` verification via injected `keyboardTargetGuardProbes`:
+                    // eagerly bind the observed window focus (never leave an unbound `verifiedFocus == nil`).
+                    if let obsFocus = observed.spotlightFocus {
+                        spotlightOpenedByCurrentTurn = TurnOpenedSpotlightState(
+                            turnEpoch: epoch,
+                            verifiedFocus: obsFocus,
+                            underlyingAppPID: replyState.spotlightLaunchUnderlyingAppPID
+                        )
+                        replyState.awaitingSpotlightVerification = false
+                        replyState.preHotkeySpotlightSnapshot = nil
+                        replyState.spotlightLaunchUnderlyingAppPID = nil
+                    } else {
+                        spotlightOpenedByCurrentTurn = nil
+                        validation = .mismatch(.spotlightNotQueryReady)
+                    }
+                } else if let opened = spotlightOpenedByCurrentTurn {
+                    if opened.turnEpoch != epoch || !isUnderlyingAppUnchangedForSpotlight(opened.underlyingAppPID) {
+                        spotlightOpenedByCurrentTurn = nil
+                        validation = .mismatch(.spotlightNotQueryReady)
+                    } else if case .window(let openedWID) = opened.verifiedFocus,
+                              let obsFocus = observed.spotlightFocus,
+                              obsFocus != .window(openedWID) {
+                        spotlightOpenedByCurrentTurn = nil
+                        validation = .mismatch(.spotlightNotQueryReady)
+                    }
+                } else if shouldVerifySpotlightFocus() || keyboardTargetGuardProbes != nil {
+                    // Fail closed: never allow `.spotlight` typing without an eagerly bound ownership record.
+                    validation = .mismatch(.spotlightNotQueryReady)
+                }
+            }
             if case .mismatch(let reason) = validation {
+                if expectedKeyboardTarget?.isSpotlight == true {
+                    spotlightOpenedByCurrentTurn = nil
+                }
                 let deliveryState: KeyboardDeliveryState = .notStarted
                 let skippedCount = pendingCommands.count + 1
                 replyState.abortedBatchOnError = true
@@ -1057,6 +1340,32 @@ extension DesktopSession {
                 return KeyboardPreflightResult(allowed: false, guardInstance: nil, baselineGeneration: observed.focusGeneration, expected: expectedKeyboardTarget)
             }
 
+            // Round-2+ continuation inside our still-open Spotlight window: capture the fresh
+            // pre-retype hot-reuse `QueryRevision` baseline immediately before Round-2 `text` executes
+            // (never prematurely at Round-1 end!) so delayed Round-1 results arriving between rounds
+            // cannot falsely satisfy Round-2 Gate 3 freshness verification.
+            if expectedKeyboardTarget?.isSpotlight == true,
+               replyState.spotlightHotReuseState == nil,
+               let opened = spotlightOpenedByCurrentTurn,
+               opened.requiresHotReuseRefreshOnNextText {
+                let preSnap: SpotlightWindowSnapshot? = shouldVerifySpotlightFocus()
+                    ? spotlightPreflight(includeResultDigest: true)
+                    : nil
+                let preVisualDigest = preSnap?.visualDigest
+                    ?? currentWatchdogThumbnailReading().flatMap {
+                        SpotlightInputPolicy.spotlightResultRegionDigest(thumbnail: $0.thumbnail)
+                    }
+                spotlightQueryRevisionCounter &+= 1
+                replyState.spotlightHotReuseState = SpotlightHotReuseState(
+                    revision: spotlightQueryRevisionCounter,
+                    queryFocus: opened.verifiedFocus,
+                    preReuseQueryText: preSnap?.queryText,
+                    preReuseResultDigest: preSnap?.resultDigest,
+                    preReuseVisualDigest: preVisualDigest
+                )
+                spotlightOpenedByCurrentTurn?.requiresHotReuseRefreshOnNextText = false
+            }
+
             let tx = KeyboardInputTransaction(
                 expectedTarget: expectedKeyboardTarget,
                 baselineFocusGeneration: observed.focusGeneration,
@@ -1075,6 +1384,7 @@ extension DesktopSession {
                 baselineGeneration: observed.focusGeneration,
                 baselineHasModalSheet: observed.hasFocusedModalSheet,
                 baselineSpotlightFocus: observed.spotlightFocus,
+                baselineSpotlightWindowIDs: observed.spotlightVisibleWindowIDs,
                 expected: expectedKeyboardTarget
             )
         }

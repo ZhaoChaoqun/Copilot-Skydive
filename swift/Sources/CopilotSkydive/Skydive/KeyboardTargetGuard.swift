@@ -216,6 +216,7 @@ public struct KeyboardTargetSnapshot: Equatable, Sendable {
     public let axContext: KeyboardAXFocusContext?
     public let spotlightState: SpotlightOverlayState?
     public let spotlightFocus: DesktopSession.SpotlightWindowSnapshot.QueryFocus?
+    public let spotlightVisibleWindowIDs: Set<Int>?
     public let hasFocusedModalSheet: Bool
     public let isComposerFocused: Bool
     public let isSecureInputActive: Bool
@@ -228,6 +229,7 @@ public struct KeyboardTargetSnapshot: Equatable, Sendable {
         axContext: KeyboardAXFocusContext? = nil,
         spotlightState: SpotlightOverlayState? = nil,
         spotlightFocus: DesktopSession.SpotlightWindowSnapshot.QueryFocus? = nil,
+        spotlightVisibleWindowIDs: Set<Int>? = nil,
         hasFocusedModalSheet: Bool = false,
         isComposerFocused: Bool = false,
         isSecureInputActive: Bool = false,
@@ -239,6 +241,7 @@ public struct KeyboardTargetSnapshot: Equatable, Sendable {
         self.axContext = axContext
         self.spotlightState = spotlightState
         self.spotlightFocus = spotlightFocus
+        self.spotlightVisibleWindowIDs = spotlightVisibleWindowIDs
         self.hasFocusedModalSheet = hasFocusedModalSheet
         self.isComposerFocused = isComposerFocused
         self.isSecureInputActive = isSecureInputActive
@@ -330,6 +333,14 @@ public struct KeyboardTargetGuard: Sendable {
         public var isComposerFocused: @Sendable () -> Bool
         public var spotlightState: (@Sendable () -> SpotlightOverlayState)?
         public var spotlightFocus: (@Sendable () -> DesktopSession.SpotlightWindowSnapshot.QueryFocus?)?
+        /// Lightweight `CGWindowList`-only window visibility check for Gate 2 (`in_flight` mid-typing)
+        /// verifying that the already Gate-1-verified Spotlight `windowID` is still on screen without
+        /// running the heavy AX query probe or 24-node AX children walk on every chunk.
+        public var spotlightWindowVisible: (@Sendable (Int) -> Bool)?
+        /// Optional lightweight `CGWindowList`-only visible Spotlight/Campo window ID set probe for
+        /// Gate 2 coexistence checks (aborts if a brand-new Spotlight/Campo window appears alongside
+        /// the still-visible Gate-1 window).
+        public var spotlightVisibleWindowIDs: (@Sendable () -> Set<Int>?)?
         public var frontmostWindowID: (@Sendable (pid_t) -> CGWindowID?)?
         public var hasModalSheet: (@Sendable (pid_t) -> Bool)?
 
@@ -341,6 +352,8 @@ public struct KeyboardTargetGuard: Sendable {
             isComposerFocused: @escaping @Sendable () -> Bool = { false },
             spotlightState: (@Sendable () -> SpotlightOverlayState)? = nil,
             spotlightFocus: (@Sendable () -> DesktopSession.SpotlightWindowSnapshot.QueryFocus?)? = nil,
+            spotlightWindowVisible: (@Sendable (Int) -> Bool)? = nil,
+            spotlightVisibleWindowIDs: (@Sendable () -> Set<Int>?)? = nil,
             frontmostWindowID: (@Sendable (pid_t) -> CGWindowID?)? = nil,
             hasModalSheet: (@Sendable (pid_t) -> Bool)? = nil
         ) {
@@ -351,6 +364,8 @@ public struct KeyboardTargetGuard: Sendable {
             self.isComposerFocused = isComposerFocused
             self.spotlightState = spotlightState
             self.spotlightFocus = spotlightFocus
+            self.spotlightWindowVisible = spotlightWindowVisible
+            self.spotlightVisibleWindowIDs = spotlightVisibleWindowIDs
             self.frontmostWindowID = frontmostWindowID
             self.hasModalSheet = hasModalSheet
         }
@@ -378,13 +393,26 @@ public struct KeyboardTargetGuard: Sendable {
         }
 
         guard let expected else {
-            // Never unconditionally self-seed `expected` at `text` time; surface `.unknown`
-            // so callers without an established prior intent still get Secure Input / Composer checks.
+            // Never unconditionally self-seed `expected` at `text` time, and NEVER allow an
+            // unowned sensitive system overlay (including externally opened Spotlight/Campo,
+            // even if `.queryReady`) to slip through as `.unknown`.
             if FocusDisposition.isInteractiveOrSensitiveSystemApp(
                 bundleID: observed.process.bundleID,
                 name: observed.process.appName
-            ), observed.spotlightState != .queryReady {
+            ) {
                 return .mismatch(.sensitiveOverlayActive)
+            }
+            if let ax = observed.axContext,
+               ax.axAvailable,
+               let focusedPID = ax.focusedElementPID,
+               focusedPID > 0 {
+                let focusedBundle = ax.focusedElementBundleID
+                    ?? NSRunningApplication(processIdentifier: focusedPID)?.bundleIdentifier
+                let focusedName = ax.focusedElementAppName
+                    ?? NSRunningApplication(processIdentifier: focusedPID)?.localizedName
+                if FocusDisposition.isInteractiveOrSensitiveSystemApp(bundleID: focusedBundle, name: focusedName) {
+                    return .mismatch(.sensitiveOverlayActive)
+                }
             }
             return .unknown("no_expected_target")
         }
@@ -481,7 +509,8 @@ public struct KeyboardTargetGuard: Sendable {
         expected: ExpectedKeyboardTarget?,
         baselineGeneration: UInt64,
         baselineHasModalSheet: Bool = false,
-        baselineSpotlightFocus: DesktopSession.SpotlightWindowSnapshot.QueryFocus? = nil
+        baselineSpotlightFocus: DesktopSession.SpotlightWindowSnapshot.QueryFocus? = nil,
+        baselineSpotlightWindowIDs: Set<Int>? = nil
     ) -> (@Sendable () -> KeyboardTargetBlockReason?) {
         let probes = self.probes
         return {
@@ -510,13 +539,34 @@ public struct KeyboardTargetGuard: Sendable {
                         return .windowChanged
                     }
                 case .spotlight:
-                    if let spotState = probes.spotlightState?(), spotState != .queryReady {
-                        return .spotlightNotQueryReady
-                    }
-                    if let expectedFocus = baselineSpotlightFocus,
-                       let focusProbe = probes.spotlightFocus,
-                       focusProbe() != expectedFocus {
-                        return .spotlightNotQueryReady
+                    if case .window(let expectedWID) = baselineSpotlightFocus,
+                       probes.spotlightVisibleWindowIDs != nil || probes.spotlightWindowVisible != nil {
+                        // Gate 2 mid-typing into an already Gate-1-verified Spotlight window:
+                        // rely on lightweight CGWindowList visibility of the exact Gate-1 windowID
+                        // AND reject any newly opened coexisting Spotlight/Campo windowID not in the
+                        // Gate-1 baseline (`!currentIDs.isSubset(of: initialIDs)`), without running
+                        // the heavy AX query probe on every chunk.
+                        if let idsProbe = probes.spotlightVisibleWindowIDs {
+                            guard let currentIDs = idsProbe(), currentIDs.contains(expectedWID) else {
+                                return .spotlightNotQueryReady
+                            }
+                            if let initialIDs = baselineSpotlightWindowIDs,
+                               !currentIDs.isSubset(of: initialIDs) {
+                                return .spotlightNotQueryReady
+                            }
+                        }
+                        if let visibleProbe = probes.spotlightWindowVisible, !visibleProbe(expectedWID) {
+                            return .spotlightNotQueryReady
+                        }
+                    } else {
+                        if let spotState = probes.spotlightState?(), spotState != .queryReady {
+                            return .spotlightNotQueryReady
+                        }
+                        if let expectedFocus = baselineSpotlightFocus,
+                           let focusProbe = probes.spotlightFocus,
+                           focusProbe() != expectedFocus {
+                            return .spotlightNotQueryReady
+                        }
                     }
                 }
             }
