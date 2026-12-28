@@ -2401,9 +2401,9 @@ public enum DesktopCommandSyntax {
         private static func looksLikeAttemptedJSONTextCommand(_ trimmed: String) -> Bool {
             guard trimmed.hasPrefix("{") else { return false }
             let compact = trimmed.filter { $0 != " " && $0 != "\t" }.lowercased()
-            return compact.contains("\"command\":\"text\"")
-                || compact.contains("\"kind\":\"text\"")
-                || compact.contains("\"type\":\"text\"")
+            return compact.contains("\"command\":")
+                || compact.contains("\"kind\":\"text")
+                || compact.contains("\"type\":\"text")
         }
 
         private static func payloadLooksLikeDocumentStart(_ payload: String) -> Bool {
@@ -2607,10 +2607,21 @@ public enum DesktopCommandSyntax {
                     emitted.append(.command(cmd))
                     return emitted
                 case .prose(let text):
+                    let allowDecoratedRecovery: Bool
+                    if let pending = pendingSingleLineText {
+                        let payload = pending.command.text ?? ""
+                        allowDecoratedRecovery = !pending.sawBlankLine
+                            && !Self.payloadLooksLikeDocumentStart(payload)
+                    } else {
+                        allowDecoratedRecovery = true
+                    }
+
                     // Check bullet/backtick-recovered canonical commands BEFORE multiline-spill
-                    // classification so low-reasoning bullet batches (e.g. `text Guide\n- press enter`)
-                    // remain supported while non-command Markdown bullets (`- Item 1`) are still rejected.
-                    if let unwrapped = Self.unwrapDecoratedCommandCandidate(trimmed),
+                    // classification (only when not following a document opener or blank line) so
+                    // low-reasoning bullet batches (`text Guide\n- press enter`) remain supported
+                    // while Markdown lists under headings (`text # Guide\n\n- press enter`) lock.
+                    if allowDecoratedRecovery,
+                       let unwrapped = Self.unwrapDecoratedCommandCandidate(trimmed),
                        let parsed = try? DesktopCommandSyntax.parseReplyLine(unwrapped, pictureBounds: pictureBounds),
                        case .command(let cmd) = parsed {
                         var emitted = flushPendingSingleLineText()

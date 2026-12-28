@@ -274,6 +274,9 @@ final class MultilineTextParseGuardTests: XCTestCase {
 
     func testSingleLineTextFollowedByMarkdownSpillPatternsRejectsAndLocks() {
         let spillCases: [(name: String, wire: String)] = [
+            ("heading + blank line + command-like bullet", "text # Guide\n\n- press enter\npress cmd+s\n"),
+            ("heading + command-like bullet", "text # Guide\n- press enter\npress cmd+s\n"),
+            ("blank line + command-like bullet", "text Guide\n\n- press enter\npress cmd+s\n"),
             ("non-command markdown bullet", "text # Guide\n- Finalize item 1\npress cmd+s\n"),
             ("non-command numbered item", "text # Steps\n1. Open the settings panel\npress cmd+s\n"),
             ("fenced code block spill", "text # Example\n```swift\nlet x = 1\n```\npress cmd+s\n"),
@@ -587,6 +590,9 @@ final class MultilineTextParseGuardTests: XCTestCase {
         // and blocks trailing `press cmd+s` and leaked body lines.
         let malformedJSONWires = [
             "{\"command\":\"text\",\"text\":\"\"}\npress cmd+s\n",
+            "{\"command\":\"text\npress cmd+s\n",
+            "{\"command\": \"text\npress cmd+s\n",
+            "{\"kind\":\"text\npress cmd+s\n",
             "{\"command\":\"text\",\"text\":\"oops\"\npress cmd+s\n",
             "{\"command\":\"text\",\"text\":\"line1\nline2\"}\npress cmd+s\n",
             "{\"command\": \"text\", \"text\": \"bad\" \"json\"}\npress cmd+s\n",
