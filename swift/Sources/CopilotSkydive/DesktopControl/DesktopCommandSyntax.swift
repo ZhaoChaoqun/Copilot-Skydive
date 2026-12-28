@@ -1,11 +1,13 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import os
 
 /// Dual-format parser and validator for Skydive's 31-command DSL:
 /// 1. Line-based `reply` format (streaming and batch)
 /// 2. Structured `appAction` JSON (`skydive_v1`) format
 public enum DesktopCommandSyntax {
+    private static let parserLogger = Logger(subsystem: "com.copilot.skydive", category: "dsl.parser")
 
     public static let maxTextUTF16Length = 4096
     public static let multilineTextStartToken = "<<END_TEXT"
@@ -855,13 +857,25 @@ public enum DesktopCommandSyntax {
         guard pts.count >= 2, pts.contains(where: { $0.x != pts[0].x || $0.y != pts[0].y }) else {
             throw DesktopControlError.drawingSyntax(kind: "polyline")
         }
-        let opts = try parseShapeOptions(Array(tokens[idx...]), kindName: "polyline", allowFill: false)
+        let opts = try parseShapeOptions(Array(tokens[idx...]), kindName: "polyline", allowFill: true)
+        if opts.fillColor != nil {
+            guard hasNonZeroPolygonArea(pts) else {
+                throw DesktopControlError.invalidCommandArgument(
+                    "Filled polyline requires at least 3 non-collinear points. \(DesktopControlError.drawingUsageHint(for: "polyline"))"
+                )
+            }
+        }
         return SkydiveAppEvent.Command(
             kind: .polyline,
             rawLine: rawLine,
             points: pts,
             placement: SkydiveAppEvent.Placement(id: opts.id, canvasID: opts.canvasID, trackFace: opts.trackFace),
-            style: SkydiveAppEvent.Style(color: opts.color, strokeColor: opts.strokeColor, width: opts.width)
+            style: SkydiveAppEvent.Style(
+                color: opts.color,
+                fillColor: opts.fillColor,
+                strokeColor: opts.strokeColor,
+                width: opts.width
+            )
         )
     }
 
@@ -893,8 +907,11 @@ public enum DesktopCommandSyntax {
             let key = tokens[i].lowercased()
             switch key {
             case "tint":
-                guard i + 1 < tokens.count, isValidColor(tokens[i + 1]) else {
+                guard i + 1 < tokens.count else {
                     throw DesktopControlError.drawingSyntax(kind: "platter")
+                }
+                guard isValidColor(tokens[i + 1]) else {
+                    throw unknownColorError(tokens[i + 1], role: "tint", kindName: "platter")
                 }
                 tint = tokens[i + 1]
                 i += 2
@@ -1007,7 +1024,10 @@ public enum DesktopCommandSyntax {
                 trackFace = true
                 i += 1
             default:
-                if color == nil && isValidColor(tok) {
+                if color == nil {
+                    guard isValidColor(tok) else {
+                        throw unknownColorError(tok, role: nil, kindName: "label")
+                    }
                     color = tok
                     i += 1
                 } else {
@@ -1082,12 +1102,12 @@ public enum DesktopCommandSyntax {
         rawLine: String,
         pictureBounds: PictureBounds?
     ) throws -> SkydiveAppEvent.Command {
-        let tokens = try tokenizeRespectingQuotes(rest)
+        let tokens = try tokenizeCanvasTokens(rest)
         guard !tokens.isEmpty else {
             throw DesktopControlError.invalidCommandArgument("Use canvas open|close|focus|clear|move|resize|rename|list ...")
         }
-        let first = tokens[0].lowercased()
-        if first == "list" {
+        let first = tokens[0].value.lowercased()
+        if first == "list" && !tokens[0].wasQuoted {
             guard tokens.count == 1 else {
                 throw DesktopControlError.invalidCommandArgument("canvas list takes no arguments.")
             }
@@ -1097,24 +1117,25 @@ public enum DesktopCommandSyntax {
         // Selective per-drawing canvas clear alias: `canvas <CID> clear id <NAME>`
         // (Preserves `canvas clear id <CID>` as full-canvas clear since `tokens[0] == "clear"`.)
         if tokens.count == 4,
+           !tokens[0].wasQuoted,
            SkydiveAppEvent.CanvasOperation(rawValue: first) == nil,
-           isValidDrawingID(tokens[0]),
-           tokens[1].lowercased() == "clear",
-           tokens[2].lowercased() == "id",
-           isValidDrawingID(tokens[3]) {
+           isValidDrawingID(tokens[0].value),
+           tokens[1].value.lowercased() == "clear",
+           tokens[2].value.lowercased() == "id",
+           isValidDrawingID(tokens[3].value) {
             return SkydiveAppEvent.Command(
                 kind: .annotationsClear,
                 rawLine: rawLine,
                 placement: SkydiveAppEvent.Placement(
-                    id: tokens[3].lowercased(),
-                    canvasID: tokens[0].lowercased()
+                    id: tokens[3].value.lowercased(),
+                    canvasID: tokens[0].value.lowercased()
                 )
             )
         }
 
         let op: SkydiveAppEvent.CanvasOperation
         var idx = 1
-        if let parsedOp = SkydiveAppEvent.CanvasOperation(rawValue: first) {
+        if !tokens[0].wasQuoted, let parsedOp = SkydiveAppEvent.CanvasOperation(rawValue: first) {
             op = parsedOp
         } else {
             op = .open
@@ -1129,19 +1150,27 @@ public enum DesktopCommandSyntax {
         var y2: Double? = nil
 
         while idx < tokens.count {
-            let tok = tokens[idx]
+            let entry = tokens[idx]
+            let tok = entry.value
             let lower = tok.lowercased()
-            if lower == "id", idx + 1 < tokens.count {
-                guard isValidDrawingID(tokens[idx + 1]) else {
+            if !entry.wasQuoted && lower == "id" {
+                guard idx + 1 < tokens.count, isValidDrawingID(tokens[idx + 1].value) else {
                     throw DesktopControlError.invalidCommandArgument("Invalid canvas ID.")
                 }
-                canvasID = tokens[idx + 1]
+                canvasID = tokens[idx + 1].value
                 idx += 2
-            } else if lower == "title", idx + 1 < tokens.count {
-                title = tokens[idx + 1]
+            } else if !entry.wasQuoted && lower == "title" {
+                guard idx + 1 < tokens.count else {
+                    throw DesktopControlError.invalidCommandArgument("Missing canvas title.")
+                }
+                title = tokens[idx + 1].value
                 idx += 2
-            } else if let rect = parseCSVNumbers(tok, expectedCount: 4) {
-                guard rect.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1_000_000 }) else {
+            } else if !entry.wasQuoted, let rect = parseCSVNumbers(tok, expectedCount: 4) {
+                guard x1 == nil && y1 == nil && x2 == nil && y2 == nil else {
+                    throw DesktopControlError.invalidCommandArgument("Duplicate canvas coordinates '\(tok)'.")
+                }
+                guard !tok.contains("+"),
+                      rect.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1_000_000 }) else {
                     throw DesktopControlError.absoluteCoordinatesOutOfPicture
                 }
                 if let bounds = pictureBounds {
@@ -1152,15 +1181,63 @@ public enum DesktopCommandSyntax {
                 }
                 x1 = rect[0]; y1 = rect[1]; x2 = rect[2]; y2 = rect[3]
                 idx += 1
-            } else if canvasID == nil && isValidDrawingID(tok) {
+            } else if !entry.wasQuoted,
+                      (op == .move || op == .open || op == .resize),
+                      let pair = parseCSVNumbers(tok, expectedCount: 2) {
+                guard x1 == nil && y1 == nil && x2 == nil && y2 == nil else {
+                    throw DesktopControlError.invalidCommandArgument("Duplicate canvas coordinates '\(tok)'.")
+                }
+                guard !tok.contains("+") else {
+                    throw DesktopControlError.absoluteCoordinatesOutOfPicture
+                }
+                if op == .resize {
+                    guard pair[0].isFinite, pair[1].isFinite,
+                          pair[0] > 0, pair[1] > 0,
+                          pair[0] <= 1_000_000, pair[1] <= 1_000_000 else {
+                        throw DesktopControlError.absoluteCoordinatesOutOfPicture
+                    }
+                    if let bounds = pictureBounds {
+                        guard pair[0] <= bounds.width, pair[1] <= bounds.height else {
+                            throw DesktopControlError.absoluteCoordinatesOutOfPicture
+                        }
+                    }
+                } else {
+                    guard pair[0].isFinite, pair[1].isFinite,
+                          pair[0] >= 0, pair[1] >= 0,
+                          pair[0] <= 1_000_000, pair[1] <= 1_000_000 else {
+                        throw DesktopControlError.absoluteCoordinatesOutOfPicture
+                    }
+                    if let bounds = pictureBounds {
+                        guard bounds.contains(x: pair[0], y: pair[1]) else {
+                            throw DesktopControlError.absoluteCoordinatesOutOfPicture
+                        }
+                    }
+                }
+                x1 = pair[0]; y1 = pair[1]
+                idx += 1
+            } else if !entry.wasQuoted && looksLikeCoordinateToken(tok) {
+                throw DesktopControlError.invalidCommandArgument(
+                    "Invalid canvas coordinates '\(tok)'. Use X,Y or X1,Y1,X2,Y2."
+                )
+            } else if !entry.wasQuoted && canvasID == nil && isValidDrawingID(tok) {
                 canvasID = tok
                 idx += 1
+            } else if op == .move || op == .resize {
+                throw DesktopControlError.invalidCommandArgument(
+                    "Unexpected canvas \(op.rawValue) argument '\(tok)'. Use canvas \(op.rawValue) id <ID> X,Y or X1,Y1,X2,Y2."
+                )
             } else if title == nil {
                 title = tok
                 idx += 1
             } else {
                 throw DesktopControlError.invalidCommandArgument("Unexpected canvas argument '\(tok)'.")
             }
+        }
+
+        if (op == .move || op == .resize), (x1 == nil || y1 == nil) {
+            throw DesktopControlError.invalidCommandArgument(
+                "Use canvas \(op.rawValue) id <ID> X,Y or X1,Y1,X2,Y2."
+            )
         }
 
         return SkydiveAppEvent.Command(
@@ -1877,6 +1954,11 @@ public enum DesktopCommandSyntax {
             }
             let id = obj["id"] as? String
             if let id, !isValidDrawingID(id) { throw DesktopControlError.drawingSyntax(kind: kind.rawValue) }
+            let color = try validateOptionalColor(obj["color"] as? String, role: nil, kindName: kind.rawValue)
+            let rawFill = (obj["fill"] as? String) ?? (obj["fillColor"] as? String) ?? (obj["fill_color"] as? String)
+            let fill = try validateOptionalColor(rawFill, role: "fill", kindName: kind.rawValue)
+            let stroke = try validateOptionalColor(obj["stroke"] as? String, role: "stroke", kindName: kind.rawValue)
+            let tint = try validateOptionalColor(obj["tint"] as? String, role: "tint", kindName: kind.rawValue)
             return SkydiveAppEvent.Command(
                 kind: kind,
                 placement: SkydiveAppEvent.Placement(
@@ -1889,10 +1971,10 @@ public enum DesktopCommandSyntax {
                     trackFace: boolTrackFace()
                 ),
                 style: SkydiveAppEvent.Style(
-                    color: obj["color"] as? String,
-                    fillColor: (obj["fill"] as? String) ?? (kind == .fill ? (obj["color"] as? String) : nil),
-                    strokeColor: obj["stroke"] as? String,
-                    tintColor: obj["tint"] as? String,
+                    color: color,
+                    fillColor: fill ?? (kind == .fill ? color : nil),
+                    strokeColor: stroke,
+                    tintColor: tint,
                     width: doubleVal("width"),
                     cornerRadius: doubleVal("radius")
                 )
@@ -1905,6 +1987,10 @@ public enum DesktopCommandSyntax {
                   let r = doubleVal("radius", "r"), r > 0.0 else {
                 throw DesktopControlError.drawingSyntax(kind: "circle")
             }
+            let color = try validateOptionalColor(obj["color"] as? String, role: nil, kindName: "circle")
+            let rawFill = (obj["fill"] as? String) ?? (obj["fillColor"] as? String) ?? (obj["fill_color"] as? String)
+            let fill = try validateOptionalColor(rawFill, role: "fill", kindName: "circle")
+            let stroke = try validateOptionalColor(obj["stroke"] as? String, role: "stroke", kindName: "circle")
             return SkydiveAppEvent.Command(
                 kind: .circle,
                 placement: SkydiveAppEvent.Placement(
@@ -1915,7 +2001,7 @@ public enum DesktopCommandSyntax {
                     radius: r,
                     trackFace: boolTrackFace()
                 ),
-                style: SkydiveAppEvent.Style(color: obj["color"] as? String, fillColor: obj["fill"] as? String, strokeColor: obj["stroke"] as? String, width: doubleVal("width"))
+                style: SkydiveAppEvent.Style(color: color, fillColor: fill, strokeColor: stroke, width: doubleVal("width"))
             )
 
         case .arc:
@@ -1927,6 +2013,8 @@ public enum DesktopCommandSyntax {
                   let e = doubleVal("end", "endAngle", "end_angle") else {
                 throw DesktopControlError.drawingSyntax(kind: "arc")
             }
+            let color = try validateOptionalColor(obj["color"] as? String, role: nil, kindName: "arc")
+            let stroke = try validateOptionalColor(obj["stroke"] as? String, role: "stroke", kindName: "arc")
             return SkydiveAppEvent.Command(
                 kind: .arc,
                 placement: SkydiveAppEvent.Placement(
@@ -1939,7 +2027,7 @@ public enum DesktopCommandSyntax {
                     endAngle: e,
                     trackFace: boolTrackFace()
                 ),
-                style: SkydiveAppEvent.Style(color: obj["color"] as? String, strokeColor: obj["stroke"] as? String, width: doubleVal("width"))
+                style: SkydiveAppEvent.Style(color: color, strokeColor: stroke, width: doubleVal("width"))
             )
 
         case .polyline:
@@ -1948,6 +2036,22 @@ public enum DesktopCommandSyntax {
             }
             let pts = rawPts.compactMap(pointFromDict)
             guard pts.count >= 2 else { throw DesktopControlError.drawingSyntax(kind: "polyline") }
+            if let bounds = pictureBounds {
+                for pt in pts where !bounds.contains(x: pt.x, y: pt.y) {
+                    throw DesktopControlError.drawingSyntax(kind: "polyline")
+                }
+            }
+            let color = try validateOptionalColor(obj["color"] as? String, role: nil, kindName: "polyline")
+            let rawFill = (obj["fill"] as? String) ?? (obj["fillColor"] as? String) ?? (obj["fill_color"] as? String)
+            let fill = try validateOptionalColor(rawFill, role: "fill", kindName: "polyline")
+            let stroke = try validateOptionalColor(obj["stroke"] as? String, role: "stroke", kindName: "polyline")
+            if fill != nil {
+                guard hasNonZeroPolygonArea(pts) else {
+                    throw DesktopControlError.invalidCommandArgument(
+                        "Filled polyline requires at least 3 non-collinear points. \(DesktopControlError.drawingUsageHint(for: "polyline"))"
+                    )
+                }
+            }
             return SkydiveAppEvent.Command(
                 kind: .polyline,
                 points: pts,
@@ -1956,7 +2060,12 @@ public enum DesktopCommandSyntax {
                     canvasID: obj["canvas"] as? String,
                     trackFace: boolTrackFace()
                 ),
-                style: SkydiveAppEvent.Style(color: obj["color"] as? String, strokeColor: obj["stroke"] as? String, width: doubleVal("width"))
+                style: SkydiveAppEvent.Style(
+                    color: color,
+                    fillColor: fill,
+                    strokeColor: stroke,
+                    width: doubleVal("width")
+                )
             )
 
         case .label:
@@ -1966,6 +2075,7 @@ public enum DesktopCommandSyntax {
             }
             let fontName = obj["font"] as? String
             if let fontName, !isValidFontName(fontName) { throw DesktopControlError.invalidFontName }
+            let color = try validateOptionalColor(obj["color"] as? String, role: nil, kindName: "label")
             return SkydiveAppEvent.Command(
                 kind: .label,
                 point: pt,
@@ -1975,7 +2085,7 @@ public enum DesktopCommandSyntax {
                     trackFace: boolTrackFace()
                 ),
                 style: SkydiveAppEvent.Style(
-                    color: obj["color"] as? String,
+                    color: color,
                     textStyle: LabelFontStyle.parse((obj["text_style"] as? String) ?? (obj["style"] as? String)),
                     fontSize: doubleVal("size"),
                     fontName: fontName,
@@ -2030,27 +2140,97 @@ public enum DesktopCommandSyntax {
         case .canvas:
             let opStr = (obj["operation"] as? String) ?? (obj["action"] as? String) ?? "open"
             let op = SkydiveAppEvent.CanvasOperation(rawValue: opStr.lowercased()) ?? .open
-            let x1 = doubleVal("x1", "x")
-            let y1 = doubleVal("y1", "y")
-            let x2 = doubleVal("x2")
-            let y2 = doubleVal("y2")
-            if x1 != nil || y1 != nil || x2 != nil || y2 != nil {
-                guard let cx1 = x1, let cy1 = y1, let cx2 = x2, let cy2 = y2,
-                      cx1.isFinite, cy1.isFinite, cx2.isFinite, cy2.isFinite,
-                      cx1 >= 0, cy1 >= 0, cx2 >= 0, cy2 >= 0,
-                      cx1 <= 1_000_000, cy1 <= 1_000_000, cx2 <= 1_000_000, cy2 <= 1_000_000 else {
+            var rawCanvasID: String? = nil
+            for key in ["id", "canvas", "canvas_id", "canvasID"] {
+                if let rawVal = obj[key] {
+                    guard let str = rawVal as? String else {
+                        throw DesktopControlError.invalidCommandArgument("Invalid canvas ID.")
+                    }
+                    let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty, isValidDrawingID(trimmed) else {
+                        throw DesktopControlError.invalidCommandArgument("Invalid canvas ID.")
+                    }
+                    let lower = trimmed.lowercased()
+                    if let existing = rawCanvasID, existing != lower {
+                        throw DesktopControlError.invalidCommandArgument("Conflicting canvas IDs.")
+                    }
+                    rawCanvasID = lower
+                }
+            }
+            let originPt = extractPoint("origin") ?? extractPoint("point")
+            if let originPt, !originPt.isAbsolute {
+                throw DesktopControlError.absoluteCoordinatesOutOfPicture
+            }
+            var x1 = doubleVal("x1", "x") ?? originPt?.x
+            var y1 = doubleVal("y1", "y") ?? originPt?.y
+            var x2 = doubleVal("x2")
+            var y2 = doubleVal("y2")
+            let widthVal = doubleVal("width", "w")
+            let heightVal = doubleVal("height", "h")
+            if op == .resize, x1 == nil, y1 == nil, x2 == nil, y2 == nil,
+               let w = widthVal, let h = heightVal {
+                x1 = w
+                y1 = h
+            } else if (op == .open || op == .move),
+                      let cx1 = x1, let cy1 = y1, x2 == nil, y2 == nil,
+                      let w = widthVal, let h = heightVal {
+                guard w > 0, h > 0 else {
                     throw DesktopControlError.absoluteCoordinatesOutOfPicture
                 }
-                if let bounds = pictureBounds {
-                    guard bounds.contains(x: cx1, y: cy1), bounds.contains(x: cx2, y: cy2) else {
+                x2 = cx1 + w
+                y2 = cy1 + h
+            }
+
+            let hasAnyCoord = x1 != nil || y1 != nil || x2 != nil || y2 != nil
+            if hasAnyCoord {
+                if let cx1 = x1, let cy1 = y1, let cx2 = x2, let cy2 = y2 {
+                    guard cx1.isFinite, cy1.isFinite, cx2.isFinite, cy2.isFinite,
+                          cx1 >= 0, cy1 >= 0, cx2 >= 0, cy2 >= 0,
+                          cx1 <= 1_000_000, cy1 <= 1_000_000, cx2 <= 1_000_000, cy2 <= 1_000_000 else {
                         throw DesktopControlError.absoluteCoordinatesOutOfPicture
                     }
+                    if let bounds = pictureBounds {
+                        guard bounds.contains(x: cx1, y: cy1), bounds.contains(x: cx2, y: cy2) else {
+                            throw DesktopControlError.absoluteCoordinatesOutOfPicture
+                        }
+                    }
+                } else if let cx1 = x1, let cy1 = y1, x2 == nil, y2 == nil,
+                          (op == .move || op == .open || op == .resize) {
+                    if op == .resize {
+                        guard cx1.isFinite, cy1.isFinite,
+                              cx1 > 0, cy1 > 0,
+                              cx1 <= 1_000_000, cy1 <= 1_000_000 else {
+                            throw DesktopControlError.absoluteCoordinatesOutOfPicture
+                        }
+                        if let bounds = pictureBounds {
+                            guard cx1 <= bounds.width, cy1 <= bounds.height else {
+                                throw DesktopControlError.absoluteCoordinatesOutOfPicture
+                            }
+                        }
+                    } else {
+                        guard cx1.isFinite, cy1.isFinite,
+                              cx1 >= 0, cy1 >= 0,
+                              cx1 <= 1_000_000, cy1 <= 1_000_000 else {
+                            throw DesktopControlError.absoluteCoordinatesOutOfPicture
+                        }
+                        if let bounds = pictureBounds {
+                            guard bounds.contains(x: cx1, y: cy1) else {
+                                throw DesktopControlError.absoluteCoordinatesOutOfPicture
+                            }
+                        }
+                    }
+                } else {
+                    throw DesktopControlError.absoluteCoordinatesOutOfPicture
                 }
+            } else if op == .move || op == .resize {
+                throw DesktopControlError.invalidCommandArgument(
+                    "Use canvas \(op.rawValue) with x,y or x1,y1,x2,y2 coordinates."
+                )
             }
             return SkydiveAppEvent.Command(
                 kind: .canvas,
                 placement: SkydiveAppEvent.Placement(
-                    canvasID: obj["id"] as? String,
+                    canvasID: rawCanvasID,
                     title: obj["title"] as? String,
                     x1: x1,
                     y1: y1,
@@ -2428,6 +2608,16 @@ public enum DesktopCommandSyntax {
         /// mutating/commit commands (e.g. `press cmd+s`) from executing.
         public private(set) var rejectRemainingResponse: Bool = false
 
+        private var hasEmittedCommand: Bool = false
+        private var lastEmittedCommandKind: SkydiveAppEvent.Command.Kind? = nil
+
+        private var isAfterTerminalControlCommand: Bool {
+            lastEmittedCommandKind == .stop || lastEmittedCommandKind == .hangup
+        }
+
+        /// Post-command stray EOS/gibberish lines suppressed from user-facing narration (full raw wire remains in telemetry).
+        public private(set) var suppressedPostCommandLines: [String] = []
+
         public init(pictureBounds: PictureBounds? = nil) {
             self.pictureBounds = pictureBounds
         }
@@ -2442,12 +2632,29 @@ public enum DesktopCommandSyntax {
                   pendingSingleLineText == nil else {
                 return .none
             }
-            return DesktopCommandSyntax.classifyPartialLine(
+            let classified = DesktopCommandSyntax.classifyPartialLine(
                 lineBuffer,
                 pictureBounds: pictureBounds,
                 insidePatch: insidePatch,
                 insideCodeFence: insideCodeFence
             )
+            guard case .prose(let partialProse) = classified else {
+                return classified
+            }
+            if isAfterTerminalControlCommand {
+                return .none
+            }
+            if hasEmittedCommand {
+                // Hold back pre-newline prose preview after `sleep` or when a fragment looks like
+                // a stray post-command EOS token so gibberish never flashes in NarrationCapsule.
+                if lastEmittedCommandKind == .sleep {
+                    return .none
+                }
+                if DesktopCommandSyntax.isLikelyStrayPostCommandGibberish(partialProse, afterSleep: false) {
+                    return .none
+                }
+            }
+            return classified
         }
 
         public mutating func feed(_ delta: String) -> [StreamItem] {
@@ -2522,6 +2729,8 @@ public enum DesktopCommandSyntax {
                 insidePatch = false
                 emitted.append(.patchBlock(raw))
             }
+            hasEmittedCommand = false
+            lastEmittedCommandKind = nil
             return emitted
         }
 
@@ -2548,10 +2757,37 @@ public enum DesktopCommandSyntax {
             resetMultilineTextState()
             pendingSingleLineText = nil
             rejectRemainingResponse = false
+            hasEmittedCommand = false
+            lastEmittedCommandKind = nil
 
             let parts = [discardedPatch, discardedMultilineText, discardedPendingText, discardedLine]
                 .filter { !$0.isEmpty }
             return parts.isEmpty ? nil : parts.joined(separator: "\n")
+        }
+
+        private mutating func recordEmittedCommand(_ kind: SkydiveAppEvent.Command.Kind) {
+            hasEmittedCommand = true
+            lastEmittedCommandKind = kind
+        }
+
+        private mutating func shouldSuppressPostCommandProse(_ text: String) -> Bool {
+            guard hasEmittedCommand else { return false }
+            let afterSleep = (lastEmittedCommandKind == .sleep)
+            let reason: String
+            if isAfterTerminalControlCommand {
+                reason = "after_terminal_command"
+            } else if DesktopCommandSyntax.isLikelyStrayPostCommandGibberish(text, afterSleep: afterSleep) {
+                reason = afterSleep ? "stray_after_sleep" : "stray_after_command"
+            } else {
+                return false
+            }
+            suppressedPostCommandLines.append(text)
+            let lastCmd = lastEmittedCommandKind?.rawValue ?? "none"
+            let charCount = text.trimmingCharacters(in: .whitespacesAndNewlines).count
+            DesktopCommandSyntax.parserLogger.debug(
+                "Suppressed post-command narration (reason=\(reason, privacy: .public), last_cmd=\(lastCmd, privacy: .public), chars=\(charCount, privacy: .public))"
+            )
+            return true
         }
 
         private mutating func resetMultilineTextState() {
@@ -2564,6 +2800,7 @@ public enum DesktopCommandSyntax {
         private mutating func flushPendingSingleLineText() -> [StreamItem] {
             guard let pending = pendingSingleLineText else { return [] }
             pendingSingleLineText = nil
+            recordEmittedCommand(pending.command.kind)
             var out: [StreamItem] = [.command(pending.command)]
             if let narration = pending.bufferedNarration {
                 out.append(.proseLine(narration))
@@ -2721,6 +2958,7 @@ public enum DesktopCommandSyntax {
                             )
                         )
                     }
+                    recordEmittedCommand(.text)
                     return [.command(SkydiveAppEvent.Command(kind: .text, rawLine: opener, text: payload))]
                 }
 
@@ -2796,6 +3034,7 @@ public enum DesktopCommandSyntax {
                     do {
                         let cmd = try DesktopCommandSyntax.parseAppActionObject(obj, pictureBounds: pictureBounds)
                         var emitted = flushPendingSingleLineText()
+                        recordEmittedCommand(cmd.kind)
                         emitted.append(.command(cmd))
                         return emitted
                     } catch let err as DesktopControlError {
@@ -2835,6 +3074,7 @@ public enum DesktopCommandSyntax {
                         )
                         return emitted
                     }
+                    recordEmittedCommand(cmd.kind)
                     emitted.append(.command(cmd))
                     return emitted
                 case .prose(let text):
@@ -2863,6 +3103,7 @@ public enum DesktopCommandSyntax {
                             )
                             return emitted
                         }
+                        recordEmittedCommand(cmd.kind)
                         emitted.append(.command(cmd))
                         return emitted
                     }
@@ -2887,7 +3128,11 @@ public enum DesktopCommandSyntax {
                         text,
                         pictureBounds: pictureBounds
                     ) {
+                        recordEmittedCommand(split.command.kind)
                         return [.proseLine(split.prose), .command(split.command)]
+                    }
+                    if shouldSuppressPostCommandProse(text) {
+                        return []
                     }
                     return [.proseLine(text)]
                 }
@@ -2954,7 +3199,174 @@ public enum DesktopCommandSyntax {
         }
     }
 
+    /// Detects stray post-command EOS gibberish/artifact lines (e.g. `waswo he`, `ויע`,
+    /// `THOOK misava`, `пүтүн`, control/special EOS tokens, or bare punctuation) while preserving
+    /// legitimate CJK narration and properly punctuated English/Latin sentences.
+    public static func isLikelyStrayPostCommandGibberish(
+        _ rawText: String,
+        afterSleep: Bool = false
+    ) -> Bool {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+
+        for scalar in trimmed.unicodeScalars {
+            if scalar.value == 0xFFFD { return true }
+            if scalar.value < 0x20 || scalar.value == 0x7F { return true }
+            if scalar.value >= 0x80 && scalar.value <= 0x9F { return true }
+        }
+
+        let lower = trimmed.lowercased()
+        if (trimmed.contains("<|") && trimmed.contains("|>"))
+            || lower == "</s>" || lower == "<s>"
+            || lower == "[end]" || lower == "[/inst]"
+            || lower == "<eos>" || lower == "</eos>" {
+            return true
+        }
+
+        let hasLetterOrDigit = trimmed.unicodeScalars.contains {
+            CharacterSet.letters.contains($0) || CharacterSet.decimalDigits.contains($0)
+        }
+        guard hasLetterOrDigit else { return true }
+
+        var hasTerminalPunctuation = false
+        if let last = trimmed.last, ".!?。！？…".contains(last) {
+            hasTerminalPunctuation = true
+        } else if trimmed.count >= 2,
+                  let last = trimmed.last,
+                  "\"'”’）)".contains(last) {
+            let beforeLast = trimmed[trimmed.index(before: trimmed.index(before: trimmed.endIndex))]
+            if ".!?。！？…".contains(beforeLast) {
+                hasTerminalPunctuation = true
+            }
+        }
+
+        var cjkCount = 0
+        for scalar in trimmed.unicodeScalars {
+            if (0x3040...0x30FF).contains(scalar.value)
+                || (0x3400...0x4DBF).contains(scalar.value)
+                || (0x4E00...0x9FFF).contains(scalar.value)
+                || (0xAC00...0xD7AF).contains(scalar.value) {
+                cjkCount += 1
+            }
+        }
+
+        let tokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        for tok in tokens where hasMixedNonCJKLetterScripts(tok) {
+            return true
+        }
+
+        if cjkCount >= 2 {
+            return false
+        }
+        if cjkCount == 1 {
+            return afterSleep && !hasTerminalPunctuation && trimmed.count <= 2
+        }
+
+        if !hasTerminalPunctuation {
+            if afterSleep {
+                if tokens.count <= 3 || trimmed.count <= 16 {
+                    return true
+                }
+                if let firstScalar = trimmed.unicodeScalars.first,
+                   CharacterSet.lowercaseLetters.contains(firstScalar) {
+                    return true
+                }
+            } else {
+                // After non-sleep commands, preserve clean capitalized short completions
+                // (e.g. "Done", "All set", "Opened Teams", "Saved the file") while still
+                // suppressing anomalous lowercase/caseless/ALL-CAPS stray EOS fragments.
+                let isShortFragment = (tokens.count <= 3 || trimmed.count <= 16)
+                if isShortFragment,
+                   let firstScalar = trimmed.unicodeScalars.first,
+                   !CharacterSet.uppercaseLetters.contains(firstScalar) {
+                    return true
+                }
+                if tokens.count <= 3,
+                   let firstTok = tokens.first,
+                   firstTok.count >= 4,
+                   firstTok.unicodeScalars.allSatisfy({ $0.isASCII && $0.value >= 65 && $0.value <= 90 }) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Returns `true` when `points` enclose a non-zero signed polygon area via the Shoelace formula
+    /// (closing last vertex to first, requiring `|area| > 1e-3`).
+    public static func hasNonZeroPolygonArea(_ points: [SkydiveAppEvent.Point]) -> Bool {
+        guard points.count >= 3 else { return false }
+        var doubledSignedArea = 0.0
+        for i in 0..<points.count {
+            let a = points[i]
+            let b = points[(i + 1) % points.count]
+            doubledSignedArea += a.x * b.y - b.x * a.y
+        }
+        return abs(doubledSignedArea) * 0.5 > 1e-3
+    }
+
+    private enum NonCJKLetterScript: Hashable {
+        case latin
+        case cyrillic
+        case hebrew
+        case arabic
+        case greek
+        case devanagari
+        case thai
+    }
+
+    private static func hasMixedNonCJKLetterScripts(_ token: String) -> Bool {
+        var seen: Set<NonCJKLetterScript> = []
+        for scalar in token.unicodeScalars {
+            let v = scalar.value
+            let script: NonCJKLetterScript?
+            if (0x0041...0x005A).contains(v)
+                || (0x0061...0x007A).contains(v)
+                || (0x00C0...0x024F).contains(v)
+                || (0x1E00...0x1EFF).contains(v) {
+                script = .latin
+            } else if (0x0400...0x052F).contains(v) {
+                script = .cyrillic
+            } else if (0x0590...0x05FF).contains(v) {
+                script = .hebrew
+            } else if (0x0600...0x06FF).contains(v) || (0x0750...0x077F).contains(v) {
+                script = .arabic
+            } else if (0x0370...0x03FF).contains(v) {
+                script = .greek
+            } else if (0x0900...0x097F).contains(v) {
+                script = .devanagari
+            } else if (0x0E00...0x0E7F).contains(v) {
+                script = .thai
+            } else {
+                script = nil
+            }
+            if let script {
+                seen.insert(script)
+                if seen.count >= 2 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     // MARK: - Shared Helpers & Validators
+
+    private static func unknownColorError(_ token: String, role: String?, kindName: String) -> DesktopControlError {
+        let roleSuffix = role.map { " for \($0)" } ?? ""
+        return .invalidCommandArgument(
+            "Unknown color '\(token)'\(roleSuffix) in \(kindName). Use a CSS color name or #RRGGBB. \(DesktopControlError.drawingUsageHint(for: kindName))"
+        )
+    }
+
+    private static func validateOptionalColor(_ raw: String?, role: String?, kindName: String) throws -> String? {
+        guard let raw else { return nil }
+        guard isValidColor(raw) else {
+            throw unknownColorError(raw, role: role, kindName: kindName)
+        }
+        return raw
+    }
 
     private struct ShapeOptions {
         var color: String?
@@ -2978,14 +3390,20 @@ public enum DesktopCommandSyntax {
             let lower = tok.lowercased()
             switch lower {
             case "fill":
-                guard allowFill, i + 1 < tokens.count, isValidColor(tokens[i + 1]) else {
+                guard allowFill, i + 1 < tokens.count else {
                     throw DesktopControlError.drawingSyntax(kind: kindName)
+                }
+                guard isValidColor(tokens[i + 1]) else {
+                    throw unknownColorError(tokens[i + 1], role: "fill", kindName: kindName)
                 }
                 opts.fillColor = tokens[i + 1]
                 i += 2
             case "stroke":
-                guard i + 1 < tokens.count, isValidColor(tokens[i + 1]) else {
+                guard i + 1 < tokens.count else {
                     throw DesktopControlError.drawingSyntax(kind: kindName)
+                }
+                guard isValidColor(tokens[i + 1]) else {
+                    throw unknownColorError(tokens[i + 1], role: "stroke", kindName: kindName)
                 }
                 opts.strokeColor = tokens[i + 1]
                 i += 2
@@ -3011,7 +3429,10 @@ public enum DesktopCommandSyntax {
                 opts.trackFace = true
                 i += 1
             default:
-                if opts.color == nil && isValidColor(tok) {
+                if opts.color == nil {
+                    guard isValidColor(tok) else {
+                        throw unknownColorError(tok, role: nil, kindName: kindName)
+                    }
                     opts.color = tok
                     i += 1
                 } else {
@@ -3108,6 +3529,57 @@ public enum DesktopCommandSyntax {
             idx = str.index(after: idx)
         }
         return nil
+    }
+
+    private static func looksLikeCoordinateToken(_ tok: String) -> Bool {
+        guard tok.contains(",") else { return false }
+        let parts = tok.split(separator: ",", omittingEmptySubsequences: false)
+        guard parts.count >= 2 else { return false }
+        return parts.contains { rawPart in
+            let part = rawPart.trimmingCharacters(in: .whitespaces).lowercased()
+            if part.isEmpty { return false }
+            if part == "nan" || part == "inf" || part == "+inf" || part == "-inf" || part == "infinity" {
+                return true
+            }
+            if parseFiniteDouble(part) != nil { return true }
+            if let first = part.first, first.isASCII && first.isNumber { return true }
+            if (part.hasPrefix("+") || part.hasPrefix("-")), part.count > 1 {
+                let second = part[part.index(after: part.startIndex)]
+                if second.isASCII && (second.isNumber || second == ".") { return true }
+            }
+            return false
+        }
+    }
+
+    private static func tokenizeCanvasTokens(_ str: String) throws -> [(value: String, wasQuoted: Bool)] {
+        var tokens: [(value: String, wasQuoted: Bool)] = []
+        var current = ""
+        var inQuotes = false
+        var sawQuoteInCurrent = false
+        var idx = str.startIndex
+        while idx < str.endIndex {
+            let ch = str[idx]
+            if ch == "\"" {
+                inQuotes.toggle()
+                sawQuoteInCurrent = true
+            } else if ch.isWhitespace && !inQuotes {
+                if !current.isEmpty || sawQuoteInCurrent {
+                    tokens.append((value: current, wasQuoted: sawQuoteInCurrent))
+                    current = ""
+                    sawQuoteInCurrent = false
+                }
+            } else {
+                current.append(ch)
+            }
+            idx = str.index(after: idx)
+        }
+        if inQuotes {
+            throw DesktopControlError.invalidCommandArgument("Unterminated quoted string in canvas command.")
+        }
+        if !current.isEmpty || sawQuoteInCurrent {
+            tokens.append((value: current, wasQuoted: sawQuoteInCurrent))
+        }
+        return tokens
     }
 
     private static func tokenizeRespectingQuotes(_ str: String) throws -> [String] {

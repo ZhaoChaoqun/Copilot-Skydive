@@ -100,8 +100,9 @@ public enum SkydiveNamedColors {
     }
 
     /// Product color for a parser token (`#RGB`/`#RRGGBB`/`#RRGGBBAA`, 148 CSS3 names, theme aliases,
-    /// Chinese names, and `clear`/`transparent`). Theme aliases win over the W3C hex.
-    /// `grey` spellings share the `gray` canonical name (`dark_grey` == `darkgray`).
+    /// high-frequency natural aliases such as `peach`, Chinese names, and `clear`/`transparent`).
+    /// Theme aliases win over the W3C hex. `grey` spellings share the `gray` canonical name
+    /// (`dark_grey` == `darkgray`).
     public static func resolve(_ raw: String) -> Components? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -111,6 +112,7 @@ public enum SkydiveNamedColors {
         let key = normalize(trimmed)
         guard !key.isEmpty else { return nil }
         if let theme = themeAliases[key] { return theme }
+        if let natural = naturalAliases[key] { return natural }
         guard let css = cssByName[key] else { return nil }
         let grayKey = key.replacingOccurrences(of: "grey", with: "gray")
         if grayKey != key, let gray = cssByName[grayKey] {
@@ -130,7 +132,35 @@ public enum SkydiveNamedColors {
         cssByName[normalize(raw)]
     }
 
-    public static let acceptedNames: Set<String> = Set(themeAliases.keys).union(cssByName.keys)
+    public static let acceptedNames: Set<String> = Set(themeAliases.keys)
+        .union(naturalAliases.keys)
+        .union(cssByName.keys)
+
+    /// High-frequency natural color aliases omitted by W3C CSS3 (kept outside `cssNamedColorNames`
+    /// so the 148-keyword CSS table contract remains exact).
+    private static let naturalAliases: [String: Components] = {
+        func rgb(_ canonical: String, _ r: Double, _ g: Double, _ b: Double) -> Components {
+            Components(canonical: canonical, red: r / 255.0, green: g / 255.0, blue: b / 255.0)
+        }
+        return [
+            "peach": rgb("peachpuff", 255.0, 218.0, 185.0),
+            "apricot": rgb("apricot", 251.0, 206.0, 177.0),
+            "cream": rgb("cream", 255.0, 253.0, 208.0),
+            "mint": rgb("mint", 152.0, 255.0, 152.0),
+            "lilac": rgb("lilac", 200.0, 162.0, 200.0),
+            "charcoal": rgb("charcoal", 54.0, 69.0, 79.0),
+            "burgundy": rgb("burgundy", 128.0, 0.0, 32.0),
+            "mustard": rgb("mustard", 255.0, 219.0, 88.0),
+            "ochre": rgb("ochre", 204.0, 119.0, 34.0),
+            "sage": rgb("sage", 188.0, 184.0, 138.0),
+            "rust": rgb("rust", 183.0, 65.0, 14.0),
+            "terracotta": rgb("terracotta", 226.0, 114.0, 91.0),
+            "blush": rgb("blush", 222.0, 93.0, 131.0),
+            "sky": rgb("skyblue", 135.0, 206.0, 235.0),
+            "slate": rgb("slategray", 112.0, 128.0, 144.0),
+            "sand": rgb("sand", 194.0, 178.0, 128.0)
+        ]
+    }()
 
     private static let themeAliases: [String: Components] = {
         func paint(_ canonical: String, _ red: Double, _ green: Double, _ blue: Double, _ alpha: Double = 1.0) -> Components {

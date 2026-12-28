@@ -582,6 +582,38 @@ public final class DesktopCanvasPanelController {
 
     // MARK: - Standalone Floating Whiteboard Canvases (`canvas` / `canvas.list`)
 
+    /// Clamps a floating canvas AppKit panel frame into the target display's `visibleFrame`
+    /// (excluding menu bar and Dock) while preserving exact `(width, height)` whenever it fits.
+    public nonisolated static func clampCanvasPanelFrame(_ frame: CGRect, toVisibleFrame visibleFrame: CGRect) -> CGRect {
+        DesktopCanvasWindows.clampCanvasFrame(frame, toBounds: visibleFrame)
+    }
+
+    private func visibleFrame(forPanelFrame panelFrame: CGRect) -> CGRect {
+        if let override = screenFrameOverrideForTesting?(state.activeCapturedDisplayID) {
+            return override.visibleFrame
+        }
+        let center = CGPoint(x: panelFrame.midX, y: panelFrame.midY)
+        if let containing = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
+            return containing.visibleFrame
+        }
+        var bestScreen: NSScreen?
+        var bestArea: CGFloat = 0
+        for screen in NSScreen.screens {
+            let inter = panelFrame.intersection(screen.frame)
+            if !inter.isNull {
+                let area = inter.width * inter.height
+                if area > bestArea {
+                    bestArea = area
+                    bestScreen = screen
+                }
+            }
+        }
+        if let bestScreen {
+            return bestScreen.visibleFrame
+        }
+        return resolvedScreenFrames().visibleFrame
+    }
+
     private func syncFloatingCanvasPanels() {
         guard isShown else {
             for entry in canvasPanels.values { entry.panel.orderOut(nil) }
@@ -600,14 +632,16 @@ public final class DesktopCanvasPanelController {
 
         let primaryHeight = NSScreen.screens.first?.frame.height ?? (NSScreen.main?.frame.height ?? 900)
         for board in boards {
-            let targetFrame = cgRectToAppKit(board.screenRect)
+            let rawFrame = cgRectToAppKit(board.screenRect)
+            let visFrame = visibleFrame(forPanelFrame: rawFrame)
+            let targetFrame = Self.clampCanvasPanelFrame(rawFrame, toVisibleFrame: visFrame)
             if let existing = canvasPanels[board.id] {
                 if abs(existing.panel.frame.width - targetFrame.width) > 1.0
                     || abs(existing.panel.frame.height - targetFrame.height) > 1.0
                     || abs(existing.panel.frame.minX - targetFrame.minX) > 1.0
                     || abs(existing.panel.frame.minY - targetFrame.minY) > 1.0 {
                     existing.panel.setFrame(targetFrame, display: true)
-                    existing.geometry.update(panelFrame: targetFrame, primaryScreenHeight: primaryHeight)
+                    existing.geometry.update(panelFrame: targetFrame, visibleFrame: visFrame, primaryScreenHeight: primaryHeight)
                     existing.panel.invalidateShadow()
                 }
                 if !existing.panel.isVisible {
@@ -624,7 +658,11 @@ public final class DesktopCanvasPanelController {
                 Self.configureBasePanel(panel, ignoresMouseEvents: false, movableByBackground: true)
                 panel.hasShadow = true
                 panel.level = Self.canvasLevel
-                let localGeo = CanvasGeometryModel(panelFrame: targetFrame, primaryScreenHeight: primaryHeight)
+                let localGeo = CanvasGeometryModel(
+                    panelFrame: targetFrame,
+                    visibleFrame: visFrame,
+                    primaryScreenHeight: primaryHeight
+                )
                 let boardID = board.id
                 let host = NSHostingView(
                     rootView: FloatingCanvasWindowView(
