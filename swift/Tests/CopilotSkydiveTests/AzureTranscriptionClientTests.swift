@@ -333,8 +333,9 @@ final class AzureTranscriptionClientTests: XCTestCase {
         XCTAssertFalse(isConnectedBeforeReady)
 
         // Buffer audio BEFORE `session.created` — nothing may be sent over the wire yet.
-        let chunk1 = Data([0x10, 0x20, 0x30, 0x40])
-        let chunk2 = Data([0x50, 0x60, 0x70, 0x80])
+        // Use realistic 60 ms PCM16 chunks (2880 bytes each = 120 ms total >= 100 ms Azure minimum).
+        let chunk1 = Data(repeating: 0x10, count: 2880)
+        let chunk2 = Data(repeating: 0x50, count: 2880)
         await client.appendAudioPCM16(chunk1)
         let outboundCount1 = await recorder.count()
         XCTAssertEqual(outboundCount1, 0, "No outbound frames before session.created")
