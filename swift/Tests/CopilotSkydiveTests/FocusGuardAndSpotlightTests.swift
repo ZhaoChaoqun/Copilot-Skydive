@@ -1938,6 +1938,71 @@ final class FocusGuardAndSpotlightTests: XCTestCase {
             XCTAssertEqual(postedChunks.value, 2, "Newly popped modal sheet mid-typing must abort Gate 2")
             XCTAssertTrue(pressedKeys.value.isEmpty)
         }
+
+        // 3. Initially-focused Save As sheet closes mid-typing (true at Gate 1 -> false after chunk 2)
+        //    while parent CGWindowID stays 9901 -> Gate 2 MUST abort remaining text & coupled Enter!
+        do {
+            let transport = FocusGuardMockTransport()
+            let sheetOpen = FocusGuardLockedBox<Bool>(true)
+            let postedChunks = FocusGuardLockedBox<Int>(0)
+            let pressedKeys = FocusGuardLockedBox<[String]>([])
+            let env = DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { textEdit },
+                clickAction: { _, _, _, _ in },
+                pressKeysAction: { key, _ in pressedKeys.mutate { $0.append(key) }; return true },
+                postActionSleep: { _ in }
+            )
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: transport,
+                telemetry: TelemetryLogger(enabledOverride: false),
+                actionGate: ActionGate(),
+                environment: env
+            )
+            var settings = session.commandExecutor.settings
+            settings.postEvents = false
+            session.commandExecutor.updateSettings(settings)
+            session.liveWindowIDProbeForTesting = { _ in 9901 }
+            session.liveModalSheetProbeForTesting = { _ in sheetOpen.value }
+            session.commandExecutor.delegates.onUnicodeChunkPosted = { _ in
+                let n = postedChunks.mutate { v -> Int in v += 1; return v }
+                if n == 2 { sheetOpen.value = false } // Save As sheet dismissed mid-typing!
+            }
+
+            session.submitTextPrompt("Save file as quarterly report")
+            await assertEventually { await transport.sentTurns.count == 1 }
+
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("click\ntext quarterly-architecture-report-final-2026.txt\npress enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+
+            await assertEventually { await transport.sentTurns.count == 2 }
+            XCTAssertEqual(postedChunks.value, 2, "Closing an initially-focused Save As sheet mid-typing must abort Gate 2")
+            XCTAssertTrue(pressedKeys.value.isEmpty, "Coupled Enter must not leak into parent document after Save As sheet closes")
+
+            // Direct Gate 3 check: sheet open at Gate 1 (`baselineHasModalSheet == true`), closed before `press enter`.
+            let proc = KeyboardProcessIdentity(pid: textEdit.pid, bundleID: textEdit.bundleID, appName: textEdit.name)
+            let gate3Guard = KeyboardTargetGuard(probes: .init(
+                observeTarget: { KeyboardTargetSnapshot(process: proc, windowID: 9901, hasFocusedModalSheet: false, focusGeneration: 1) },
+                focusGeneration: { 1 },
+                isProcessAlive: { $0.pid == proc.pid },
+                isSecureInputActive: { false },
+                isComposerFocused: { false },
+                frontmostWindowID: { _ in 9901 },
+                hasModalSheet: { _ in false }
+            ))
+            let tx = KeyboardInputTransaction(
+                expectedTarget: .app(process: proc, windowID: 9901, intent: .click),
+                baselineFocusGeneration: 1,
+                baselineHasModalSheet: true,
+                textUTF16Length: 10,
+                deliveryState: .fullyDelivered,
+                deliveredUTF16Units: 10
+            )
+            XCTAssertEqual(gate3Guard.verifyCommit(transaction: tx).validation, .mismatch(.windowChanged))
+        }
     }
 
     func testCRLFEmbeddedReturnSplitsCleanlyForGate3() {

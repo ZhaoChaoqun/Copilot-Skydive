@@ -505,9 +505,8 @@ public struct KeyboardTargetGuard: Sendable {
                             return .windowChanged
                         }
                     }
-                    if !baselineHasModalSheet,
-                       let sheetProbe = probes.hasModalSheet,
-                       sheetProbe(expectedProcess.pid) {
+                    if let sheetProbe = probes.hasModalSheet,
+                       sheetProbe(expectedProcess.pid) != baselineHasModalSheet {
                         return .windowChanged
                     }
                 case .spotlight:
@@ -543,10 +542,9 @@ public struct KeyboardTargetGuard: Sendable {
             || probes.focusGeneration() != transaction.baselineFocusGeneration {
             return (.mismatch(.focusGenerationDrifted), observed)
         }
-        if !transaction.baselineHasModalSheet,
-           let expectedProc = transaction.expectedTarget?.expectedProcess,
+        if let expectedProc = transaction.expectedTarget?.expectedProcess,
            let sheetProbe = probes.hasModalSheet,
-           sheetProbe(expectedProc.pid) {
+           sheetProbe(expectedProc.pid) != transaction.baselineHasModalSheet {
             return (.mismatch(.windowChanged), observed)
         }
         if transaction.expectedTarget?.isSpotlight == true,
