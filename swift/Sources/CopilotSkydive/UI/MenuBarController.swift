@@ -22,6 +22,7 @@ public final class MenuBarController: NSObject {
     private var clickEffectItems: [ClickEffectStyle: NSMenuItem] = [:]
     private var previewClickEffectMenuItem: NSMenuItem?
     private var displaySubmenu: NSMenu?
+    private var supportSubmenu: NSMenu?
     private var followsDisplaysMenuItem: NSMenuItem?
     private var autoMultiDisplayMenuItem: NSMenuItem?
     private var lockedDisplayItems: [CGDirectDisplayID: NSMenuItem] = [:]
@@ -33,6 +34,18 @@ public final class MenuBarController: NSObject {
 
     internal var onlineDisplaysProvider: () -> [DisplayDescriptor] = {
         DisplayDescriptor.currentOnlineDisplays()
+    }
+    internal var confirmResetTCCPrompt: @MainActor () -> Bool = {
+        if !isRunningUnderXCTest {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "重置引导与系统权限（TCC）？"
+        alert.informativeText = "将重置 Copilot Skydive 的首次引导状态，并通过 macOS tccutil 清除当前应用的所有系统权限记录，随后自动重新打开应用以重新授权。"
+        alert.addButton(withTitle: "重置并重启")
+        alert.addButton(withTitle: "取消")
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     @MainActor
@@ -54,6 +67,14 @@ public final class MenuBarController: NSObject {
 
     @MainActor
     internal var displaySubmenuForTesting: NSMenu? { displaySubmenu }
+
+    @MainActor
+    internal var supportSubmenuForTesting: NSMenu? { supportSubmenu }
+
+    @MainActor
+    public func refreshHotKeyTapIfNeeded() {
+        hotKeyManager?.refreshTapIfNeeded()
+    }
 
     @MainActor
     public func clickEffectMenuState(for style: ClickEffectStyle) -> NSControl.StateValue? {
@@ -273,12 +294,36 @@ public final class MenuBarController: NSObject {
         menu.addItem(notesItem)
 
         let permsItem = NSMenuItem(
-            title: "系统权限检查…",
+            title: "权限设置…",
             action: #selector(handleOpenPermissions),
             keyEquivalent: ""
         )
         permsItem.target = self
         menu.addItem(permsItem)
+
+        let supportRootItem = NSMenuItem(title: "引导与支持", action: nil, keyEquivalent: "")
+        let supportMenu = NSMenu(title: "引导与支持")
+        supportMenu.autoenablesItems = false
+
+        let resetOnboardingItem = NSMenuItem(
+            title: "重置首次引导",
+            action: #selector(handleResetOnboarding),
+            keyEquivalent: ""
+        )
+        resetOnboardingItem.target = self
+        supportMenu.addItem(resetOnboardingItem)
+
+        let resetTCCItem = NSMenuItem(
+            title: "重置引导与系统权限（TCC）",
+            action: #selector(handleResetOnboardingAndTCC),
+            keyEquivalent: ""
+        )
+        resetTCCItem.target = self
+        supportMenu.addItem(resetTCCItem)
+
+        supportSubmenu = supportMenu
+        supportRootItem.submenu = supportMenu
+        menu.addItem(supportRootItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -738,6 +783,17 @@ public final class MenuBarController: NSObject {
     @MainActor
     @objc private func handleOpenPermissions() {
         state.onOpenPermissions?()
+    }
+
+    @MainActor
+    @objc private func handleResetOnboarding() {
+        state.onResetOnboarding?()
+    }
+
+    @MainActor
+    @objc private func handleResetOnboardingAndTCC() {
+        guard confirmResetTCCPrompt() else { return }
+        state.onResetOnboardingAndTCC?()
     }
 
     @MainActor

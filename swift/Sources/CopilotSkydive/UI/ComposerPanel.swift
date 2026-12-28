@@ -2360,7 +2360,7 @@ private struct ComposerRootView: View {
             Button("历史记录…") {
                 state.onOpenNotes?()
             }
-            Button("系统权限检查…") {
+            Button("权限设置…") {
                 state.onOpenPermissions?()
             }
             Divider()

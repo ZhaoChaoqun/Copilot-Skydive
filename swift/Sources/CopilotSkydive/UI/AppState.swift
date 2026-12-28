@@ -285,6 +285,9 @@ public final class AppState: ObservableObject {
     public var onMemoryCleared: (() -> Void)?
     public var onOpenNotes: (() -> Void)?
     public var onOpenPermissions: (() -> Void)?
+    public var onResetOnboarding: (() -> Void)?
+    public var onResetOnboardingAndTCC: (() -> Void)?
+    public var onAccessibilityPermissionGranted: (() -> Void)?
     public var onQuit: (() -> Void)?
 
     public init(

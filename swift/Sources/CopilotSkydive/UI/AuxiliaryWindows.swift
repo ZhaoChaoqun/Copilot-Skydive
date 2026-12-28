@@ -600,35 +600,54 @@ private struct NotesWindowView: View {
     }
 }
 
-/// Minimal permissions status & System Settings jump sheet.
+/// Live permissions onboarding & status window backed by `PermissionOnboardingCoordinator`.
 @MainActor
 public final class PermissionsWindowController {
     private let state: AppState
+    public let coordinator: PermissionOnboardingCoordinator
     private var window: NSWindow?
-    private var hostingView: NSHostingView<PermissionsWindowView>?
+    private var hostingView: NSHostingView<SkydiveOnboardingView>?
     private var willCloseObserver: NSObjectProtocol?
 
     internal var hostingViewSizingOptions: NSHostingSizingOptions? { hostingView?.sizingOptions }
     internal var windowAppearanceName: NSAppearance.Name? { window?.appearance?.name }
 
-    public init(state: AppState) { self.state = state }
+    public init(state: AppState) {
+        self.state = state
+        self.coordinator = PermissionOnboardingCoordinator(state: state)
+    }
+
+    public init(
+        state: AppState,
+        coordinator: PermissionOnboardingCoordinator
+    ) {
+        self.state = state
+        self.coordinator = coordinator
+    }
 
     internal func ensureWindow() -> NSWindow {
         if let existing = window { return existing }
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 240),
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 440),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
         )
         win.appearance = nil
-        win.title = "系统权限检查"
+        win.title = "Copilot Skydive · 权限设置"
         win.level = resolveOverlayWindowLevel(.floating)
         win.isReleasedWhenClosed = false
         if isRunningUnderXCTest {
             win.isExcludedFromWindowsMenu = true
         }
-        let hosting = NSHostingView(rootView: PermissionsWindowView(state: state))
+        let hosting = NSHostingView(
+            rootView: SkydiveOnboardingView(
+                coordinator: coordinator,
+                onDismissWindow: { [weak self] in
+                    self?.close()
+                }
+            )
+        )
         hosting.sizingOptions = []
         hosting.autoresizingMask = [.width, .height]
         win.contentView = hosting
@@ -643,8 +662,11 @@ public final class PermissionsWindowController {
             forName: NSWindow.willCloseNotification,
             object: win,
             queue: .main
-        ) { _ in
+        ) { [weak self] _ in
             SkydiveOwnWindowRegistry.shared.unregisterAll(for: ownerID)
+            Task { @MainActor [weak self] in
+                self?.coordinator.handleWindowClosed()
+            }
         }
         SkydiveOwnWindowRegistry.shared.setWindows(
             [.init(windowNumber: win.windowNumber, screenRectCG: win.isVisible ? appKitRectToCG(win.frame) : nil)],
@@ -665,6 +687,7 @@ public final class PermissionsWindowController {
 
     public func close() {
         SkydiveOwnWindowRegistry.shared.unregisterAll(for: ObjectIdentifier(self))
+        coordinator.handleWindowClosed()
         window?.close()
     }
 
@@ -677,45 +700,6 @@ public final class PermissionsWindowController {
         if Thread.isMainThread {
             MainActor.assumeIsolated {
                 winRef?.orderOut(nil)
-            }
-        }
-    }
-}
-
-private struct PermissionsWindowView: View {
-    @ObservedObject var state: AppState
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            permissionRow("屏幕录制", granted: state.permissions.screenRecording) {
-                Permissions.openPrivacyPane("screen")
-            }
-            permissionRow("辅助功能", granted: state.permissions.accessibility) {
-                Permissions.openPrivacyPane("accessibility")
-            }
-            permissionRow("麦克风", granted: state.permissions.microphone) {
-                Permissions.openPrivacyPane("microphone")
-            }
-            Spacer()
-            HStack {
-                Spacer()
-                Button("刷新状态") { state.refreshPermissions() }
-            }
-        }
-        .padding(16)
-        .frame(width: 420, height: 220)
-    }
-
-    private func permissionRow(_ title: String, granted: Bool, openSettings: @escaping () -> Void) -> some View {
-        HStack {
-            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                .foregroundStyle(granted ? .green : .orange)
-            Text(title).font(.body.weight(.medium))
-            Spacer()
-            if !granted {
-                Button("打开系统设置", action: openSettings)
-            } else {
-                Text("已授权").foregroundStyle(.secondary)
             }
         }
     }

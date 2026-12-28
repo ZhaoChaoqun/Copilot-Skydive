@@ -148,7 +148,16 @@ else
     echo "Note: CAM++ v2 CoreML models not cached under $SPEAKER_MODELS_ROOT (run scripts/fetch_speaker_embedding_model.sh to enable on-device speaker embeddings)."
 fi
 
-# 3. Info.plist with TCC usage descriptions, Dock icon support & project .env hint
+# 3. Info.plist with TCC usage descriptions, Dock icon support & optional local dev project .env hint
+DISTRIBUTION_BUILD="${SKYDIVE_DISTRIBUTION_BUILD:-0}"
+REQUIRE_DEVELOPER_ID="${SKYDIVE_REQUIRE_DEVELOPER_ID:-0}"
+
+PROJECT_DIR_PLIST_ENTRY=""
+if [[ "$DISTRIBUTION_BUILD" != "1" ]]; then
+    PROJECT_DIR_PLIST_ENTRY="    <key>CopilotSkydiveProjectDir</key>
+    <string>${PROJECT_DIR}</string>
+"
+fi
 cat > "$CONTENTS/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -176,9 +185,7 @@ cat > "$CONTENTS/Info.plist" <<EOF
     <string>0.2.0</string>
     <key>CFBundleVersion</key>
     <string>2</string>
-    <key>CopilotSkydiveProjectDir</key>
-    <string>${PROJECT_DIR}</string>
-    <key>LSMinimumSystemVersion</key>
+${PROJECT_DIR_PLIST_ENTRY}    <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
@@ -193,6 +200,29 @@ cat > "$CONTENTS/Info.plist" <<EOF
 EOF
 
 # 4. Sign with a stable identity (preserving macOS TCC Accessibility grants across rebuilds) & register
+pick_identity_matching() {
+    local identities="$1"
+    local pattern="$2"
+    local chosen_line=""
+    chosen_line="$(printf '%s\n' "$identities" | grep -E "$pattern" | head -n 1 || true)"
+    if [[ -z "$chosen_line" ]]; then
+        return 1
+    fi
+    local name=""
+    name="$(printf '%s\n' "$chosen_line" | sed -nE 's/^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]+"([^"]+)".*/\1/p')"
+    if [[ -z "$name" ]]; then
+        return 1
+    fi
+    local count=""
+    count="$(printf '%s\n' "$identities" | grep -Fc "\"$name\"" || true)"
+    if [[ "$count" -gt 1 ]]; then
+        printf '%s\n' "$chosen_line" | sed -nE 's/^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-Fa-f]{40})[[:space:]].*/\1/p'
+    else
+        printf '%s\n' "$name"
+    fi
+    return 0
+}
+
 select_sign_identity() {
     if [[ -n "${SKYDIVE_SIGN_IDENTITY:-}" ]]; then
         printf '%s\n' "$SKYDIVE_SIGN_IDENTITY"
@@ -200,30 +230,85 @@ select_sign_identity() {
     fi
     local identities=""
     identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-    local chosen_line=""
-    chosen_line="$(printf '%s\n' "$identities" | grep -E '"Apple Development:' | head -n 1 || true)"
-    if [[ -z "$chosen_line" ]]; then
-        chosen_line="$(printf '%s\n' "$identities" | grep -E '"Apple Development:' | head -n 1 || true)"
-    fi
-    if [[ -n "$chosen_line" ]]; then
-        local name=""
-        name="$(printf '%s\n' "$chosen_line" | sed -nE 's/^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]+"([^"]+)".*/\1/p')"
-        if [[ -n "$name" ]]; then
-            local count=""
-            count="$(printf '%s\n' "$identities" | grep -Fc "\"$name\"" || true)"
-            if [[ "$count" -gt 1 ]]; then
-                printf '%s\n' "$chosen_line" | sed -nE 's/^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-Fa-f]{40})[[:space:]].*/\1/p'
-            else
-                printf '%s\n' "$name"
-            fi
+
+    if [[ "$DISTRIBUTION_BUILD" == "1" ]]; then
+        local dev_id=""
+        if dev_id="$(pick_identity_matching "$identities" '"Developer ID Application:')"; then
+            printf '%s\n' "$dev_id"
             return 0
         fi
+        if [[ "$REQUIRE_DEVELOPER_ID" == "1" ]]; then
+            echo "ERROR: SKYDIVE_REQUIRE_DEVELOPER_ID=1 requires a 'Developer ID Application:' signing identity, refusing ad-hoc '-' signing." >&2
+            return 1
+        fi
+        local apple_dev=""
+        if apple_dev="$(pick_identity_matching "$identities" '"Apple Development:')"; then
+            printf '%s\n' "$apple_dev"
+            return 0
+        fi
+        printf '%s\n' "-"
+        return 0
+    fi
+
+    local local_dev=""
+    if local_dev="$(pick_identity_matching "$identities" '"Apple Development:')"; then
+        printf '%s\n' "$local_dev"
+        return 0
     fi
     printf '%s\n' "-"
 }
 
 SIGN_ID="$(select_sign_identity)"
-codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+if [[ "$DISTRIBUTION_BUILD" == "1" && "$REQUIRE_DEVELOPER_ID" == "1" && "$SIGN_ID" == "-" ]]; then
+    echo "ERROR: Refusing silent ad-hoc '-' signing while SKYDIVE_REQUIRE_DEVELOPER_ID=1." >&2
+    exit 1
+fi
+
+is_developer_id_identity() {
+    local candidate="$1"
+    if [[ "$candidate" == "Developer ID Application:"* ]]; then
+        return 0
+    fi
+    if [[ "$candidate" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+        local match=""
+        match="$(security find-identity -v -p codesigning 2>/dev/null | grep -i "$candidate" | grep -F "Developer ID Application:" || true)"
+        [[ -n "$match" ]] && return 0
+    fi
+    return 1
+}
+
+if [[ "$DISTRIBUTION_BUILD" == "1" ]]; then
+    CODESIGN_ARGS=(--force --sign "$SIGN_ID")
+    if [[ "$SIGN_ID" != "-" ]] && { is_developer_id_identity "$SIGN_ID" || [[ "${SKYDIVE_HARDENED_RUNTIME:-0}" == "1" ]]; }; then
+        CODESIGN_ARGS+=(--options runtime --timestamp)
+    fi
+
+    # Sign inside-out for distribution builds:
+    # 1) Nested Mach-O dylibs / shared objects (including any inside .bundle / .mlmodelc / Frameworks)
+    while IFS= read -r -d '' nested_bin; do
+        codesign "${CODESIGN_ARGS[@]}" "$nested_bin"
+    done < <(find "$CONTENTS" -type f \( -name "*.dylib" -o -name "*.so" \) -print0)
+
+    # 2) Nested code bundles (.framework / .xpc / .appex / code-bearing .bundle);
+    #    pure data directories like .mlmodelc are sealed into CodeResources when signing $APP_DIR.
+    if [[ -d "$CONTENTS/Frameworks" ]]; then
+        while IFS= read -r -d '' nested_fw; do
+            codesign "${CODESIGN_ARGS[@]}" "$nested_fw"
+        done < <(find "$CONTENTS/Frameworks" -maxdepth 1 -name "*.framework" -print0)
+    fi
+    while IFS= read -r -d '' nested_bundle; do
+        if [[ -d "$nested_bundle/Contents/MacOS" || -f "$nested_bundle/Contents/Info.plist" ]]; then
+            codesign "${CODESIGN_ARGS[@]}" "$nested_bundle"
+        fi
+    done < <(find "$RES_DIR" -maxdepth 2 -name "*.bundle" -print0)
+
+    # 3) Main Mach-O executable and outer .app bundle (sealing Info.plist, .mlmodelc, and Resources)
+    codesign "${CODESIGN_ARGS[@]}" "$MACOS_DIR/CopilotSkydive"
+    codesign "${CODESIGN_ARGS[@]}" "$APP_DIR"
+    codesign --verify --deep --strict "$APP_DIR"
+else
+    codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+fi
 codesign -dvvv "$APP_DIR" 2>&1 | grep -E '^(Identifier|Format|Authority|TeamIdentifier|Signature|CDHash)=' || true
 
 if [[ "${SKYDIVE_SKIP_LSREGISTER:-0}" != "1" ]]; then

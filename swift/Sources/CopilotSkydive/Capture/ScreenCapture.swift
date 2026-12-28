@@ -596,6 +596,13 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     private let lock = NSLock()
     private let contentFilterCache: DisplayContentFilterCache<CachedDisplayFilter>
     private let overlays: CaptureVisibleOverlayWindowRegistry
+    private var permissionDeniedHandler: (@Sendable (Int) -> Void)?
+
+    public func setPermissionDeniedHandler(_ handler: (@Sendable (Int) -> Void)?) {
+        lock.withLock {
+            permissionDeniedHandler = handler
+        }
+    }
 
     struct StartedStream {
         let source: DisplayCaptureStream
@@ -1549,8 +1556,13 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
-        lock.withLock {
+        let handler: (@Sendable (Int) -> Void)? = lock.withLock {
             if self.stream === stream { _ = detachStreamLocked() }
+            return permissionDeniedHandler
+        }
+        let nsError = error as NSError
+        if nsError.code == -3801 || nsError.code == SCStreamError.userDeclined.rawValue {
+            handler?(nsError.code)
         }
     }
 
