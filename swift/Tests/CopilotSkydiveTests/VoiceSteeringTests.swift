@@ -136,6 +136,40 @@ private actor ControllableResponsesStreamDriver {
     }
 }
 
+private actor VersionedMockRealtimeTransport: RealtimeTransport {
+    var isConnected = true
+    var eventHandler: (@Sendable (RealtimeEvent) -> Void)?
+    var userTexts: [String] = []
+    var cancelResponseCount = 0
+    private let nextGen = SharedLockedBox<UInt64>(1)
+
+    nonisolated func reserveResponseGeneration() -> UInt64? {
+        var assigned: UInt64 = 0
+        nextGen.mutate { val in
+            assigned = val
+            val &+= 1
+        }
+        return assigned
+    }
+
+    func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) {
+        self.eventHandler = handler
+    }
+
+    func connect() async throws { isConnected = true }
+    func disconnect() async { isConnected = false }
+    func connected() async -> Bool { isConnected }
+    func appendAudioPCM16(_ pcmData: Data) async {}
+
+    func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {
+        userTexts.append(text)
+    }
+
+    func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
+    func createResponse() async throws {}
+    func cancelResponse() async { cancelResponseCount += 1 }
+}
+
 private actor NoopTranscriptionTransport: AzureTranscriptionTransport {
     private var handler: (@Sendable (AzureTranscriptionEvent) -> Void)?
     func setEventHandler(_ handler: @escaping @Sendable (AzureTranscriptionEvent) -> Void) async {
@@ -492,7 +526,7 @@ final class VoiceSteeringTests: XCTestCase {
             XCTAssertTrue(session.isCommandRunnerActive, "Runner must await permit asynchronously on MainActor")
 
             // Discard speech with focus UNCHANGED -> MainActor revalidates focus and retries Enter!
-            session.dispatchEventForTesting(.speechDiscarded, telemetryUtteranceID: "late-hold")
+            session.dispatchEventForTesting(.speechDiscarded(reason: .shortBurst), telemetryUtteranceID: "late-hold")
             let completed = await waitUntil { executedTools.count == 1 && !session.isCommandRunnerActive }
             XCTAssertTrue(completed, "Unchanged focus after late hold must retry and complete Enter cleanly")
             XCTAssertEqual(executedTools.first?.ok, true)
@@ -552,7 +586,7 @@ final class VoiceSteeringTests: XCTestCase {
 
             // User switched window during speech hold!
             windowID.value = 9999
-            session.dispatchEventForTesting(.speechDiscarded, telemetryUtteranceID: "late-hold-2")
+            session.dispatchEventForTesting(.speechDiscarded(reason: .shortBurst), telemetryUtteranceID: "late-hold-2")
 
             let aborted = await waitUntil { !session.isCommandRunnerActive }
             XCTAssertTrue(aborted)
@@ -947,8 +981,8 @@ final class VoiceSteeringTests: XCTestCase {
     // MARK: - Core Lifecycle Regression Tests
 
     @MainActor
-    func testDiscardFillerMuteStopEmptyAndCorrelatedErrorReleaseWaitingRunner() async {
-        for mode in ["discard", "filler", "mute", "stopVoice", "empty", "correlatedError"] {
+    func testBenignDiscardFillerMuteStopAndEmptyFinalReleaseWaitingRunner() async {
+        for mode in ["shortBurst", "farField", "cleared", "filler", "mute", "stopVoice", "empty"] {
             let actions = SharedLockedBox<[String]>([])
             let transport = SharedMockRealtimeTransport()
             let session = await start(transport, actions: actions)
@@ -962,11 +996,12 @@ final class VoiceSteeringTests: XCTestCase {
             session.dispatchEventForTesting(.userTranscript("send", isFinal: false), telemetryUtteranceID: "new")
             XCTAssertTrue(session.executionPermit.isHeld)
             switch mode {
-            case "discard": session.dispatchEventForTesting(.speechDiscarded, telemetryUtteranceID: "new")
+            case "shortBurst": session.dispatchEventForTesting(.speechDiscarded(reason: .shortBurst), telemetryUtteranceID: "new")
+            case "farField": session.dispatchEventForTesting(.speechDiscarded(reason: .farField), telemetryUtteranceID: "new")
+            case "cleared": session.dispatchEventForTesting(.speechDiscarded(reason: .cleared), telemetryUtteranceID: "new")
             case "filler": session.dispatchEventForTesting(.userTranscript("uh-huh", isFinal: true), telemetryUtteranceID: "new")
             case "mute": session.toggleMute()
             case "stopVoice": session.stopVoiceSession(triggerConsolidation: false, playCue: false)
-            case "correlatedError": session.dispatchEventForTesting(.error("Transcription error: failed"), telemetryUtteranceID: "new")
             default: session.dispatchEventForTesting(.userTranscript("", isFinal: true), telemetryUtteranceID: "new")
             }
             let released = await waitUntil { !session.isCommandRunnerActive }
@@ -976,6 +1011,408 @@ final class VoiceSteeringTests: XCTestCase {
             let count = await transport.userTexts.count
             XCTAssertEqual(count, 1)
         }
+    }
+
+    // MARK: - Round-2 Synthesis Review Fixes (Codex + Grok 6 Negative Controls)
+
+    @MainActor
+    func testCodex4ASRFailuresFailClosedInsteadOfAuthorizingEnter() async throws {
+        // 1. Direct DesktopSession barrier check across every ASR failure discard reason and correlated ASR error.
+        let failureEvents: [(String, RealtimeEvent)] = [
+            ("commitFailed", .speechDiscarded(reason: .commitFailed)),
+            ("serverError", .speechDiscarded(reason: .serverError)),
+            ("disconnected", .speechDiscarded(reason: .disconnected)),
+            ("correlatedError", .error("Transcription error: [server_error] recognition failed")),
+        ]
+        for (label, failureEvent) in failureEvents {
+            let actions = SharedLockedBox<[String]>([])
+            let transport = SharedMockRealtimeTransport()
+            let session = await start(transport, actions: actions)
+            defer { session.interrupt(playCue: false) }
+
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "held-asr")
+            session.dispatchEventForTesting(.assistantTextDelta("text draft\npress enter\n"))
+            let parked = await waitUntil { actions.value == ["draft"] && session.replyState.executingCommandKind == .press }
+            XCTAssertTrue(parked, label)
+            let permit = session.executionPermit
+
+            session.dispatchEventForTesting(failureEvent, telemetryUtteranceID: "held-asr")
+            XCTAssertTrue(permit.isRevoked, "\(label) must fail closed and revoke commit permit")
+            let drained = await waitUntil { !session.isCommandRunnerActive }
+            XCTAssertTrue(drained, label)
+            XCTAssertEqual(actions.value, ["draft"], "\(label) must NEVER authorize Enter")
+        }
+
+        // 2. Live AzureTranscriptionClient server recognition failure emits `.speechDiscarded(reason: .serverError)`
+        //    (allowsCommitRelease == false), NOT a benign discard.
+        let client = AzureTranscriptionClient(
+            config: EnvConfig(values: [:]),
+            configuration: .init(vadConfiguration: .init(
+                speechStartThreshold: 0.02, silenceDurationMs: 40, minSpeechMs: 80,
+                minOnsetFrames: 1, minUtterancePeakRMS: 0.08
+            ), idleDormancySeconds: 0),
+            outboundSenderOverride: { _ in }
+        )
+        await client.handleServerEventJSON(#"{"type":"session.updated"}"#)
+        let emitted = SharedLockedBox<[(AzureTranscriptionEvent, String?)]>([])
+        await client.setContextualEventHandler { event, uid in
+            emitted.mutate { $0.append((event, uid)) }
+        }
+        let near = Data(repeating: 0x10, count: 1920)
+        let silence = Data(repeating: 0, count: 1920)
+        await client.appendAudioPCM16(near)
+        await client.appendAudioPCM16(near)
+        await client.appendAudioPCM16(silence)
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item-srv-fail"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.failed","item_id":"item-srv-fail","error":{"code":"server_error","message":"boom"}}"#)
+
+        let serverDiscardReasons: [SpeechDiscardReason] = emitted.value.compactMap { event, _ in
+            if case .speechDiscarded(let reason) = event { return reason }
+            return nil
+        }
+        XCTAssertEqual(serverDiscardReasons, [.serverError])
+        XCTAssertFalse(try XCTUnwrap(serverDiscardReasons.first).allowsCommitRelease)
+    }
+
+    @MainActor
+    func testGrokAnonymousPartialBrakeNeverSwallowsSubsequentIdentifiedOrAnonymousUtterances() async throws {
+        // Case A: Anonymous partial brake `(nil, nil)` followed by a subsequent identified utterance (`uid` or `itemID`).
+        do {
+            let transport = SharedMockRealtimeTransport()
+            let actions = SharedLockedBox<[String]>([])
+            let session = await start(transport, actions: actions)
+            defer { session.interrupt(playCue: false) }
+
+            session.dispatchEventForTesting(.assistantTextDelta("press enter\n"))
+            let oldPermit = session.executionPermit
+
+            // Anonymous partial brake with BOTH uid == nil and itemID == nil.
+            session.dispatchEventForTesting(
+                .userTranscript("stop", isFinal: false, utteranceMetrics: metrics(0.05), itemID: nil),
+                telemetryUtteranceID: nil
+            )
+            XCTAssertTrue(oldPermit.isRevoked)
+
+            // Subsequent identified utterance (without even a speechStarted) MUST NOT be swallowed!
+            session.dispatchEventForTesting(
+                .userTranscript("Open Notes", isFinal: true, utteranceMetrics: metrics(0.06), itemID: "item-next"),
+                telemetryUtteranceID: "uid-next"
+            )
+            let ranNext = await waitUntil { await transport.userTexts.count == 2 }
+            XCTAssertTrue(ranNext, "Anonymous partial brake must never match or swallow subsequent identified utterances")
+            let textsA = await transport.userTexts
+            let latest = try XCTUnwrap(textsA.last)
+            XCTAssertTrue(latest.text.contains("Open Notes"))
+        }
+
+        // Case B: Anonymous partial brake `(nil, nil)` consumed cleanly on single anonymous Final OR cleared on speechStarted.
+        do {
+            let transport = SharedMockRealtimeTransport()
+            let actions = SharedLockedBox<[String]>([])
+            let session = await start(transport, actions: actions)
+            defer { session.interrupt(playCue: false) }
+
+            session.dispatchEventForTesting(
+                .userTranscript("不要", isFinal: false, utteranceMetrics: metrics(0.05), itemID: nil),
+                telemetryUtteranceID: nil
+            )
+            // Single bare-stop anonymous Final consumes the anonymous partial brake cleanly.
+            session.dispatchEventForTesting(
+                .userTranscript("不要", isFinal: true, utteranceMetrics: metrics(0.05), itemID: nil),
+                telemetryUtteranceID: nil
+            )
+            // The NEXT anonymous utterance MUST NOT be swallowed!
+            session.dispatchEventForTesting(
+                .userTranscript("Open Safari", isFinal: true, utteranceMetrics: metrics(0.06), itemID: nil),
+                telemetryUtteranceID: nil
+            )
+            let ranNext = await waitUntil { await transport.userTexts.count == 2 }
+            XCTAssertTrue(ranNext, "Consumed anonymous partial brake must never stay sticky across utterances")
+            let textsB = await transport.userTexts
+            let latest = try XCTUnwrap(textsB.last)
+            XCTAssertTrue(latest.text.contains("Open Safari"))
+
+            // Also verify `.speechStarted` clears an unconsumed anonymous partial brake immediately.
+            session.dispatchEventForTesting(
+                .userTranscript("stop", isFinal: false, utteranceMetrics: metrics(0.05), itemID: nil),
+                telemetryUtteranceID: nil
+            )
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: nil)
+            session.dispatchEventForTesting(
+                .userTranscript("Open Finder", isFinal: true, utteranceMetrics: metrics(0.06), itemID: nil),
+                telemetryUtteranceID: nil
+            )
+            let ranThird = await waitUntil { await transport.userTexts.count == 3 }
+            XCTAssertTrue(ranThird, "speechStarted must immediately clear any anonymous partial brake")
+            let textsB3 = await transport.userTexts
+            let third = try XCTUnwrap(textsB3.last)
+            XCTAssertTrue(third.text.contains("Open Finder"))
+        }
+    }
+
+    @MainActor
+    func testCodex2PartialBrakeRevisionPreservedByUIDAcrossNewerSpeechOnset() async throws {
+        // Subcase A: u1 partial-brakes ("不对"), newer u2 starts and discards (cough), then delayed u1 Final
+        //            ("不对，打开 Chrome") arrives -> MUST NOT be dropped; launches fresh turn immediately!
+        do {
+            let transport = SharedMockRealtimeTransport()
+            let actions = SharedLockedBox<[String]>([])
+            let session = await start(transport, actions: actions)
+            defer { session.interrupt(playCue: false) }
+
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u1")
+            session.dispatchEventForTesting(.assistantTextDelta("press enter\n"))
+            let parked = await waitUntil { session.replyState.executingCommandKind == .press }
+            XCTAssertTrue(parked)
+
+            session.dispatchEventForTesting(
+                .userTranscript("不对", isFinal: false, utteranceMetrics: metrics(0.020), itemID: "item-u1"),
+                telemetryUtteranceID: "u1"
+            )
+            XCTAssertTrue(session.executionPermit.isRevoked)
+
+            // Newer speech onset arrives BEFORE u1's revised Final returns from ASR.
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u2")
+            session.dispatchEventForTesting(.speechDiscarded(reason: .shortBurst), telemetryUtteranceID: "u2")
+
+            // Delayed u1 revised Final arrives -> must NOT have been marked `.resolved` by u2's onset!
+            session.dispatchEventForTesting(
+                .userTranscript("不对，打开 Chrome", isFinal: true, utteranceMetrics: metrics(0.05), itemID: "item-u1"),
+                telemetryUtteranceID: "u1"
+            )
+            let launched = await waitUntil { await transport.userTexts.count == 2 }
+            XCTAssertTrue(launched, "Delayed revised Final after newer speech onset must never be silently dropped")
+            let sentTextsA = await transport.userTexts
+            let sent = try XCTUnwrap(sentTextsA.last)
+            XCTAssertTrue(sent.text.contains("不对，打开 Chrome"), sent.text)
+            XCTAssertTrue(actions.value.isEmpty)
+        }
+
+        // Subcase B: u1 partial-brakes ("别发"), newer u2 is STILL actively speaking when delayed u1 Final
+        //            ("别发，改给玉林") arrives, then u2 discards -> deferred revised Final flushes cleanly!
+        do {
+            let transport = SharedMockRealtimeTransport()
+            let actions = SharedLockedBox<[String]>([])
+            let session = await start(transport, actions: actions)
+            defer { session.interrupt(playCue: false) }
+
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u1b")
+            session.dispatchEventForTesting(.assistantTextDelta("press enter\n"))
+            let parked = await waitUntil { session.replyState.executingCommandKind == .press }
+            XCTAssertTrue(parked)
+
+            session.dispatchEventForTesting(
+                .userTranscript("别发", isFinal: false, utteranceMetrics: metrics(0.020), itemID: "item-u1b"),
+                telemetryUtteranceID: "u1b"
+            )
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u2b")
+            session.dispatchEventForTesting(
+                .userTranscript("别发，改给玉林", isFinal: true, utteranceMetrics: metrics(0.05), itemID: "item-u1b"),
+                telemetryUtteranceID: "u1b"
+            )
+            // u2b ends up being a benign short burst discard -> deferred "别发，改给玉林" flushes immediately!
+            session.dispatchEventForTesting(.speechDiscarded(reason: .shortBurst), telemetryUtteranceID: "u2b")
+
+            let flushed = await waitUntil { await transport.userTexts.count == 2 }
+            XCTAssertTrue(flushed, "Compound redirect deferred behind active u2b must flush when u2b discards")
+            let sentTextsB = await transport.userTexts
+            let sent = try XCTUnwrap(sentTextsB.last)
+            XCTAssertTrue(sent.text.contains("别发，改给玉林"), sent.text)
+        }
+    }
+
+    @MainActor
+    func testCodex3FocusBaselineCapturedAtHoldOnsetCatchesDriftDuringSleepBeforeBarrier() async {
+        // Test BOTH cases:
+        // 1. Hold still active when sleep ends and `press enter` reaches barrier.
+        // 2. Hold engaged during sleep, focus drifted during sleep, and hold even released before sleep ended!
+        for releaseBeforeSleepEnds in [false, true] {
+            let transport = SharedMockRealtimeTransport()
+            let actions = SharedLockedBox<[String]>([])
+            let windowID = SharedLockedBox<CGWindowID>(4321)
+            let sleepEntered = expectation(description: "Sleep entered (\(releaseBeforeSleepEnds))")
+            let sleepGate = SharedLockedBox<CheckedContinuation<Void, Never>?>(nil)
+
+            let session = await start(transport, actions: actions, frontmostWindow: windowID)
+            defer { session.interrupt(playCue: false) }
+            session.commandExecutor.delegates.sleepWithModeAsync = { _, _ in
+                sleepEntered.fulfill()
+                await withCheckedContinuation { cont in sleepGate.value = cont }
+            }
+
+            session.dispatchEventForTesting(.assistantTextDelta("sleep 500\npress enter\n"))
+            await fulfillment(of: [sleepEntered], timeout: 2)
+
+            // Speech starts DURING sleep while focus is still Window 4321 -> baseline captured at hold onset!
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "drift-utt")
+            XCTAssertTrue(session.executionPermit.isHeld)
+
+            // Focus drifts to Window 9999 DURING sleep BEFORE `press enter` ever reaches `mayDispatch`!
+            windowID.value = 9999
+            if releaseBeforeSleepEnds {
+                session.dispatchEventForTesting(.speechDiscarded(reason: .shortBurst), telemetryUtteranceID: "drift-utt")
+            }
+
+            // Sleep finishes -> `press enter` reaches barrier.
+            sleepGate.value?.resume()
+            if !releaseBeforeSleepEnds {
+                let parkedOnPress = await waitUntil { session.replyState.executingCommandKind == .press }
+                XCTAssertTrue(parkedOnPress)
+                session.dispatchEventForTesting(.speechDiscarded(reason: .shortBurst), telemetryUtteranceID: "drift-utt")
+            }
+
+            let aborted = await waitUntil { !session.isCommandRunnerActive }
+            XCTAssertTrue(aborted)
+            XCTAssertTrue(actions.value.isEmpty, "Focus drift during sleep before barrier must block Enter (releaseBeforeSleepEnds=\(releaseBeforeSleepEnds))")
+            XCTAssertTrue(session.replyState.abortedBatchOnError)
+            XCTAssertTrue(session.replyState.errorDiagnostics.contains { $0.contains("Focus changed during speech") })
+        }
+    }
+
+    @MainActor
+    func testCodex5TerminalResponseDuringSteeringYieldAcknowledgesCommittedSteeringAndIsolatesEffectLedgerBuckets() async throws {
+        // Part A: Versioned terminal `.responseDone` arriving for the yielding generation while
+        //         `yieldingToSteering == true` MUST acknowledge Steering B (while stale gen1 does not),
+        //         so Steering C does NOT redeliver already-committed B!
+        _ = NSApplication.shared
+        let transport = VersionedMockRealtimeTransport()
+        let actions = SharedLockedBox<[String]>([])
+        let gate = SharedLockedBox<CheckedContinuation<Void, Never>?>(nil)
+        let gateArmed = SharedLockedBox(false)
+        let frame = makeSharedSyntheticFrame()
+        let state = AppState()
+        state.isVoiceActive = true
+        let session = DesktopSession(
+            state: state,
+            config: .init(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: .init(enabledOverride: false),
+            environment: .init(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Editor", bundleID: "test.editor", pid: 456) },
+                textAction: { text in
+                    if gateArmed.value {
+                        await withCheckedContinuation { cont in gate.value = cont }
+                    }
+                    actions.mutate { $0.append(text) }
+                    return (true, nil)
+                },
+                pressKeysAction: { key, _ in actions.mutate { $0.append(key) }; return true },
+                postActionSleep: { _ in }
+            )
+        )
+        defer { session.interrupt(playCue: false) }
+        session.frontmostWindowIDProviderForTesting = { (_: pid_t) in 4321 }
+        session.activeDisplayIDProviderForTesting = { 42 }
+
+        // Turn 1 performs an action so subsequent voice is `.steer`.
+        session.dispatchEventForTesting(.userTranscript("Open the editor", isFinal: true), telemetryUtteranceID: "init-v")
+        let started = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(started)
+        let gen1 = try XCTUnwrap(session.activeResponseGenerationForTesting)
+        session.dispatchEventForTesting(.responseCreated, responseGeneration: gen1)
+        session.dispatchEventForTesting(.assistantTextDelta("press left\n"), responseGeneration: gen1)
+        let step1 = await waitUntil { actions.value == ["left"] && !session.isCommandRunnerActive }
+        XCTAssertTrue(step1)
+
+        // Steering B delivered on generation G_B.
+        session.dispatchEventForTesting(.userTranscript("Steering B", isFinal: true, utteranceMetrics: metrics(0.06)), telemetryUtteranceID: "steer-b")
+        let sentB = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(sentB)
+        let genB = try XCTUnwrap(session.activeResponseGenerationForTesting)
+        XCTAssertNotEqual(genB, gen1)
+        XCTAssertEqual(session.steeringInbox.inFlight.map(\.id), ["steer-b"])
+
+        // B starts an in-flight text step so C's yield waits at the safe point.
+        gateArmed.value = true
+        session.dispatchEventForTesting(.responseCreated, responseGeneration: genB)
+        session.dispatchEventForTesting(.assistantTextDelta("text midstep\n"), responseGeneration: genB)
+        let enteredGate = await waitUntil { gate.value != nil }
+        XCTAssertTrue(enteredGate)
+
+        // Steering C arrives -> `yieldingToSteering == true`, `activeResponseGeneration` cleared.
+        session.dispatchEventForTesting(.userTranscript("Steering C", isFinal: true, utteranceMetrics: metrics(0.06)), telemetryUtteranceID: "steer-c")
+        XCTAssertEqual(session.steeringInbox.pending.map(\.id), ["steer-c"])
+
+        // Stale gen1 terminal event MUST NOT falsely acknowledge Steering B (genB)!
+        session.dispatchEventForTesting(.responseDone, responseGeneration: gen1)
+        XCTAssertEqual(session.steeringInbox.inFlight.map(\.id), ["steer-b"], "Stale older generation must not acknowledge Steering B")
+
+        // Before C's continuation sends, B's matching terminal `.responseDone(generation: genB)` arrives
+        // proving ResponsesClient already committed B in conversation history!
+        session.dispatchEventForTesting(.responseDone, responseGeneration: genB)
+        XCTAssertTrue(session.steeringInbox.inFlight.isEmpty, "Matching terminal responseDone during yield must acknowledge committed Steering B")
+
+        // Release midstep so C's continuation sends -> MUST contain ONLY Steering C, NEVER redeliver Steering B!
+        gate.value?.resume()
+        let sentC = await waitUntil { await transport.userTexts.count == 3 }
+        XCTAssertTrue(sentC)
+        let textsC = await transport.userTexts
+        let reqC = try XCTUnwrap(textsC.last)
+        XCTAssertTrue(reqC.contains("User request:\nSteering C"), reqC)
+        XCTAssertFalse(reqC.contains("User request:\nSteering B"), "Already-committed Steering B must never be redelivered:\n\(reqC)")
+
+        // Part B: 24+ cancelled commands must NEVER evict confirmedExecuted or dispatchedOutcomeUnknown receipts.
+        var ledger = EffectLedger()
+        ledger.recordExecuted("text draft", isExternalAction: true, isVisualAction: false)
+        ledger.recordDispatchedOutcomeUnknown("click left x2", isExternalAction: true, isVisualAction: false)
+        for i in 1...30 {
+            ledger.recordCancelled("press step_\(i)", isExternalAction: true, isVisualAction: false)
+        }
+        XCTAssertEqual(ledger.confirmedExecutedDescriptions, ["text draft"])
+        XCTAssertEqual(ledger.unknownOutcomeDescriptions, ["click left x2"])
+        XCTAssertEqual(ledger.cancelledCount, 30)
+        XCTAssertTrue(ledger.hasExternalSideEffect)
+        XCTAssertTrue(ledger.summary.contains("Confirmed executed (1): text draft"), ledger.summary)
+        XCTAssertTrue(ledger.summary.contains("click left x2"), ledger.summary)
+        XCTAssertTrue(ledger.summary.contains("Cancelled/unexecuted: 30"), ledger.summary)
+    }
+
+    @MainActor
+    func testCodex6ASRCommitTimedOutOnOlderHoldFailsClosedWithoutResolvingYoungerUtterance() async throws {
+        let transport = SharedMockRealtimeTransport()
+        let actions = SharedLockedBox<[String]>([])
+        let session = await start(transport, actions: actions)
+        defer { session.interrupt(playCue: false) }
+
+        // Turn 1 holds `press enter` while BOTH older uA and younger uB are in `voiceHolds`.
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "uA")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "uA")
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "uB")
+        session.dispatchEventForTesting(.assistantTextDelta("text draft\npress enter\n"))
+        let parked = await waitUntil { actions.value == ["draft"] && session.replyState.executingCommandKind == .press }
+        XCTAssertTrue(parked)
+        let permit = session.executionPermit
+
+        // Older uA hits its 3s PR-A ASR commit deadline -> fails closed on Turn 1 WITHOUT marking uB resolved!
+        session.dispatchEventForTesting(
+            .asrCommitTimedOut(utteranceID: "item-uA", itemID: "item-uA", connectionGeneration: 1),
+            telemetryUtteranceID: "uA"
+        )
+        XCTAssertTrue(permit.isRevoked)
+        let drained = await waitUntil { !session.isCommandRunnerActive }
+        XCTAssertTrue(drained)
+        XCTAssertEqual(actions.value, ["draft"], "Timed-out uA must fail closed and never authorize Enter")
+
+        // Stale Final for uA stays dropped.
+        session.dispatchEventForTesting(
+            .userTranscript("Stale A", isFinal: true, utteranceMetrics: metrics(0.06)),
+            telemetryUtteranceID: "uA"
+        )
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let countAfterStaleA = await transport.userTexts.count
+        XCTAssertEqual(countAfterStaleA, 1)
+
+        // Younger uB's valid Final MUST NOT have been marked `.resolved` and MUST run cleanly!
+        session.dispatchEventForTesting(
+            .userTranscript("打开 Chrome", isFinal: true, utteranceMetrics: metrics(0.06)),
+            telemetryUtteranceID: "uB"
+        )
+        let ranB = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(ranB, "Timing out older uA must NEVER mark younger unrelated uB resolved or drop uB's Final")
+        let textsUB = await transport.userTexts
+        let sentB = try XCTUnwrap(textsUB.last)
+        XCTAssertTrue(sentB.text.contains("打开 Chrome"), sentB.text)
     }
 
     @MainActor

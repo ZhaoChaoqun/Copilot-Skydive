@@ -448,12 +448,17 @@ public struct UnactedVoiceFragmentBuffer: Equatable, Sendable {
         fragment rawText: String,
         at timestamp: CFAbsoluteTime,
         now: CFAbsoluteTime,
-        telemetryUtteranceID: String? = nil
+        telemetryUtteranceID: String? = nil,
+        allowCompoundRedirect: Bool = false
     ) {
         pruneExpired(now: now)
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        guard !ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(trimmed) else { return }
+        if allowCompoundRedirect {
+            guard !ActiveTurnBargeInGuard.isStandaloneBrake(ActiveTurnBargeInGuard.normalizedSegments(from: trimmed)) else { return }
+        } else {
+            guard !ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(trimmed) else { return }
+        }
         guard (now - timestamp) <= maxWindowSeconds else { return }
         entries.append(UnactedVoiceFragment(
             text: trimmed,

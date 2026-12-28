@@ -332,8 +332,23 @@ public final class DesktopSession {
     internal private(set) var steeringInbox = SteeringInbox()
     internal private(set) var executionPermit = ExecutionPermit()
     internal private(set) var effectLedger = EffectLedger()
+    private struct PendingPartialBrake {
+        let uid: String?
+        let itemID: String?
+    }
+
+    private struct FocusSnapshot {
+        let pid: pid_t
+        let windowID: CGWindowID?
+        let displayID: CGDirectDisplayID?
+    }
+
     private var voiceHolds: [String: Task<Void, Never>] = [:]
-    private var partialBrake: (uid: String?, itemID: String?)?
+    private var pendingPartialBrakes: [PendingPartialBrake] = []
+    private var hasAnonymousPartialBrake = false
+    private var holdFocusBaseline: FocusSnapshot?
+    private var focusDriftedDuringVoiceHold = false
+    private var yieldingResponseGeneration: UInt64?
     private var transportCancellation: Task<Void, Never>?
     private var yieldingToSteering: Bool { !steeringInbox.pending.isEmpty }
     private var activeTurnRawVoicePrompt: String?
@@ -1542,7 +1557,8 @@ public final class DesktopSession {
         stoppedOrSupersededUtteranceIDs.removeAll()
         stoppedOrSupersededUtteranceOrder.removeAll()
         voiceUtteranceLedger.removeAll()
-        partialBrake = nil
+        pendingPartialBrakes.removeAll()
+        hasAnonymousPartialBrake = false
         pendingAnonymousCancelledFinalCount = 0
         clearDeferredPreemptedVoiceState(clearBuffer: false)
     }
@@ -1654,21 +1670,15 @@ public final class DesktopSession {
         if let uid = normalizedUID {
             voiceUtteranceLedger.insert(uid, .resolved)
         }
-        if matchesPartialBrake(uid: normalizedUID, itemID: itemID) {
-            clearPartialBrake(markResolved: true)
-        }
+        _ = matchPartialBrake(uid: normalizedUID, itemID: itemID, consume: true)
         if let uid = normalizedUID, voiceHolds[uid] != nil {
             // Authoritative per-utterance ASR deadline expired while a commit-risk action may be
-            // held for this utterance: fail closed instead of releasing the barrier.
+            // held for this utterance: fail closed WITHOUT marking unrelated younger holds resolved.
             telemetry.logEvent("voice.commit_barrier_timeout", fields: [
                 "utterance_id": uid,
                 "reason": "asr_commit_timed_out",
             ])
-            voiceHolds.removeValue(forKey: uid)?.cancel()
-            executionPermit.revoke()
-            if hasActiveTurn || isPromotingSpeculative {
-                interrupt(playCue: false)
-            }
+            failClosedHold(forUtteranceID: uid, reason: "asr_commit_timed_out")
             return
         }
 
@@ -1728,7 +1738,7 @@ public final class DesktopSession {
         state.isMuted.toggle()
         audio.setMuted(state.isMuted)
         if state.isMuted {
-            clearPartialBrake(markResolved: true)
+            clearAllPartialBrakes(markResolved: true)
             releaseVoiceHolds(discard: true)
             discardPendingSpeculative(reason: "cancelled")
             cancelSpeculativePromotionInFlight()
@@ -1827,7 +1837,7 @@ public final class DesktopSession {
     }
 
     public func stopVoiceSession(triggerConsolidation: Bool = true, playCue: Bool = true) {
-        clearPartialBrake(markResolved: true)
+        clearAllPartialBrakes(markResolved: true)
         releaseVoiceHolds(discard: true)
         let wasVoiceActive = state.isVoiceActive || isVoiceLiveActive
         _ = voiceForwardingGate.disableAndAdvance()
@@ -1919,8 +1929,20 @@ public final class DesktopSession {
     }
 
     public func interrupt(playCue: Bool = true, physicalTakeover: Bool = false) {
+        interruptInternal(playCue: playCue, physicalTakeover: physicalTakeover, discardSpeechHolds: true)
+    }
+
+    private func interruptInternal(
+        playCue: Bool,
+        physicalTakeover: Bool,
+        discardSpeechHolds: Bool
+    ) {
         executionPermit.revoke()
-        clearPartialBrake(markResolved: true)
+        if discardSpeechHolds {
+            clearAllPartialBrakes(markResolved: true)
+        } else {
+            hasAnonymousPartialBrake = false
+        }
         let wasActive = hasActiveTurn
         let effectivePhysicalTakeover = physicalTakeover || PhysicalInputMonitor.shared.isInterrupted()
         let hadInterruptibleWork = wasActive
@@ -1958,7 +1980,10 @@ public final class DesktopSession {
         }
         let interruptedGeneration = epochCoordinator.currentEpoch
         _ = handleInterruptedExternalActionsIfNeeded()
-        resetSteering(discardSpeech: true)
+        resetSteering(discardSpeech: discardSpeechHolds)
+        if !discardSpeechHolds {
+            releaseVoiceHolds(discard: false)
+        }
         bumpTurnEpoch()
         activeTurnTask?.cancel()
         activeTurnTask = nil
@@ -1973,7 +1998,7 @@ public final class DesktopSession {
         cancelAllStreamingInkTexts()
         finishVisualActions(interrupted: true)
         resetTurnLatencyMilestones()
-        clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: !wasActive)
+        clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: discardSpeechHolds && !wasActive)
         _ = commandExecutor.releaseAllHeldInputs()
         _ = appSession.cancelPendingReview()
         dismissAgentCursor(physicalTakeover: effectivePhysicalTakeover)
@@ -2028,7 +2053,7 @@ public final class DesktopSession {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        clearPartialBrake(markResolved: true)
+        hasAnonymousPartialBrake = false
         cancelSpeechStoppedWatchdog()
         discardPendingSpeculative(reason: "cancelled")
         cancelSpeculativePromotionInFlight()
@@ -2127,7 +2152,13 @@ public final class DesktopSession {
         state.phase = .thinking
         state.statusText = "正在观察屏幕…"
         executionPermit = ExecutionPermit()
-        if !voiceHolds.isEmpty { executionPermit.hold() }
+        focusDriftedDuringVoiceHold = false
+        if !voiceHolds.isEmpty {
+            if holdFocusBaseline == nil { holdFocusBaseline = captureFocusSnapshot() }
+            executionPermit.hold()
+        } else {
+            holdFocusBaseline = nil
+        }
         hasActiveTurn = true
         activeTurnAwaitingCompletion = true
         stepCount = 0
@@ -2221,7 +2252,11 @@ public final class DesktopSession {
         prewarmedFrame = nil
         lastExternalActionAt = 0
         effectLedger = EffectLedger()
-        partialBrake = nil
+        pendingPartialBrakes.removeAll()
+        hasAnonymousPartialBrake = false
+        holdFocusBaseline = nil
+        focusDriftedDuringVoiceHold = false
+        yieldingResponseGeneration = nil
         lastInterruptedActionSummary = nil
         pendingVisualSummary = nil
         activeTurnDeliveredVisualSummary = nil
@@ -2456,22 +2491,54 @@ public final class DesktopSession {
     }
 
     private func holdVoiceCommit(_ uid: String, timeout: TimeInterval) {
+        if holdFocusBaseline == nil {
+            holdFocusBaseline = captureFocusSnapshot()
+        }
         executionPermit.hold()
         voiceHolds[uid]?.cancel()
         // VAD discard and ASR terminal events normally resolve the hold. If the stream
-        // disappears without either, fail closed: never auto-authorize a pending Send/Enter.
+        // disappears without either, fail closed: never auto-authorize a pending Send/Enter,
+        // and never mark unrelated younger holds resolved.
         voiceHolds[uid] = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(max(0.01, timeout) * 1e9))
             guard !Task.isCancelled, let self, self.voiceHolds[uid] != nil else { return }
             self.telemetry.logEvent("voice.commit_barrier_timeout", fields: ["utterance_id": uid])
-            self.interrupt(playCue: false)
+            self.voiceUtteranceLedger.insert(uid, .resolved)
+            self.failClosedHold(forUtteranceID: uid, reason: "commit_barrier_timeout")
+        }
+    }
+
+    private func failClosedHold(forUtteranceID uid: String?, reason: String) {
+        if let uid {
+            voiceUtteranceLedger.insert(uid, .resolved)
+            voiceHolds.removeValue(forKey: uid)?.cancel()
+        }
+        executionPermit.revoke()
+        telemetry.logEvent("voice.commit_barrier_fail_closed", fields: [
+            "reason": reason,
+            "utterance_id": uid ?? "",
+            "remaining_holds": voiceHolds.count,
+        ])
+        if hasActiveTurn || isPromotingSpeculative {
+            interruptInternal(playCue: false, physicalTakeover: false, discardSpeechHolds: false)
+        } else if voiceHolds.isEmpty {
+            holdFocusBaseline = nil
+            focusDriftedDuringVoiceHold = false
         }
     }
 
     private func releaseVoiceHold(_ uid: String?) {
         guard let uid else { return }
         voiceHolds.removeValue(forKey: uid)?.cancel()
-        if voiceHolds.isEmpty { executionPermit.release() }
+        if voiceHolds.isEmpty {
+            if let baseline = holdFocusBaseline {
+                if !focusMatches(baseline) {
+                    focusDriftedDuringVoiceHold = true
+                }
+                holdFocusBaseline = nil
+            }
+            executionPermit.release()
+        }
     }
 
     private func releaseVoiceHolds(discard: Bool) {
@@ -2480,6 +2547,8 @@ public final class DesktopSession {
             if discard { voiceUtteranceLedger.insert(uid, .resolved) }
         }
         voiceHolds.removeAll()
+        holdFocusBaseline = nil
+        focusDriftedDuringVoiceHold = false
         executionPermit.release()
     }
 
@@ -2487,34 +2556,61 @@ public final class DesktopSession {
         executionPermit.revoke()
         // A merge can race a second onset. Carry the newer utterance's hold into the new request.
         if discardSpeech { releaseVoiceHolds(discard: true) }
+        yieldingResponseGeneration = nil
         steeringInbox = SteeringInbox()
         effectLedger = EffectLedger()
     }
 
-    private func clearPartialBrake(markResolved: Bool) {
-        guard let brake = partialBrake else { return }
-        partialBrake = nil
+    private func clearAllPartialBrakes(markResolved: Bool) {
+        let existing = pendingPartialBrakes
+        pendingPartialBrakes.removeAll()
+        hasAnonymousPartialBrake = false
         if markResolved {
-            if let uid = brake.uid { voiceUtteranceLedger.insert(uid, .resolved) }
-            if let itemID = brake.itemID { recordStoppedOrSupersededUtteranceID(itemID) }
+            for brake in existing {
+                if let uid = brake.uid { voiceUtteranceLedger.insert(uid, .resolved) }
+                if let itemID = brake.itemID { recordStoppedOrSupersededUtteranceID(itemID) }
+            }
         }
     }
 
-    private func matchesPartialBrake(uid: String?, itemID: String?) -> Bool {
-        guard let brake = partialBrake else { return false }
-        if let brakeUID = brake.uid, let uid {
-            return brakeUID == uid
+    private func recordPartialBrake(uid: String?, itemID: String?) {
+        let normalizedUID = (uid?.isEmpty == false) ? uid : nil
+        let normalizedItemID = (itemID?.isEmpty == false) ? itemID : nil
+        if normalizedUID != nil || normalizedItemID != nil {
+            pendingPartialBrakes.removeAll { existing in
+                (normalizedUID != nil && existing.uid == normalizedUID)
+                    || (normalizedItemID != nil && existing.itemID == normalizedItemID)
+            }
+            pendingPartialBrakes.append(PendingPartialBrake(uid: normalizedUID, itemID: normalizedItemID))
+            if pendingPartialBrakes.count > 8 {
+                pendingPartialBrakes.removeFirst(pendingPartialBrakes.count - 8)
+            }
+        } else {
+            hasAnonymousPartialBrake = true
         }
-        if let brakeItemID = brake.itemID, let itemID {
-            return brakeItemID == itemID
+    }
+
+    private func matchPartialBrake(uid: String?, itemID: String?, consume: Bool) -> Bool {
+        let normalizedUID = (uid?.isEmpty == false) ? uid : nil
+        let normalizedItemID = (itemID?.isEmpty == false) ? itemID : nil
+        // Require positive ID correlation whenever an ID is present; never allow an anonymous
+        // (nil, nil) partial brake to match an identified utterance or stick across utterances.
+        if let normalizedUID {
+            guard let idx = pendingPartialBrakes.firstIndex(where: { $0.uid == normalizedUID }) else {
+                return false
+            }
+            if consume { pendingPartialBrakes.remove(at: idx) }
+            return true
         }
-        if let brakeUID = brake.uid {
-            return uid == brakeUID
+        if let normalizedItemID {
+            guard let idx = pendingPartialBrakes.firstIndex(where: { $0.itemID == normalizedItemID }) else {
+                return false
+            }
+            if consume { pendingPartialBrakes.remove(at: idx) }
+            return true
         }
-        guard uid == nil else { return false }
-        if let brakeItemID = brake.itemID {
-            return itemID == nil || itemID == brakeItemID
-        }
+        guard hasAnonymousPartialBrake else { return false }
+        if consume { hasAnonymousPartialBrake = false }
         return true
     }
 
@@ -2531,7 +2627,7 @@ public final class DesktopSession {
         executionPermit.revoke()
         let effectiveHoldUID = holdUID ?? uid
         if partial {
-            // Detach this utterance's hold before `interrupt()` so its matching revised Final
+            // Detach this utterance's hold before aborting so its matching revised Final
             // (e.g. "不要" -> "不要太快", "不对" -> "不对，打开 Chrome") is NOT marked `.resolved`.
             if let effectiveHoldUID {
                 voiceHolds.removeValue(forKey: effectiveHoldUID)?.cancel()
@@ -2542,18 +2638,22 @@ public final class DesktopSession {
         activeVoiceTelemetryUtteranceID = nil
         if isUnactedVoiceTurn { activeTurnUserPrompt = "" }
         telemetry.logEvent("voice.brake", fields: ["partial": partial, "utterance_id": effectiveHoldUID ?? ""])
-        interrupt(playCue: false)
+        interruptInternal(playCue: false, physicalTakeover: false, discardSpeechHolds: !partial)
         if partial {
-            partialBrake = (uid: uid, itemID: itemID)
+            recordPartialBrake(uid: effectiveHoldUID, itemID: itemID)
         }
     }
 
-    private func captureFocusSnapshot() -> (pid: pid_t, windowID: CGWindowID?, displayID: CGDirectDisplayID?) {
+    private func captureFocusSnapshot() -> FocusSnapshot {
         let pid = currentFrontmostIdentity().pid
-        return (pid, currentFrontmostWindowID(forPID: pid), currentActiveDisplayID())
+        return FocusSnapshot(
+            pid: pid,
+            windowID: currentFrontmostWindowID(forPID: pid),
+            displayID: currentActiveDisplayID()
+        )
     }
 
-    private func focusMatches(_ snapshot: (pid: pid_t, windowID: CGWindowID?, displayID: CGDirectDisplayID?)) -> Bool {
+    private func focusMatches(_ snapshot: FocusSnapshot) -> Bool {
         let currentPID = currentFrontmostIdentity().pid
         return currentPID == snapshot.pid
             && currentFrontmostWindowID(forPID: currentPID) == snapshot.windowID
@@ -2573,6 +2673,7 @@ public final class DesktopSession {
     }
 
     private func abortForFocusChangedDuringSpeech(currentCommand: SkydiveAppEvent.Command) {
+        focusDriftedDuringVoiceHold = false
         var cancelled = [currentCommand]
         cancelled.append(contentsOf: pendingCommands.map(\.command))
         recordCancelledCommands(cancelled)
@@ -2581,18 +2682,32 @@ public final class DesktopSession {
         replyState.abortedBatchOnError = true
     }
 
-    private func mayDispatch(_ command: SkydiveAppEvent.Command, epoch: UInt64) async -> Bool {
+    private func mayDispatch(
+        _ command: SkydiveAppEvent.Command,
+        epoch: UInt64,
+        focusBaseline: FocusSnapshot? = nil
+    ) async -> Bool {
         guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering else { return false }
         guard let permit = ExecutionPermit.current else { return true }
         guard !permit.isRevoked else { return false }
-        guard permit.isHeld,
-              VoiceCommitRisk.requiresBarrier(command, activeModifierFlags: commandExecutor.state.activeModifierFlags)
+        guard VoiceCommitRisk.requiresBarrier(command, activeModifierFlags: commandExecutor.state.activeModifierFlags)
         else { return true }
-        let snapshot = captureFocusSnapshot()
-        guard await permit.waitForCommit(), !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering else {
-            return false
+
+        if permit.isHeld {
+            let baseline = holdFocusBaseline ?? focusBaseline ?? captureFocusSnapshot()
+            guard await permit.waitForCommit(), !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering else {
+                return false
+            }
+            let drifted = focusDriftedDuringVoiceHold || !focusMatches(baseline)
+            focusDriftedDuringVoiceHold = false
+            guard !drifted else {
+                abortForFocusChangedDuringSpeech(currentCommand: command)
+                return false
+            }
+            return true
         }
-        guard focusMatches(snapshot) else {
+
+        if focusDriftedDuringVoiceHold {
             abortForFocusChangedDuringSpeech(currentCommand: command)
             return false
         }
@@ -2625,6 +2740,9 @@ public final class DesktopSession {
         executionPermit.yieldPlan()
         recordCancelledCommands(pendingCommands.map(\.command))
         pendingCommands.removeAll()
+        if yieldingResponseGeneration == nil {
+            yieldingResponseGeneration = activeResponseGeneration
+        }
         activeResponseGeneration = nil
         let promotedID = activePromotedSpeculativeID
         activePromotedSpeculativeID = nil
@@ -3575,7 +3693,13 @@ public final class DesktopSession {
         state.phase = .thinking
         state.statusText = "思考中…"
         executionPermit = ExecutionPermit()
-        if !voiceHolds.isEmpty { executionPermit.hold() }
+        focusDriftedDuringVoiceHold = false
+        if !voiceHolds.isEmpty {
+            if holdFocusBaseline == nil { holdFocusBaseline = captureFocusSnapshot() }
+            executionPermit.hold()
+        } else {
+            holdFocusBaseline = nil
+        }
         hasActiveTurn = true
         activeTurnAwaitingCompletion = true
         currentTurnInputSource = "voice"
@@ -3765,10 +3889,32 @@ public final class DesktopSession {
     ) {
         if yieldingToSteering {
             // The old plan may still stream while its last action reaches a safe point.
+            // If its terminal event arrives before cancellation completes, ResponsesClient has
+            // already committed that generation in history — acknowledge it so committed steering
+            // updates and visual handoffs are never redelivered.
             switch event {
-            case .responseCreated, .assistantTextDelta, .assistantTextDone, .responseDone, .responseIncomplete: return
-            case .error(let message) where !RealtimeEvent.isTranscriptionErrorMessage(message): return
-            default: break
+            case .responseDone, .responseIncomplete:
+                if let gen = responseGeneration {
+                    if gen == yieldingResponseGeneration {
+                        activeTurnDeliveredVisualSummary = nil
+                        yieldingResponseGeneration = nil
+                    }
+                    acknowledgeSteering(forGeneration: gen)
+                } else if let yieldingGen = yieldingResponseGeneration {
+                    activeTurnDeliveredVisualSummary = nil
+                    yieldingResponseGeneration = nil
+                    acknowledgeSteering(forGeneration: yieldingGen)
+                } else if steeringInbox.inFlightGeneration == nil {
+                    activeTurnDeliveredVisualSummary = nil
+                    acknowledgeSteering(forGeneration: nil)
+                }
+                return
+            case .responseCreated, .assistantTextDelta, .assistantTextDone:
+                return
+            case .error(let message) where !RealtimeEvent.isTranscriptionErrorMessage(message):
+                return
+            default:
+                break
             }
         }
         if isReplayingPromotedSpeculative {
@@ -3812,11 +3958,16 @@ public final class DesktopSession {
                 break
             }
         }
-        processRealtimeEventDirect(event, telemetryUtteranceID: telemetryUtteranceID)
+        processRealtimeEventDirect(
+            event,
+            responseGeneration: responseGeneration,
+            telemetryUtteranceID: telemetryUtteranceID
+        )
     }
 
     private func processRealtimeEventDirect(
         _ event: RealtimeEvent,
+        responseGeneration: UInt64? = nil,
         telemetryUtteranceID: String? = nil
     ) {
         let incomingUID = (telemetryUtteranceID?.isEmpty == false) ? telemetryUtteranceID : nil
@@ -3859,13 +4010,17 @@ public final class DesktopSession {
                 state.statusText = "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
             }
 
-        case .speechDiscarded:
+        case .speechDiscarded(let reason):
             let uid = incomingUID ?? activeVoiceTelemetryUtteranceID
-            if matchesPartialBrake(uid: incomingUID, itemID: nil) {
-                partialBrake = nil
-            }
+            _ = matchPartialBrake(uid: incomingUID, itemID: nil, consume: true)
             if let uid { voiceUtteranceLedger.insert(uid, .resolved) }
-            releaseVoiceHold(uid)
+            if reason.allowsCommitRelease {
+                releaseVoiceHold(uid)
+            } else if let uid, voiceHolds[uid] != nil {
+                failClosedHold(forUtteranceID: uid, reason: "speech_discarded_\(reason.rawValue)")
+            } else if uid == nil && !voiceHolds.isEmpty {
+                failClosedHold(forUtteranceID: nil, reason: "speech_discarded_\(reason.rawValue)")
+            }
             guard uid == activeVoiceTelemetryUtteranceID else { return }
             activeVoiceTelemetryUtteranceID = nil
             voiceUtteranceActive = false
@@ -3880,10 +4035,10 @@ public final class DesktopSession {
             }
 
         case .speechStarted:
+            // Clear any anonymous partial brake immediately on a new onset while preserving
+            // UID/itemID-keyed pending partial-brake revisions across newer speech onsets.
+            hasAnonymousPartialBrake = false
             if let incomingUID, voiceUtteranceLedger.contains(incomingUID, .resolved) { return }
-            if !matchesPartialBrake(uid: incomingUID, itemID: nil) {
-                clearPartialBrake(markResolved: true)
-            }
             discardPendingSpeculative(reason: "cancelled")
             guard state.isVoiceActive, !state.isMuted else { return }
             let previousTelemetryUID = activeVoiceTelemetryUtteranceID
@@ -3927,7 +4082,7 @@ public final class DesktopSession {
             startSpeechOnsetPrewarm(overwriteSnapshot: true)
 
         case .speechStopped:
-            if matchesPartialBrake(uid: incomingUID, itemID: nil) { return }
+            if matchPartialBrake(uid: incomingUID, itemID: nil, consume: false) { return }
             let duplicateCandidateUID: String? = incomingUID ?? (
                 (activeVoiceTelemetryUtteranceID?.isEmpty == false) ? activeVoiceTelemetryUtteranceID : nil
             )
@@ -4005,7 +4160,7 @@ public final class DesktopSession {
 
         case .stablePartialTranscript(let text, let metrics, let itemID):
             let normalizedItemID = (itemID?.isEmpty == false) ? itemID : nil
-            if matchesPartialBrake(uid: incomingUID, itemID: normalizedItemID) { return }
+            if matchPartialBrake(uid: incomingUID, itemID: normalizedItemID, consume: false) { return }
             if let uid = incomingUID, voiceUtteranceLedger.contains(uid, .resolved) { return }
             if hasActiveTurn || isPromotingSpeculative {
                 checkPartialBrake(text, metrics: metrics, uid: incomingUID, itemID: normalizedItemID)
@@ -4035,18 +4190,36 @@ public final class DesktopSession {
 
         case .userTranscript(let text, let isFinal, let utteranceMetrics, let itemID):
             let normalizedItemID = (itemID?.isEmpty == false) ? itemID : nil
-            if matchesPartialBrake(uid: incomingUID, itemID: normalizedItemID) {
+            if matchPartialBrake(uid: incomingUID, itemID: normalizedItemID, consume: isFinal) {
                 guard isFinal else { return }
                 // A stop prefix ("不要" / "不对") can grow into a replacement request ("不要太快" /
-                // "不对，打开 Chrome"). Never revive the old plan; start fresh only for a non-brake Final.
-                partialBrake = nil
+                // "不对，打开 Chrome"). Never revive the old plan; promote a non-brake Final cleanly,
+                // deferring into unactedVoiceBuffer if a newer utterance is currently speaking.
                 if let uid = incomingUID { voiceUtteranceLedger.insert(uid, .resolved) }
                 if let id = normalizedItemID { recordStoppedOrSupersededUtteranceID(id) }
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty, !hasActiveTurn, !state.isMuted {
+                if !trimmed.isEmpty, !hasActiveTurn, !isPromotingSpeculative, !state.isMuted {
                     let routeDecision = voiceRouter.route(trimmed, metrics: utteranceMetrics, unacted: false)
                     if routeDecision == .steer || routeDecision == .merge {
-                        submitVoiceFallback(trimmed, onset: nil, utteranceID: incomingUID)
+                        let newerSpeechActive =
+                            (voiceUtteranceActive || awaitingVoiceUtteranceFinal)
+                            && incomingUID != nil
+                            && activeVoiceTelemetryUtteranceID != nil
+                            && incomingUID != activeVoiceTelemetryUtteranceID
+                        if newerSpeechActive {
+                            let now = nowProvider()
+                            unactedVoiceBuffer.record(
+                                fragment: trimmed,
+                                at: now,
+                                now: now,
+                                telemetryUtteranceID: incomingUID,
+                                allowCompoundRedirect: true
+                            )
+                            hasDeferredPreemptedVoiceFragments = !unactedVoiceBuffer.isEmpty
+                            discardPendingSpeculative(reason: "cancelled")
+                        } else {
+                            submitVoiceFallback(trimmed, onset: nil, utteranceID: incomingUID)
+                        }
                     }
                 }
                 return
@@ -4387,7 +4560,7 @@ public final class DesktopSession {
                 round: activeTurnRound > 0 ? activeTurnRound : nil,
                 callID: activeTurnCallID
             )
-            finalizeCurrentResponse(incomplete: false)
+            finalizeCurrentResponse(incomplete: false, responseGeneration: responseGeneration)
 
         case .responseIncomplete:
             activePromotedSpeculativeID = nil
@@ -4397,7 +4570,7 @@ public final class DesktopSession {
                 round: activeTurnRound > 0 ? activeTurnRound : nil,
                 callID: activeTurnCallID
             )
-            finalizeCurrentResponse(incomplete: true)
+            finalizeCurrentResponse(incomplete: true, responseGeneration: responseGeneration)
 
         case .error(let message):
             telemetry.logWSEvent(direction: "in", eventType: "error", fields: ["message": message])
@@ -4413,23 +4586,18 @@ public final class DesktopSession {
     private func handleTranscriptionError(_ message: String, uid: String?) {
         if let uid {
             voiceUtteranceLedger.insert(uid, .resolved)
-            releaseVoiceHold(uid)
-            guard activeVoiceTelemetryUtteranceID == nil || activeVoiceTelemetryUtteranceID == uid else { return }
-        } else if !voiceHolds.isEmpty {
-            // Uncorrelated server error while a commit hold is active: NEVER release holds or
-            // mark active speech `.resolved` (which would authorize Send/Enter and discard live speech).
-            // Take a bounded fail-closed path: revoke/abort the held commit while preserving speech UIDs.
-            telemetry.logEvent("voice.commit_barrier_fail_closed", fields: [
-                "reason": "uncorrelated_transcription_error",
-                "held_count": voiceHolds.count,
-                "message": String(message.prefix(120)),
-            ])
-            for timer in voiceHolds.values { timer.cancel() }
-            voiceHolds.removeAll()
-            executionPermit.revoke()
-            if hasActiveTurn || isPromotingSpeculative {
-                interrupt(playCue: false)
+            _ = matchPartialBrake(uid: uid, itemID: nil, consume: true)
+            if voiceHolds[uid] != nil {
+                // Server ASR recognition/commit failure for a held utterance must NEVER authorize
+                // Enter/Send: fail closed without marking unrelated younger holds resolved.
+                failClosedHold(forUtteranceID: uid, reason: "correlated_transcription_error")
+            } else {
+                guard activeVoiceTelemetryUtteranceID == nil || activeVoiceTelemetryUtteranceID == uid else { return }
             }
+        } else if !voiceHolds.isEmpty {
+            // Uncorrelated server error while a commit hold is active: fail closed without
+            // releasing Enter or marking active speech `.resolved`.
+            failClosedHold(forUtteranceID: nil, reason: "uncorrelated_transcription_error")
         }
         cancelSpeechStoppedWatchdog()
         if RealtimeEvent.isTranscriptionConnectErrorMessage(message) {
@@ -4851,6 +5019,10 @@ public final class DesktopSession {
             let isSpotlightHotkey = (cmd.kind == .hotkey && cmd.hotkeyName.flatMap(SymbolicHotKey.parse) == .spotlight)
             replyState.executingCommandKind = cmd.kind
 
+            // Snapshot focus baseline before inter-command settle/sleep so focus drift during
+            // sleep or while a hold is already active blocks commit-risk dispatch.
+            let preSettleFocus = holdFocusBaseline ?? captureFocusSnapshot()
+
             // Decoupled lightweight inter-command transition pacing (zero screenshot overhead).
             if let prevCmd = replyState.lastExecutedCommand {
                 let canProceed = await waitInterCommandSettleIfNeeded(
@@ -4872,7 +5044,7 @@ public final class DesktopSession {
 
             while true {
                 // A held command has already left pendingCommands but is not a confirmed effect.
-                guard await mayDispatch(cmd, epoch: epoch),
+                guard await mayDispatch(cmd, epoch: epoch, focusBaseline: preSettleFocus),
                       await verifySpotlightBeforeCommandIfNeeded(cmd, epoch: epoch),
                       !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering else {
                     if epoch == turnEpoch && yieldingToSteering {
@@ -4908,7 +5080,7 @@ public final class DesktopSession {
                     }
                 }
 
-                let preDispatchFocus = captureFocusSnapshot()
+                let preDispatchFocus = holdFocusBaseline ?? preSettleFocus
                 do {
                     if Self.observationRequiringCommands.contains(cmd.kind) && cmd.kind != .confirm && cmd.kind != .confirmCancel {
                         try appSession.ensureNoPendingReview()
@@ -4926,7 +5098,7 @@ public final class DesktopSession {
                                 return
                             }
                             let step = SkydiveAppEvent.Command(kind: .press, rawLine: "press \(key)", keyToken: key)
-                            guard await mayDispatch(step, epoch: epoch) else {
+                            guard await mayDispatch(step, epoch: epoch, focusBaseline: preDispatchFocus) else {
                                 if epoch == turnEpoch {
                                     effectLedger.executingExternalAction = false
                                     if yieldingToSteering { recordCancelledCommands([cmd]) }
@@ -4955,6 +5127,7 @@ public final class DesktopSession {
                         }
                         return
                     }
+                    let retryBaseline = holdFocusBaseline ?? preDispatchFocus
                     guard await executionPermit.waitForCommit(),
                           !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !executionPermit.isRevoked else {
                         if epoch == turnEpoch && yieldingToSteering {
@@ -4962,7 +5135,9 @@ public final class DesktopSession {
                         }
                         return
                     }
-                    guard focusMatches(preDispatchFocus) else {
+                    let drifted = focusDriftedDuringVoiceHold || !focusMatches(retryBaseline)
+                    focusDriftedDuringVoiceHold = false
+                    guard !drifted else {
                         abortForFocusChangedDuringSpeech(currentCommand: cmd)
                         return
                     }
@@ -5410,11 +5585,14 @@ public final class DesktopSession {
         return try await commandExecutor.execute(effectiveCommand)
     }
 
-    private func finalizeCurrentResponse(incomplete: Bool = false) {
+    private func finalizeCurrentResponse(
+        incomplete: Bool = false,
+        responseGeneration: UInt64? = nil
+    ) {
         // Both terminal events commit the input in ResponsesClient. A later continuation
         // can roll back its own request, but not this already-delivered handoff.
         activeTurnDeliveredVisualSummary = nil
-        acknowledgeSteering(forGeneration: activeResponseGeneration)
+        acknowledgeSteering(forGeneration: responseGeneration ?? activeResponseGeneration)
         if incomplete {
             cancelActiveStreamingInkTextPreviewIfAny()
             if let discarded = replyState.parser.discardIncompleteTrailingBuffer() {
@@ -5808,9 +5986,18 @@ public final class DesktopSession {
             state.currentTurnHasFormalVisualAnswer = false
             let allowDock = ActionGate.targetsSystemChrome(request)
             dockPolicyLock.withLock { allowSystemChromeClicksForTurn = allowDock }
+            yieldingResponseGeneration = nil
             executionPermit.revoke()
             executionPermit = ExecutionPermit()
-            if !voiceHolds.isEmpty { executionPermit.hold() }
+            focusDriftedDuringVoiceHold = false
+            if !voiceHolds.isEmpty {
+                if holdFocusBaseline == nil { holdFocusBaseline = captureFocusSnapshot() }
+                executionPermit.hold()
+            } else {
+                holdFocusBaseline = nil
+            }
+        } else {
+            focusDriftedDuringVoiceHold = false
         }
         if let recheck {
             checkedTransitions.insert(recheck)

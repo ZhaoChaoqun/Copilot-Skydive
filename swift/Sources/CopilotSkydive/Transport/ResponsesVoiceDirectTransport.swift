@@ -951,7 +951,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             lastSpeechStoppedMetricsSlot.store(metrics)
             emitEvent(.speechStopped, telemetryUtteranceID: telemetryUtteranceID)
 
-        case .speechDiscarded:
+        case .speechDiscarded(let reason):
             // A queued commit can fail after the next utterance has started.
             if telemetryUtteranceID == partialTelemetryUtteranceID {
                 resetPartialTranscriptState(clearSpeechActive: true)
@@ -960,7 +960,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
                 lastSpeechStoppedMetrics = nil
                 lastSpeechStoppedMetricsSlot.clear()
             }
-            emitEvent(.speechDiscarded, telemetryUtteranceID: telemetryUtteranceID)
+            emitEvent(.speechDiscarded(reason: reason), telemetryUtteranceID: telemetryUtteranceID)
 
         case .intermediateHypothesis(let text, let itemID, let metrics):
             if let itemID, !itemID.isEmpty {

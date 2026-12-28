@@ -47,10 +47,13 @@ final class VoiceDiscardTransportTests: XCTestCase {
         await fulfillment(of: [drained], timeout: 2)
 
         let result = events.snapshot
-        guard result.count == 5, case .speechStarted = result[0].0, case .speechDiscarded = result[3].0,
+        guard result.count == 5, case .speechStarted = result[0].0,
+              case .speechDiscarded(let discardReason) = result[3].0,
               case .userTranscript("next", false, nil, _) = result[4].0 else {
             return XCTFail("Unexpected speech lifecycle: \(result)")
         }
+        XCTAssertEqual(discardReason, .shortBurst)
+        XCTAssertTrue(discardReason.allowsCommitRelease)
         let uid = try XCTUnwrap(result[0].1)
         XCTAssertTrue(result.prefix(4).allSatisfy { $0.1 == uid })
         XCTAssertNil(result[4].1)
@@ -61,7 +64,7 @@ final class VoiceDiscardTransportTests: XCTestCase {
     }
 
     func testFailedClearAndCommitDiscardExactlyOnceWithoutStoppedOrFinal() async throws {
-        for operation in ["clear", "commit"] {
+        for (operation, expectedReason) in [("clear", SpeechDiscardReason.cleared), ("commit", SpeechDiscardReason.commitFailed)] {
             let client = await makeClient(fail: "input_audio_buffer.\(operation)")
             let events = Events<AzureTranscriptionEvent>()
             await client.setContextualEventHandler { events.append($0, $1) }
@@ -74,7 +77,7 @@ final class VoiceDiscardTransportTests: XCTestCase {
             try await client.flushTurnIfSpeaking()
             await client.disconnect()
             let result = events.snapshot
-            XCTAssertEqual(result.map { $0.0 }, [.speechStarted, .speechDiscarded])
+            XCTAssertEqual(result.map { $0.0 }, [.speechStarted, .speechDiscarded(reason: expectedReason)])
             let uid = try XCTUnwrap(result.first?.1)
             XCTAssertEqual(result.last?.1, uid)
         }
@@ -90,8 +93,12 @@ final class VoiceDiscardTransportTests: XCTestCase {
         try await client.flushTurnIfSpeaking()
         let result = events.snapshot
         let started = try result.filter { $0.0 == .speechStarted }.map { try XCTUnwrap($0.1) }
-        let discarded = try result.filter { $0.0 == .speechDiscarded }.map { try XCTUnwrap($0.1) }
+        let discardedEvents: [(SpeechDiscardReason, String)] = try result.compactMap { event, uid in
+            guard case .speechDiscarded(let reason) = event else { return nil }
+            return (reason, try XCTUnwrap(uid))
+        }
         XCTAssertEqual(Set(started).count, 3)
-        XCTAssertEqual(discarded, started)
+        XCTAssertEqual(discardedEvents.map(\.1), started)
+        XCTAssertEqual(discardedEvents.map(\.0), [.farField, .commitFailed, .shortBurst])
     }
 }

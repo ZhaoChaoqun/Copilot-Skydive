@@ -197,7 +197,7 @@ public enum AzureTranscriptionEvent: Sendable, Equatable {
     case speechStarted
     case speechStopped(endpointLatencyMs: Double? = nil, metrics: SpeechUtteranceMetrics? = nil)
     /// The started utterance will not produce a final transcript.
-    case speechDiscarded
+    case speechDiscarded(reason: SpeechDiscardReason = .shortBurst)
     case intermediateHypothesis(String, itemID: String? = nil, metrics: SpeechUtteranceMetrics? = nil)
     case delta(String, itemID: String? = nil, metrics: SpeechUtteranceMetrics? = nil)
     case stablePartial(String, itemID: String? = nil, metrics: SpeechUtteranceMetrics? = nil)
@@ -1247,23 +1247,30 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         contextualEventHandler?(event, telemetryUtteranceID)
     }
 
-    private func notifySpeechDiscarded(_ telemetryUtteranceID: String?) {
+    private func notifySpeechDiscarded(
+        _ telemetryUtteranceID: String?,
+        reason: SpeechDiscardReason
+    ) {
         // Manual commits and clears without a matching speechStarted have no voice lifecycle.
         guard let telemetryUtteranceID else { return }
-        emitEvent(.speechDiscarded, telemetryUtteranceID: telemetryUtteranceID)
+        emitEvent(.speechDiscarded(reason: reason), telemetryUtteranceID: telemetryUtteranceID)
     }
 
-    private func discardActiveSpeech() {
+    private func discardActiveSpeech(reason: SpeechDiscardReason) {
         activeShadow.reset()
-        notifySpeechDiscarded(activeTelemetryUtteranceID)
+        notifySpeechDiscarded(activeTelemetryUtteranceID, reason: reason)
         activeTelemetryUtteranceID = nil
     }
 
-    private func discardPendingActions() {
+    private func discardPendingActions(reason: SpeechDiscardReason) {
         for case .commit(_, _, let uid, _) in pendingActions {
-            notifySpeechDiscarded(uid)
+            notifySpeechDiscarded(uid, reason: reason)
         }
         pendingActions.removeAll()
+    }
+
+    private static func localVADDiscardReason(for decision: HybridVoiceActivityDetector.Decision) -> SpeechDiscardReason {
+        decision.rejectedAsFarField ? .farField : .shortBurst
     }
 
     public func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async {
@@ -1364,7 +1371,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         reconnectTask?.cancel()
         reconnectTask = nil
         wakingFromDormant = false
-        teardownConnection(emitDisconnectedReason: nil)
+        teardownConnection(emitDisconnectedReason: nil, discardReason: .disconnected)
         explicitlyDisconnected = false
         confirmedModel = configuration.model
         vad.reset()
@@ -1476,7 +1483,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         reconnectTask = nil
         wakingFromDormant = false
         serverVADSpeechActive = false
-        teardownConnection(emitDisconnectedReason: nil)
+        teardownConnection(emitDisconnectedReason: nil, discardReason: .cleared)
     }
 
     /// Updates session configuration; sends a fresh `session.update` immediately if already ready.
@@ -1488,7 +1495,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             speechDetector: speechDetector
         )
         serverVADSpeechActive = false
-        clearCommitTrackingState()
+        clearCommitTrackingState(reason: .disconnected)
         if handshakeState == .ready || handshakeState == .awaitingSessionUpdated {
             try await sendSessionUpdate()
         }
@@ -1642,7 +1649,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     public func clearAudioBuffer() async throws {
         vad.reset()
         serverVADSpeechActive = false
-        discardActiveSpeech()
+        discardActiveSpeech(reason: .cleared)
         if handshakeState == .ready && !isFlushingPending {
             try await sendJSON(["type": "input_audio_buffer.clear"])
             resetIdleDormancyTimer()
@@ -1650,7 +1657,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
 
         if handshakeState == .dormant || shouldBufferBeforeReady() {
-            discardPendingActions()
+            discardPendingActions(reason: .cleared)
             return
         }
 
@@ -1668,7 +1675,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         let ready = handshakeState == .ready && !isFlushingPending
         if decision.shouldClearBuffer {
             let discardedTelemetryUID = activeTelemetryUtteranceID
-            discardActiveSpeech()
+            discardActiveSpeech(reason: Self.localVADDiscardReason(for: decision))
             if let shadowTelemetry = decision.smartTurnShadowTelemetry {
                 logSmartTurnShadowTelemetry(
                     shadowTelemetry,
@@ -1687,7 +1694,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
         guard decision.shouldCommit else { return }
         guard ready || shouldBufferBeforeReady() else {
-            discardActiveSpeech()
+            discardActiveSpeech(reason: .commitFailed)
             return
         }
 
@@ -1813,7 +1820,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
         case "input_audio_buffer.speech_started":
             serverVADSpeechActive = true
-            discardActiveSpeech()
+            discardActiveSpeech(reason: .cleared)
             activeShadow.recordVoicedFrame(at: nowProvider())
             cancelIdleDormancyTimer()
             let startedUID = telemetry.allocateVoiceUtteranceID()
@@ -2009,7 +2016,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 activeShadow.reset()
             }
             let (code, message) = extractErrorInfo(from: json, fallbackMessage: "Transcription failed")
-            notifySpeechDiscarded(failedContext?.telemetryUtteranceID)
+            notifySpeechDiscarded(failedContext?.telemetryUtteranceID, reason: .serverError)
             emitEvent(
                 .error(code: code, message: message, itemID: failedItemID),
                 telemetryUtteranceID: failedContext?.telemetryUtteranceID
@@ -2027,7 +2034,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 let failedSlot = removeOldestPendingCommitSlot(unboundOnly: true)
                     ?? removeOldestPendingCommitSlot(unboundOnly: false)
                 failedUID = failedSlot?.context.telemetryUtteranceID
-                notifySpeechDiscarded(failedUID)
+                notifySpeechDiscarded(failedUID, reason: .serverError)
             }
             emitEvent(.error(code: code, message: message), telemetryUtteranceID: failedUID)
             if handshakeState != .ready {
@@ -2087,8 +2094,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         wakingFromDormant = false
         isFlushingPending = false
         // Keep `vad` intact so `preRollBuffer` continues rolling across dormancy!
-        discardPendingActions()
-        clearCommitTrackingState()
+        discardPendingActions(reason: .disconnected)
+        clearCommitTrackingState(reason: .disconnected)
         activeSessionID = nil
         if !wasDormant {
             dormancyHandler?(true)
@@ -2220,7 +2227,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 commitReason: resolveCommitReason(for: decision)
             ))
         } else if decision.shouldClearBuffer {
-            discardActiveSpeech()
+            discardActiveSpeech(reason: Self.localVADDiscardReason(for: decision))
             logDiscardedUtterance(decision, reason: "pending_handshake")
             pendingActions.append(.clear)
         }
@@ -2267,7 +2274,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private func handleDormantReconnectFailure(_ error: Error) {
         guard !explicitlyDisconnected else { return }
         wakingFromDormant = false
-        teardownConnection(emitDisconnectedReason: error.localizedDescription)
+        teardownConnection(emitDisconnectedReason: error.localizedDescription, discardReason: .disconnected)
     }
 
     private func clearReconnectTaskIfFinished() {
@@ -2333,7 +2340,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
         guard !Task.isCancelled, !explicitlyDisconnected else { return }
         wakingFromDormant = false
-        teardownConnection(emitDisconnectedReason: lastError)
+        teardownConnection(emitDisconnectedReason: lastError, discardReason: .disconnected)
     }
 
     private func handleReceiveLoopFailure(
@@ -2353,7 +2360,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
         cancelIdleDormancyTimer()
         serverVADSpeechActive = false
-        clearCommitTrackingState()
+        clearCommitTrackingState(reason: .disconnected)
         closeWebSocketOnly()
         handshakeState = .idle
         telemetry.logEvent("transcription.transient_drop", fields: [
@@ -2530,7 +2537,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             // activeTelemetryUtteranceID was already cleared above before any `await` suspension.
             if decision.shouldClearBuffer {
                 activeShadow.reset()
-                notifySpeechDiscarded(currentTelemetryUID)
+                notifySpeechDiscarded(currentTelemetryUID, reason: Self.localVADDiscardReason(for: decision))
             }
             for chunk in decision.chunksToSend {
                 await sendAudioAppend(chunk)
@@ -3085,7 +3092,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             return utteranceID
         } catch {
             if let failed = removePendingCommitSlot(token: token) {
-                notifySpeechDiscarded(failed.context.telemetryUtteranceID)
+                notifySpeechDiscarded(failed.context.telemetryUtteranceID, reason: .commitFailed)
             }
             throw error
         }
@@ -3118,15 +3125,15 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         )
     }
 
-    private func clearCommitTrackingState() {
+    private func clearCommitTrackingState(reason: SpeechDiscardReason) {
         for slot in pendingCommitSlots {
             slot.deadlineTask?.cancel()
-            notifySpeechDiscarded(slot.context.telemetryUtteranceID)
+            notifySpeechDiscarded(slot.context.telemetryUtteranceID, reason: reason)
         }
         pendingCommitSlots.removeAll()
         // Preserve idle pre-roll, but never carry an abandoned utterance into a reconnect.
         if vad.isSpeaking { vad.reset() }
-        discardActiveSpeech()
+        discardActiveSpeech(reason: reason)
         committedItemIDs.removeAll()
         recentlyFinishedItemIDs.removeAll()
         timedOutCommitRecords.removeAll()
@@ -3377,7 +3384,10 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
     }
 
-    private func teardownConnection(emitDisconnectedReason reason: String?) {
+    private func teardownConnection(
+        emitDisconnectedReason reason: String?,
+        discardReason: SpeechDiscardReason
+    ) {
         cancelIdleDormancyTimer()
         serverVADSpeechActive = false
         closeWebSocketOnly()
@@ -3385,8 +3395,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         handshakeState = .idle
         wakingFromDormant = false
         isFlushingPending = false
-        discardPendingActions()
-        clearCommitTrackingState()
+        discardPendingActions(reason: discardReason)
+        clearCommitTrackingState(reason: discardReason)
         lastEndpointLatencyMs.store(nil)
         activeSessionID = nil
         vad.reset()

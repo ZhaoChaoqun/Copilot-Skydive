@@ -98,49 +98,61 @@ struct EffectLedgerEntry: Sendable, Equatable {
 /// Structured per-turn action ledger. Only confirmed effects are evidence of execution;
 /// prevented or cancelled commands never masquerade as executed, and interrupted multi-step
 /// actions are explicitly marked `dispatchedOutcomeUnknown`.
+/// Confirmed executions and uncertain dispatches are stored independently from
+/// `cancelledUnexecuted`'s eviction cap so cancelled commands can never evict an executed
+/// or uncertain dispatch receipt.
 struct EffectLedger: Sendable, Equatable {
-    static let defaultMaxEntries: Int = 24
+    static let defaultMaxEntriesPerBucket: Int = 24
 
-    let maxEntries: Int
-    private(set) var entries: [EffectLedgerEntry] = []
+    let maxEntriesPerBucket: Int
+    private(set) var confirmedEntries: [EffectLedgerEntry] = []
+    private(set) var unknownOutcomeEntries: [EffectLedgerEntry] = []
+    private(set) var failedEntries: [EffectLedgerEntry] = []
+    private(set) var cancelledEntries: [EffectLedgerEntry] = []
     private(set) var confirmedCount: Int = 0
     private(set) var cancelledCount: Int = 0
     var executingExternalAction: Bool = false
 
-    init(maxEntries: Int = EffectLedger.defaultMaxEntries) {
-        self.maxEntries = max(1, maxEntries)
+    init(maxEntriesPerBucket: Int = EffectLedger.defaultMaxEntriesPerBucket) {
+        self.maxEntriesPerBucket = max(1, maxEntriesPerBucket)
     }
 
-    var isEmpty: Bool { entries.isEmpty && confirmedCount == 0 && cancelledCount == 0 }
+    var isEmpty: Bool {
+        confirmedEntries.isEmpty
+            && unknownOutcomeEntries.isEmpty
+            && failedEntries.isEmpty
+            && cancelledEntries.isEmpty
+            && confirmedCount == 0
+            && cancelledCount == 0
+    }
+
     var count: Int { confirmedCount }
 
     /// True if any external OS action is executing, confirmed executed, or dispatched with unknown outcome.
     var hasExternalSideEffect: Bool {
-        executingExternalAction || entries.contains {
-            $0.isExternalAction && ($0.status == .confirmedExecuted || $0.status == .dispatchedOutcomeUnknown)
-        }
+        executingExternalAction
+            || confirmedEntries.contains(where: \.isExternalAction)
+            || unknownOutcomeEntries.contains(where: \.isExternalAction)
     }
 
     var confirmedExecutedDescriptions: [String] {
-        entries.filter { $0.status == .confirmedExecuted }.map(\.description)
+        confirmedEntries.map(\.description)
     }
 
     var confirmedExternalDescriptions: [String] {
-        entries
-            .filter { $0.status == .confirmedExecuted && $0.isExternalAction }
-            .map(\.description)
+        confirmedEntries.filter(\.isExternalAction).map(\.description)
     }
 
     var failedDescriptions: [String] {
-        entries.filter { $0.status == .failed }.map(\.description)
+        failedEntries.map(\.description)
     }
 
     var cancelledDescriptions: [String] {
-        entries.filter { $0.status == .cancelledUnexecuted }.map(\.description)
+        cancelledEntries.map(\.description)
     }
 
     var unknownOutcomeDescriptions: [String] {
-        entries.filter { $0.status == .dispatchedOutcomeUnknown }.map(\.description)
+        unknownOutcomeEntries.map(\.description)
     }
 
     var interruptedExternalSummary: String? {
@@ -160,7 +172,8 @@ struct EffectLedger: Sendable, Equatable {
                 isExternalAction: isExternalAction,
                 isVisualAction: isVisualAction,
                 status: .confirmedExecuted
-            )
+            ),
+            to: &confirmedEntries
         )
     }
 
@@ -171,7 +184,8 @@ struct EffectLedger: Sendable, Equatable {
                 isExternalAction: isExternalAction,
                 isVisualAction: isVisualAction,
                 status: .failed
-            )
+            ),
+            to: &failedEntries
         )
     }
 
@@ -183,7 +197,8 @@ struct EffectLedger: Sendable, Equatable {
                 isExternalAction: isExternalAction,
                 isVisualAction: isVisualAction,
                 status: .cancelledUnexecuted
-            )
+            ),
+            to: &cancelledEntries
         )
     }
 
@@ -198,7 +213,8 @@ struct EffectLedger: Sendable, Equatable {
                 isExternalAction: isExternalAction,
                 isVisualAction: isVisualAction,
                 status: .dispatchedOutcomeUnknown
-            )
+            ),
+            to: &unknownOutcomeEntries
         )
     }
 
@@ -231,11 +247,11 @@ struct EffectLedger: Sendable, Equatable {
         String(description.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
     }
 
-    private mutating func append(_ entry: EffectLedgerEntry) {
+    private func append(_ entry: EffectLedgerEntry, to bucket: inout [EffectLedgerEntry]) {
         guard !entry.description.isEmpty else { return }
-        entries.append(entry)
-        if entries.count > maxEntries {
-            entries.removeFirst(entries.count - maxEntries)
+        bucket.append(entry)
+        if bucket.count > maxEntriesPerBucket {
+            bucket.removeFirst(bucket.count - maxEntriesPerBucket)
         }
     }
 }
