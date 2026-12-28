@@ -15,6 +15,9 @@ public final class MenuBarController: NSObject {
     private var statusItem: NSStatusItem?
     private var statusHeaderItem: NSMenuItem?
     private var voiceMenuItem: NSMenuItem?
+    private var voiceModeSubmenu: NSMenu?
+    private var voiceModeItems: [VoiceInteractionMode: NSMenuItem] = [:]
+    private var clearSpeakerProfilesMenuItem: NSMenuItem?
     private var interruptMenuItem: NSMenuItem?
     private var clearDesktopAnnotationsMenuItem: NSMenuItem?
     private var cursorSpeedItems: [CursorSpeedPreset: NSMenuItem] = [:]
@@ -90,6 +93,17 @@ public final class MenuBarController: NSObject {
 
     @MainActor
     internal var clearDesktopAnnotationsMenuItemForTesting: NSMenuItem? { clearDesktopAnnotationsMenuItem }
+
+    @MainActor
+    public func voiceInteractionModeMenuState(for mode: VoiceInteractionMode) -> NSControl.StateValue? {
+        voiceModeItems[mode]?.state
+    }
+
+    @MainActor
+    internal var voiceModeSubmenuForTesting: NSMenu? { voiceModeSubmenu }
+
+    @MainActor
+    internal var clearSpeakerProfilesMenuItemForTesting: NSMenuItem? { clearSpeakerProfilesMenuItem }
 
     @MainActor
     internal var statusMenuForTesting: NSMenu? { statusItem?.menu }
@@ -193,6 +207,34 @@ public final class MenuBarController: NSObject {
         voiceItem.state = .off
         voiceMenuItem = voiceItem
         menu.addItem(voiceItem)
+
+        let voiceModeRootItem = NSMenuItem(title: "语音交互模式", action: nil, keyEquivalent: "")
+        let voiceModeMenu = NSMenu(title: "语音交互模式")
+        voiceModeMenu.autoenablesItems = false
+        for mode in VoiceInteractionMode.allCases {
+            let modeItem = NSMenuItem(
+                title: mode.menuTitle,
+                action: #selector(handleSelectVoiceInteractionMode(_:)),
+                keyEquivalent: ""
+            )
+            modeItem.target = self
+            modeItem.representedObject = mode.rawValue
+            modeItem.state = (state.voiceInteractionMode == mode) ? .on : .off
+            voiceModeItems[mode] = modeItem
+            voiceModeMenu.addItem(modeItem)
+        }
+        voiceModeMenu.addItem(NSMenuItem.separator())
+        let clearProfilesItem = NSMenuItem(
+            title: "清除本机声纹",
+            action: #selector(handleClearSpeakerProfiles),
+            keyEquivalent: ""
+        )
+        clearProfilesItem.target = self
+        clearSpeakerProfilesMenuItem = clearProfilesItem
+        voiceModeMenu.addItem(clearProfilesItem)
+        voiceModeSubmenu = voiceModeMenu
+        voiceModeRootItem.submenu = voiceModeMenu
+        menu.addItem(voiceModeRootItem)
 
         let textItem = NSMenuItem(
             title: "键入指令 (⌥K)",
@@ -417,6 +459,16 @@ public final class MenuBarController: NSObject {
             }
             .store(in: &cancellables)
 
+        state.$voiceInteractionMode
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] mode in
+                MainActor.assumeIsolated {
+                    self?.updateVoiceInteractionModeMenuCheckmarks(for: mode)
+                }
+            }
+            .store(in: &cancellables)
+
         state.$clickEffectStyle
             .removeDuplicates()
             .receive(on: RunLoop.main)
@@ -604,6 +656,30 @@ public final class MenuBarController: NSObject {
     @MainActor
     @objc private func handleToggleVoice() {
         state.onToggleVoice?()
+    }
+
+    @MainActor
+    private func updateVoiceInteractionModeMenuCheckmarks(for mode: VoiceInteractionMode) {
+        for (key, item) in voiceModeItems {
+            item.state = (key == mode) ? .on : .off
+        }
+    }
+
+    @MainActor
+    @objc private func handleSelectVoiceInteractionMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String else { return }
+        let mode = VoiceInteractionMode.parse(raw)
+        state.setVoiceInteractionMode(mode, persist: true)
+        updateVoiceInteractionModeMenuCheckmarks(for: mode)
+    }
+
+    @MainActor
+    @objc private func handleClearSpeakerProfiles() {
+        if let handler = state.onClearSpeakerProfiles {
+            handler()
+        } else {
+            _ = SpeakerProfileStore().clearAllProfiles()
+        }
     }
 
     @MainActor

@@ -961,6 +961,60 @@ public struct EnvConfig: Sendable {
         return min(60.0, max(Self.defaultSpeakerAutoEnrollMinSNRDB, parsed))
     }
 
+    // MARK: - Voice Admission Policy & Dual-Rail Cloud Diarization (RT4)
+
+    /// Runtime mode for speaker verification & addressee admission
+    /// (`SKYDIVE_SPEAKER_ADMISSION_MODE`: `shadow` | `active` | `off`, default `shadow`).
+    public var speakerAdmissionMode: SpeakerAdmissionRuntimeMode {
+        SpeakerAdmissionRuntimeMode.parse(self["SKYDIVE_SPEAKER_ADMISSION_MODE"])
+    }
+
+    /// Default voice interaction mode (`SKYDIVE_VOICE_INTERACTION_MODE`: `personal` | `meeting_assist` | `push_to_talk`, default `personal`).
+    public var voiceInteractionMode: VoiceInteractionMode {
+        VoiceInteractionMode.parse(self["SKYDIVE_VOICE_INTERACTION_MODE"])
+    }
+
+    /// Opt-in selective Dual-Rail cloud diarization (`SKYDIVE_DUAL_RAIL_DIARIZATION_ENABLED`, default `false`).
+    public var dualRailDiarizationEnabled: Bool {
+        guard let raw = self["SKYDIVE_DUAL_RAIL_DIARIZATION_ENABLED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+              !raw.isEmpty else {
+            return false
+        }
+        switch raw {
+        case "1", "true", "yes", "on", "enabled":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Standalone Voice Live diarization model selector (`SKYDIVE_DUAL_RAIL_MODEL`, default `mai-transcribe-2`).
+    public var dualRailModel: String {
+        let raw = self["SKYDIVE_DUAL_RAIL_MODEL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw! : DualRailDiarizationConfiguration.defaultModel
+    }
+
+    /// Optional regional endpoint override for Dual-Rail cloud diarization (`SKYDIVE_DUAL_RAIL_ENDPOINT`, e.g. `canadacentral`),
+    /// falling back to `AZURE_OPENAI_ENDPOINT` when unset.
+    public var dualRailEndpoint: String? {
+        let raw = self["SKYDIVE_DUAL_RAIL_ENDPOINT"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw : nil
+    }
+
+    /// Optional comma- or newline-delimited biasing keywords for Dual-Rail diarization (`SKYDIVE_DUAL_RAIL_KEYWORDS`).
+    public var dualRailKeywords: [String] {
+        guard let raw = self["SKYDIVE_DUAL_RAIL_KEYWORDS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return []
+        }
+        return raw
+            .components(separatedBy: CharacterSet(charactersIn: ",\n;"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
     /// Extract the Azure resource prefix (e.g. `https://myres.openai.azure.com/` -> `myres`)
     public var azureResourceHostPrefix: String? {
         guard let ep = azureEndpoint else { return nil }
