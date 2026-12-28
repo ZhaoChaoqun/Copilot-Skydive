@@ -280,6 +280,26 @@ public final class DesktopSession {
     /// Optional test hook supplying deterministic Spotlight WindowServer snapshots (for macOS 27.3
     /// `com.apple.campo` pre-hotkey/post-hotkey Guard 2 verification without disturbing `env.isSpotlightVisible` tests).
     internal var spotlightWindowSnapshotProvider: (@Sendable () -> SpotlightWindowSnapshot?)?
+    /// Optional production-seam test hook overriding only the final live WindowServer/AX Spotlight probe
+    /// while still exercising the full production `makeKeyboardTargetGuard()` Gate 2 closure.
+    internal var liveSpotlightSnapshotProbeForTesting: (@Sendable () -> SpotlightWindowSnapshot?)?
+    /// Optional production-seam `@Sendable` window-ID probe exercised by production Gate 2 wiring.
+    internal var liveWindowIDProbeForTesting: (@Sendable (pid_t) -> CGWindowID?)?
+    /// Optional production-seam `@Sendable` modal-sheet probe exercised by production Gate 2 wiring.
+    internal var liveModalSheetProbeForTesting: (@Sendable (pid_t) -> Bool)?
+    /// Optional test hook supplying deterministic 3-state `ForegroundFocusObservation` readings (Issue #74).
+    internal var focusObservationProvider: (@Sendable (pid_t?, CGWindowID?) -> ForegroundFocusObservation)?
+    /// Optional test hook supplying deterministic `KeyboardTargetGuard.Probes` (Issue #98).
+    internal var keyboardTargetGuardProbes: KeyboardTargetGuard.Probes?
+    /// Bounded wait window while confirming original PID/window focus after transient passive overlay flicker.
+    internal var transientOverlayReverifyTimeoutNs: UInt64 = DesktopSession.defaultTransientOverlayReverifyTimeoutNs
+    /// Bounded wait window verifying Spotlight hot-reuse query/result refresh before `press enter`.
+    internal var spotlightHotReuseRefreshTimeoutNs: UInt64 = SpotlightInputPolicy.hotReuseRefreshTimeoutNs
+    /// Expected keyboard target established by prior intent (turn screenshot, `click`, `hotkey spotlight`,
+    /// or focus-establishing shortcut) — never unconditionally self-seeded at `text` time.
+    internal var expectedKeyboardTarget: ExpectedKeyboardTarget?
+    /// Client-side monotonic Spotlight hot-reuse query revision counter.
+    internal var spotlightQueryRevisionCounter: UInt64 = 0
     /// Clock provider for deterministic testing of voice-fragment coalescing expiry windows.
     internal var nowProvider: () -> CFAbsoluteTime = { CFAbsoluteTimeGetCurrent() }
     /// Monotonic uptime clock (seconds) for latency milestones and speculative cooldowns.
@@ -495,7 +515,7 @@ public final class DesktopSession {
     internal var physicalYieldSleepOverride: (@Sendable (UInt64) async -> Void)? = nil
     private var yieldingResponseGeneration: UInt64?
     private var transportCancellation: Task<Void, Never>?
-    private var yieldingToSteering: Bool { !steeringInbox.pending.isEmpty }
+    internal var yieldingToSteering: Bool { !steeringInbox.pending.isEmpty }
     private var activeTurnRawVoicePrompt: String?
     private var activeTurnStartedAt: CFAbsoluteTime?
     internal var pendingDisplayNotices: [String] = []
@@ -869,9 +889,13 @@ public final class DesktopSession {
         var abortedBatchOnError = false
         var awaitingSpotlightVerification = false
         var preHotkeySpotlightSnapshot: SpotlightWindowSnapshot? = nil
+        var activeKeyboardTransaction: KeyboardInputTransaction? = nil
+        var spotlightHotReuseState: SpotlightHotReuseState? = nil
+        var lastVerifiedSpotlightQueryFocus: SpotlightWindowSnapshot.QueryFocus? = nil
         var rapidPressBurstWatchdog = RapidPressBurstWatchdog()
         var consecutiveRapidPressCount: Int = 0
         var rapidPressRunInitialPID: pid_t = 0
+        var rapidPressRunInitialWindowID: CGWindowID? = nil
         var rapidPressRunInitialReading: RapidPressBurstWatchdog.ThumbnailReading? = nil
         var batchBaselineThumb: [UInt8]? = nil
         var dismissedAnnotationInTurn = false
@@ -919,9 +943,13 @@ public final class DesktopSession {
             abortedBatchOnError = false
             awaitingSpotlightVerification = savedAwaitingSpotlight
             preHotkeySpotlightSnapshot = savedPreHotkeySnapshot
+            activeKeyboardTransaction = nil
+            spotlightHotReuseState = nil
+            lastVerifiedSpotlightQueryFocus = nil
             rapidPressBurstWatchdog.reset()
             consecutiveRapidPressCount = 0
             rapidPressRunInitialPID = 0
+            rapidPressRunInitialWindowID = nil
             rapidPressRunInitialReading = nil
             batchBaselineThumb = nil
             dismissedAnnotationInTurn = false
@@ -2717,6 +2745,9 @@ public final class DesktopSession {
         stopErrorSelfHealUsedInTurn = false
         replyState.awaitingSpotlightVerification = false
         replyState.preHotkeySpotlightSnapshot = nil
+        replyState.activeKeyboardTransaction = nil
+        replyState.spotlightHotReuseState = nil
+        expectedKeyboardTarget = nil
         if wasActive {
             recordActiveTurnTrajectoryIfNonEmpty(interrupted: true)
         }
@@ -2940,6 +2971,7 @@ public final class DesktopSession {
             targetApp = currentFrontmostIdentity()
         }
         turnDefaultTargetApp = targetApp
+        establishExpectedKeyboardTarget(intent: .turnContext)
         activeTurnUserPrompt = effectivePrompt
         // Include coalesced clauses without carrying their old unexecuted-voice framing.
         let request = (unactedVoiceBuffer.entries.map(\.text) + [trimmed]).joined(separator: " | ")
@@ -3057,6 +3089,9 @@ public final class DesktopSession {
         activeTurnAppliedAnyVFSPatch = false
         replyState.awaitingSpotlightVerification = false
         replyState.preHotkeySpotlightSnapshot = nil
+        replyState.activeKeyboardTransaction = nil
+        replyState.spotlightHotReuseState = nil
+        expectedKeyboardTarget = nil
         cancelMemoryConsolidation(clearBufferedTrajectories: true)
         lastCapturedGeometry = nil
         lastFullScreenGeometry = nil
@@ -5334,7 +5369,10 @@ public final class DesktopSession {
         return nil
     }
 
-    private func currentFrontmostWindowID(forPID pid: pid_t) -> CGWindowID? {
+    internal func currentFrontmostWindowID(forPID pid: pid_t) -> CGWindowID? {
+        if let sendableOverride = liveWindowIDProbeForTesting {
+            return sendableOverride(pid)
+        }
         if let override = frontmostWindowIDProviderForTesting {
             return override(pid)
         }
@@ -6158,6 +6196,7 @@ public final class DesktopSession {
         dockPolicyLock.withLock { allowSystemChromeClicksForTurn = allowDock }
 
         turnDefaultTargetApp = resolved.targetApp
+        establishExpectedKeyboardTarget(intent: .turnContext)
         activeTurnUserPrompt = finalPrompt
         activeTurnVisualProgress = VisualProgress(request: finalPrompt)
         activeTurnFrontmostApps = resolved.targetApp.name.isEmpty ? [] : [resolved.targetApp.name]
@@ -7590,9 +7629,26 @@ public final class DesktopSession {
                 return
             }
 
-            let cmd = next.command
-            let rawLine = next.rawLine
+            var cmd = next.command
+            var rawLine = next.rawLine
             let streamingInkTextID = next.streamingInkTextID
+            // P1 #4: When `text` targeting Spotlight embeds `\n` / `\r` (e.g. `text "Chrome\n"`),
+            // split out Return so it flows through the exact same Gate 3 hot-reuse freshness check!
+            let isTargetingSpotlight = (expectedKeyboardTarget?.isSpotlight == true)
+                || replyState.spotlightHotReuseState != nil
+                || replyState.awaitingSpotlightVerification
+            if isTargetingSpotlight,
+               cmd.kind == .text,
+               let split = SpotlightInputPolicy.splitEmbeddedReturnForGate3(cmd) {
+                cmd = split.current
+                rawLine = split.current.rawLine ?? rawLine
+                if !split.deferred.isEmpty {
+                    let deferredItems: [(rawLine: String, command: SkydiveAppEvent.Command, streamingInkTextID: UUID?)] = split.deferred.map {
+                        (rawLine: $0.rawLine ?? $0.kind.rawValue, command: $0, streamingInkTextID: nil)
+                    }
+                    pendingCommands.insert(contentsOf: deferredItems, at: 0)
+                }
+            }
             let cmdDescription = Self.compactExternalActionDescription(for: cmd)
             let isExternalOSAction = Self.externalOSActionCommands.contains(cmd.kind)
             let isVisualAction = Self.visualActionCommands.contains(cmd.kind)
@@ -7675,6 +7731,15 @@ public final class DesktopSession {
                 // A held command has already left pendingCommands but is not a confirmed effect.
                 guard await mayDispatch(cmd, epoch: epoch, focusBaseline: preSettleFocus),
                       await verifySpotlightBeforeCommandIfNeeded(cmd, epoch: epoch),
+                      !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+                    if epoch == turnEpoch && (yieldingToSteering || yieldingToPhysicalInput) {
+                        recordCancelledCommands([cmd])
+                    }
+                    return
+                }
+
+                let kbPreflight = await verifyKeyboardTargetBeforeCommandIfNeeded(cmd, epoch: epoch)
+                guard kbPreflight.allowed,
                       !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
                     if epoch == turnEpoch && (yieldingToSteering || yieldingToPhysicalInput) {
                         recordCancelledCommands([cmd])
@@ -7785,10 +7850,11 @@ public final class DesktopSession {
 
                 // Guarded speculative micro-batch watchdog for rapid consecutive unmodified `press` bursts (>= 3 steps).
                 frontBefore = currentFrontmostIdentity()
-                guard prepareRapidPressBurstPreStep(
+                guard await prepareRapidPressBurstPreStep(
                     isRapidPressStep: isRapidPressStep,
                     activeModFlags: commandExecutor.state.activeModifierFlags,
-                    frontBeforePID: frontBefore.pid
+                    frontBeforePID: frontBefore.pid,
+                    epoch: epoch
                 ) else { return }
 
                 state.phase = .working
@@ -7849,7 +7915,25 @@ public final class DesktopSession {
                                 "rule_id": verifiedCtx.ruleID,
                             ])
                         }
-                        completed = try await executeSingleCommand(cmd, streamingInkTextID: streamingInkTextID)
+                        if cmd.kind == .text, let guardInstance = kbPreflight.guardInstance {
+                            let previousInFlight = commandExecutor.delegates.checkKeyboardInFlight
+                            let gate2Checker = guardInstance.makeInFlightChecker(
+                                expected: kbPreflight.expected,
+                                baselineGeneration: kbPreflight.baselineGeneration,
+                                baselineHasModalSheet: kbPreflight.baselineHasModalSheet,
+                                baselineSpotlightFocus: kbPreflight.baselineSpotlightFocus
+                            )
+                            commandExecutor.delegates.checkKeyboardInFlight = {
+                                if let existingReason = previousInFlight?() {
+                                    return existingReason
+                                }
+                                return gate2Checker()
+                            }
+                            defer { commandExecutor.delegates.checkKeyboardInFlight = previousInFlight }
+                            completed = try await executeSingleCommand(cmd, streamingInkTextID: streamingInkTextID)
+                        } else {
+                            completed = try await executeSingleCommand(cmd, streamingInkTextID: streamingInkTextID)
+                        }
                     }
                     if epoch == turnEpoch {
                         effectLedger.executingExternalAction = false
@@ -7975,8 +8059,54 @@ public final class DesktopSession {
                     if case .userInputConflict = controlError {
                         dismissAgentCursor(physicalTakeover: true)
                     }
+                    if case .keyboardTargetBlocked(let deliveryState, let reason, _) = controlError {
+                        telemetry.logEvent(
+                            "keyboard.target_guard_blocked",
+                            fields: KeyboardTargetGuard.telemetryFields(
+                                gate: cmd.kind == .text ? "in_flight" : "commit",
+                                command: cmd.kind.rawValue,
+                                reason: reason,
+                                deliveryState: deliveryState,
+                                expected: expectedKeyboardTarget,
+                                observed: nil
+                            )
+                        )
+                        replyState.activeKeyboardTransaction = nil
+                        replyState.spotlightHotReuseState = nil
+                    } else if let activeTx = replyState.activeKeyboardTransaction,
+                              SpotlightInputPolicy.isCoupledCommitKey(cmd, activeModifierFlags: activeModFlags) {
+                        telemetry.logEvent(
+                            "keyboard.target_guard_blocked",
+                            fields: KeyboardTargetGuard.telemetryFields(
+                                gate: "commit",
+                                command: cmd.kind.rawValue,
+                                reason: .crossAppFocusDrift,
+                                deliveryState: .submissionUncertain,
+                                expected: activeTx.expectedTarget,
+                                observed: nil
+                            )
+                        )
+                        replyState.activeKeyboardTransaction = nil
+                        replyState.spotlightHotReuseState = nil
+                    }
                     hint = SkydiveSystemPrompt.errorUsageHint(for: controlError)
                 } else {
+                    if let activeTx = replyState.activeKeyboardTransaction,
+                       SpotlightInputPolicy.isCoupledCommitKey(cmd, activeModifierFlags: activeModFlags) {
+                        telemetry.logEvent(
+                            "keyboard.target_guard_blocked",
+                            fields: KeyboardTargetGuard.telemetryFields(
+                                gate: "commit",
+                                command: cmd.kind.rawValue,
+                                reason: .crossAppFocusDrift,
+                                deliveryState: .submissionUncertain,
+                                expected: activeTx.expectedTarget,
+                                observed: nil
+                            )
+                        )
+                        replyState.activeKeyboardTransaction = nil
+                        replyState.spotlightHotReuseState = nil
+                    }
                     hint = error.localizedDescription
                 }
                 replyState.errorDiagnostics.append("\(cmd.kind.rawValue): \(hint)")
@@ -8065,6 +8195,55 @@ public final class DesktopSession {
                 // Always revalidate immediately before trailing input, including after an intervening sleep.
                 replyState.awaitingSpotlightVerification = true
                 replyState.preHotkeySpotlightSnapshot = spotlight
+                if shouldVerifySpotlightFocus() || keyboardTargetGuardProbes != nil {
+                    expectedKeyboardTarget = .spotlight(intent: .spotlightHotkey)
+                }
+                if let focus = spotlight?.queryFocus {
+                    // Hot reuse (`cmd+a` + `backspace`): bump client-side `QueryRevision` and capture
+                    // both AX digest and real Spotlight result-region luma digest so Gate 3 requires
+                    // positive refresh evidence before allowing immediate `press enter`.
+                    spotlightQueryRevisionCounter &+= 1
+                    let preVisualDigest = spotlight?.visualDigest
+                        ?? currentWatchdogThumbnailReading().flatMap {
+                            SpotlightInputPolicy.spotlightResultRegionDigest(thumbnail: $0.thumbnail)
+                        }
+                    replyState.spotlightHotReuseState = SpotlightHotReuseState(
+                        revision: spotlightQueryRevisionCounter,
+                        queryFocus: focus,
+                        preReuseQueryText: spotlight?.queryText,
+                        preReuseResultDigest: spotlight?.resultDigest,
+                        preReuseVisualDigest: preVisualDigest
+                    )
+                } else {
+                    // Cold-open Spotlight launch: zero added hot-reuse delay before `press enter`.
+                    replyState.spotlightHotReuseState = nil
+                }
+            } else if cmd.kind == .text {
+                if var tx = replyState.activeKeyboardTransaction {
+                    let utf16Count = cmd.text?.utf16.count ?? 0
+                    let endedWithReturn = cmd.text?.hasSuffix("\n") == true
+                    tx.deliveredUTF16Units = utf16Count
+                    tx.deliveryState = endedWithReturn ? .submitted : .fullyDelivered
+                    replyState.activeKeyboardTransaction = endedWithReturn ? nil : tx
+                }
+                if replyState.spotlightHotReuseState != nil {
+                    replyState.spotlightHotReuseState?.expectedQueryText = cmd.text
+                    replyState.spotlightHotReuseState?.typedAt = CFAbsoluteTimeGetCurrent()
+                }
+            } else if var tx = replyState.activeKeyboardTransaction,
+                      SpotlightInputPolicy.isCoupledCommitKey(cmd, activeModifierFlags: activeModFlags) {
+                tx.deliveryState = .submitted
+                if tx.expectedTarget?.isSpotlight == true {
+                    expectedKeyboardTarget = nil
+                }
+                replyState.activeKeyboardTransaction = nil
+                replyState.spotlightHotReuseState = nil
+            } else if cmd.kind == .click {
+                establishExpectedKeyboardTarget(intent: .click)
+                replyState.spotlightHotReuseState = nil
+            } else if let pressIntent = SpotlightInputPolicy.targetIntentForPress(cmd) {
+                establishExpectedKeyboardTarget(intent: pressIntent)
+                replyState.spotlightHotReuseState = nil
             }
             let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
             replyState.lastExecutedCommand = cmd
@@ -8957,7 +9136,14 @@ public final class DesktopSession {
         // A fresh launch can still need its first verification after yielding. Reused query
         // focus is valid only for this batch, and a stop/recheck always starts clean.
         let pendingLaunch = recheck == nil && !stopErrorSelfHeal && (steering || replyState.preHotkeySpotlightSnapshot?.queryFocus == nil)
+        let keepSpotlightTarget = pendingLaunch && replyState.awaitingSpotlightVerification
         replyState.reset(preserveSpotlightVerification: pendingLaunch)
+        if keepSpotlightTarget {
+            expectedKeyboardTarget = .spotlight(intent: .spotlightHotkey)
+        } else {
+            expectedKeyboardTarget = nil
+            establishExpectedKeyboardTarget(intent: .turnContext)
+        }
         softReviewClosedGeneration = nil
         let callCtx = telemetry.beginLLMRound()
         activeTurnRound = callCtx.round
@@ -9048,6 +9234,9 @@ public final class DesktopSession {
         stopErrorSelfHealUsedInTurn = false
         replyState.awaitingSpotlightVerification = false
         replyState.preHotkeySpotlightSnapshot = nil
+        replyState.activeKeyboardTransaction = nil
+        replyState.spotlightHotReuseState = nil
+        expectedKeyboardTarget = nil
         replyState.activeStreamingInkText = nil
         replyState.dismissedStreamingText1 = false
         replyState.streamedPartialProse = nil
@@ -9237,6 +9426,9 @@ public final class DesktopSession {
         stopErrorSelfHealUsedInTurn = false
         replyState.awaitingSpotlightVerification = false
         replyState.preHotkeySpotlightSnapshot = nil
+        replyState.activeKeyboardTransaction = nil
+        replyState.spotlightHotReuseState = nil
+        expectedKeyboardTarget = nil
         state.isStreamingAnswer = false
         state.blossomStatus.clearTaskTitle()
         _ = commandExecutor.releaseAllHeldInputs()

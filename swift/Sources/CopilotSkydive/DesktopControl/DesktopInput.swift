@@ -344,6 +344,12 @@ public final class CommandExecutor: @unchecked Sendable {
         public var onSessionControl: (@Sendable (SkydiveAppEvent.Command) async throws -> String)?
         public var checkSafetyPolicy: (@Sendable (SkydiveAppEvent.Command, CGPoint?) -> String?)?
         public var checkSecureInput: (@Sendable () -> Bool)?
+        /// Gate 2 in-flight keyboard target check invoked before every UTF-16 chunk during `text`
+        /// typing. Returning a non-nil reason aborts remaining chunks immediately without stealing
+        /// focus back or replaying already-delivered chunks (Issue #98).
+        public var checkKeyboardInFlight: (@Sendable () -> KeyboardTargetBlockReason?)?
+        /// Optional observation hook fired after each UTF-16 chunk is posted (for deterministic tests).
+        public var onUnicodeChunkPosted: (@Sendable ([UInt16]) -> Void)?
         public var sleepAsync: (@Sendable (UInt64) async -> Void)?
         public var sleepWithModeAsync: (@Sendable (UInt64, Bool) async -> Void)?
         public var pressPacingSleepAsync: (@Sendable (UInt64) async -> Void)?
@@ -1035,6 +1041,8 @@ public final class CommandExecutor: @unchecked Sendable {
         try checkSecureInputIfLive()
 
         let (postEvents, pictureTime) = lock.withLock { (settings.postEvents, _currentPictureMonotonicTime) }
+        let inFlightCheck = delegates.checkKeyboardInFlight
+        let onChunkPosted = delegates.onUnicodeChunkPosted
         let totalUTF16 = payload.utf16.count
         let isShort = totalUTF16 <= DesktopText.shortTextNaturalTypingThreshold
         let chunkLimit = isShort ? 2 : DesktopText.unicodeChunkSize
@@ -1045,6 +1053,7 @@ public final class CommandExecutor: @unchecked Sendable {
         let res = await VirtualInput.performOffMain { [self] () -> Result<Void, DesktopControlError> in
             self.periodGuard.withDisabled {
                 var postedAnyToken = false
+                var deliveredUTF16Units = 0
                 do {
                     try ExecutionPermit.checkDispatch(commit: requiresBarrier)
                     for token in tokens {
@@ -1062,6 +1071,16 @@ public final class CommandExecutor: @unchecked Sendable {
                         switch token {
                         case .text(let seg):
                             for chunk in DesktopText.chunkUTF16(seg, maxUnitsPerChunk: chunkLimit) {
+                                if let blockReason = inFlightCheck?() {
+                                    let deliveryState: KeyboardDeliveryState = (postedAnyToken || deliveredUTF16Units > 0)
+                                        ? .partiallyDelivered
+                                        : .notStarted
+                                    throw DesktopControlError.keyboardTargetBlocked(
+                                        deliveryState: deliveryState,
+                                        reason: blockReason,
+                                        detail: "Aborted remaining text after \(deliveredUTF16Units)/\(totalUTF16) UTF-16 unit(s) without stealing focus back."
+                                    )
+                                }
                                 do {
                                     try VirtualInput.postUnicodeChunk(chunk, interChunkDelayUs: chunkDelayUs, postEvents: postEvents)
                                 } catch let err as DesktopControlError {
@@ -1073,8 +1092,20 @@ public final class CommandExecutor: @unchecked Sendable {
                                     throw err
                                 }
                                 postedAnyToken = true
+                                deliveredUTF16Units += chunk.count
+                                onChunkPosted?(chunk)
                             }
                         case .returnKey:
+                            if let blockReason = inFlightCheck?() {
+                                let deliveryState: KeyboardDeliveryState = (postedAnyToken || deliveredUTF16Units > 0)
+                                    ? .partiallyDelivered
+                                    : .notStarted
+                                throw DesktopControlError.keyboardTargetBlocked(
+                                    deliveryState: deliveryState,
+                                    reason: blockReason,
+                                    detail: "Aborted multiline Return after \(deliveredUTF16Units)/\(totalUTF16) UTF-16 unit(s) without stealing focus back."
+                                )
+                            }
                             do {
                                 try VirtualInput.postKey(keyCode: 36, down: true, flags: [], postEvents: postEvents)
                             } catch let err as DesktopControlError {
@@ -1086,10 +1117,21 @@ public final class CommandExecutor: @unchecked Sendable {
                                 throw err
                             }
                             postedAnyToken = true
+                            deliveredUTF16Units += 1
                             if postEvents { usleep(12_000) }
                             try VirtualInput.postKey(keyCode: 36, down: false, flags: [], postEvents: postEvents)
                             if postEvents { usleep(16_000) }
                         case .tabKey:
+                            if let blockReason = inFlightCheck?() {
+                                let deliveryState: KeyboardDeliveryState = (postedAnyToken || deliveredUTF16Units > 0)
+                                    ? .partiallyDelivered
+                                    : .notStarted
+                                throw DesktopControlError.keyboardTargetBlocked(
+                                    deliveryState: deliveryState,
+                                    reason: blockReason,
+                                    detail: "Aborted Tab after \(deliveredUTF16Units)/\(totalUTF16) UTF-16 unit(s) without stealing focus back."
+                                )
+                            }
                             do {
                                 try VirtualInput.postKey(keyCode: 48, down: true, flags: [], postEvents: postEvents)
                             } catch let err as DesktopControlError {
@@ -1101,6 +1143,7 @@ public final class CommandExecutor: @unchecked Sendable {
                                 throw err
                             }
                             postedAnyToken = true
+                            deliveredUTF16Units += 1
                             if postEvents { usleep(12_000) }
                             try VirtualInput.postKey(keyCode: 48, down: false, flags: [], postEvents: postEvents)
                             if postEvents { usleep(16_000) }

@@ -365,7 +365,17 @@ extension DesktopSession {
 
         let resolvePID: @Sendable () async -> pid_t? = frontmostPIDProvider ?? {
             await MainActor.run {
-                NSWorkspace.shared.frontmostApplication?.processIdentifier
+                let expectedPID = ExternalAppTracker.shared.lastExternalApp()?.pid
+                let expectedWin = expectedPID.flatMap { $0 > 0 ? SecureInputFocus.frontmostWindowID(forPID: $0) : nil }
+                let obs = SecureInputFocus.observeLiveForegroundFocus(
+                    expectedPID: expectedPID,
+                    expectedWindowID: expectedWin
+                )
+                // Do not let a confirmed non-interactive passive overlay flicker look like an app switch.
+                if obs.disposition == .passiveOverlay, let expectedPID, expectedPID > 0 {
+                    return expectedPID
+                }
+                return obs.rawFrontmost.pid > 0 ? obs.rawFrontmost.pid : nil
             }
         }
         let resolveThumb: @Sendable () -> [UInt8]? = streamThumbnailProvider ?? {
@@ -558,66 +568,319 @@ extension DesktopSession {
 
     // MARK: - Rapid Press Micro-Batch Watchdog Pacing
 
+    public nonisolated static let defaultTransientOverlayReverifyTimeoutNs: UInt64 = 350_000_000
+    public nonisolated static let transientOverlayReverifyPollIntervalNs: UInt64 = 25_000_000
+
+    /// Waits briefly (bounded by real wall-clock monotonic deadline, epoch- & cancellation-aware)
+    /// when a transient `.passiveOverlay` or `.unknown` / `PID == 0` focus state flickers so
+    /// keystrokes are NEVER posted into an overlay or unowned target, resuming ONLY after confirming
+    /// valid `(expectedPID, expectedWindowID)` focus.
+    /// - When `expectedPID > 0`, requires matching PID and (when `expectedWindowID != nil`) exact
+    ///   matching non-nil `expectedAppWindowID`.
+    /// - When `expectedPID <= 0` (e.g. step 1 arrived with `PID == 0` and no cached PID), polls until
+    ///   a valid non-overlay external PID (`> 0`) is confirmed, or fails closed at deadline.
+    internal func waitForTransientOverlayClearIfNeeded(
+        expectedPID: pid_t,
+        expectedWindowID: CGWindowID?,
+        initialObservation: ForegroundFocusObservation,
+        epoch: UInt64
+    ) async -> (confirmed: Bool, finalObservation: ForegroundFocusObservation) {
+        let isConfirmed: (ForegroundFocusObservation) -> Bool = { obs in
+            guard obs.rawFrontmost.pid > 0, obs.disposition != .unknown else { return false }
+            if expectedPID > 0 {
+                guard obs.rawFrontmost.pid == expectedPID else { return false }
+                if let expWin = expectedWindowID {
+                    return obs.expectedAppWindowID == expWin
+                }
+                return true
+            }
+            // No prior cached PID: require a real non-overlay external application to be confirmed.
+            return obs.disposition != .passiveOverlay
+                && !FocusDisposition.isPassiveOverlayCandidate(
+                    bundleID: obs.rawFrontmost.bundleID,
+                    name: obs.rawFrontmost.name
+                )
+                && !FocusDisposition.isInteractiveOrSensitiveSystemApp(
+                    bundleID: obs.rawFrontmost.bundleID,
+                    name: obs.rawFrontmost.name
+                )
+        }
+
+        if isConfirmed(initialObservation) {
+            return (true, initialObservation)
+        }
+        if expectedPID > 0,
+           initialObservation.disposition == .interactiveOrSensitive,
+           initialObservation.rawFrontmost.pid != expectedPID {
+            return (false, initialObservation)
+        }
+        if expectedPID <= 0,
+           initialObservation.rawFrontmost.pid > 0,
+           FocusDisposition.isInteractiveOrSensitiveSystemApp(
+               bundleID: initialObservation.rawFrontmost.bundleID,
+               name: initialObservation.rawFrontmost.name
+           ) {
+            return (false, initialObservation)
+        }
+
+        let pollNs = Self.transientOverlayReverifyPollIntervalNs
+        let timeoutNs = transientOverlayReverifyTimeoutNs
+        let maxPolls = max(1, Int(timeoutNs / pollNs))
+        let startMonotonic = monotonicNowProvider()
+        let deadlineMonotonic = startMonotonic + (Double(timeoutNs) / 1_000_000_000.0)
+        let useSimulatedClock = (env.postActionSleep != nil)
+        var simulatedElapsedNs: UInt64 = 0
+        var latest = initialObservation
+
+        for attempt in 0..<maxPolls {
+            guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+                return (false, latest)
+            }
+            if useSimulatedClock {
+                if simulatedElapsedNs >= timeoutNs { break }
+                if let customSleep = env.postActionSleep {
+                    await customSleep(pollNs)
+                }
+                simulatedElapsedNs &+= pollNs
+            } else {
+                let remainingSec = deadlineMonotonic - monotonicNowProvider()
+                if remainingSec <= 0 { break }
+                let stepNs = min(pollNs, UInt64(max(1.0, remainingSec * 1_000_000_000.0)))
+                let ok = await Self.sleepCheckingEpoch(
+                    nanoseconds: stepNs,
+                    expectedEpoch: epoch,
+                    coordinator: epochCoordinator
+                )
+                if !ok {
+                    return (false, latest)
+                }
+            }
+            guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+                return (false, latest)
+            }
+            latest = observeForegroundFocusForSession(
+                expectedPID: expectedPID > 0 ? expectedPID : nil,
+                expectedWindowID: expectedWindowID
+            )
+            // Post-probe monotonic deadline check: a slow synchronous AX probe finishing past
+            // the 350ms deadline must not authorize stale dispatch.
+            if !useSimulatedClock && monotonicNowProvider() > deadlineMonotonic {
+                return (false, latest)
+            }
+            if isConfirmed(latest) {
+                telemetry.logEvent(
+                    "focus.transient_overlay_recovered",
+                    fields: [
+                        "initial_disposition": initialObservation.disposition.rawValue,
+                        "initial_bundle_id": initialObservation.rawFrontmost.bundleID,
+                        "resolved_pid": Int(latest.rawFrontmost.pid),
+                        "polls": attempt + 1,
+                    ]
+                )
+                return (true, latest)
+            }
+            if expectedPID > 0,
+               latest.disposition == .interactiveOrSensitive,
+               latest.rawFrontmost.pid != expectedPID {
+                return (false, latest)
+            }
+            if expectedPID <= 0,
+               latest.rawFrontmost.pid > 0,
+               FocusDisposition.isInteractiveOrSensitiveSystemApp(
+                   bundleID: latest.rawFrontmost.bundleID,
+                   name: latest.rawFrontmost.name
+               ) {
+                return (false, latest)
+            }
+        }
+        return (false, latest)
+    }
+
     /// Evaluates pre-step watchdog guards for rapid consecutive unmodified `press` bursts (>= 3 steps)
-    /// and refreshes the live SCStream baseline thumbnail. Returns `true` to execute the step, or
-    /// `false` if the burst was aborted.
+    /// and refreshes the live SCStream baseline thumbnail. Integrates 3-state `FocusDisposition`:
+    /// never posts keys during passive overlay flicker or `.unknown` / `PID == 0` focus; resumes only
+    /// after confirming valid PID/window focus, and immediately aborts on `.interactiveOrSensitive`.
+    /// Returns `true` to execute the step, or `false` if the burst was aborted or cancelled.
     internal func prepareRapidPressBurstPreStep(
         isRapidPressStep: Bool,
         activeModFlags: CGEventFlags,
-        frontBeforePID: pid_t
-    ) -> Bool {
+        frontBeforePID: pid_t,
+        epoch: UInt64
+    ) async -> Bool {
         if isRapidPressStep {
+            let trackedInitialPID: pid_t = {
+                if replyState.rapidPressBurstWatchdog.isActive && replyState.rapidPressBurstWatchdog.initialPID > 0 {
+                    return replyState.rapidPressBurstWatchdog.initialPID
+                }
+                if replyState.rapidPressRunInitialPID > 0 {
+                    return replyState.rapidPressRunInitialPID
+                }
+                return frontBeforePID
+            }()
+            let trackedInitialWindowID: CGWindowID? = replyState.rapidPressBurstWatchdog.isActive
+                ? replyState.rapidPressBurstWatchdog.initialWindowID
+                : replyState.rapidPressRunInitialWindowID
+
+            var focusObs = observeForegroundFocusForSession(
+                expectedPID: trackedInitialPID > 0 ? trackedInitialPID : nil,
+                expectedWindowID: trackedInitialWindowID
+            )
+
             if replyState.consecutiveRapidPressCount == 0 {
-                replyState.rapidPressRunInitialPID = frontBeforePID
+                // Even on step 1, NEVER skip re-verification or seed initialPID = 0 when focus is
+                // a passive overlay, `.unknown`, or PID == 0 (with or without a cached external PID).
+                if focusObs.rawFrontmost.pid <= 0
+                    || focusObs.disposition == .passiveOverlay
+                    || focusObs.disposition == .unknown {
+                    let recoveryPID: pid_t = {
+                        if let cached = ExternalAppTracker.shared.lastExternalApp()?.pid, cached > 0 {
+                            return cached
+                        }
+                        if trackedInitialPID > 0,
+                           !FocusDisposition.isPassiveOverlayCandidate(
+                               bundleID: focusObs.rawFrontmost.bundleID,
+                               name: focusObs.rawFrontmost.name
+                           ) {
+                            return trackedInitialPID
+                        }
+                        return 0
+                    }()
+                    let recoveryWin = recoveryPID > 0 ? currentFrontmostWindowID(forPID: recoveryPID) : nil
+                    let result = await waitForTransientOverlayClearIfNeeded(
+                        expectedPID: recoveryPID,
+                        expectedWindowID: recoveryWin,
+                        initialObservation: focusObs,
+                        epoch: epoch
+                    )
+                    guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+                        return false
+                    }
+                    focusObs = result.finalObservation
+                    if !result.confirmed || focusObs.rawFrontmost.pid <= 0 {
+                        let queuedAhead = RapidPressBurstWatchdog.countLeadingRapidUnmodifiedPresses(
+                            in: pendingCommands.map(\.command),
+                            activeModifierFlags: activeModFlags
+                        )
+                        let decision = RapidPressBurstWatchdog.AbortDecision(
+                            reason: .foregroundAppChanged,
+                            abortedCount: 1 + queuedAhead,
+                            executedInBurst: 0,
+                            diagnostic: RapidPressBurstWatchdog.diagnosticMessage(
+                                reason: .foregroundAppChanged,
+                                abortedCount: 1 + queuedAhead
+                            )
+                        )
+                        abortRapidPressBurst(decision, includesCurrentUnfiredCommand: true)
+                        return false
+                    }
+                }
+                replyState.rapidPressRunInitialPID = focusObs.rawFrontmost.pid
+                replyState.rapidPressRunInitialWindowID = focusObs.expectedAppWindowID
                 // Capture initial baseline reading on step 1 for live SCStream (zero side effect on
                 // injected test sequences for < 3-step batches).
                 replyState.rapidPressRunInitialReading = (env.streamThumbnail == nil)
                     ? currentWatchdogThumbnailReading()
                     : nil
             }
+
             let queuedAhead = RapidPressBurstWatchdog.countLeadingRapidUnmodifiedPresses(
                 in: pendingCommands.map(\.command),
                 activeModifierFlags: activeModFlags
             )
             let projectedBurstLength = replyState.consecutiveRapidPressCount + 1 + queuedAhead
+            let effectiveInitialPID = replyState.rapidPressBurstWatchdog.isActive
+                ? replyState.rapidPressBurstWatchdog.initialPID
+                : (replyState.rapidPressRunInitialPID != 0 ? replyState.rapidPressRunInitialPID : focusObs.rawFrontmost.pid)
+            let effectiveInitialWindowID = replyState.rapidPressBurstWatchdog.isActive
+                ? replyState.rapidPressBurstWatchdog.initialWindowID
+                : replyState.rapidPressRunInitialWindowID
+
             if replyState.rapidPressBurstWatchdog.isActive {
-                if let preAbort = replyState.rapidPressBurstWatchdog.checkPreStepAbort(
-                    currentPID: frontBeforePID,
+                switch replyState.rapidPressBurstWatchdog.evaluatePreStepFocus(
+                    currentPID: focusObs.rawFrontmost.pid,
+                    currentDisposition: focusObs.disposition,
+                    currentWindowID: focusObs.expectedAppWindowID,
                     queuedPressCountIncludingCurrent: 1 + queuedAhead
                 ) {
+                case .proceed:
+                    break
+                case .abort(let preAbort):
                     abortRapidPressBurst(preAbort, includesCurrentUnfiredCommand: true)
                     return false
+                case .pauseAndReverify:
+                    let reverify = await waitForTransientOverlayClearIfNeeded(
+                        expectedPID: effectiveInitialPID,
+                        expectedWindowID: effectiveInitialWindowID,
+                        initialObservation: focusObs,
+                        epoch: epoch
+                    )
+                    guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+                        return false
+                    }
+                    if !reverify.confirmed {
+                        let decision = RapidPressBurstWatchdog.AbortDecision(
+                            reason: .foregroundAppChanged,
+                            abortedCount: 1 + queuedAhead,
+                            executedInBurst: replyState.rapidPressBurstWatchdog.executedSteps,
+                            diagnostic: RapidPressBurstWatchdog.diagnosticMessage(
+                                reason: .foregroundAppChanged,
+                                abortedCount: 1 + queuedAhead
+                            )
+                        )
+                        abortRapidPressBurst(decision, includesCurrentUnfiredCommand: true)
+                        return false
+                    }
                 }
             } else if projectedBurstLength >= RapidPressBurstWatchdog.minimumBurstLength {
-                let initialPID = replyState.rapidPressRunInitialPID != 0
-                    ? replyState.rapidPressRunInitialPID
-                    : frontBeforePID
                 replyState.rapidPressBurstWatchdog.beginIfNeeded(
-                    initialPID: initialPID,
+                    initialPID: effectiveInitialPID,
                     initialReading: replyState.rapidPressRunInitialReading ?? currentWatchdogThumbnailReading(),
-                    priorExecutedSteps: replyState.consecutiveRapidPressCount
+                    priorExecutedSteps: replyState.consecutiveRapidPressCount,
+                    initialWindowID: effectiveInitialWindowID
                 )
-                if replyState.consecutiveRapidPressCount > 0,
-                   initialPID > 0,
-                   frontBeforePID > 0,
-                   frontBeforePID != initialPID {
-                    let decision = RapidPressBurstWatchdog.AbortDecision(
-                        reason: .foregroundAppChanged,
-                        abortedCount: 1 + queuedAhead,
-                        executedInBurst: replyState.consecutiveRapidPressCount,
-                        diagnostic: RapidPressBurstWatchdog.diagnosticMessage(
-                            reason: .foregroundAppChanged,
-                            abortedCount: 1 + queuedAhead
+                if replyState.consecutiveRapidPressCount > 0 {
+                    switch replyState.rapidPressBurstWatchdog.evaluatePreStepFocus(
+                        currentPID: focusObs.rawFrontmost.pid,
+                        currentDisposition: focusObs.disposition,
+                        currentWindowID: focusObs.expectedAppWindowID,
+                        queuedPressCountIncludingCurrent: 1 + queuedAhead
+                    ) {
+                    case .proceed:
+                        break
+                    case .abort(let decision):
+                        abortRapidPressBurst(decision, includesCurrentUnfiredCommand: true)
+                        return false
+                    case .pauseAndReverify:
+                        let reverify = await waitForTransientOverlayClearIfNeeded(
+                            expectedPID: effectiveInitialPID,
+                            expectedWindowID: effectiveInitialWindowID,
+                            initialObservation: focusObs,
+                            epoch: epoch
                         )
-                    )
-                    abortRapidPressBurst(decision, includesCurrentUnfiredCommand: true)
-                    return false
+                        guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+                            return false
+                        }
+                        if !reverify.confirmed {
+                            let decision = RapidPressBurstWatchdog.AbortDecision(
+                                reason: .foregroundAppChanged,
+                                abortedCount: 1 + queuedAhead,
+                                executedInBurst: replyState.consecutiveRapidPressCount,
+                                diagnostic: RapidPressBurstWatchdog.diagnosticMessage(
+                                    reason: .foregroundAppChanged,
+                                    abortedCount: 1 + queuedAhead
+                                )
+                            )
+                            abortRapidPressBurst(decision, includesCurrentUnfiredCommand: true)
+                            return false
+                        }
+                    }
                 }
             }
         } else {
             replyState.rapidPressBurstWatchdog.reset()
             replyState.consecutiveRapidPressCount = 0
             replyState.rapidPressRunInitialPID = 0
+            replyState.rapidPressRunInitialWindowID = nil
             replyState.rapidPressRunInitialReading = nil
         }
 
@@ -637,7 +900,7 @@ extension DesktopSession {
         return true
     }
 
-    /// Evaluates post-step micro-batch watchdog checks (Tier 1 PID change + Tier 2 2-consecutive-no-ops).
+    /// Evaluates post-step micro-batch watchdog checks (Tier 1 PID/disposition change + Tier 2 2-consecutive-no-ops).
     /// Returns `true` to continue draining, or `false` if the burst was aborted.
     internal func recordRapidPressBurstPostStep(
         isRapidPressStep: Bool,
@@ -651,8 +914,15 @@ extension DesktopSession {
             in: pendingCommands.map(\.command),
             activeModifierFlags: commandExecutor.state.activeModifierFlags
         )
+        let focusObs = observeForegroundFocusForSession(
+            expectedPID: replyState.rapidPressBurstWatchdog.initialPID,
+            expectedWindowID: replyState.rapidPressBurstWatchdog.initialWindowID
+        )
+        let effectivePID = focusObs.rawFrontmost.pid > 0 ? focusObs.rawFrontmost.pid : frontAfterPID
         if let abortDecision = replyState.rapidPressBurstWatchdog.recordExecutedStep(
-            currentPID: frontAfterPID,
+            currentPID: effectivePID,
+            currentDisposition: focusObs.disposition,
+            currentWindowID: focusObs.expectedAppWindowID,
             reading: currentWatchdogThumbnailReading(),
             stepStartedAt: stepStartedAt,
             remainingQueuedPressCount: remainingRapidPress
