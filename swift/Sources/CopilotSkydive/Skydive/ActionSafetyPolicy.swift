@@ -439,9 +439,9 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
         }
     }
 
-    /// Resolves the owner PID of the topmost visible non-Skydive window containing `point`
-    /// so clicks targeting a visible background app probe that app's AX tree instead of only
-    /// the frontmost app.
+    /// Resolves the owner PID of the topmost visible non-Skydive interactive window containing `point`
+    /// (`layer` in `0...popUpMenuWindow`, covering normal windows, floating/modal panels, and pop-up menus
+    /// while excluding desktop layers `< 0` and high system overlays above pop-up menus).
     public static func topmostWindowOwnerPID(
         at point: CGPoint,
         excludingPID: pid_t = ProcessInfo.processInfo.processIdentifier
@@ -452,11 +452,23 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
         ) as? [[String: Any]] else {
             return nil
         }
+        return topmostWindowOwnerPID(at: point, inWindowList: list, excludingPID: excludingPID)
+    }
+
+    internal static func topmostWindowOwnerPID(
+        at point: CGPoint,
+        inWindowList list: [[String: Any]],
+        excludingPID: pid_t = ProcessInfo.processInfo.processIdentifier
+    ) -> pid_t? {
+        let maxInteractiveLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
         for info in list {
             guard let ownerPIDNum = info[kCGWindowOwnerPID as String] as? NSNumber else { continue }
             let ownerPID = pid_t(ownerPIDNum.int32Value)
             if ownerPID <= 0 || ownerPID == excludingPID { continue }
-            if let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue, layer != 0 { continue }
+            if let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
+               !(0...maxInteractiveLayer).contains(layer) {
+                continue
+            }
             if let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0.01 { continue }
             guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: boundsDict),

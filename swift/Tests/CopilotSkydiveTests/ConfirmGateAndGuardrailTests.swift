@@ -966,6 +966,33 @@ final class ConfirmGateAndGuardrailTests: XCTestCase {
         releaseGate.signal()
         releaseGate.signal()
         _ = await (p1, p2)
+
+        // 4. Interactive window layer filtering: modal panel (layer = 8) above normal window (layer = 0)
+        //    resolves modal owner PID, while negative desktop layers (< 0) and high system overlays are skipped.
+        let rectDict = CGRect(x: 100, y: 100, width: 400, height: 300).dictionaryRepresentation as NSDictionary
+        let highOverlayLayer = Int(CGWindowLevelForKey(.popUpMenuWindow)) + 50
+        let mockWindows: [[String: Any]] = [
+            // High system overlay above popUpMenuWindow -> must be skipped
+            [kCGWindowOwnerPID as String: NSNumber(value: 9001), kCGWindowLayer as String: NSNumber(value: highOverlayLayer), kCGWindowAlpha as String: NSNumber(value: 1.0), kCGWindowBounds as String: rectDict],
+            // Negative desktop layer -> must be skipped
+            [kCGWindowOwnerPID as String: NSNumber(value: 9002), kCGWindowLayer as String: NSNumber(value: -10), kCGWindowAlpha as String: NSNumber(value: 1.0), kCGWindowBounds as String: rectDict],
+            // Floating modal panel (NSModalPanelWindowLevel = 8) -> MUST resolve!
+            [kCGWindowOwnerPID as String: NSNumber(value: 7777), kCGWindowLayer as String: NSNumber(value: 8), kCGWindowAlpha as String: NSNumber(value: 1.0), kCGWindowBounds as String: rectDict],
+            // Underlying normal window (layer = 0)
+            [kCGWindowOwnerPID as String: NSNumber(value: 6666), kCGWindowLayer as String: NSNumber(value: 0), kCGWindowAlpha as String: NSNumber(value: 1.0), kCGWindowBounds as String: rectDict],
+        ]
+        XCTAssertEqual(
+            ActionSafetyPolicy.topmostWindowOwnerPID(at: CGPoint(x: 200, y: 200), inWindowList: mockWindows, excludingPID: 1),
+            7777,
+            "Floating modal window (layer = 8) above normal window (layer = 0) must resolve modal owner PID while skipping negative/high-overlay layers"
+        )
+        let desktopOnlyWindows: [[String: Any]] = [
+            [kCGWindowOwnerPID as String: NSNumber(value: 9002), kCGWindowLayer as String: NSNumber(value: -10), kCGWindowAlpha as String: NSNumber(value: 1.0), kCGWindowBounds as String: rectDict],
+        ]
+        XCTAssertNil(
+            ActionSafetyPolicy.topmostWindowOwnerPID(at: CGPoint(x: 200, y: 200), inWindowList: desktopOnlyWindows, excludingPID: 1),
+            "Negative desktop layers must be skipped"
+        )
     }
 
     @MainActor
