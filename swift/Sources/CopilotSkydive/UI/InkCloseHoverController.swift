@@ -550,12 +550,18 @@ public enum InkCloseHitTester {
                     let adjustedCursor = CGPoint(x: cursorCGPoint.x - delta.width, y: cursorCGPoint.y - delta.height)
                     return pointHitsShape(adjustedCursor, shape: shape, slop: hoverSlop)
                 }) {
-                    let firstDelta = memberShapes.first?.resolvedFaceAnchorID.flatMap { faceTrackingOffsets[$0] } ?? .zero
+                    let offsetMemberBounds: [CGRect] = memberShapes.map { shape in
+                        let delta = shape.resolvedFaceAnchorID.flatMap { faceTrackingOffsets[$0] } ?? .zero
+                        return shape.screenBounds.offsetBy(dx: delta.width, dy: delta.height)
+                    }
+                    let unionBounds = offsetMemberBounds.first.map { first in
+                        offsetMemberBounds.dropFirst().reduce(first) { $0.union($1) }
+                    } ?? cluster.bounds
                     return .inkCluster(
                         key: cluster.key,
                         shapeIDs: cluster.shapeIDs,
-                        bounds: cluster.bounds.offsetBy(dx: firstDelta.width, dy: firstDelta.height),
-                        strokeBounds: cluster.strokeBounds.map { $0.offsetBy(dx: firstDelta.width, dy: firstDelta.height) }
+                        bounds: unionBounds,
+                        strokeBounds: offsetMemberBounds
                     )
                 }
 
@@ -565,11 +571,17 @@ public enum InkCloseHitTester {
                     let adjustedCursor = CGPoint(x: cursorCGPoint.x - delta.width, y: cursorCGPoint.y - delta.height)
                     return pointHitsShape(adjustedCursor, shape: shape, slop: hoverSlop)
                 }) {
-                    let firstDelta = memberShapes.first?.resolvedFaceAnchorID.flatMap { faceTrackingOffsets[$0] } ?? .zero
+                    let offsetMemberBounds: [CGRect] = memberShapes.map { shape in
+                        let delta = shape.resolvedFaceAnchorID.flatMap { faceTrackingOffsets[$0] } ?? .zero
+                        return shape.screenBounds.offsetBy(dx: delta.width, dy: delta.height)
+                    }
+                    let unionBounds = offsetMemberBounds.first.map { first in
+                        offsetMemberBounds.dropFirst().reduce(first) { $0.union($1) }
+                    } ?? bounds
                     return .shapeGroup(
                         key: key,
                         shapeIDs: ids,
-                        bounds: bounds.offsetBy(dx: firstDelta.width, dy: firstDelta.height)
+                        bounds: unionBounds
                     )
                 }
             }
@@ -601,6 +613,11 @@ internal final class InkCloseHoverController {
     private var hideTask: Task<Void, Never>? = nil
 
     internal var panelForTesting: NSPanel { panel }
+    internal var activeTargetForTesting: InkCloseTarget? { model.target }
+
+    internal func setActiveTargetForTesting(_ target: InkCloseTarget?) {
+        model.target = target
+    }
 
     internal init(state: AppState, geometry: CanvasGeometryModel, level: NSWindow.Level) {
         self.state = state
@@ -674,6 +691,22 @@ internal final class InkCloseHoverController {
         hideImmediately()
     }
 
+    private func isTargetStillLiveOnDesktop(_ target: InkCloseTarget) -> Bool {
+        let shapes = state.visibleDesktopShapes
+        let labels = state.visibleDesktopLabels
+        let platters = state.visibleDesktopPlatters
+        switch target {
+        case .label(let id, _):
+            return labels.contains(where: { $0.id == id })
+        case .platter(let id, _):
+            return platters.contains(where: { $0.id == id })
+        case .inkCluster(let key, _, _, _):
+            return InkCloseHitTester.inkClusters(from: shapes).contains(where: { $0.key == key })
+        case .shapeGroup(let key, _, _):
+            return shapes.contains(where: { !InkCloseHitTester.isSpatialInkStroke($0) && InkCloseHitTester.clusterKey(for: $0) == key })
+        }
+    }
+
     internal func syncMonitor() {
         let hasTargets = isShown && (
             !state.visibleDesktopShapes.isEmpty
@@ -682,6 +715,11 @@ internal final class InkCloseHoverController {
         )
         if hasTargets {
             startMonitorIfNeeded()
+            // Re-validate active hover target immediately on overlay mutations (e.g. `clear id note`)
+            // so a removed item's stale `×` button never lingers while unrelated desktop overlays remain.
+            if let active = model.target, !isTargetStillLiveOnDesktop(active) {
+                hideImmediately()
+            }
         } else {
             stopMonitor()
             hideImmediately()
@@ -727,17 +765,22 @@ internal final class InkCloseHoverController {
                 state.onShapeGroupDismissed?(canonicalIDs)
             }
         case .label(let id, _):
-            _ = state.removeFloatingLabel(id: id)
-            state.onFloatingLabelDismissed?(id)
+            // Only dismiss live desktop labels (never fall through to a same-ID canvas label if stale).
+            if state.visibleDesktopLabels.contains(where: { $0.id == id }) {
+                _ = state.removeFloatingLabel(id: id, desktopOnly: true)
+                state.onFloatingLabelDismissed?(id)
+            }
         case .platter(let id, _):
-            let primaryHeight = geometry.primaryScreenHeight
-            let desktopCG = CGRect(
-                x: geometry.panelFrame.minX,
-                y: primaryHeight - geometry.panelFrame.maxY,
-                width: geometry.panelFrame.width,
-                height: geometry.panelFrame.height
-            )
-            _ = state.removeGlassPlatter(id: id, desktopBounds: desktopCG)
+            if state.visibleDesktopPlatters.contains(where: { $0.id == id }) {
+                let primaryHeight = geometry.primaryScreenHeight
+                let desktopCG = CGRect(
+                    x: geometry.panelFrame.minX,
+                    y: primaryHeight - geometry.panelFrame.maxY,
+                    width: geometry.panelFrame.width,
+                    height: geometry.panelFrame.height
+                )
+                _ = state.removeGlassPlatter(id: id, desktopBounds: desktopCG)
+            }
         }
         hideImmediately()
     }

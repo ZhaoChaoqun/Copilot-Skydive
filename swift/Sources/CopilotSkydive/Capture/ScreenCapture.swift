@@ -1755,8 +1755,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             ? (thumbnailExtractor?(pb) ?? makeLumaThumbnail(from: pb, w: Self.lumaThumbnailWidth, h: Self.lumaThumbnailHeight))
             : nil
 
-        lock.withLock {
-            if let sourceStream, self.stream !== sourceStream { return }
+        let isCurrentStream: Bool = lock.withLock {
+            if let sourceStream, self.stream !== sourceStream { return false }
             latestPixelBuffer = pb
             latestTimestamp = now
             latestTimestampMonotonic = nowMonotonic
@@ -1765,7 +1765,9 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             } else {
                 thumbnailBuffer.recordIdleHeartbeat(at: now)
             }
+            return true
         }
+        guard isCurrentStream else { return }
 
         listener?(pb, dispID, nowMonotonic)
     }

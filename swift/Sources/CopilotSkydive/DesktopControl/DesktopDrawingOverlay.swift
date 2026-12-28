@@ -680,6 +680,7 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
     private typealias PlatterRemovalResult = (
         removed: Bool,
         platterRect: CGRect?,
+        platterOwnerPID: pid_t?,
         otherPlatterRects: [CGRect],
         target: Target?,
         removedLabelIDs: [String]
@@ -693,6 +694,7 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
             return nil
         }
         let platterRect = list[platterIndex].drawing.boundingRect
+        let platterOwnerPID = list[platterIndex].drawing.ownerPID
         let otherPlatterRects = list
             .filter { $0.drawing.kind == .platter && $0.drawing.id != normalizedID }
             .map { $0.drawing.boundingRect }
@@ -704,6 +706,9 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
                 return true
             }
             guard node.drawing.kind == .label else { return false }
+            if let pPID = platterOwnerPID, let lPID = node.drawing.ownerPID, pPID != lPID {
+                return false
+            }
             let labelRect = node.drawing.boundingRect
             let origin = node.drawing.rect?.origin ?? node.drawing.points.first ?? labelRect.origin
             let center = CGPoint(x: labelRect.midX, y: labelRect.midY)
@@ -724,7 +729,7 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
         } else {
             nodesByTarget[key] = list
         }
-        return (true, platterRect, otherPlatterRects, key, removedLabelIDs)
+        return (true, platterRect, platterOwnerPID, otherPlatterRects, key, removedLabelIDs)
     }
 
     /// Strictly target-scoped atomic removal of a `.platter` drawing and its unshared contained `.label` drawings.
@@ -732,17 +737,18 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
     public func removePlatterAndContainedLabels(id rawID: String, target: Target) -> (
         removed: Bool,
         platterRect: CGRect?,
+        platterOwnerPID: pid_t?,
         otherPlatterRects: [CGRect],
         target: Target?,
         removedLabelIDs: [String]
     ) {
         let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty else {
-            return (false, nil, [], nil, [])
+            return (false, nil, nil, [], nil, [])
         }
         return lock.withLock {
             let resolved = resolveTargetLocked(target)
-            return removePlatterLocked(normalizedID: normalized, from: resolved) ?? (false, nil, [], nil, [])
+            return removePlatterLocked(normalizedID: normalized, from: resolved) ?? (false, nil, nil, [], nil, [])
         }
     }
 
@@ -752,13 +758,14 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
     public func removePlatterAndContainedLabels(id rawID: String) -> (
         removed: Bool,
         platterRect: CGRect?,
+        platterOwnerPID: pid_t?,
         otherPlatterRects: [CGRect],
         target: Target?,
         removedLabelIDs: [String]
     ) {
         let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty else {
-            return (false, nil, [], nil, [])
+            return (false, nil, nil, [], nil, [])
         }
         return lock.withLock {
             let activeTarget = resolveTargetLocked(.desktop)
@@ -770,7 +777,7 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
                     return result
                 }
             }
-            return (false, nil, [], nil, [])
+            return (false, nil, nil, [], nil, [])
         }
     }
 

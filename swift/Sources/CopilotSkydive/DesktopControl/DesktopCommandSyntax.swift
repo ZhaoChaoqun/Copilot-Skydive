@@ -1985,27 +1985,40 @@ public enum DesktopCommandSyntax {
             )
 
         case .annotationsClear:
-            let rawID = (obj["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let rawCanvas = ((obj["canvas"] as? String) ?? (obj["canvas_id"] as? String) ?? (obj["canvasID"] as? String))?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let clearSyntaxError = DesktopControlError.invalidCommandArgument("Use clear or clear id NAME [canvas CID].")
+
             let normalizedID: String?
-            if let rawID, !rawID.isEmpty {
-                guard isValidDrawingID(rawID) else {
-                    throw DesktopControlError.invalidCommandArgument("Use clear or clear id NAME [canvas CID].")
+            if let rawVal = obj["id"] {
+                guard let str = rawVal as? String else {
+                    throw clearSyntaxError
                 }
-                normalizedID = rawID.lowercased()
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, isValidDrawingID(trimmed) else {
+                    throw clearSyntaxError
+                }
+                normalizedID = trimmed.lowercased()
             } else {
                 normalizedID = nil
             }
-            let normalizedCanvas: String?
-            if let rawCanvas, !rawCanvas.isEmpty {
-                guard isValidDrawingID(rawCanvas) else {
-                    throw DesktopControlError.invalidCommandArgument("Use clear or clear id NAME [canvas CID].")
+
+            var normalizedCanvas: String? = nil
+            for key in ["canvas", "canvas_id", "canvasID"] {
+                if let rawVal = obj[key] {
+                    guard let str = rawVal as? String else {
+                        throw clearSyntaxError
+                    }
+                    let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty, isValidDrawingID(trimmed) else {
+                        throw clearSyntaxError
+                    }
+                    let lower = trimmed.lowercased()
+                    if let existing = normalizedCanvas, existing != lower {
+                        throw clearSyntaxError
+                    }
+                    normalizedCanvas = lower
                 }
-                normalizedCanvas = rawCanvas.lowercased()
-            } else {
-                normalizedCanvas = nil
             }
+
             if normalizedID != nil || normalizedCanvas != nil {
                 return SkydiveAppEvent.Command(
                     kind: .annotationsClear,

@@ -497,13 +497,14 @@ public final class InkLayer: @unchecked Sendable {
     }
 
     /// Removes any ink stroke matching a synced `DrawnShape` ID (`ink_<8-char-uuid-prefix>`) or full stroke UUID.
-    /// Searches the active display first, then falls back to other displays if no match exists on the active display.
+    /// When `desktopOnly == true`, skips canvas-scoped strokes and only searches the active display.
     @discardableResult
-    public func removeStroke(matchingSyncID syncID: String) -> Bool {
+    public func removeStroke(matchingSyncID syncID: String, desktopOnly: Bool = false) -> Bool {
         let normalized = syncID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty, !normalized.hasPrefix("ink_text_") else { return false }
         return lock.withLock {
             func matches(_ stroke: InkStroke) -> Bool {
+                if desktopOnly && stroke.targetCanvasID != nil { return false }
                 let uuidLower = stroke.id.uuidString.lowercased()
                 return "ink_\(uuidLower.prefix(8))" == normalized || uuidLower == normalized
             }
@@ -532,6 +533,7 @@ public final class InkLayer: @unchecked Sendable {
             if removeFromDisplay(_activeDisplayID) {
                 return true
             }
+            guard !desktopOnly else { return false }
             var removedAny = false
             for displayID in Array(statesByDisplay.keys) where displayID != _activeDisplayID {
                 if removeFromDisplay(displayID) {
@@ -668,9 +670,10 @@ public final class InkLayer: @unchecked Sendable {
     }
 
     /// Removes any `ink text1` entry matching a synced `FloatingLabel` ID (`ink_text_<8-char-uuid-prefix>`).
-    /// Searches the active display first, then falls back to other displays if no match exists on the active display.
+    /// When `desktopOnly == true`, only removes desktop-scoped entries on the active display so desktop
+    /// hover-× dismissal never removes a canvas-scoped or other-display pill.
     @discardableResult
-    public func removeText(matchingSyncID syncID: String) -> Bool {
+    public func removeText(matchingSyncID syncID: String, desktopOnly: Bool = false) -> Bool {
         let normalized = syncID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard normalized.hasPrefix("ink_text_") else { return false }
         return lock.withLock {
@@ -678,6 +681,7 @@ public final class InkLayer: @unchecked Sendable {
                 guard var state = statesByDisplay[displayID] else { return false }
                 let before = state.texts.count
                 state.texts.removeAll { entry in
+                    if desktopOnly && entry.targetCanvasID != nil { return false }
                     let matched = "ink_text_\(entry.id.uuidString.prefix(8).lowercased())" == normalized
                     if matched {
                         stashedTextsByStreamingID[displayID]?.removeValue(forKey: entry.id)
@@ -691,6 +695,7 @@ public final class InkLayer: @unchecked Sendable {
             if removeFromDisplay(_activeDisplayID) {
                 return true
             }
+            guard !desktopOnly else { return false }
             var removedAny = false
             for displayID in Array(statesByDisplay.keys) where displayID != _activeDisplayID {
                 if removeFromDisplay(displayID) {

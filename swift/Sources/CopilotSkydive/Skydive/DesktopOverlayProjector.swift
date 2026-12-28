@@ -11,14 +11,16 @@ extension DesktopSession {
     internal func wireOverlayAppStateCallbacks() {
         state.onFloatingLabelDismissed = { [weak self] labelID in
             guard let self else { return }
-            if self.inkLayer.removeText(matchingSyncID: labelID) {
+            if self.inkLayer.removeText(matchingSyncID: labelID, desktopOnly: true) {
                 if let active = self.replyState.activeStreamingInkText,
                    "ink_text_\(active.id.uuidString.prefix(8).lowercased())" == labelID.lowercased() {
                     self.replyState.activeStreamingInkText = nil
                     self.replyState.dismissedStreamingText1 = true
                 }
             } else {
-                _ = self.drawingOverlay.removeDrawing(id: labelID)
+                // Strictly desktop-scoped so a stale desktop hover-× dismissal can never fall through
+                // and delete a standalone floating canvas drawing that shares the same ID.
+                _ = self.drawingOverlay.removeDrawing(id: labelID, target: .desktop)
             }
             self.syncFaceTrackingAnchors()
         }
@@ -185,6 +187,24 @@ extension DesktopSession {
 
     internal func handleDrawingCommand(_ command: SkydiveAppEvent.Command) throws -> String {
         try Task.checkCancellation()
+
+        // Fail-closed defense-in-depth for `.annotationsClear`: an explicitly supplied empty/invalid
+        // `id` or `canvasID` must NEVER silently degrade to a full desktop or full canvas clear.
+        if command.kind == .annotationsClear, let placement = command.placement {
+            if let rawID = placement.id {
+                let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, DesktopCommandSyntax.isValidDrawingID(trimmed) else {
+                    throw DesktopControlError.invalidCommandArgument("Use clear or clear id NAME [canvas CID].")
+                }
+            }
+            if let rawCanvas = placement.canvasID {
+                let trimmed = rawCanvas.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, DesktopCommandSyntax.isValidDrawingID(trimmed) else {
+                    throw DesktopControlError.invalidCommandArgument("Use clear or clear id NAME [canvas CID].")
+                }
+            }
+        }
+
         let targetCanvasID: String? = {
             guard let raw = command.placement?.canvasID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                   !raw.isEmpty else {
@@ -206,8 +226,9 @@ extension DesktopSession {
                     if result.removed {
                         removedAny = true
                         if let platterRect = result.platterRect {
-                            removeInkTextsEnclosedByPlatter(
+                            _ = removeInkTextsEnclosedByPlatter(
                                 platterRect: platterRect,
+                                platterOwnerPID: result.platterOwnerPID ?? (target.isDesktopTarget ? resolveDesktopAttachmentPID() : nil),
                                 otherPlatterRects: result.otherPlatterRects,
                                 target: result.target ?? target
                             )
@@ -240,14 +261,7 @@ extension DesktopSession {
                     }
                     if !removedInkTexts.isEmpty || !removedInkStrokes.isEmpty {
                         removedAny = true
-                        for entry in removedInkTexts {
-                            resolvedInkTextContrastByID.removeValue(forKey: entry.id)
-                            inkTextAttachedPIDByID.removeValue(forKey: entry.id)
-                            if replyState.activeStreamingInkText?.id == entry.id {
-                                replyState.activeStreamingInkText = nil
-                                replyState.dismissedStreamingText1 = true
-                            }
-                        }
+                        cleanupRemovedInkTextCaches(removedInkTexts)
                     }
                 }
 
@@ -283,17 +297,58 @@ extension DesktopSession {
 
         let ownerPID: pid_t? = target.isDesktopTarget ? resolveDesktopAttachmentPID() : nil
         let summary = try drawingOverlay.apply(command: command, target: target, ownerPID: ownerPID)
+
+        // Enforce a single consistent ID namespace per scope (`desktop` vs `canvas CID`) on creation:
+        // creating a drawing with explicit `id <NAME>` replaces any prior named ink item with the same ID in that scope.
+        if let explicitID = command.placement?.id?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !explicitID.isEmpty {
+            let displacedTexts: [InkText]
+            if let cid = targetCanvasID {
+                displacedTexts = inkLayer.removeText(named: explicitID, canvasID: cid)
+                _ = inkLayer.removeStrokes(named: explicitID, canvasID: cid)
+            } else {
+                let dispID = currentEffectiveDisplayID()
+                displacedTexts = inkLayer.removeText(
+                    named: explicitID,
+                    forDisplay: dispID,
+                    canvasID: nil,
+                    ownerPID: ownerPID
+                )
+                _ = inkLayer.removeStrokes(
+                    named: explicitID,
+                    forDisplay: dispID,
+                    canvasID: nil,
+                    ownerPID: ownerPID
+                )
+            }
+            cleanupRemovedInkTextCaches(displacedTexts)
+        }
+
         syncDrawingOverlayToAppState()
         return summary
     }
 
+    private func cleanupRemovedInkTextCaches(_ removedTexts: [InkText]) {
+        for entry in removedTexts {
+            resolvedInkTextContrastByID.removeValue(forKey: entry.id)
+            inkTextAttachedPIDByID.removeValue(forKey: entry.id)
+            if replyState.activeStreamingInkText?.id == entry.id {
+                replyState.activeStreamingInkText = nil
+                replyState.dismissedStreamingText1 = true
+            }
+        }
+    }
+
+    @discardableResult
     private func removeInkTextsEnclosedByPlatter(
         platterRect: CGRect,
+        platterOwnerPID: pid_t?,
         otherPlatterRects: [CGRect],
         target: DesktopDrawingOverlay.Target
-    ) {
+    ) -> [InkText] {
         let expandedPlatter = platterRect.insetBy(dx: -4, dy: -4)
         let pictureSize = inkLayer.pictureSize
+        let effectivePlatterPID: pid_t? = (platterOwnerPID ?? 0) > 0 ? platterOwnerPID : nil
         let removedInkTexts: [InkText]
         switch target {
         case .desktop, .display:
@@ -303,6 +358,11 @@ extension DesktopSession {
             }()
             removedInkTexts = inkLayer.clearTexts(forDisplay: targetDisplayID, allDisplays: false) { entry in
                 guard entry.targetCanvasID == nil else { return true }
+                // Cross-app isolation: when both the platter (or active app) and the ink pill carry
+                // a pinned `ownerPID`, never cascade-delete another app's hidden persistent pill.
+                if let entryPID = entry.ownerPID, let pPID = effectivePlatterPID, entryPID != pPID {
+                    return true
+                }
                 let bounds = entry.estimatedPictureBounds(in: pictureSize)
                 let center = CGPoint(x: bounds.midX, y: bounds.midY)
                 let insideRemoved = expandedPlatter.contains(entry.anchor) || expandedPlatter.contains(center)
@@ -326,14 +386,8 @@ extension DesktopSession {
                 }
             }
         }
-        for entry in removedInkTexts {
-            resolvedInkTextContrastByID.removeValue(forKey: entry.id)
-            inkTextAttachedPIDByID.removeValue(forKey: entry.id)
-            if replyState.activeStreamingInkText?.id == entry.id {
-                replyState.activeStreamingInkText = nil
-                replyState.dismissedStreamingText1 = true
-            }
-        }
+        cleanupRemovedInkTextCaches(removedInkTexts)
+        return removedInkTexts
     }
 
     internal nonisolated func currentEffectiveDisplayID() -> CGDirectDisplayID {
@@ -527,22 +581,49 @@ extension DesktopSession {
         let streamingID = consumeFinalizingStreamingInkTextID()
         let ownerPID: pid_t? = (targetCanvasID == nil) ? resolveDesktopAttachmentPID() : nil
         defer { syncInkLayerToAppState() }
+        let output: String
         if ink.tool == .text1, let streamingID {
-            return try inkLayer.finalizeStreamingText1(
+            output = try inkLayer.finalizeStreamingText1(
                 id: streamingID,
                 command: ink,
                 canvasFrames: canvasFrames,
                 targetCanvasID: targetCanvasID,
                 ownerPID: ownerPID
             )
+        } else {
+            output = try inkLayer.execute(
+                ink,
+                canvasFrames: canvasFrames,
+                targetCanvasID: targetCanvasID,
+                ownerPID: ownerPID,
+                resolvePasteCanvasID: resolvePasteCanvasID
+            )
         }
-        return try inkLayer.execute(
-            ink,
-            canvasFrames: canvasFrames,
-            targetCanvasID: targetCanvasID,
-            ownerPID: ownerPID,
-            resolvePasteCanvasID: resolvePasteCanvasID
-        )
+
+        // Enforce a single consistent ID namespace per scope (`desktop` vs `canvas CID`) on creation:
+        // creating a named `ink text1` or named `ink pen` replaces any prior cross-kind item sharing `id` in that scope.
+        if let explicitID = ink.id?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !explicitID.isEmpty {
+            let scopeTarget: DesktopDrawingOverlay.Target = targetCanvasID.map { .canvas($0) } ?? .desktop
+            _ = drawingOverlay.removeDrawing(id: explicitID, target: scopeTarget)
+            if ink.tool == .text1 {
+                _ = inkLayer.removeStrokes(
+                    named: explicitID,
+                    forDisplay: targetCanvasID == nil ? activeDisplayID : nil,
+                    canvasID: targetCanvasID,
+                    ownerPID: ownerPID
+                )
+            } else if ink.tool.isPen {
+                let displacedTexts = inkLayer.removeText(
+                    named: explicitID,
+                    forDisplay: targetCanvasID == nil ? activeDisplayID : nil,
+                    canvasID: targetCanvasID,
+                    ownerPID: ownerPID
+                )
+                cleanupRemovedInkTextCaches(displacedTexts)
+            }
+        }
+        return output
     }
 
     @discardableResult
@@ -604,40 +685,20 @@ extension DesktopSession {
     // MARK: - Canonical Overlay / Canvas / Ink -> AppState HUD Projection
 
     internal func handleGlassPlatterDismissed(platterID: String) {
-        let result = drawingOverlay.removePlatterAndContainedLabels(id: platterID)
+        let result = drawingOverlay.removePlatterAndContainedLabels(id: platterID, target: .desktop)
         var removedAny = result.removed
 
         if let platterRect = result.platterRect,
            let target = result.target,
            target.isDesktopTarget {
-            let targetDisplayID: CGDirectDisplayID = {
-                if case .display(let id) = target { return id }
-                return 0
-            }()
-            let expandedPlatter = platterRect.insetBy(dx: -4, dy: -4)
-            let pictureSize = inkLayer.pictureSize
-            let removedInkTexts = inkLayer.clearTexts(forDisplay: targetDisplayID, allDisplays: false) { entry in
-                guard entry.targetCanvasID == nil else { return true }
-                let bounds = entry.estimatedPictureBounds(in: pictureSize)
-                let center = CGPoint(x: bounds.midX, y: bounds.midY)
-                let insideRemoved = expandedPlatter.contains(entry.anchor) || expandedPlatter.contains(center)
-                guard insideRemoved else { return true }
-                let enclosedByOther = result.otherPlatterRects.contains { other in
-                    let expandedOther = other.insetBy(dx: -4, dy: -4)
-                    return expandedOther.contains(entry.anchor) || expandedOther.contains(center)
-                }
-                return enclosedByOther
-            }
+            let removedInkTexts = removeInkTextsEnclosedByPlatter(
+                platterRect: platterRect,
+                platterOwnerPID: result.platterOwnerPID ?? resolveDesktopAttachmentPID(),
+                otherPlatterRects: result.otherPlatterRects,
+                target: target
+            )
             if !removedInkTexts.isEmpty {
                 removedAny = true
-                for entry in removedInkTexts {
-                    resolvedInkTextContrastByID.removeValue(forKey: entry.id)
-                    inkTextAttachedPIDByID.removeValue(forKey: entry.id)
-                    if replyState.activeStreamingInkText?.id == entry.id {
-                        replyState.activeStreamingInkText = nil
-                        replyState.dismissedStreamingText1 = true
-                    }
-                }
             }
         }
 
@@ -653,14 +714,14 @@ extension DesktopSession {
             let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !normalized.isEmpty else { continue }
             if normalized.hasPrefix("ink_") && !normalized.hasPrefix("ink_text_") {
-                if inkLayer.removeStroke(matchingSyncID: normalized) {
+                if inkLayer.removeStroke(matchingSyncID: normalized, desktopOnly: true) {
                     removedFromCanonical = true
                     continue
                 }
             }
-            if drawingOverlay.removeDrawing(id: normalized) {
+            if drawingOverlay.removeDrawing(id: normalized, target: .desktop) {
                 removedFromCanonical = true
-            } else if inkLayer.removeStroke(matchingSyncID: normalized) {
+            } else if inkLayer.removeStroke(matchingSyncID: normalized, desktopOnly: true) {
                 removedFromCanonical = true
             }
         }
@@ -1202,7 +1263,8 @@ extension DesktopSession {
 
         var descriptors: [FaceTrackedAnchorDescriptor] = []
         let inkUUIDBySyncID: [String: UUID] = Dictionary(
-            uniqueKeysWithValues: inkLayer.texts.map { ($0.syncID, $0.id) }
+            inkLayer.texts.map { ($0.syncID, $0.id) },
+            uniquingKeysWith: { _, latest in latest }
         )
 
         for label in state.visibleDesktopLabels where label.trackFace {
@@ -1229,6 +1291,12 @@ extension DesktopSession {
             let sb = shape.screenBounds
             let normX = (sb.midX - screenBounds.minX) / screenW
             let normY = (sb.midY - screenBounds.minY) / screenH
+            let normBounds = CGRect(
+                x: (sb.minX - screenBounds.minX) / screenW,
+                y: (sb.minY - screenBounds.minY) / screenH,
+                width: sb.width / screenW,
+                height: sb.height / screenH
+            )
             let targetKind: FaceTrackedAnchorDescriptor.TargetKind
             if Self.isInkStrokeShape(shape), let sid = shape.shapeID {
                 targetKind = .inkStroke(sid)
@@ -1240,6 +1308,7 @@ extension DesktopSession {
                 displayID: dispID,
                 ownerPID: shape.attachedAppPID,
                 baseNormPoint: CGPoint(x: normX, y: normY),
+                normBounds: normBounds,
                 kind: targetKind
             ))
         }
@@ -1266,6 +1335,10 @@ extension DesktopSession {
         let scaleY = CGFloat(max(1e-6, space.scaleY))
         let picW = CGFloat(max(1.0, space.frameWidth))
         let picH = CGFloat(max(1.0, space.frameHeight))
+        let minLabelPicX = CGFloat(FaceAnchorMatcher.minNormX) * picW
+        let maxLabelPicX = CGFloat(FaceAnchorMatcher.maxNormX) * picW
+        let minLabelPicY = CGFloat(FaceAnchorMatcher.minNormY) * picH
+        let maxLabelPicY = CGFloat(FaceAnchorMatcher.maxNormY) * picH
         let screenW = max(1.0, space.screenBounds.width)
         let screenH = max(1.0, space.screenBounds.height)
 
@@ -1286,8 +1359,8 @@ extension DesktopSession {
             case .inkText(let uuid):
                 let syncID = "ink_text_\(uuid.uuidString.prefix(8).lowercased())"
                 if let entry = inkLayer.texts.first(where: { $0.id == uuid }) {
-                    let nextX = min(picW, max(0, entry.anchor.x + picDX))
-                    let nextY = min(picH, max(0, entry.anchor.y + picDY))
+                    let nextX = min(maxLabelPicX, max(minLabelPicX, entry.anchor.x + picDX))
+                    let nextY = min(maxLabelPicY, max(minLabelPicY, entry.anchor.y + picDY))
                     let actual = CGPoint(x: nextX - entry.anchor.x, y: nextY - entry.anchor.y)
                     if inkLayer.updateTextAnchor(matchingSyncID: syncID, anchor: CGPoint(x: nextX, y: nextY)) {
                         appliedPicDelta = actual
@@ -1296,8 +1369,8 @@ extension DesktopSession {
             case .drawingLabel(let labelID):
                 if let drawing = drawingOverlay.allDrawings(for: .desktop).first(where: { $0.id == labelID }),
                    let oldOrigin = drawing.rect?.origin ?? drawing.points.first {
-                    let nextX = min(picW, max(0, oldOrigin.x + picDX))
-                    let nextY = min(picH, max(0, oldOrigin.y + picDY))
+                    let nextX = min(maxLabelPicX, max(minLabelPicX, oldOrigin.x + picDX))
+                    let nextY = min(maxLabelPicY, max(minLabelPicY, oldOrigin.y + picDY))
                     let actual = CGPoint(x: nextX - oldOrigin.x, y: nextY - oldOrigin.y)
                     if drawingOverlay.updateLabelOrigin(id: labelID, origin: CGPoint(x: nextX, y: nextY)) {
                         appliedPicDelta = actual
@@ -1322,6 +1395,7 @@ extension DesktopSession {
                 let appliedNorm = CGPoint(x: appliedScreen.width / screenW, y: appliedScreen.height / screenH)
                 _ = faceAnchorTracker.rebaseAnchor(
                     anchorID: st.anchorID,
+                    anchorKey: st.anchorKey,
                     appliedNormDelta: appliedNorm,
                     appliedScreenDelta: appliedScreen
                 )

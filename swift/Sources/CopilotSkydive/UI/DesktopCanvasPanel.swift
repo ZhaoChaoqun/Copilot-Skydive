@@ -132,6 +132,18 @@ public final class DesktopCanvasPanelController {
         inkCloseController.dismiss(target)
     }
 
+    internal var activeInkCloseTargetForTesting: InkCloseTarget? {
+        inkCloseController.activeTargetForTesting
+    }
+
+    internal func setInkCloseTargetForTesting(_ target: InkCloseTarget?) {
+        inkCloseController.setActiveTargetForTesting(target)
+    }
+
+    internal func syncInkCloseMonitorForTesting() {
+        inkCloseController.syncMonitor()
+    }
+
     private static var canvasLevel: NSWindow.Level {
         resolveOverlayWindowLevel(NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue - 1))
     }

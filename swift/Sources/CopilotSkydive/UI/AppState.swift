@@ -971,11 +971,14 @@ public final class AppState: ObservableObject {
     }
 
     @discardableResult
-    public func removeFloatingLabel(id rawID: String) -> Bool {
+    public func removeFloatingLabel(id rawID: String, desktopOnly: Bool = false) -> Bool {
         let normalizedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalizedID.isEmpty else { return false }
         let before = floatingLabels.count
-        floatingLabels.removeAll { $0.id == normalizedID }
+        floatingLabels.removeAll { label in
+            guard label.id == normalizedID else { return false }
+            return !desktopOnly || label.canvasID == nil
+        }
         return floatingLabels.count != before
     }
 

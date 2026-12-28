@@ -1112,4 +1112,472 @@ final class SelectiveClearAndFaceTrackingTests: XCTestCase {
         XCTAssertFalse(session.inkLayer.texts(forDisplay: displayID).contains(where: { $0.name == "note1" }))
         XCTAssertTrue(session.inkLayer.texts(forDisplay: displayID).contains(where: { $0.name == "ethan" }), "Desktop pill survives canvas selective clear")
     }
+
+    // MARK: - Round-1 Review Regressions (P1 #1..#5, Grok #7, Gemini #8 & P2 Geometry/Occlusion)
+
+    func testCrossDisplayDuplicateAnchorIDDoesNotCrashAndTwoFaceDisplayIsolationHolds() {
+        let display1: CGDirectDisplayID = 701
+        let display2: CGDirectDisplayID = 702
+        let geom1 = DisplayGeometry(
+            displayID: display1, originX: 0, originY: 0,
+            screenWidth: 1280, screenHeight: 720, imageWidth: 1280, imageHeight: 720, backingScaleFactor: 2.0
+        )
+        let geom2 = DisplayGeometry(
+            displayID: display2, originX: 1280, originY: 0,
+            screenWidth: 2560, screenHeight: 1440, imageWidth: 1280, imageHeight: 720, backingScaleFactor: 2.0
+        )
+        let tracker = FaceAnchorTracker(
+            faceDetector: { _ in [] },
+            streamControl: { _, _, _, _ in },
+            nowProvider: { 10.0 }
+        )
+        tracker.updateDisplayGeometry(geom1)
+        tracker.updateDisplayGeometry(geom2)
+
+        // Two displays both submit anchors with identical IDs (`ring`, `tag`) plus a duplicate descriptor:
+        // must never fatal-error in `Dictionary(uniqueKeysWithValues:)`.
+        let descriptors: [FaceTrackedAnchorDescriptor] = [
+            FaceTrackedAnchorDescriptor(anchorID: "ring", displayID: display1, baseNormPoint: CGPoint(x: 0.25, y: 0.25), kind: .drawingShape("ring")),
+            FaceTrackedAnchorDescriptor(anchorID: "tag", displayID: display1, baseNormPoint: CGPoint(x: 0.75, y: 0.25), kind: .drawingLabel("tag")),
+            FaceTrackedAnchorDescriptor(anchorID: "ring", displayID: display2, baseNormPoint: CGPoint(x: 0.25, y: 0.25), kind: .drawingShape("ring")),
+            FaceTrackedAnchorDescriptor(anchorID: "tag", displayID: display2, baseNormPoint: CGPoint(x: 0.75, y: 0.25), kind: .drawingLabel("tag")),
+            FaceTrackedAnchorDescriptor(anchorID: "ring", displayID: display2, baseNormPoint: CGPoint(x: 0.26, y: 0.25), kind: .drawingShape("ring")),
+        ]
+        tracker.reconcileAnchors(descriptors, geometry: geom1)
+        XCTAssertEqual(tracker.activeAnchorCount, 4, "Composite key preserves all 4 cross-display anchors and deduplicates identical descriptor")
+
+        let d1FaceL0 = DetectedFaceObservation(visionBoundingBox: CGRect(x: 0.15, y: 0.50, width: 0.20, height: 0.20))
+        let d1FaceR0 = DetectedFaceObservation(visionBoundingBox: CGRect(x: 0.65, y: 0.50, width: 0.20, height: 0.20))
+        let d1FaceL1 = DetectedFaceObservation(visionBoundingBox: CGRect(x: 0.23, y: 0.50, width: 0.20, height: 0.20))
+        let d1FaceR1 = DetectedFaceObservation(visionBoundingBox: CGRect(x: 0.57, y: 0.50, width: 0.20, height: 0.20))
+
+        _ = tracker.processDetectedFaces([d1FaceL0, d1FaceR0], displayID: display1, geometry: geom1, at: 10.0)
+        _ = tracker.processDetectedFaces([d1FaceL1, d1FaceR1], displayID: display1, geometry: geom1, at: 10.033)
+
+        let states = tracker.currentTrackStates()
+        let d1Ring = states.first(where: { $0.displayID == display1 && $0.anchorID == "ring" })
+        let d1Tag = states.first(where: { $0.displayID == display1 && $0.anchorID == "tag" })
+        let d2Ring = states.first(where: { $0.displayID == display2 && $0.anchorID == "ring" })
+        let d2Tag = states.first(where: { $0.displayID == display2 && $0.anchorID == "tag" })
+
+        XCTAssertGreaterThan(d1Ring?.publishedOffset.width ?? 0, 20.0, "Display 1 ring must track Display 1 left face")
+        XCTAssertLessThan(d1Tag?.publishedOffset.width ?? 0, -20.0, "Display 1 tag must track Display 1 right face")
+        XCTAssertEqual(d2Ring?.publishedOffset, .zero, "Display 2 ring must remain untouched by Display 1 frames")
+        XCTAssertEqual(d2Tag?.publishedOffset, .zero, "Display 2 tag must remain untouched by Display 1 frames")
+        XCTAssertEqual(tracker.currentOffsets()["ring"], d1Ring?.publishedOffset)
+    }
+
+    func testCrossEpochStaleVisionCallbackIgnoredAcrossStopAndRestart() async throws {
+        let displayID: CGDirectDisplayID = 701
+        let geom = DisplayGeometry(
+            displayID: displayID, originX: 0, originY: 0,
+            screenWidth: 1280, screenHeight: 720, imageWidth: 1280, imageHeight: 720, backingScaleFactor: 2.0
+        )
+
+        let callNumber = SCFTLockedBox<Int>(0)
+        let enteredA = DispatchSemaphore(value: 0)
+        let releaseA = DispatchSemaphore(value: 0)
+        let faceStaleA = DetectedFaceObservation(visionBoundingBox: CGRect(x: 0.35, y: 0.50, width: 0.20, height: 0.20))
+        let faceFreshB = DetectedFaceObservation(visionBoundingBox: CGRect(x: 0.20, y: 0.50, width: 0.20, height: 0.20))
+
+        let tracker = FaceAnchorTracker(
+            faceDetector: { _ in
+                let idx = callNumber.mutate { val -> Int in
+                    val += 1
+                    return val
+                }
+                if idx == 1 {
+                    enteredA.signal()
+                    _ = releaseA.wait(timeout: .now() + 2.0)
+                    return [faceStaleA]
+                }
+                return [faceFreshB]
+            },
+            streamControl: { _, _, _, _ in },
+            nowProvider: { 20.0 }
+        )
+
+        let anchor = FaceTrackedAnchorDescriptor(
+            anchorID: "ethan",
+            displayID: displayID,
+            baseNormPoint: CGPoint(x: 0.30, y: 0.25),
+            kind: .drawingLabel("ethan")
+        )
+        tracker.reconcileAnchors([anchor], geometry: geom)
+        _ = tracker.processDetectedFaces([faceFreshB], displayID: displayID, geometry: geom, at: 20.0)
+
+        let pb = try makeSyntheticPixelBuffer()
+        // Dispatch Vision request A under epoch 1 and pause it mid-flight.
+        tracker.processIncomingPixelBuffer(pb, displayID: displayID, at: 20.033)
+        XCTAssertEqual(enteredA.wait(timeout: .now() + 1.0), .success)
+
+        // Stop -> restart into a fresh epoch and dispatch Vision request B while A is still paused.
+        tracker.stop()
+        tracker.reconcileAnchors([anchor], geometry: geom)
+        tracker.processIncomingPixelBuffer(pb, displayID: displayID, at: 20.066)
+
+        // Release stale request A: it must NOT clear B's token or apply stale faceStaleA offsets!
+        releaseA.signal()
+        let bothProcessed = await waitUntil { tracker.processedVisionFrameCount == 2 }
+        XCTAssertTrue(bothProcessed)
+
+        let finalState = try XCTUnwrap(tracker.currentTrackStates().first)
+        XCTAssertEqual(finalState.lockedFaceCenter?.x ?? 0, 0.30, accuracy: 0.001, "Stale epoch-1 Vision result must never overwrite epoch-2 state")
+        XCTAssertEqual(finalState.publishedOffset, .zero)
+    }
+
+    @MainActor
+    func testMalformedJSONClearSelectorsRejectedWithoutClearingDesktopOrCanvas() async throws {
+        let displayID: CGDirectDisplayID = 701
+        let (state, session, _, cleanup) = try makeSession(displayID: displayID)
+        defer { cleanup() }
+
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine(#"canvas open id board title "Board" 40,40,360,260"#, pictureBounds: pictureBounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("box 60,60,180,140 cyan id c_box canvas board", pictureBounds: pictureBounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("box 500,120,640,220 red id d_box", pictureBounds: pictureBounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink pen pink 5 520,300 660,360", pictureBounds: pictureBounds)
+        )
+        session.syncDrawingOverlayToAppStateForTesting()
+
+        let malformedPayloads = [
+            #"{"command":"clear","id":42}"#,
+            #"{"command":"clear","id":""}"#,
+            #"{"command":"clear","id":"   "}"#,
+            #"{"command":"clear","id":null}"#,
+            #"{"command":"clear","canvas":99}"#,
+            #"{"command":"clear","canvas":"  "}"#,
+            #"{"command":"clear","id":"d_box","canvas":"bad canvas!"}"#,
+            #"{"command":"annotations.clear","id":123}"#,
+        ]
+        for payload in malformedPayloads {
+            XCTAssertThrowsError(
+                try DesktopCommandSyntax.parseAppActionJSON(Data(payload.utf8), pictureBounds: pictureBounds),
+                "Malformed selector payload '\(payload)' must fail closed and throw"
+            )
+        }
+
+        // Defense-in-depth at executor layer: programmatic whitespace `Placement(id: "   ")` must also throw and clear nothing.
+        let badProgrammatic = SkydiveAppEvent.Command(
+            kind: .annotationsClear,
+            placement: SkydiveAppEvent.Placement(id: "   ")
+        )
+        do {
+            _ = try await session.executeCommandForTesting(badProgrammatic)
+            XCTFail("Executor must reject whitespace-only clear selector")
+        } catch {
+            // Expected fail-closed error.
+        }
+
+        XCTAssertTrue(state.drawnShapes.contains(where: { $0.shapeID == "d_box" }))
+        XCTAssertEqual(session.inkLayer.strokes(forDisplay: displayID).count, 1)
+        XCTAssertEqual(session.drawingOverlay.allDrawings(for: .canvas("board")).map(\.id), ["c_box"])
+    }
+
+    @MainActor
+    func testCrossPIDPlatterClearPreservesOtherAppsHiddenPillAndSingleIDNamespaceReplacesAcrossKinds() async throws {
+        let displayID: CGDirectDisplayID = 701
+        let frontmostBox = SCFTLockedBox<(name: String, bundleID: String, pid: pid_t)>(("AppA", "com.example.appa", 5100))
+        let (state, session, _, cleanup) = try makeSession(displayID: displayID, frontmostBox: frontmostBox)
+        defer { cleanup() }
+
+        // App A (pid 5100) places a persistent named pill inside (500..760, 200..380).
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 18 540,260 id app_a_pill:Hidden AppA Pill", pictureBounds: pictureBounds)
+        )
+        XCTAssertEqual(session.inkLayer.texts(forDisplay: displayID).first?.ownerPID, 5100)
+
+        // Switch to App B (pid 9999), create overlapping platter + App B pill, and selectively clear platter.
+        frontmostBox.value = ("AppB", "com.example.appb", 9999)
+        state.activeExternalAppPID = 9999
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("platter 500,200,760,380 id app_b_platter", pictureBounds: pictureBounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 16 540,300 id app_b_pill:AppB Pill", pictureBounds: pictureBounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("clear id app_b_platter", pictureBounds: pictureBounds)
+        )
+
+        XCTAssertFalse(session.inkLayer.texts(forDisplay: displayID).contains(where: { $0.name == "app_b_pill" }), "Same-PID pill inside App B platter must clear")
+        XCTAssertTrue(
+            session.inkLayer.texts(forDisplay: displayID).contains(where: { $0.name == "app_a_pill" && $0.ownerPID == 5100 }),
+            "App B clearing its platter must NEVER cascade-delete App A's hidden persistent pill"
+        )
+
+        // Also test hover-× dismissal path (`handleGlassPlatterDismissed`) protects App A's hidden pill!
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("platter 500,200,760,380 id app_b_platter2", pictureBounds: pictureBounds)
+        )
+        session.handleGlassPlatterDismissed(platterID: "app_b_platter2")
+        XCTAssertTrue(
+            session.inkLayer.texts(forDisplay: displayID).contains(where: { $0.name == "app_a_pill" && $0.ownerPID == 5100 }),
+            "Hover-× dismissal of App B platter must also preserve App A's hidden persistent pill"
+        )
+
+        // Unified single ID namespace per scope on creation: creating `id ring` replaces prior cross-kind `id ring`.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("box 100,100,220,180 red id ring", pictureBounds: pictureBounds)
+        )
+        XCTAssertTrue(session.drawingOverlay.drawings(forDisplay: displayID).contains(where: { $0.id == "ring" }))
+
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 18 120,120 id ring:Ring Text", pictureBounds: pictureBounds)
+        )
+        XCTAssertFalse(
+            session.drawingOverlay.drawings(forDisplay: displayID).contains(where: { $0.id == "ring" }),
+            "Creating `ink text1 ... id ring` must replace prior desktop drawing `id ring` in the same scope"
+        )
+        XCTAssertTrue(session.inkLayer.texts(forDisplay: displayID).contains(where: { $0.name == "ring" }))
+
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("circle 300,300,60 blue id ring", pictureBounds: pictureBounds)
+        )
+        XCTAssertFalse(
+            session.inkLayer.texts(forDisplay: displayID).contains(where: { $0.name == "ring" }),
+            "Creating `circle ... id ring` must replace prior `ink text1 ... id ring` in the same scope"
+        )
+        XCTAssertEqual(session.drawingOverlay.drawings(forDisplay: displayID).filter { $0.id == "ring" }.count, 1)
+    }
+
+    func testRetiredStreamNeverInvokesLiveFrameListener() async throws {
+        let overlays = CaptureVisibleOverlayWindowRegistry()
+        let streamBox = SCFTLockedBox<[SCFTMockCaptureStream]>([])
+        let manager = ScreenCaptureManager(overlays: overlays) { _ in
+            let s = SCFTMockCaptureStream()
+            streamBox.mutate { $0.append(s) }
+            return ScreenCaptureManager.StartedStream(source: s, pixelWidth: 1280, overlays: overlays.snapshot)
+        }
+        defer { manager.stopStream() }
+
+        await manager.requestStream(for: 101)?.value
+        let streamA = try XCTUnwrap(streamBox.value.first)
+
+        let listenerCalls = SCFTLockedBox<Int>(0)
+        manager.setLiveFrameTracking(enabled: true, fps: 30, targetDisplayID: 101) { _, _, _ in
+            listenerCalls.mutate { $0 += 1 }
+        }
+
+        // Switch stream to display 202 so streamA becomes retired.
+        await manager.requestStream(for: 202)?.value
+        let streamB = try XCTUnwrap(streamBox.value.last)
+        XCTAssertTrue(streamA !== streamB)
+
+        let pb = try makeSyntheticPixelBuffer()
+        // Ingesting a late buffer from retired `streamA` must NEVER invoke `liveFrameListener`.
+        manager.ingestLivePixelBuffer(
+            pb,
+            fromStream: streamA,
+            at: 500.0,
+            nowMonotonic: 500.0,
+            thumbnailExtractor: { _ in [UInt8](repeating: 1, count: 640) }
+        )
+        XCTAssertEqual(listenerCalls.value, 0, "Retired stream must NEVER invoke liveFrameListener")
+
+        // Even if `streamA` was active at check 1 and retired mid-thumbnail-extraction before check 2,
+        // the `isCurrentStream` guard outside the lock must suppress the stale listener call.
+        manager.ingestLivePixelBuffer(
+            pb,
+            fromStream: streamB,
+            at: 501.0,
+            nowMonotonic: 501.0,
+            thumbnailExtractor: { _ in
+                manager.stopStream()
+                return [UInt8](repeating: 2, count: 640)
+            }
+        )
+        XCTAssertEqual(listenerCalls.value, 0, "Stream retired mid-frame must NOT invoke stale listener outside the lock")
+    }
+
+    func testEqualAreaCrossingStationaryBottomClampRightFlushBoxClampAndExtendedOcclusionReacquisition() {
+        let displayID: CGDirectDisplayID = 701
+        let geom = DisplayGeometry(
+            displayID: displayID, originX: 0, originY: 0,
+            screenWidth: 1280, screenHeight: 720, imageWidth: 1280, imageHeight: 720, backingScaleFactor: 2.0
+        )
+
+        func faceBox(cx: CGFloat, cy: CGFloat = 0.40, size: CGFloat = 0.20) -> DetectedFaceObservation {
+            DetectedFaceObservation(
+                visionBoundingBox: CGRect(x: cx - size * 0.5, y: (1.0 - cy) - size * 0.5, width: size, height: size)
+            )
+        }
+
+        // 1. Equal-area crossing (both faces identical 0.20 x 0.20 area): velocity prediction + optimal matching keeps IDs intact!
+        var crossStates = [
+            FaceAnchorTrackState(descriptor: FaceTrackedAnchorDescriptor(
+                anchorID: "ethan", displayID: displayID, baseNormPoint: CGPoint(x: 0.30, y: 0.24), kind: .drawingLabel("ethan")
+            )),
+            FaceAnchorTrackState(descriptor: FaceTrackedAnchorDescriptor(
+                anchorID: "michael", displayID: displayID, baseNormPoint: CGPoint(x: 0.70, y: 0.24), kind: .drawingLabel("michael")
+            )),
+        ]
+        let steps: [(t: TimeInterval, eX: CGFloat, mX: CGFloat)] = [
+            (0.000, 0.30, 0.70),
+            (0.033, 0.36, 0.64),
+            (0.066, 0.42, 0.58),
+            (0.100, 0.48, 0.52),
+            (0.133, 0.54, 0.46), // Crossing with IDENTICAL face areas!
+            (0.166, 0.60, 0.40),
+        ]
+        for s in steps {
+            _ = FaceAnchorMatcher.step(
+                states: &crossStates,
+                faces: [faceBox(cx: s.mX, size: 0.20), faceBox(cx: s.eX, size: 0.20)],
+                streamDisplayID: displayID,
+                geometry: geom,
+                at: s.t
+            )
+        }
+        XCTAssertEqual(crossStates[0].lockedFaceCenter?.x ?? 0, 0.60, accuracy: 0.001, "Equal-area Ethan must not swap")
+        XCTAssertEqual(crossStates[1].lockedFaceCenter?.x ?? 0, 0.40, accuracy: 0.001, "Equal-area Michael must not swap")
+
+        // 2. Stationary face near bottom (`y = 0.955`): unified `[0.02, 0.96]` clamp produces ZERO frame-2 jump!
+        var bottomState = [
+            FaceAnchorTrackState(descriptor: FaceTrackedAnchorDescriptor(
+                anchorID: "low_pill", displayID: displayID, baseNormPoint: CGPoint(x: 0.50, y: 0.955), kind: .drawingLabel("low_pill")
+            ))
+        ]
+        let lowFace = faceBox(cx: 0.50, cy: 0.80, size: 0.16)
+        _ = FaceAnchorMatcher.step(states: &bottomState, faces: [lowFace], streamDisplayID: displayID, geometry: geom, at: 1.0)
+        let frame2 = FaceAnchorMatcher.step(states: &bottomState, faces: [lowFace], streamDisplayID: displayID, geometry: geom, at: 1.033)
+        XCTAssertEqual(frame2["low_pill"]?.height ?? 999, 0.0, accuracy: 0.001, "Stationary face near y=0.955 must produce zero artificial vertical jump")
+
+        // 3. Right-flush tracked box (`normBounds.maxX == 1.0`): face moves right +128pt -> published offset clamps strictly <= 0!
+        var flushState = [
+            FaceAnchorTrackState(descriptor: FaceTrackedAnchorDescriptor(
+                anchorID: "right_box",
+                displayID: displayID,
+                baseNormPoint: CGPoint(x: 0.95, y: 0.30),
+                normBounds: CGRect(x: 0.90, y: 0.25, width: 0.10, height: 0.10),
+                kind: .drawingShape("right_box")
+            ))
+        ]
+        _ = FaceAnchorMatcher.step(states: &flushState, faces: [faceBox(cx: 0.80, cy: 0.40)], streamDisplayID: displayID, geometry: geom, at: 2.0)
+        let flushMoved = FaceAnchorMatcher.step(states: &flushState, faces: [faceBox(cx: 0.90, cy: 0.40)], streamDisplayID: displayID, geometry: geom, at: 2.033)
+        XCTAssertLessThanOrEqual(flushMoved["right_box"]?.width ?? 999, 0.001, "Right-flush box must never publish positive offscreen X offset")
+
+        // 4. Extended occlusion (>= 2.5s) releases stale lock and reacquires shifted returning face via 0.42 initial gate!
+        var occState = [
+            FaceAnchorTrackState(descriptor: FaceTrackedAnchorDescriptor(
+                anchorID: "ethan", displayID: displayID, baseNormPoint: CGPoint(x: 0.30, y: 0.25), kind: .drawingLabel("ethan")
+            ))
+        ]
+        _ = FaceAnchorMatcher.step(states: &occState, faces: [faceBox(cx: 0.30, cy: 0.40)], streamDisplayID: displayID, geometry: geom, at: 10.0)
+        XCTAssertNotNil(occState[0].lockedFaceCenter)
+
+        // Occluded for 2.6s (>= 2.5s lockReleaseOcclusionSeconds): lock is released while holding visual position.
+        _ = FaceAnchorMatcher.step(states: &occState, faces: [], streamDisplayID: displayID, geometry: geom, at: 10.5)
+        _ = FaceAnchorMatcher.step(states: &occState, faces: [], streamDisplayID: displayID, geometry: geom, at: 13.1)
+        XCTAssertNil(occState[0].lockedFaceCenter, "Stale lock must release after >= 2.5s occlusion")
+
+        // Returning face shifted +0.30 (exceeds 0.22 tracking gate, within 0.42 initial gate) reacquires cleanly!
+        let reacquired = FaceAnchorMatcher.step(states: &occState, faces: [faceBox(cx: 0.60, cy: 0.40)], streamDisplayID: displayID, geometry: geom, at: 13.2)
+        XCTAssertEqual(occState[0].lockedFaceCenter?.x ?? 0, 0.60, accuracy: 0.001, "Returning face shifted +0.30 must reacquire via 0.42 initial gate")
+        XCTAssertGreaterThan(reacquired["ethan"]?.width ?? 0, 100.0, "Reacquired anchor must glide smoothly toward shifted returning face")
+    }
+
+    @MainActor
+    func testSelectiveClearInvalidatesLiveHoverTargetProtectsCanvasSameIDAndClusterUsesPerMemberOffsets() async throws {
+        let displayID: CGDirectDisplayID = 701
+        let screen = CGRect(x: 0, y: 0, width: 1280, height: 720)
+        let frame = try makeDisplayFrame(displayID: displayID, screenRect: screen)
+        let (state, session, _, cleanup) = try makeSession(
+            displayID: displayID,
+            screenRect: screen,
+            frameBox: SCFTLockedBox(frame)
+        )
+        defer { cleanup() }
+
+        let panel = DesktopCanvasPanelController(state: state)
+        panel.show()
+        defer { panel.hide() }
+
+        // 1. Desktop named `ink text1` `"note"` + another surviving desktop box + canvas `board` label `"note"`.
+        let setup = [
+            #"canvas open id board title "Board" 40,40,360,260"#,
+            "label 80,80 white id note canvas board : Canvas Note",
+            "box 700,120,860,220 red id survivor_box",
+            "ink text1 white 18 500,180 id note:Desktop Note",
+        ]
+        for line in setup {
+            _ = try await session.executeCommandForTesting(
+                try DesktopCommandSyntax.parseCommandLine(line, pictureBounds: pictureBounds)
+            )
+        }
+        session.syncDrawingOverlayToAppStateForTesting()
+
+        let desktopNote = try XCTUnwrap(state.visibleDesktopLabels.first(where: { $0.persistentName == "note" }))
+        panel.setInkCloseTargetForTesting(.label(id: desktopNote.id, bounds: CGRect(x: 500, y: 180, width: 120, height: 30)))
+        XCTAssertNotNil(panel.activeInkCloseTargetForTesting)
+
+        // Running `clear id note` on desktop removes ONLY desktop `note`, immediately invalidates stale hover target
+        // (even though `survivor_box` remains!), and leaves canvas `note` 100% intact.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("clear id note", pictureBounds: pictureBounds)
+        )
+        XCTAssertNil(panel.activeInkCloseTargetForTesting, "Selective clear must immediately invalidate live hover target even when other desktop overlays remain")
+        XCTAssertTrue(session.drawingOverlay.allDrawings(for: .canvas("board")).contains(where: { $0.id == "note" }))
+
+        // Negative control: even a stale desktop dismiss targeting `"note"` must NEVER delete canvas `"note"`.
+        panel.dismissInkCloseTargetForTesting(.label(id: "note", bounds: CGRect(x: 500, y: 180, width: 120, height: 30)))
+        state.onFloatingLabelDismissed?("note")
+        session.syncDrawingOverlayToAppStateForTesting()
+        XCTAssertTrue(
+            session.drawingOverlay.allDrawings(for: .canvas("board")).contains(where: { $0.id == "note" }),
+            "Desktop hover-× dismiss must NEVER fall through and delete a canvas drawing with the same ID"
+        )
+        XCTAssertTrue(state.labels(forCanvas: "board").contains(where: { $0.id == "note" }))
+
+        // 2. Mixed tracked + untracked `inkCluster`: member 0 untracked (`offset = .zero`), member 1 tracked (`+100, +40`).
+        //    Hit-test close-box bounds MUST translate each member by its OWN face offset (not `memberShapes.first`!).
+        let untrackedStroke = DrawnShape(
+            kind: .pen,
+            color: .parse("cyan"),
+            lineWidth: 4,
+            points: [CGPoint(x: 200, y: 200), CGPoint(x: 240, y: 200)],
+            shapeID: "ink_mix00001",
+            displayID: displayID,
+            trackFace: false
+        )
+        let trackedStroke = DrawnShape(
+            kind: .pen,
+            color: .parse("pink"),
+            lineWidth: 4,
+            points: [CGPoint(x: 245, y: 200), CGPoint(x: 280, y: 200)],
+            shapeID: "ink_mix00002",
+            displayID: displayID,
+            trackFace: true,
+            faceAnchorID: "ink_mix00002"
+        )
+        let offsets: [String: CGSize] = ["ink_mix00002": CGSize(width: 100, height: 40)]
+
+        // Cursor hovering the tracked stroke at its live shifted position `(360, 240)` must hit the cluster
+        // and produce union bounds spanning BOTH untracked `(200..240, 200)` and shifted tracked `(345..380, 240)`.
+        let hit = try XCTUnwrap(
+            InkCloseHitTester.hitTest(
+                cursorCGPoint: CGPoint(x: 360, y: 240),
+                shapes: [untrackedStroke, trackedStroke],
+                labels: [],
+                platters: [],
+                displayBounds: screen,
+                faceTrackingOffsets: offsets
+            )
+        )
+        guard case .inkCluster(_, _, let unionBounds, let memberBounds) = hit else {
+            return XCTFail("Expected .inkCluster hit for mixed tracked/untracked cluster")
+        }
+        XCTAssertEqual(memberBounds.count, 2)
+        XCTAssertEqual(memberBounds[0].minX, 200, accuracy: 3.0, "Untracked member 0 must keep its base X")
+        XCTAssertEqual(memberBounds[1].maxX, 380, accuracy: 3.0, "Tracked member 1 must reflect its own +100pt X offset")
+        XCTAssertEqual(memberBounds[1].midY, 240, accuracy: 3.0, "Tracked member 1 must reflect its own +40pt Y offset")
+        XCTAssertGreaterThanOrEqual(unionBounds.maxX, 378, "Cluster union bounds must include member 1's individual face offset")
+        XCTAssertGreaterThanOrEqual(unionBounds.maxY, 238, "Cluster union bounds must include member 1's individual Y offset")
+    }
 }
