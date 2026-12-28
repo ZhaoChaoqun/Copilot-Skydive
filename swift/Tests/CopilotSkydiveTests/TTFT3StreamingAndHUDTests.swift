@@ -1464,4 +1464,146 @@ final class TTFT3StreamingAndHUDTests: XCTestCase {
         let executedMove = await waitUntil { movedBox.value == 1 && !session.isCommandRunnerActive }
         XCTAssertTrue(executedMove, "Active command queue must keep executing unaffected by background ASR errors")
     }
+
+    // MARK: - 8. Unescape `\n` in `ink text1` / `label` Payloads & Multiline Sizing (Issue #124)
+
+    @MainActor
+    func testInkText1AndLabelUnescapeNewlinesPreserveEscapesAndStreamMultilineMonotonically() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        // 1. Direct helper & parser contract: `\n` -> newline, `\\n` -> literal `\n`, `\\\n` -> `\` + newline,
+        //    and unrelated backslashes (`C:\foo\bar`, `\U`, `\t`, trailing `\`) stay intact.
+        let inkCmd = try DesktopCommandSyntax.parseCommandLine(
+            #"ink text1 white 12 585,485:第一行。\n第二行。"#,
+            pictureBounds: pictureBounds
+        )
+        XCTAssertEqual(inkCmd.kind, .ink)
+        XCTAssertEqual(inkCmd.ink?.tool, .text1)
+        XCTAssertEqual(inkCmd.ink?.text, "第一行。\n第二行。")
+
+        let directInkCmd = try DesktopCommandSyntax.parseCommandLine(
+            #"text1 white 12 585,485:Alpha\nBeta"#,
+            pictureBounds: pictureBounds
+        )
+        XCTAssertEqual(directInkCmd.ink?.text, "Alpha\nBeta")
+
+        let labelCmd = try DesktopCommandSyntax.parseCommandLine(
+            #"label 315,220 black : Line 1\nLine 2"#,
+            pictureBounds: pictureBounds
+        )
+        XCTAssertEqual(labelCmd.kind, .label)
+        XCTAssertEqual(labelCmd.text, "Line 1\nLine 2")
+
+        let escapedCmd = try DesktopCommandSyntax.parseCommandLine(
+            #"ink text1 white 12 100,100:Literal \\n and \\\n and C:\foo\bar and C:\Users\tab\t1\"#,
+            pictureBounds: pictureBounds
+        )
+        XCTAssertEqual(escapedCmd.ink?.text, "Literal \\n and \\\n and C:\\foo\\bar and C:\\Users\\tab\\t1\\")
+
+        let pathLabelCmd = try DesktopCommandSyntax.parseCommandLine(
+            #"label 315,220 black : Path C:\foo\bar keeps \\n"#,
+            pictureBounds: pictureBounds
+        )
+        XCTAssertEqual(pathLabelCmd.text, #"Path C:\foo\bar keeps \n"#)
+
+        XCTAssertThrowsError(
+            try DesktopCommandSyntax.parseCommandLine(#"label 315,220 black : \n"#, pictureBounds: pictureBounds),
+            "Pure newline-only label payload must be rejected as empty"
+        )
+
+        // 2. Streaming preview holds back an incomplete trailing `\` across SSE chunk boundaries
+        //    so `ink text1` never flashes a stray backslash and remains prefix-monotonic until `\n`.
+        let frame = try makeSolidFrame(
+            displayID: 401,
+            screenRect: CGRect(x: 0, y: 0, width: 2560, height: 1440),
+            imageWidth: 1280,
+            imageHeight: 720
+        )
+        let session = DesktopSession(
+            state: state,
+            realtime: TTFT3MockRealtimeTransport(),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(captureFrame: { _ in frame })
+        )
+        _ = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta(#"ink text1 white 12 585,485:第一行。\"#))
+        XCTAssertEqual(state.floatingLabels.count, 1)
+        let streamingID = try XCTUnwrap(state.floatingLabels.first?.id)
+        XCTAssertEqual(state.floatingLabels.first?.text, "第一行。", "Dangling trailing backslash must be held back during streaming")
+        XCTAssertEqual(state.floatingLabels.first?.isStreaming, true)
+
+        session.dispatchEventForTesting(.assistantTextDelta("n第二行。"))
+        XCTAssertEqual(state.floatingLabels.count, 1)
+        XCTAssertEqual(state.floatingLabels.first?.id, streamingID)
+        XCTAssertEqual(state.floatingLabels.first?.text, "第一行。\n第二行。", "Streaming preview must unescape \\n in place")
+        XCTAssertEqual(state.floatingLabels.first?.isStreaming, true)
+
+        session.dispatchEventForTesting(.assistantTextDelta("\n"))
+        let finalized = await waitUntil {
+            !session.isCommandRunnerActive
+                && state.floatingLabels.count == 1
+                && state.floatingLabels[0].isStreaming == false
+                && state.floatingLabels[0].text == "第一行。\n第二行。"
+        }
+        XCTAssertTrue(finalized)
+        XCTAssertEqual(state.floatingLabels.first?.id, streamingID)
+
+        // 3. Multiline layout & bounding-box height estimation (FloatingLabelBadgeView, InkCloseHitTester,
+        //    InkText.estimatedPictureBounds, InkTextPrefixMetrics, and DesktopDrawingOverlay `.label`).
+        let singleInkLabel = FloatingLabel(
+            id: "ink_single",
+            text: "第一行。",
+            x: 0.45,
+            y: 0.40,
+            color: "white",
+            fontSize: 24,
+            backing: .dark,
+            backgroundColor: "black",
+            anchorTopLeft: true
+        )
+        let multiInkLabel = FloatingLabel(
+            id: "ink_multi",
+            text: "第一行。\n第二行。",
+            x: 0.45,
+            y: 0.40,
+            color: "white",
+            fontSize: 24,
+            backing: .dark,
+            backgroundColor: "black",
+            anchorTopLeft: true
+        )
+        let displayBounds = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let singleBadge = FloatingLabelBadgeView.estimatedBadgeSize(for: singleInkLabel, maxTextWidth: 600)
+        let multiBadge = FloatingLabelBadgeView.estimatedBadgeSize(for: multiInkLabel, maxTextWidth: 600)
+        XCTAssertGreaterThan(multiBadge.height, singleBadge.height * 1.5, "Two-line badge must account for both lines")
+
+        let singleHitBounds = InkCloseHitTester.estimatedLabelBounds(for: singleInkLabel, displayBounds: displayBounds)
+        let multiHitBounds = InkCloseHitTester.estimatedLabelBounds(for: multiInkLabel, displayBounds: displayBounds)
+        XCTAssertGreaterThan(multiHitBounds.height, singleHitBounds.height * 1.5)
+
+        let singlePicBounds = InkText(anchor: CGPoint(x: 585, y: 485), text: "第一行。", fontSize: 12)
+            .estimatedPictureBounds(in: CGSize(width: 1280, height: 720))
+        let multiPicBounds = InkText(anchor: CGPoint(x: 585, y: 485), text: "第一行。\n第二行。", fontSize: 12)
+            .estimatedPictureBounds(in: CGSize(width: 1280, height: 720))
+        XCTAssertGreaterThan(multiPicBounds.height, singlePicBounds.height * 1.5)
+
+        let singlePrefix = InkTextPrefixMetrics.measure(
+            text: "第一行。", fontSize: 24, fontName: nil, weight: .regular, maxTextWidth: 600
+        )
+        let multiPrefix = InkTextPrefixMetrics.measure(
+            text: "第一行。\n第二行。", fontSize: 24, fontName: nil, weight: .regular, maxTextWidth: 600
+        )
+        XCTAssertGreaterThan(multiPrefix.fullTextSize.height, singlePrefix.fullTextSize.height * 1.5)
+
+        let overlay = DesktopDrawingOverlay(pictureSize: CGSize(width: 1280, height: 720))
+        _ = try overlay.apply(command: try DesktopCommandSyntax.parseCommandLine(#"label 315,220 black id l1 : Line 1"#, pictureBounds: pictureBounds))
+        _ = try overlay.apply(command: try DesktopCommandSyntax.parseCommandLine(#"label 315,320 black id l2 : Line 1\nLine 2"#, pictureBounds: pictureBounds))
+        let d1 = try XCTUnwrap(overlay.allDrawings().first(where: { $0.id == "l1" }))
+        let d2 = try XCTUnwrap(overlay.allDrawings().first(where: { $0.id == "l2" }))
+        XCTAssertGreaterThan(d2.boundingRect.height, d1.boundingRect.height * 1.8, "Multiline DesktopDrawing label rect must scale height by line count")
+    }
 }

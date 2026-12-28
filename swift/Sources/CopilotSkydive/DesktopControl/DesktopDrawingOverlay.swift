@@ -389,11 +389,20 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
                 colorName: style.color,
                 hasExplicitPixelSize: hasExplicitPixelSize
             )
+            let logicalLines = text.split(separator: "\n", omittingEmptySubsequences: false)
+            let lineCount = max(1, logicalLines.count)
+            let maxLineWidth: CGFloat = logicalLines.reduce(0) { best, line in
+                var width: CGFloat = 0
+                for scalar in line.unicodeScalars {
+                    width += scalar.isASCII ? (fontSize * 0.6) : fontSize
+                }
+                return max(best, width)
+            }
             drawing = DesktopDrawing(
                 id: drawingID,
                 kind: .label,
                 targetCanvasID: canvasName,
-                rect: CGRect(x: pos.x, y: pos.y, width: max(60, CGFloat(text.count) * fontSize * 0.6), height: fontSize * 1.4),
+                rect: CGRect(x: pos.x, y: pos.y, width: max(60, maxLineWidth), height: CGFloat(lineCount) * fontSize * 1.4),
                 text: text,
                 textStyle: ts
             )

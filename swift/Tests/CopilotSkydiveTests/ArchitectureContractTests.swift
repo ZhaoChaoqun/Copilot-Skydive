@@ -423,7 +423,8 @@ final class ArchitectureContractTests: XCTestCase {
         let disallowedAppOrGameNames = [
             "Teams", "2048", "Slack", "Chrome", "Safari", "WeChat", "Discord",
             "Tetris", "Snake", "Wordle", "Outlook", "Messages", "WhatsApp",
-            "Firefox", "Finder", "VSCode", "Terminal.app", "iTerm"
+            "Firefox", "Finder", "VSCode", "Terminal.app", "iTerm",
+            "SketchUp", "SkyDev", "Scar Dark"
         ]
         let forbiddenMagicBatchQuotas = ["1–4", "1-4", "3–6", "3-6", "6–10", "6-10"]
         let forbiddenTTSPhrases = [
@@ -494,6 +495,14 @@ final class ArchitectureContractTests: XCTestCase {
                     "Prompt (\(format.rawValue)) must not contain TTS instruction '\(ttsPhrase)'"
                 )
             }
+
+            // 4. App-agnostic self-identity ASR homophone guidance.
+            XCTAssertTrue(
+                prompt.contains("You are Skydive (Copilot Skydive)")
+                    && prompt.contains("ASR often mishears your product name `Skydive`")
+                    && prompt.contains("interpret those phonetic mishearings as `Skydive` rather than an unrelated application"),
+                "Prompt (\(format.rawValue)) must include app-agnostic self-identity ASR homophone guidance"
+            )
         }
 
         // 4. Every command line inside `## Examples` must round-trip cleanly through `ReplyStreamParser`.
