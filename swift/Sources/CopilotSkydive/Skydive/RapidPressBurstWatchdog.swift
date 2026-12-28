@@ -25,6 +25,14 @@ public struct RapidPressBurstWatchdog: Sendable {
         case consecutiveVisualNoOps = "consecutive_visual_no_ops"
     }
 
+    /// Pre-step focus evaluation result integrating 3-state `FocusDisposition` (Issue #74).
+    public enum PreStepFocusAction: Equatable, Sendable {
+        case proceed
+        /// Do NOT post a key yet; pause briefly and re-verify original PID/window focus.
+        case pauseAndReverify(FocusDisposition)
+        case abort(AbortDecision)
+    }
+
     public struct ThumbnailReading: Equatable, Sendable {
         public let thumbnail: [UInt8]
         /// Optional monotonic frame sequence from `SCStream`. When `nil` (e.g. direct unit-test hook),
@@ -68,6 +76,7 @@ public struct RapidPressBurstWatchdog: Sendable {
 
     public private(set) var isActive: Bool = false
     public private(set) var initialPID: pid_t = 0
+    public private(set) var initialWindowID: CGWindowID? = nil
     public private(set) var executedSteps: Int = 0
     public private(set) var consecutiveNoOps: Int = 0
     public private(set) var lastMaxBlockMAD: Double? = nil
@@ -90,6 +99,7 @@ public struct RapidPressBurstWatchdog: Sendable {
     public mutating func reset() {
         isActive = false
         initialPID = 0
+        initialWindowID = nil
         executedSteps = 0
         consecutiveNoOps = 0
         lastMaxBlockMAD = nil
@@ -104,11 +114,13 @@ public struct RapidPressBurstWatchdog: Sendable {
         initialPID: pid_t,
         initialReading: ThumbnailReading?,
         priorExecutedSteps: Int = 0,
-        now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+        now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(),
+        initialWindowID: CGWindowID? = nil
     ) {
         guard !isActive else { return }
         isActive = true
         self.initialPID = initialPID
+        self.initialWindowID = initialWindowID
         executedSteps = max(0, priorExecutedSteps)
         consecutiveNoOps = 0
         lastMaxBlockMAD = nil
@@ -118,25 +130,72 @@ public struct RapidPressBurstWatchdog: Sendable {
         pendingAbortReason = nil
     }
 
-    /// Pre-step check for streaming batches where later `press` steps arrive in subsequent chunks:
-    /// aborts before firing step `k` if a prior step already triggered a burst abort condition or if
-    /// the foreground PID already shifted.
-    public mutating func checkPreStepAbort(
+    /// Pre-step focus evaluation honoring 3-state `FocusDisposition` (Issue #74):
+    /// - `.interactiveOrSensitive` on a shifted PID aborts immediately.
+    /// - `.passiveOverlay` or `.unknown` (or PID <= 0) pauses key dispatch until original
+    ///   PID/window focus is confirmed restored (caller aborts fail-safely if unconfirmed).
+    public mutating func evaluatePreStepFocus(
         currentPID: pid_t,
+        currentDisposition: FocusDisposition,
+        currentWindowID: CGWindowID? = nil,
         queuedPressCountIncludingCurrent: Int
-    ) -> AbortDecision? {
-        guard isActive, executedSteps > 0, queuedPressCountIncludingCurrent > 0 else { return nil }
+    ) -> PreStepFocusAction {
+        guard isActive, executedSteps > 0, queuedPressCountIncludingCurrent > 0 else { return .proceed }
         let totalBurst = executedSteps + queuedPressCountIncludingCurrent
-        guard totalBurst >= Self.minimumBurstLength else { return nil }
+        guard totalBurst >= Self.minimumBurstLength else { return .proceed }
 
         if let reason = pendingAbortReason {
-            return makeAbortDecision(reason: reason, abortedCount: queuedPressCountIncludingCurrent)
+            return .abort(makeAbortDecision(reason: reason, abortedCount: queuedPressCountIncludingCurrent))
         }
-        if initialPID > 0 && currentPID > 0 && currentPID != initialPID {
+
+        if currentPID <= 0 {
+            return .pauseAndReverify(.unknown)
+        }
+
+        if initialPID > 0 && currentPID != initialPID {
+            switch currentDisposition {
+            case .passiveOverlay:
+                return .pauseAndReverify(.passiveOverlay)
+            case .unknown:
+                return .pauseAndReverify(.unknown)
+            case .interactiveOrSensitive:
+                pendingAbortReason = .foregroundAppChanged
+                return .abort(makeAbortDecision(reason: .foregroundAppChanged, abortedCount: queuedPressCountIncludingCurrent))
+            }
+        }
+
+        if let expectedWin = initialWindowID, let currentWin = currentWindowID, currentWin != expectedWin {
             pendingAbortReason = .foregroundAppChanged
-            return makeAbortDecision(reason: .foregroundAppChanged, abortedCount: queuedPressCountIncludingCurrent)
+            return .abort(makeAbortDecision(reason: .foregroundAppChanged, abortedCount: queuedPressCountIncludingCurrent))
         }
-        return nil
+
+        if currentDisposition == .unknown {
+            return .pauseAndReverify(.unknown)
+        }
+
+        return .proceed
+    }
+
+    /// Pre-step check for streaming batches where later `press` steps arrive in subsequent chunks:
+    /// aborts before firing step `k` if a prior step already triggered a burst abort condition or if
+    /// the foreground PID already shifted to an interactive/sensitive app.
+    public mutating func checkPreStepAbort(
+        currentPID: pid_t,
+        currentDisposition: FocusDisposition = .interactiveOrSensitive,
+        currentWindowID: CGWindowID? = nil,
+        queuedPressCountIncludingCurrent: Int
+    ) -> AbortDecision? {
+        switch evaluatePreStepFocus(
+            currentPID: currentPID,
+            currentDisposition: currentDisposition,
+            currentWindowID: currentWindowID,
+            queuedPressCountIncludingCurrent: queuedPressCountIncludingCurrent
+        ) {
+        case .abort(let decision):
+            return decision
+        case .proceed, .pauseAndReverify:
+            return nil
+        }
     }
 
     /// Records a completed rapid unmodified `press` step and returns an `AbortDecision` when
@@ -145,6 +204,8 @@ public struct RapidPressBurstWatchdog: Sendable {
     /// sync the baseline without falsely incrementing `consecutiveNoOps`.
     public mutating func recordExecutedStep(
         currentPID: pid_t,
+        currentDisposition: FocusDisposition = .interactiveOrSensitive,
+        currentWindowID: CGWindowID? = nil,
         reading: ThumbnailReading?,
         stepStartedAt: CFAbsoluteTime? = nil,
         now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(),
@@ -154,8 +215,22 @@ public struct RapidPressBurstWatchdog: Sendable {
         executedSteps += 1
         let totalBurst = executedSteps + max(0, remainingQueuedPressCount)
 
-        // Tier 1: 1-step immediate abort on foreground external app PID change.
+        // Tier 1: 1-step immediate abort on interactive/sensitive foreground app PID or window change.
+        // Passive overlays and `.unknown` defer to the pre-step pause/re-verify gate (never posting keys
+        // during flicker, and aborting fail-safely if original focus is not confirmed).
         if initialPID > 0 && currentPID > 0 && currentPID != initialPID {
+            switch currentDisposition {
+            case .interactiveOrSensitive:
+                pendingAbortReason = .foregroundAppChanged
+                if remainingQueuedPressCount > 0 && totalBurst >= Self.minimumBurstLength {
+                    return makeAbortDecision(reason: .foregroundAppChanged, abortedCount: remainingQueuedPressCount)
+                }
+                return nil
+            case .passiveOverlay, .unknown:
+                return nil
+            }
+        }
+        if let expectedWin = initialWindowID, let currentWin = currentWindowID, currentWin != expectedWin {
             pendingAbortReason = .foregroundAppChanged
             if remainingQueuedPressCount > 0 && totalBurst >= Self.minimumBurstLength {
                 return makeAbortDecision(reason: .foregroundAppChanged, abortedCount: remainingQueuedPressCount)

@@ -1027,7 +1027,11 @@ final class Issue27And29ReliabilityTests: XCTestCase {
                 state: AppState(), config: EnvConfig(values: [:]), realtime: transport,
                 telemetry: TelemetryLogger(enabledOverride: false), actionGate: ActionGate(), environment: env
             )
-            session.spotlightWindowSnapshotProvider = { .init(campoOverlayWindowIDs: windows.value) }
+            session.spotlightWindowSnapshotProvider = {
+                var snap = DesktopSession.SpotlightWindowSnapshot(campoOverlayWindowIDs: windows.value)
+                if windows.value.contains(81) { snap.queryFocus = .window(81) }
+                return snap
+            }
             session.submitTextPrompt("Open a search result")
             let sent = await waitUntil { await transport.sentTurns.count == 1 }
             XCTAssertTrue(sent)
@@ -1396,10 +1400,13 @@ final class Issue27And29ReliabilityTests: XCTestCase {
                 $0 += 1
                 idx = $0
             }
-            // Call 1 is the pre-hotkey snapshot (closed); Call 2+ is post-hotkey (Spotlight opened as 1042).
+            // Call 1 is the pre-hotkey snapshot (closed); Call 2+ is post-hotkey (Spotlight opened as 1042 with query focus).
             return idx == 1
                 ? DesktopSession.SpotlightWindowSnapshot()
-                : DesktopSession.SpotlightWindowSnapshot(campoOverlayWindowIDs: [1042])
+                : DesktopSession.SpotlightWindowSnapshot(
+                    campoOverlayWindowIDs: [1042],
+                    queryFocus: .window(1042)
+                )
         }
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\ntext Notes\nstop\n"))

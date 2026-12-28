@@ -38,23 +38,40 @@ extension DesktopSession {
     public struct SpotlightWindowSnapshot: Equatable, Sendable {
         public let legacySpotlightWindowIDs: Set<Int>
         public let campoOverlayWindowIDs: Set<Int>
-        /// Only populated for query reuse. A visible Campo window alone could be Siri.
-        internal enum QueryFocus: Equatable, Sendable {
+        /// Verified editable query field focus inside an active Spotlight/Campo overlay.
+        /// A visible Campo window alone with `queryFocus == nil` is classified `.actionOnly`
+        /// (e.g. macOS 27.3 App Intent pill) and hard-blocked from receiving trailing `text`.
+        public enum QueryFocus: Equatable, Sendable {
             case window(Int)
             case injected
         }
-        internal var queryFocus: QueryFocus?
+        public var queryFocus: QueryFocus?
+        public var queryText: String?
+        public var resultDigest: String?
+        public var queryRevision: UInt64?
 
         public var isVisible: Bool {
             !legacySpotlightWindowIDs.isEmpty || !campoOverlayWindowIDs.isEmpty
         }
 
+        public var overlayState: SpotlightOverlayState {
+            SpotlightInputPolicy.classify(self)
+        }
+
         public init(
             legacySpotlightWindowIDs: Set<Int> = [],
-            campoOverlayWindowIDs: Set<Int> = []
+            campoOverlayWindowIDs: Set<Int> = [],
+            queryFocus: QueryFocus? = nil,
+            queryText: String? = nil,
+            resultDigest: String? = nil,
+            queryRevision: UInt64? = nil
         ) {
             self.legacySpotlightWindowIDs = legacySpotlightWindowIDs
             self.campoOverlayWindowIDs = campoOverlayWindowIDs
+            self.queryFocus = queryFocus
+            self.queryText = queryText
+            self.resultDigest = resultDigest
+            self.queryRevision = queryRevision
         }
     }
 
@@ -205,6 +222,8 @@ extension DesktopSession {
         var legacyIDs: Set<Int> = []
         var campoIDs: Set<Int> = []
         var focusedQueryWindowID: Int?
+        var focusedQueryText: String?
+        var focusedResultDigest: String?
         for entry in windowList {
             guard let match = spotlightWindowMatch(
                 entry,
@@ -225,8 +244,10 @@ extension DesktopSession {
                spotlightPIDs.contains(pid) || campoPIDs.contains(pid),
                let rawBounds = entry[kCGWindowBounds as String] as? [String: Any],
                let bounds = CGRect(dictionaryRepresentation: rawBounds as CFDictionary),
-               isFocusedSpotlightQuery(ownerPID: pid, bounds: bounds) {
+               let queryProbe = probeFocusedSpotlightQuery(ownerPID: pid, bounds: bounds) {
                 focusedQueryWindowID = match.windowID
+                focusedQueryText = queryProbe.queryText
+                focusedResultDigest = queryProbe.resultDigest
             }
         }
         var snapshot = SpotlightWindowSnapshot(
@@ -234,24 +255,71 @@ extension DesktopSession {
             campoOverlayWindowIDs: campoIDs
         )
         snapshot.queryFocus = focusedQueryWindowID.map(SpotlightWindowSnapshot.QueryFocus.window)
+        snapshot.queryText = focusedQueryText
+        snapshot.resultDigest = focusedResultDigest
         return snapshot
     }
 
     // Spotlight is a nonactivating overlay: the frontmost app can still be the underlying editor.
-    // Before selecting/deleting text, require the system-wide focused field inside this exact overlay.
-    private nonisolated static func isFocusedSpotlightQuery(ownerPID: pid_t, bounds: CGRect) -> Bool {
-        let systemWide = AXUIElementCreateSystemWide()
-        // The system-wide timeout affects the entire process. Limit it to this synchronous lookup.
-        AXUIElementSetMessagingTimeout(systemWide, 0.05)
-        var raw: CFTypeRef?
-        let result = AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &raw)
-        AXUIElementSetMessagingTimeout(systemWide, 0)
-        guard result == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return false }
-        let field = LiveAXUIElement(raw as! AXUIElement)
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(field.element, &pid) == .success, pid == ownerPID else { return false }
-        AXUIElementSetMessagingTimeout(field.element, 0.05)
-        return matchesSpotlightQueryField(in: bounds, frame: field.frame, role: field.role, subrole: field.subrole)
+    // Require a focused editable query field inside this exact overlay window; also read query text
+    // and best-effort result digest for hot-reuse `QueryRevision` verification.
+    private nonisolated static func probeFocusedSpotlightQuery(
+        ownerPID: pid_t,
+        bounds: CGRect
+    ) -> (queryText: String?, resultDigest: String?)? {
+        let field: LiveAXUIElement? = SecureInputFocus.withSystemWideAXElement(timeout: 0.05) { systemWide in
+            var raw: CFTypeRef?
+            let result = AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &raw)
+            guard result == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+            let axEl = raw as! AXUIElement
+            var pid: pid_t = 0
+            guard AXUIElementGetPid(axEl, &pid) == .success, pid == ownerPID else { return nil }
+            AXUIElementSetMessagingTimeout(axEl, 0.05)
+            return LiveAXUIElement(axEl, maxChildren: 0)
+        }
+        guard let field,
+              matchesSpotlightQueryField(in: bounds, frame: field.frame, role: field.role, subrole: field.subrole) else {
+            return nil
+        }
+        let queryText = field.valueText
+        let resultDigest = bestEffortSpotlightResultDigest(ownerPID: ownerPID, excludingQueryText: queryText)
+        return (queryText: queryText, resultDigest: resultDigest)
+    }
+
+    private nonisolated static func bestEffortSpotlightResultDigest(
+        ownerPID: pid_t,
+        excludingQueryText queryText: String?
+    ) -> String? {
+        let appAX = AXUIElementCreateApplication(ownerPID)
+        AXUIElementSetMessagingTimeout(appAX, 0.05)
+        var winRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appAX, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+              let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        let winEl = LiveAXUIElement(winRef as! AXUIElement, maxChildren: 12)
+        let normalizedQuery = queryText?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var tokens: [String] = []
+        var queue: [any UIElementProtocol] = winEl.children
+        var visited = 0
+        while !queue.isEmpty && visited < 24 && tokens.count < 4 {
+            let node = queue.removeFirst()
+            visited += 1
+            let role = node.role ?? ""
+            if role == "AXTextField" || role == "AXSearchField" { continue }
+            for candidate in [node.title, node.descriptionText, node.valueText] {
+                if let text = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !text.isEmpty,
+                   text.lowercased() != normalizedQuery {
+                    tokens.append(String(text.prefix(80)))
+                    break
+                }
+            }
+            if tokens.count < 4 && visited < 16 {
+                queue.append(contentsOf: node.children.prefix(6))
+            }
+        }
+        return tokens.isEmpty ? nil : tokens.joined(separator: " | ")
     }
 
     // Both dedicated Spotlight and Campo may expose a plain text field with no search subrole.
@@ -331,22 +399,32 @@ extension DesktopSession {
         }
     }
 
+    internal struct SpotlightVerificationOutcome: Equatable, Sendable {
+        let verified: Bool
+        let observedState: SpotlightOverlayState
+    }
+
     internal func verifySpotlightOverlayVisible(
         epoch: UInt64,
         preHotkeySnapshot: SpotlightWindowSnapshot? = nil
-    ) async -> Bool {
+    ) async -> SpotlightVerificationOutcome {
         if let focus = preHotkeySnapshot?.queryFocus {
-            // No toggle occurred. A different/new window is not evidence of continued focus.
-            return spotlightPreflight()?.queryFocus == focus
+            // No toggle occurred. A different/new window or lost query focus is not evidence of continued focus.
+            let current = spotlightPreflight()
+            let state = SpotlightInputPolicy.classify(current)
+            let ok = (state == .queryReady && current?.queryFocus == focus)
+            return SpotlightVerificationOutcome(verified: ok, observedState: state)
         }
         let pollIntervalNs = Self.spotlightVerificationPollIntervalNs
         let maxIntervals = max(1, Int(Self.spotlightVerificationTimeoutNs / pollIntervalNs))
 
         if let boolCheck = env.isSpotlightVisible {
             for attempt in 0...maxIntervals {
-                guard !Task.isCancelled, epoch == turnEpoch else { return false }
+                guard !Task.isCancelled, epoch == turnEpoch else {
+                    return SpotlightVerificationOutcome(verified: false, observedState: .closed)
+                }
                 if boolCheck() {
-                    return true
+                    return SpotlightVerificationOutcome(verified: true, observedState: .queryReady)
                 }
                 if attempt < maxIntervals {
                     if let customSleep = env.postActionSleep {
@@ -358,21 +436,25 @@ extension DesktopSession {
                             coordinator: epochCoordinator
                         )
                         if !completed {
-                            return false
+                            return SpotlightVerificationOutcome(verified: false, observedState: .closed)
                         }
                     }
                 }
             }
-            return false
+            return SpotlightVerificationOutcome(verified: false, observedState: .closed)
         }
 
         let snapshotCheck: @Sendable () -> SpotlightWindowSnapshot? = spotlightWindowSnapshotProvider ?? {
-            Self.visibleSpotlightWindowSnapshotLive()
+            Self.visibleSpotlightWindowSnapshotLive(identifyFocusedQuery: true)
         }
         var remainingPreCampoIDs = preHotkeySnapshot?.campoOverlayWindowIDs ?? []
+        var lastObservedState: SpotlightOverlayState = .closed
         for attempt in 0...maxIntervals {
-            guard !Task.isCancelled, epoch == turnEpoch else { return false }
+            guard !Task.isCancelled, epoch == turnEpoch else {
+                return SpotlightVerificationOutcome(verified: false, observedState: lastObservedState)
+            }
             if let current = snapshotCheck() {
+                lastObservedState = SpotlightInputPolicy.classify(current)
                 // Only intersect when WindowServer returned a valid window list; a transient `nil`
                 // query failure must never wipe `remainingPreCampoIDs` and misclassify a pre-existing Siri window.
                 remainingPreCampoIDs.formIntersection(current.campoOverlayWindowIDs)
@@ -382,8 +464,12 @@ extension DesktopSession {
                         campoOverlayWindowIDs: remainingPreCampoIDs
                     )
                 }
-                if Self.isSpotlightVisibleAfterHotkey(preSnapshot: effectivePre, postSnapshot: current) {
-                    return true
+                // Issue #98 Defect B: require BOTH Guard 2 (new window / legacy) AND `.queryReady`
+                // so a visible `com.apple.campo` Layer 23 App Intent pill (`queryFocus == nil`,
+                // classified `.actionOnly`) NEVER authorizes trailing `text`!
+                if Self.isSpotlightVisibleAfterHotkey(preSnapshot: effectivePre, postSnapshot: current),
+                   lastObservedState == .queryReady {
+                    return SpotlightVerificationOutcome(verified: true, observedState: .queryReady)
                 }
             }
             if attempt < maxIntervals {
@@ -396,17 +482,102 @@ extension DesktopSession {
                         coordinator: epochCoordinator
                     )
                     if !completed {
-                        return false
+                        return SpotlightVerificationOutcome(verified: false, observedState: lastObservedState)
                     }
                 }
             }
         }
-        return false
+        return SpotlightVerificationOutcome(verified: false, observedState: lastObservedState)
+    }
+
+    internal enum SpotlightHotReuseWaitOutcome: Equatable, Sendable {
+        case ready
+        case cancelled
+        case failed(reason: KeyboardTargetBlockReason, observedState: SpotlightOverlayState, detail: String)
+    }
+
+    /// Bounded poll (`~250–450ms` max) verifying Spotlight query/result refresh after hot reuse
+    /// (`cmd+a` + `backspace` -> `text`) before allowing immediate `press enter` (Issue #98 Defect A).
+    /// NEVER called for normal cold-open Spotlight launches (0ms added delay on cold open).
+    internal func waitForSpotlightHotReuseRefresh(
+        _ hotReuse: SpotlightHotReuseState,
+        epoch: UInt64
+    ) async -> SpotlightHotReuseWaitOutcome {
+        let pollNs = SpotlightInputPolicy.hotReusePollIntervalNs
+        let timeoutNs = spotlightHotReuseRefreshTimeoutNs
+        let maxPolls = max(1, Int(timeoutNs / pollNs))
+        let startMonotonic = hotReuse.typedAt ?? CFAbsoluteTimeGetCurrent()
+        let useSimulatedClock = (env.postActionSleep != nil)
+        var simulatedElapsedNs: UInt64 = 0
+        var lastPendingReason = "awaiting_hot_reuse_settle"
+        var lastObservedState: SpotlightOverlayState = .queryReady
+
+        for attempt in 0...maxPolls {
+            guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+                return .cancelled
+            }
+            let elapsedNs: UInt64
+            if useSimulatedClock {
+                elapsedNs = simulatedElapsedNs
+            } else {
+                let sec = max(0, CFAbsoluteTimeGetCurrent() - startMonotonic)
+                elapsedNs = UInt64(min(Double(UInt64.max), sec * 1_000_000_000.0))
+            }
+
+            let snapshot = spotlightPreflight()
+            lastObservedState = SpotlightInputPolicy.classify(snapshot)
+            var visualChanged = false
+            if let baseThumb = hotReuse.postTextBaselineThumbnail,
+               let curThumb = currentWatchdogThumbnailReading()?.thumbnail {
+                let diff = ScreenCaptureManager.thumbnailMaxBlockMAD(curThumb, baseThumb)
+                visualChanged = diff >= RapidPressBurstWatchdog.defaultNoOpThreshold
+            }
+
+            switch SpotlightInputPolicy.evaluateHotReuseRefresh(
+                state: hotReuse,
+                snapshot: snapshot,
+                elapsedNs: elapsedNs,
+                visualChangedSinceText: visualChanged
+            ) {
+            case .refreshed:
+                return .ready
+            case .lostFocus(let state):
+                return .failed(
+                    reason: .spotlightNotQueryReady,
+                    observedState: state,
+                    detail: "Spotlight lost editable query focus (\(state.rawValue)) before Enter."
+                )
+            case .pending(let pendingReason):
+                lastPendingReason = pendingReason
+            }
+
+            if attempt < maxPolls {
+                if let customSleep = env.postActionSleep {
+                    await customSleep(pollNs)
+                    simulatedElapsedNs &+= pollNs
+                } else {
+                    let ok = await Self.sleepCheckingEpoch(
+                        nanoseconds: pollNs,
+                        expectedEpoch: epoch,
+                        coordinator: epochCoordinator
+                    )
+                    if !ok {
+                        return .cancelled
+                    }
+                }
+            }
+        }
+
+        return .failed(
+            reason: .spotlightQueryStale,
+            observedState: lastObservedState,
+            detail: "Spotlight hot-reuse query revision \(hotReuse.revision) did not confirm fresh results within \(timeoutNs / 1_000_000)ms (\(lastPendingReason)); aborted Enter to avoid launching a stale result."
+        )
     }
 
     /// Deterministic Spotlight focus verification before firing trailing keyboard/text commands
     /// after `hotkey spotlight` in the same batch. Returns `true` when command execution may proceed,
-    /// or `false` when cancelled / aborted because Spotlight did not appear.
+    /// or `false` when cancelled / aborted because Spotlight was `.actionOnly` or `.closed`.
     internal func verifySpotlightBeforeCommandIfNeeded(
         _ cmd: SkydiveAppEvent.Command,
         epoch: UInt64
@@ -419,30 +590,51 @@ extension DesktopSession {
            Self.spotlightGuardedFollowUpCommands.contains(cmd.kind),
            shouldVerifySpotlightFocus() {
             let preSnapshot = replyState.preHotkeySpotlightSnapshot
-            let spotlightVisible = await verifySpotlightOverlayVisible(
+            let outcome = await verifySpotlightOverlayVisible(
                 epoch: epoch,
                 preHotkeySnapshot: preSnapshot
             )
             guard !Task.isCancelled, epoch == turnEpoch else { return false }
             // A reused query must still own the keyboard when submitting the text.
-            if !spotlightVisible || cmd.kind != .text || preSnapshot?.queryFocus == nil {
+            if !outcome.verified || cmd.kind != .text || preSnapshot?.queryFocus == nil {
                 replyState.awaitingSpotlightVerification = false
                 replyState.preHotkeySpotlightSnapshot = nil
             }
-            if !spotlightVisible {
+            if !outcome.verified {
                 let skippedCount = pendingCommands.count + 1
+                let deliveryState: KeyboardDeliveryState = replyState.activeKeyboardTransaction?.deliveryState ?? .notStarted
+                let gateName = (cmd.kind == .press && replyState.activeKeyboardTransaction != nil) ? "commit" : "preflight"
                 replyState.abortedBatchOnError = true
-                replyState.errorDiagnostics.append(Self.spotlightVerificationFailureDiagnostic)
+                replyState.activeKeyboardTransaction = nil
+                replyState.spotlightHotReuseState = nil
+                replyState.errorDiagnostics.append(
+                    "\(Self.spotlightVerificationFailureDiagnostic) (spotlight_state=\(outcome.observedState.rawValue), delivery_state=\(deliveryState.rawValue))"
+                )
                 telemetry.logEvent(
                     "spotlight.focus_verification_failed",
                     fields: [
                         "aborted_command": cmd.kind.rawValue,
                         "skipped_commands": skippedCount,
+                        "spotlight_state": outcome.observedState.rawValue,
+                        "delivery_state": deliveryState.rawValue,
                     ]
+                )
+                telemetry.logEvent(
+                    "keyboard.target_guard_blocked",
+                    fields: KeyboardTargetGuard.telemetryFields(
+                        gate: gateName,
+                        command: cmd.kind.rawValue,
+                        reason: .spotlightNotQueryReady,
+                        deliveryState: deliveryState,
+                        expected: expectedKeyboardTarget,
+                        observed: nil,
+                        extra: ["spotlight_state": outcome.observedState.rawValue]
+                    )
                 )
                 pendingCommands.removeAll()
                 return false
             }
+            replyState.lastVerifiedSpotlightCommandReady = true
         } else if replyState.awaitingSpotlightVerification,
                   [.click, .confirm, .stop, .hangup].contains(cmd.kind)
                     || (cmd.kind == .hotkey && cmd.hotkeyName.flatMap(SymbolicHotKey.parse) != .spotlight) {
@@ -450,6 +642,384 @@ extension DesktopSession {
             replyState.preHotkeySpotlightSnapshot = nil
         }
         return true
+    }
+
+    // MARK: - Foreground Focus Observation & KeyboardTargetGuard Integration (#74 & #98)
+
+    internal func observeForegroundFocusForSession(
+        expectedPID: pid_t?,
+        expectedWindowID: CGWindowID?
+    ) -> ForegroundFocusObservation {
+        if let injected = focusObservationProvider {
+            return injected(expectedPID, expectedWindowID)
+        }
+        if env.frontmostAppProvider != nil || env.frontmostApp != nil {
+            let front = currentFrontmostIdentity()
+            let curWin = expectedPID.flatMap { $0 > 0 ? currentFrontmostWindowID(forPID: $0) : nil }
+            if let expPID = expectedPID, front.pid == expPID && front.pid > 0 {
+                let unchanged = (expectedWindowID == nil || curWin == nil || curWin == expectedWindowID)
+                return ForegroundFocusObservation(
+                    rawFrontmost: front,
+                    disposition: .interactiveOrSensitive,
+                    evidence: FocusOverlayEvidence(
+                        axAvailable: true,
+                        candidateIsInteractive: false,
+                        originalWindowUnchanged: unchanged
+                    ),
+                    expectedAppWindowID: curWin
+                )
+            }
+            let evidence = FocusOverlayEvidence(axAvailable: true)
+            let disposition = FocusDisposition.classify(candidate: front, evidence: evidence)
+            return ForegroundFocusObservation(
+                rawFrontmost: front,
+                disposition: disposition,
+                evidence: evidence,
+                expectedAppWindowID: curWin
+            )
+        }
+        return SecureInputFocus.observeLiveForegroundFocus(
+            expectedPID: expectedPID,
+            expectedWindowID: expectedWindowID
+        )
+    }
+
+    internal func establishExpectedKeyboardTarget(intent: ExpectedKeyboardTarget.Intent) {
+        if intent == .spotlightHotkey {
+            expectedKeyboardTarget = .spotlight(intent: .spotlightHotkey)
+            return
+        }
+        let obs = observeForegroundFocusForSession(expectedPID: nil, expectedWindowID: nil)
+        let front = obs.rawFrontmost
+        guard front.pid > 0 else { return }
+        if FocusDisposition.isPassiveOverlayCandidate(bundleID: front.bundleID, name: front.name) {
+            return
+        }
+        if FocusDisposition.isInteractiveOrSensitiveSystemApp(bundleID: front.bundleID, name: front.name) {
+            if front.bundleID.lowercased() == "com.apple.spotlight" || front.bundleID.lowercased() == "com.apple.campo" {
+                expectedKeyboardTarget = .spotlight(intent: intent)
+            }
+            return
+        }
+        let hasMockFrontmost = (env.frontmostAppProvider != nil || env.frontmostApp != nil || focusObservationProvider != nil)
+        let process = KeyboardProcessIdentity.from(
+            appIdentity: front,
+            launchDate: hasMockFrontmost ? nil : NSRunningApplication(processIdentifier: front.pid)?.launchDate
+        )
+        let winID = currentFrontmostWindowID(forPID: front.pid)
+        expectedKeyboardTarget = .app(process: process, windowID: winID, intent: intent)
+    }
+
+    internal func makeKeyboardTargetGuard(
+        preverifiedSpotlightState: SpotlightOverlayState? = nil
+    ) -> KeyboardTargetGuard {
+        if let customProbes = keyboardTargetGuardProbes {
+            return KeyboardTargetGuard(probes: customProbes)
+        }
+        let expected = self.expectedKeyboardTarget
+        let isLiveOSMode = commandExecutor.settings.postEvents
+            && env.frontmostAppProvider == nil
+            && env.frontmostApp == nil
+            && env.textAction == nil
+            && env.pressKeysAction == nil
+            && focusObservationProvider == nil
+        let isComposerFocusedSnapshot = state.isTextComposing || (state.isComposerHoldingKeyboardFocus?() ?? false)
+        let isSecureInputSnapshot: Bool = {
+            if let checker = commandExecutor.delegates.checkSecureInput {
+                return checker()
+            }
+            return commandExecutor.settings.postEvents && SecureInputFocus.isSecureInputActive()
+        }()
+        let focusObs = observeForegroundFocusForSession(
+            expectedPID: expected?.expectedProcess?.pid,
+            expectedWindowID: expected?.expectedWindowID
+        )
+        let observedWinID = focusObs.rawFrontmost.pid > 0
+            ? currentFrontmostWindowID(forPID: focusObs.rawFrontmost.pid)
+            : nil
+        let observedProcess = KeyboardProcessIdentity.from(
+            appIdentity: focusObs.rawFrontmost,
+            launchDate: isLiveOSMode ? NSRunningApplication(processIdentifier: focusObs.rawFrontmost.pid)?.launchDate : nil
+        )
+        let resolvedSpotlightState: SpotlightOverlayState? = {
+            if let preverifiedSpotlightState {
+                return preverifiedSpotlightState
+            }
+            guard expected?.isSpotlight == true, shouldVerifySpotlightFocus() else {
+                return nil
+            }
+            return SpotlightInputPolicy.classify(spotlightPreflight())
+        }()
+        let axContext: KeyboardAXFocusContext? = isLiveOSMode ? KeyboardAXFocusContext.probeLive() : nil
+        let focusGen = ExternalAppTracker.shared.currentFocusGeneration
+        let snapshot = KeyboardTargetSnapshot(
+            process: observedProcess,
+            windowID: observedWinID,
+            axContext: axContext,
+            spotlightState: resolvedSpotlightState,
+            isComposerFocused: isComposerFocusedSnapshot,
+            isSecureInputActive: isSecureInputSnapshot,
+            focusGeneration: focusGen,
+            focusDisposition: focusObs.disposition
+        )
+
+        let secureInputClosure: @Sendable () -> Bool
+        if let delegateCheck = commandExecutor.delegates.checkSecureInput {
+            secureInputClosure = delegateCheck
+        } else {
+            let postEvents = commandExecutor.settings.postEvents
+            secureInputClosure = { postEvents && SecureInputFocus.isSecureInputActive() }
+        }
+        let processAliveClosure: @Sendable (KeyboardProcessIdentity) -> Bool
+        if isLiveOSMode {
+            processAliveClosure = { KeyboardProcessIdentity.isLiveProcessAlive($0) }
+        } else {
+            processAliveClosure = { $0.pid > 0 }
+        }
+        let spotlightClosure: (@Sendable () -> SpotlightOverlayState)?
+        if expected?.isSpotlight == true, let provider = self.spotlightWindowSnapshotProvider {
+            spotlightClosure = { SpotlightInputPolicy.classify(provider()) }
+        } else {
+            spotlightClosure = nil
+        }
+
+        let monitor = self.physicalMonitor
+        let probes = KeyboardTargetGuard.Probes(
+            observeTarget: { snapshot },
+            focusGeneration: { ExternalAppTracker.shared.currentFocusGeneration },
+            isProcessAlive: processAliveClosure,
+            isSecureInputActive: secureInputClosure,
+            isComposerFocused: { isComposerFocusedSnapshot || monitor.isTextComposing },
+            spotlightState: spotlightClosure
+        )
+        return KeyboardTargetGuard(probes: probes)
+    }
+
+    internal struct KeyboardPreflightResult {
+        let allowed: Bool
+        let guardInstance: KeyboardTargetGuard?
+        let baselineGeneration: UInt64
+        let expected: ExpectedKeyboardTarget?
+    }
+
+    /// Runs Gate 1 (before `text`) and Gate 3 (before coupled `press enter`), handling passive
+    /// overlay re-verification, Spotlight hot-reuse `QueryRevision` refresh waits, structured
+    /// telemetry (`keyboard.target_guard_blocked`), and batch abort on failure.
+    internal func verifyKeyboardTargetBeforeCommandIfNeeded(
+        _ cmd: SkydiveAppEvent.Command,
+        epoch: UInt64
+    ) async -> KeyboardPreflightResult {
+        let preverifiedSpotlight: SpotlightOverlayState? = replyState.lastVerifiedSpotlightCommandReady
+            ? .queryReady
+            : nil
+        replyState.lastVerifiedSpotlightCommandReady = false
+
+        // Gate 1 (Preflight) for `text`
+        if cmd.kind == .text {
+            // Release Composer focus first if a release hook exists, then verify Composer actually released!
+            if state.isTextComposing || (state.isComposerHoldingKeyboardFocus?() ?? false) {
+                state.onReleaseFocus?()
+            }
+
+            // If a transient passive overlay is momentarily flickering over the expected external app,
+            // pause briefly and confirm original PID/window focus instead of typing into the overlay.
+            if case .app(let expectedProc, let expectedWin, _) = expectedKeyboardTarget {
+                let liveObs = observeForegroundFocusForSession(
+                    expectedPID: expectedProc.pid,
+                    expectedWindowID: expectedWin
+                )
+                if liveObs.rawFrontmost.pid != expectedProc.pid,
+                   (liveObs.disposition == .passiveOverlay || liveObs.disposition == .unknown) {
+                    _ = await waitForTransientOverlayClearIfNeeded(
+                        expectedPID: expectedProc.pid,
+                        expectedWindowID: expectedWin,
+                        initialObservation: liveObs,
+                        epoch: epoch
+                    )
+                    guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+                        return KeyboardPreflightResult(allowed: false, guardInstance: nil, baselineGeneration: 0, expected: expectedKeyboardTarget)
+                    }
+                }
+            }
+
+            let guardInstance = makeKeyboardTargetGuard(preverifiedSpotlightState: preverifiedSpotlight)
+            let (validation, observed) = guardInstance.preflight(expected: expectedKeyboardTarget)
+            if case .mismatch(let reason) = validation {
+                let deliveryState: KeyboardDeliveryState = .notStarted
+                let skippedCount = pendingCommands.count + 1
+                replyState.abortedBatchOnError = true
+                replyState.activeKeyboardTransaction = nil
+                replyState.spotlightHotReuseState = nil
+                let diagnostic = DesktopControlError.keyboardTargetBlocked(
+                    deliveryState: deliveryState,
+                    reason: reason,
+                    detail: "Preflight target check rejected \(cmd.kind.rawValue) (expected=\(expectedKeyboardTarget?.intentName ?? "none"), observed=\(observed.process.appName)/\(observed.process.pid))."
+                ).localizedDescription
+                replyState.errorDiagnostics.append(diagnostic)
+                telemetry.logEvent(
+                    "keyboard.target_guard_blocked",
+                    fields: KeyboardTargetGuard.telemetryFields(
+                        gate: "preflight",
+                        command: cmd.kind.rawValue,
+                        reason: reason,
+                        deliveryState: deliveryState,
+                        expected: expectedKeyboardTarget,
+                        observed: observed,
+                        extra: ["skipped_commands": skippedCount]
+                    )
+                )
+                if reason == .spotlightNotQueryReady {
+                    telemetry.logEvent(
+                        "spotlight.focus_verification_failed",
+                        fields: [
+                            "aborted_command": cmd.kind.rawValue,
+                            "skipped_commands": skippedCount,
+                            "spotlight_state": (observed.spotlightState ?? .closed).rawValue,
+                            "delivery_state": deliveryState.rawValue,
+                        ]
+                    )
+                }
+                pendingCommands.removeAll()
+                return KeyboardPreflightResult(allowed: false, guardInstance: nil, baselineGeneration: observed.focusGeneration, expected: expectedKeyboardTarget)
+            }
+
+            let tx = KeyboardInputTransaction(
+                expectedTarget: expectedKeyboardTarget,
+                baselineFocusGeneration: observed.focusGeneration,
+                textUTF16Length: cmd.text?.utf16.count ?? 0,
+                isSpotlightHotReuse: replyState.spotlightHotReuseState != nil,
+                spotlightQueryRevision: replyState.spotlightHotReuseState?.revision,
+                deliveryState: .notStarted,
+                deliveredUTF16Units: 0
+            )
+            replyState.activeKeyboardTransaction = tx
+            return KeyboardPreflightResult(
+                allowed: true,
+                guardInstance: guardInstance,
+                baselineGeneration: observed.focusGeneration,
+                expected: expectedKeyboardTarget
+            )
+        }
+
+        // Gate 3 (Commit) for coupled `text` + `press enter`
+        if let tx = replyState.activeKeyboardTransaction,
+           SpotlightInputPolicy.isCoupledCommitKey(cmd, activeModifierFlags: commandExecutor.state.activeModifierFlags) {
+            if state.isTextComposing || (state.isComposerHoldingKeyboardFocus?() ?? false) {
+                state.onReleaseFocus?()
+            }
+
+            // 1. If Spotlight hot reuse (`cmd+a` + `backspace` -> `text`), run bounded `QueryRevision`
+            //    refresh wait/poll before allowing immediate `press enter` (0ms on cold opens!).
+            if let hotReuse = replyState.spotlightHotReuseState, shouldVerifySpotlightFocus() {
+                let waitOutcome = await waitForSpotlightHotReuseRefresh(hotReuse, epoch: epoch)
+                guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+                    return KeyboardPreflightResult(allowed: false, guardInstance: nil, baselineGeneration: tx.baselineFocusGeneration, expected: tx.expectedTarget)
+                }
+                switch waitOutcome {
+                case .ready:
+                    break
+                case .cancelled:
+                    return KeyboardPreflightResult(allowed: false, guardInstance: nil, baselineGeneration: tx.baselineFocusGeneration, expected: tx.expectedTarget)
+                case .failed(let reason, let observedState, let detail):
+                    let deliveryState: KeyboardDeliveryState = tx.deliveryState
+                    let skippedCount = pendingCommands.count + 1
+                    replyState.abortedBatchOnError = true
+                    replyState.activeKeyboardTransaction = nil
+                    replyState.spotlightHotReuseState = nil
+                    let diagnostic = DesktopControlError.keyboardTargetBlocked(
+                        deliveryState: deliveryState,
+                        reason: reason,
+                        detail: detail
+                    ).localizedDescription
+                    replyState.errorDiagnostics.append(diagnostic)
+                    telemetry.logEvent(
+                        "keyboard.target_guard_blocked",
+                        fields: KeyboardTargetGuard.telemetryFields(
+                            gate: "commit",
+                            command: cmd.kind.rawValue,
+                            reason: reason,
+                            deliveryState: deliveryState,
+                            expected: tx.expectedTarget,
+                            observed: nil,
+                            extra: [
+                                "spotlight_state": observedState.rawValue,
+                                "query_revision": hotReuse.revision,
+                                "skipped_commands": skippedCount,
+                            ]
+                        )
+                    )
+                    telemetry.logEvent(
+                        "spotlight.focus_verification_failed",
+                        fields: [
+                            "aborted_command": cmd.kind.rawValue,
+                            "reason": reason.rawValue,
+                            "spotlight_state": observedState.rawValue,
+                            "query_revision": hotReuse.revision,
+                            "delivery_state": deliveryState.rawValue,
+                            "skipped_commands": skippedCount,
+                        ]
+                    )
+                    pendingCommands.removeAll()
+                    return KeyboardPreflightResult(allowed: false, guardInstance: nil, baselineGeneration: tx.baselineFocusGeneration, expected: tx.expectedTarget)
+                }
+            }
+
+            // 2. Verify target continuity across the coupled `text` -> `press enter` boundary.
+            //    For cold-open Spotlight launches backed by `env.isSpotlightVisible` bool hooks, avoid
+            //    redundant extra polls (0ms added delay on cold opens).
+            let commitPreverifiedSpotlight: SpotlightOverlayState? = {
+                if tx.expectedTarget?.isSpotlight == true {
+                    if replyState.spotlightHotReuseState != nil {
+                        return .queryReady // just confirmed above in waitForSpotlightHotReuseRefresh
+                    }
+                    if env.isSpotlightVisible != nil && keyboardTargetGuardProbes == nil {
+                        return .queryReady // already verified right before `text` on cold open
+                    }
+                }
+                return nil
+            }()
+            let guardInstance = makeKeyboardTargetGuard(preverifiedSpotlightState: commitPreverifiedSpotlight)
+            let (validation, observed) = guardInstance.verifyCommit(transaction: tx)
+            if case .mismatch(let reason) = validation {
+                let deliveryState: KeyboardDeliveryState = tx.deliveryState
+                let skippedCount = pendingCommands.count + 1
+                replyState.abortedBatchOnError = true
+                replyState.activeKeyboardTransaction = nil
+                replyState.spotlightHotReuseState = nil
+                let diagnostic = DesktopControlError.keyboardTargetBlocked(
+                    deliveryState: deliveryState,
+                    reason: reason,
+                    detail: "Coupled commit key (\(cmd.keyToken ?? "enter")) aborted because target focus changed after text delivery."
+                ).localizedDescription
+                replyState.errorDiagnostics.append(diagnostic)
+                telemetry.logEvent(
+                    "keyboard.target_guard_blocked",
+                    fields: KeyboardTargetGuard.telemetryFields(
+                        gate: "commit",
+                        command: cmd.kind.rawValue,
+                        reason: reason,
+                        deliveryState: deliveryState,
+                        expected: tx.expectedTarget,
+                        observed: observed,
+                        extra: ["skipped_commands": skippedCount]
+                    )
+                )
+                pendingCommands.removeAll()
+                return KeyboardPreflightResult(allowed: false, guardInstance: nil, baselineGeneration: tx.baselineFocusGeneration, expected: tx.expectedTarget)
+            }
+            return KeyboardPreflightResult(
+                allowed: true,
+                guardInstance: guardInstance,
+                baselineGeneration: tx.baselineFocusGeneration,
+                expected: tx.expectedTarget
+            )
+        }
+
+        // Non-sleep, non-commit actions terminate any prior open `text` commit transaction.
+        if cmd.kind != .sleep {
+            replyState.activeKeyboardTransaction = nil
+        }
+        return KeyboardPreflightResult(allowed: true, guardInstance: nil, baselineGeneration: 0, expected: expectedKeyboardTarget)
     }
 
     // MARK: - Batch Screenshot Selection & Multi-Display Strip Cadence

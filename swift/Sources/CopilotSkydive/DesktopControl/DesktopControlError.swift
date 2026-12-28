@@ -87,6 +87,11 @@ public enum DesktopControlError: Error, Equatable, LocalizedError, Sendable {
     case accessibilityBlocked
     case secureInputActive
     case safetyBlocked(String)
+    case keyboardTargetBlocked(
+        deliveryState: KeyboardDeliveryState,
+        reason: KeyboardTargetBlockReason,
+        detail: String
+    )
     case userInputConflict(String)
     case withheldBeforeDispatch
     case partiallyDispatchedOutcomeUnknown(String)
@@ -259,6 +264,8 @@ public enum DesktopControlError: Error, Equatable, LocalizedError, Sendable {
             return "Secure input is active in macOS. Keyboard injection is blocked until the password field loses focus."
         case .safetyBlocked(let detail):
             return "Blocked by safety policy: \(detail)"
+        case .keyboardTargetBlocked(let deliveryState, let reason, let detail):
+            return "Keyboard target guard blocked (\(reason.rawValue), delivery_state=\(deliveryState.rawValue)): \(detail) Do not blindly replay; check a fresh screenshot."
         case .userInputConflict(let detail):
             return "User input conflict: \(detail)"
         case .withheldBeforeDispatch:
