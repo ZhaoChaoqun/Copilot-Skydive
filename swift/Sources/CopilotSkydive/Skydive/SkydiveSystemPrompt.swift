@@ -347,7 +347,8 @@ public enum SkydiveSystemPrompt {
             Keyboard & Hotkeys (5):
             - press KEY (e.g. enter, tab, esc, backspace, space, cmd+c, left_bracket, semicolon, grave, arrows, f1..f12, standalone modifiers)
             - hold KEY_OR_BUTTON | release (Use release before text when any keys or modifiers are held. Also release before hotkey, confirm, or re-tapping a held key.)
-            - text LITERAL (Unicode <=4096 UTF-16)
+            - text LITERAL (Unicode <=4096 UTF-16, single line only; never emit raw unescaped multiline text or Markdown after `text`)
+            - Multiline text/Markdown (<=4096 UTF-16): ALWAYS use single-line JSON `{"command":"text","text":"line1\\nline2"}` or an explicit `text <<END_TEXT` ... standalone `END_TEXT` block.
             - hotkey NAME (enabled: \(config.symbolicHotkeysEnabled ? "yes" : "no"); 34 names: \(allHotkeys))
             Control (6):
             - sleep [MS] [hard] | confirm MS X,Y (local Mac soft review ring; never auto-clicks on expiry) | confirm cancel (confirm.cancel; cancels only, never approves) | inspect (fresh AX diff, no args) | stop (end run) | hangup

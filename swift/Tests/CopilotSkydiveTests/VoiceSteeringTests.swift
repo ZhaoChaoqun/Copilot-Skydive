@@ -1373,7 +1373,7 @@ final class VoiceSteeringTests: XCTestCase {
         // B starts an in-flight text step so C's yield waits at the safe point.
         gateArmed.value = true
         session.dispatchEventForTesting(.responseCreated, responseGeneration: genB)
-        session.dispatchEventForTesting(.assistantTextDelta("text midstep\n"), responseGeneration: genB)
+        session.dispatchEventForTesting(.assistantTextDelta("text midstep\nsleep 100\n"), responseGeneration: genB)
         let enteredGate = await waitUntil { gate.value != nil }
         XCTAssertTrue(enteredGate)
 
