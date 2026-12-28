@@ -683,9 +683,17 @@ public final class DesktopSession {
     public let dualRailDiarizationClient: DualRailDiarizationClient
     public let activeCallHintDetector: ActiveCallHintDetector
     public let speakerAudioTap: VoiceSpeakerAudioTap
+    private struct PendingVoiceAdmissionContext {
+        let match: SpeakerMatchResult?
+        let mode: VoiceInteractionMode
+    }
+
     private var pendingPrepExecutionNotices: [String] = []
-    private var pendingVoiceAdmissionHeader: String? = nil
+    private var pendingVoiceAdmissionContext: PendingVoiceAdmissionContext? = nil
     public var isPushToTalkActive: Bool = false
+    private var pttActiveAtSpeechStartByUID: [String: Bool] = [:]
+    private var pttActiveAtSpeechStartOrder: [String] = []
+    private var latestSpeechStartPTTActive: Bool? = nil
     internal var speakerMatchOverrideForTesting: ((_ utteranceID: String?, _ transcript: String) -> SpeakerMatchResult?)? = nil
     private var jevEvalTasksByUtterance: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     private var jevPrepTasksByUtterance: [String: (token: UUID, task: Task<Void, Never>)] = [:]
@@ -1066,6 +1074,7 @@ public final class DesktopSession {
         self.speakerAudioTap = VoiceSpeakerAudioTap(
             engine: resolvedSpeakerEngine,
             profileStore: resolvedSpeakerStore,
+            dualRailEnabled: config.dualRailDiarizationEnabled,
             deviceBucketProvider: speakerDeviceBucketProvider ?? {
                 isRunningTests ? .unknown : AudioDeviceBucket.currentDefaultInputDeviceBucket()
             }
@@ -1422,44 +1431,125 @@ public final class DesktopSession {
         state.onVoiceInteractionModeChanged = { [weak self] mode in
             guard let self else { return }
             self.recentAmbientBuffer.clear()
-            self.pendingVoiceAdmissionHeader = nil
+            self.pendingVoiceAdmissionContext = nil
+            if mode != .pushToTalk {
+                self.isPushToTalkActive = false
+            }
+            self.clearSpeechStartPTTBindings()
             self.telemetry.logEvent("voice.interaction_mode_changed", fields: [
                 "mode": mode.rawValue
             ])
         }
+        state.onPushToTalkStateChanged = { [weak self] active in
+            self?.setPushToTalkActive(active)
+        }
         state.onClearSpeakerProfiles = { [weak self] in
             guard let self else { return }
-            let cleared = self.speakerProfileStore.clearAllProfiles()
-            self.recentAmbientBuffer.clear()
-            self.pendingVoiceAdmissionHeader = nil
-            self.telemetry.logEvent("voice.speaker_profiles_cleared", fields: [
-                "ok": cleared
-            ])
-            if cleared && !self.hasActiveTurn {
-                self.state.statusText = "已清除本机声纹"
+            self.speakerProfileStore.clearAllProfilesAsync { [weak self] cleared in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.telemetry.logEvent("voice.speaker_profiles_cleared", fields: [
+                        "ok": cleared
+                    ])
+                    if cleared {
+                        self.recentAmbientBuffer.clear()
+                        self.pendingVoiceAdmissionContext = nil
+                        if !self.hasActiveTurn {
+                            self.state.statusText = "已清除本机声纹"
+                        }
+                    } else {
+                        let failureText = "清除本机声纹失败，请检查文件权限"
+                        self.state.lastError = failureText
+                        if !self.hasActiveTurn {
+                            self.state.statusText = failureText
+                        }
+                    }
+                }
             }
         }
     }
 
-    internal func consumeVoiceAdmissionHeader() -> String? {
-        defer { pendingVoiceAdmissionHeader = nil }
-        return pendingVoiceAdmissionHeader
+    /// Updates live Push-to-Talk hold state (wired from GlobalHotKeyManager / MenuBarController or explicit toggle).
+    public func setPushToTalkActive(_ active: Bool) {
+        guard isPushToTalkActive != active else { return }
+        isPushToTalkActive = active
+        telemetry.logEvent("voice.push_to_talk_state", fields: [
+            "active": active
+        ])
+    }
+
+    private func recordSpeechStartPTTBinding(uid: String?, active: Bool) {
+        if let uid, !uid.isEmpty {
+            pttActiveAtSpeechStartByUID[uid] = active
+            pttActiveAtSpeechStartOrder.removeAll { $0 == uid }
+            pttActiveAtSpeechStartOrder.append(uid)
+            while pttActiveAtSpeechStartOrder.count > 16 {
+                let evicted = pttActiveAtSpeechStartOrder.removeFirst()
+                pttActiveAtSpeechStartByUID.removeValue(forKey: evicted)
+            }
+        } else {
+            latestSpeechStartPTTActive = active
+        }
+    }
+
+    private func consumeSpeechStartPTTBinding(uid: String?) -> Bool? {
+        if let uid, !uid.isEmpty {
+            pttActiveAtSpeechStartOrder.removeAll { $0 == uid }
+            return pttActiveAtSpeechStartByUID.removeValue(forKey: uid)
+        }
+        defer { latestSpeechStartPTTActive = nil }
+        return latestSpeechStartPTTActive
+    }
+
+    private func clearSpeechStartPTTBindings() {
+        pttActiveAtSpeechStartByUID.removeAll()
+        pttActiveAtSpeechStartOrder.removeAll()
+        latestSpeechStartPTTActive = nil
+    }
+
+    /// Renders the Tier-2 `[Voice admission]` + `[Recent ambient]` header at exact consumption time,
+    /// re-pruning expired `> 15s` entries from `RecentAmbientBuffer` so stale ambient context can never leak.
+    internal func renderVoiceAdmissionHeader(consume: Bool) -> String? {
+        guard let ctx = pendingVoiceAdmissionContext else { return nil }
+        if consume { pendingVoiceAdmissionContext = nil }
+        let nowMono = monotonicNowProvider()
+        let freshAmbient = recentAmbientBuffer.activeEntries(now: nowMono)
+        return VoiceAdmissionPolicy.formatTier2Header(
+            match: ctx.match,
+            recentAmbient: freshAmbient,
+            mode: ctx.mode,
+            nowMonotonic: nowMono,
+            ambientTTLSeconds: recentAmbientBuffer.ttlSeconds
+        )
     }
 
     /// Evaluates Soft-Tag-Only voice admission & addressee rules on a Final voice transcript,
     /// emitting privacy-safe `voice.speaker_shadow` telemetry (zero raw audio, zero non-owner text),
-    /// scheduling silent Owner auto-enrollment when quality gates pass, and optionally firing
-    /// the selective Dual-Rail `mai-transcribe-2` cloud diarization client in the background.
+    /// scheduling wake-confirmed silent Owner auto-enrollment fenced by `profileGeneration`,
+    /// and optionally firing the selective Dual-Rail `mai-transcribe-2` cloud diarization client.
     ///
-    /// Default mode safety: `SKYDIVE_SPEAKER_ADMISSION_MODE=shadow` NEVER drops or suppresses
-    /// any utterance and injects ZERO Tier-2 prompt bloat.
+    /// - Explicit `.pushToTalk` mode is ALWAYS enforced independently of `speakerAdmissionMode == .shadow`
+    ///   using onset-bound PTT state (so late Finals after key release are never falsely dropped, while
+    ///   unpressed ambient audio is always rejected unless an urgent brake phrase).
+    /// - In `.personal` / `.meetingAssist`, default `SKYDIVE_SPEAKER_ADMISSION_MODE=shadow` NEVER drops
+    ///   any utterance and injects ZERO Tier-2 prompt bloat.
     private func evaluateVoiceAdmissionForFinal(
         _ finalPrompt: String,
         utteranceMetrics: SpeechUtteranceMetrics?,
         utteranceID: String?
-    ) -> (shouldProceed: Bool, tier2Header: String?) {
+    ) -> (shouldProceed: Bool, pendingContext: PendingVoiceAdmissionContext?) {
         let admissionMode = config.speakerAdmissionMode
-        guard admissionMode != .off else {
+        let interactionMode = state.voiceInteractionMode
+        let onsetPTT = consumeSpeechStartPTTBinding(uid: utteranceID)
+        let effectivePTTActive = (onsetPTT ?? false) || isPushToTalkActive
+
+        // Honor explicit Push-to-Talk privacy mode even when speakerAdmissionMode == .off.
+        if admissionMode == .off {
+            if interactionMode == .pushToTalk
+                && !effectivePTTActive
+                && !VoiceAdmissionPolicy.isUrgentBrakePhrase(finalPrompt) {
+                return (false, nil)
+            }
             return (true, nil)
         }
 
@@ -1467,7 +1557,6 @@ public final class DesktopSession {
         let match: SpeakerMatchResult? = speakerMatchOverrideForTesting?(utteranceID, finalPrompt)
             ?? tapEvaluation?.match
         let nowMono = monotonicNowProvider()
-        let interactionMode = state.voiceInteractionMode
         let activeAmbient = recentAmbientBuffer.activeEntries(now: nowMono)
 
         let decision = voiceAdmissionPolicy.evaluateAddressee(
@@ -1477,8 +1566,8 @@ public final class DesktopSession {
             mode: interactionMode,
             hasActiveTurn: hasActiveTurn,
             nowMonotonic: nowMono,
-            isPushToTalkActive: isPushToTalkActive,
-            includeTier2Header: admissionMode == .active
+            isPushToTalkActive: effectivePTTActive,
+            includeTier2Header: false
         )
 
         let effectiveVoicedMs = match?.voicedMs ?? Int((utteranceMetrics?.speechDurationMs ?? 0).rounded())
@@ -1501,7 +1590,8 @@ public final class DesktopSession {
         }
         telemetry.logEvent("voice.speaker_shadow", fields: shadowFields)
 
-        // Silent zero-wizard Owner auto-enrollment on admitted near-field / wake-confirmed utterances.
+        // Silent zero-wizard Owner auto-enrollment requires explicit wake confirmation AND
+        // `profileGeneration` fencing so pre-clear queued enrollments can NEVER resurrect deleted profiles.
         if decision.shouldExecute,
            let eval = tapEvaluation,
            let analysis = eval.analysis {
@@ -1509,13 +1599,10 @@ public final class DesktopSession {
                 if case .other = eval.match.speakerLabel { return true }
                 return false
             }()
-            let isWakeConfirmed = !isNonOwnerLabel
-                && (VoiceAdmissionPolicy.containsWakeWord(finalPrompt)
-                    || (interactionMode == .personal
-                        && eval.match.proximity.proximity == .near
-                        && VoiceAdmissionPolicy.hasDesktopCommandIntent(finalPrompt, catalog: jevDispatcher.catalog)))
+            let isWakeConfirmed = !isNonOwnerLabel && VoiceAdmissionPolicy.containsWakeWord(finalPrompt)
             if isWakeConfirmed {
                 let store = self.speakerProfileStore
+                let enrollGeneration = store.currentProfileGeneration
                 let bucket = eval.match.deviceBucket
                 let snrDB = eval.match.proximity.snrDB
                 DispatchQueue.global(qos: .utility).async {
@@ -1523,16 +1610,18 @@ public final class DesktopSession {
                         analysis: analysis,
                         deviceBucket: bucket,
                         snrDB: snrDB,
-                        isWakeConfirmed: true
+                        isWakeConfirmed: true,
+                        expectedGeneration: enrollGeneration
                     )
                 }
             }
         }
 
-        // Opt-in selective Dual-Rail cloud diarization (Phase 3) — strictly non-blocking background Task.
+        // Opt-in selective Dual-Rail cloud diarization (Phase 3) — strictly non-blocking background Task,
+        // consuming and releasing retained PCM immediately upon handoff.
         if config.dualRailDiarizationEnabled,
-           let eval = tapEvaluation,
-           !eval.pcm24kData.isEmpty {
+           let pcmData = speakerAudioTap.consumeRetainedPCM(forUtteranceID: utteranceID),
+           !pcmData.isEmpty {
             let isUrgentBrake = (decision == .brakeBypass)
             let overlapDetected = match?.overlapDetected ?? false
             if DualRailTriggerPolicy.shouldTrigger(
@@ -1544,7 +1633,6 @@ public final class DesktopSession {
                 isUrgentBrake: isUrgentBrake
             ) {
                 let client = self.dualRailDiarizationClient
-                let pcmData = eval.pcm24kData
                 Task.detached(priority: .utility) {
                     _ = await client.diarizeIfTriggered(
                         pcmData: pcmData,
@@ -1558,7 +1646,22 @@ public final class DesktopSession {
             }
         }
 
-        // Default safety: shadow mode NEVER drops any utterance and adds zero Tier-2 prompt bloat.
+        // Explicit `.pushToTalk` privacy mode is ALWAYS enforced even when `speakerAdmissionMode == .shadow`.
+        if interactionMode == .pushToTalk {
+            switch decision {
+            case .brakeBypass:
+                return (true, nil)
+            case .admit:
+                let ctx = (admissionMode == .active)
+                    ? PendingVoiceAdmissionContext(match: match, mode: interactionMode)
+                    : nil
+                return (true, ctx)
+            case .listenOnly, .ignoreAmbient:
+                return (false, nil)
+            }
+        }
+
+        // Default safety: shadow mode NEVER drops any utterance in personal/meeting modes and adds zero Tier-2 bloat.
         guard admissionMode == .active else {
             return (true, nil)
         }
@@ -1566,8 +1669,8 @@ public final class DesktopSession {
         switch decision {
         case .brakeBypass:
             return (true, nil)
-        case .admit(let tier2Header):
-            return (true, tier2Header)
+        case .admit:
+            return (true, PendingVoiceAdmissionContext(match: match, mode: interactionMode))
         case .listenOnly(let ambientEntry):
             recentAmbientBuffer.append(ambientEntry, now: nowMono)
             return (false, nil)
@@ -2471,7 +2574,9 @@ public final class DesktopSession {
         recentAmbientBuffer.clear()
         speakerProfileStore.resetSessionClusters()
         speakerAudioTap.reset()
-        pendingVoiceAdmissionHeader = nil
+        pendingVoiceAdmissionContext = nil
+        isPushToTalkActive = false
+        clearSpeechStartPTTBindings()
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
         clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: !hasActiveTurn)
@@ -2578,7 +2683,7 @@ public final class DesktopSession {
         cancelSpeculativePromotionInFlight()
         cancelAllJevSidecarTasks()
         pendingPrepExecutionNotices.removeAll()
-        pendingVoiceAdmissionHeader = nil
+        pendingVoiceAdmissionContext = nil
         activePromotedSpeculativeID = nil
         activeTurnRound = 0
         activeTurnCallID = nil
@@ -2761,7 +2866,7 @@ public final class DesktopSession {
             }
         } else {
             pendingPrepExecutionNotices.removeAll()
-            pendingVoiceAdmissionHeader = nil
+            pendingVoiceAdmissionContext = nil
         }
         activeTurnRound = 0
         activeTurnCallID = nil
@@ -2910,7 +3015,9 @@ public final class DesktopSession {
         transcriptBuffer = ""
         pendingMemoryUpdateNotices.removeAll()
         pendingPrepExecutionNotices.removeAll()
-        pendingVoiceAdmissionHeader = nil
+        pendingVoiceAdmissionContext = nil
+        isPushToTalkActive = false
+        clearSpeechStartPTTBindings()
         recentAmbientBuffer.clear()
         speakerProfileStore.resetSessionClusters()
         speakerAudioTap.reset()
@@ -2939,7 +3046,9 @@ public final class DesktopSession {
         cancelAllJevSidecarTasks()
         cancelSteerCoalesceTimerAndBuffer()
         pendingPrepExecutionNotices.removeAll()
-        pendingVoiceAdmissionHeader = nil
+        pendingVoiceAdmissionContext = nil
+        isPushToTalkActive = false
+        clearSpeechStartPTTBindings()
         recentAmbientBuffer.clear()
         speakerAudioTap.reset()
         stopAll(triggerConsolidation: false, playCue: false)
@@ -5430,14 +5539,19 @@ public final class DesktopSession {
             return
         }
 
-        // In active speaker admission mode, avoid firing speculative LLM calls for non-addressed
-        // meeting discussion, unpressed push-to-talk audio, or turns requiring recent ambient Tier-2 context.
-        if config.speakerAdmissionMode == .active {
-            let mode = state.voiceInteractionMode
-            if mode == .pushToTalk && !isPushToTalkActive && !VoiceAdmissionPolicy.isUrgentBrakePhrase(partialText) {
+        // Always honor Push-to-Talk mode independently of `speakerAdmissionMode`, checking onset-bound PTT state.
+        if state.voiceInteractionMode == .pushToTalk {
+            let onsetHeld = resolvedUID.flatMap { pttActiveAtSpeechStartByUID[$0] } ?? latestSpeechStartPTTActive ?? false
+            if !(onsetHeld || isPushToTalkActive) && !VoiceAdmissionPolicy.isUrgentBrakePhrase(partialText) {
                 logSpeculativeSkipped(reason: "push_to_talk_not_held", utteranceID: resolvedUID)
                 return
             }
+        }
+
+        // In active speaker admission mode, avoid firing speculative LLM calls for non-addressed
+        // meeting discussion or turns requiring recent ambient Tier-2 context.
+        if config.speakerAdmissionMode == .active {
+            let mode = state.voiceInteractionMode
             if mode == .meetingAssist
                 && !VoiceAdmissionPolicy.isUrgentBrakePhrase(partialText)
                 && !VoiceAdmissionPolicy.containsWakeWord(partialText)
@@ -6374,6 +6488,8 @@ public final class DesktopSession {
             let startedTelemetryUID = incomingUID ?? telemetry.allocateVoiceUtteranceID()
             activeVoiceTelemetryUtteranceID = startedTelemetryUID
             recordSpeechStartReviewBinding(uid: startedTelemetryUID, reviewID: speechStartReviewID)
+            recordSpeechStartPTTBinding(uid: incomingUID, active: isPushToTalkActive)
+            recordSpeechStartPTTBinding(uid: startedTelemetryUID, active: isPushToTalkActive)
             if !isIdleOrReady { holdVoiceCommit(startedTelemetryUID, timeout: 90) }
             telemetry.logEvent("voice.speech_started", fields: [
                 "utterance_id": startedTelemetryUID,
@@ -6756,10 +6872,10 @@ public final class DesktopSession {
                         }
                         return
                     }
-                    pendingVoiceAdmissionHeader = admission.tier2Header
+                    pendingVoiceAdmissionContext = admission.pendingContext
                     if hasActiveTurn || isPromotingSpeculative {
                         guard !state.isMuted else {
-                            pendingVoiceAdmissionHeader = nil
+                            pendingVoiceAdmissionContext = nil
                             return
                         }
                         discardPendingSpeculative(reason: "cancelled")
@@ -6767,7 +6883,7 @@ public final class DesktopSession {
                         let unacted = isPromotingSpeculative || (isUnactedVoiceTurn && !executing)
                         switch voiceRouter.route(finalPrompt, metrics: utteranceMetrics, unacted: unacted) {
                         case .brake:
-                            pendingVoiceAdmissionHeader = nil
+                            pendingVoiceAdmissionContext = nil
                             brakeVoice(uid: resolvedFinalUID, partial: false)
                             return
                         case .steer:
@@ -6777,7 +6893,7 @@ public final class DesktopSession {
                             cancelSteerCoalesceTimerAndBuffer()
                             break
                         case .ignore(let reason):
-                            pendingVoiceAdmissionHeader = nil
+                            pendingVoiceAdmissionContext = nil
                             var fields: [String: Any] = [
                                 "reason": reason,
                                 "text_preview": String(finalPrompt.prefix(80)),
@@ -9249,7 +9365,7 @@ public final class DesktopSession {
             return notices
         }()
         let voiceAdmissionHeader: String? = (inputSource == "voice")
-            ? (consumePendingNotices ? consumeVoiceAdmissionHeader() : pendingVoiceAdmissionHeader)
+            ? renderVoiceAdmissionHeader(consume: consumePendingNotices)
             : nil
         let userClearedNotice = consumePendingNotices
             ? consumeUserClearedAnnotationsNotice()

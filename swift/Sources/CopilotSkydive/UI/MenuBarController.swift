@@ -106,6 +106,9 @@ public final class MenuBarController: NSObject {
     internal var clearSpeakerProfilesMenuItemForTesting: NSMenuItem? { clearSpeakerProfilesMenuItem }
 
     @MainActor
+    internal var hotKeyManagerForTesting: GlobalHotKeyManager? { hotKeyManager }
+
+    @MainActor
     internal var statusMenuForTesting: NSMenu? { statusItem?.menu }
 
     // Global hotkeys (CGEventTap primary + Carbon fallback) & Double-Escape monitors
@@ -675,11 +678,7 @@ public final class MenuBarController: NSObject {
 
     @MainActor
     @objc private func handleClearSpeakerProfiles() {
-        if let handler = state.onClearSpeakerProfiles {
-            handler()
-        } else {
-            _ = SpeakerProfileStore().clearAllProfiles()
-        }
+        state.onClearSpeakerProfiles?()
     }
 
     @MainActor
@@ -932,6 +931,9 @@ public final class MenuBarController: NSObject {
                     timestamp: timestamp
                 )
             },
+            onRelease: { [weak self] releasedID in
+                self?.dispatchHotKeyRelease(id: releasedID)
+            },
             onTrigger: { [weak self] firedID in
                 self?.dispatchHotKey(id: firedID)
             }
@@ -944,12 +946,25 @@ public final class MenuBarController: NSObject {
     private func dispatchHotKey(id: UInt32) {
         switch id {
         case voiceHotKeyID:
-            state.onToggleVoice?()
+            if state.voiceInteractionMode == .pushToTalk {
+                if !state.isVoiceActive {
+                    state.onToggleVoice?()
+                }
+                state.onPushToTalkStateChanged?(true)
+            } else {
+                state.onToggleVoice?()
+            }
         case textHotKeyID:
             onFocusText()
         default:
             break
         }
+    }
+
+    @MainActor
+    private func dispatchHotKeyRelease(id: UInt32) {
+        guard id == voiceHotKeyID, state.voiceInteractionMode == .pushToTalk else { return }
+        state.onPushToTalkStateChanged?(false)
     }
 
     @MainActor

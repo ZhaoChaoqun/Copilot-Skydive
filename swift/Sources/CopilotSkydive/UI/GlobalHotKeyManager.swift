@@ -138,9 +138,12 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
     private let onPassThroughKeyDown: (@MainActor (_ keyCode: CGKeyCode, _ flags: CGEventFlags, _ isAutoRepeat: Bool, _ isSynthetic: Bool, _ timestamp: CFAbsoluteTime) -> Void)?
     private let onPhysicalInput: (@Sendable (ObservedPhysicalInputEvent) -> Void)?
     private let onTrigger: @MainActor (UInt32) -> Void
+    private let onRelease: (@MainActor (UInt32) -> Void)?
     private let lock = NSLock()
     private var keyDownInterceptor: (@Sendable (_ keyCode: CGKeyCode, _ flags: CGEventFlags, _ isAutoRepeat: Bool, _ isSynthetic: Bool) -> Bool)?
     private var keyUpInterceptor: (@Sendable (_ keyCode: CGKeyCode, _ isSynthetic: Bool) -> Bool)?
+    private var pressedHotKeyIDByKeyCode: [UInt32: UInt32] = [:]
+    private var heldHotKeyIDs: Set<UInt32> = []
     private var isActive = false
     private var _physicalObservationOverride: Bool? = nil
     private var eventTap: CFMachPort?
@@ -185,6 +188,7 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         physicalMonitor: PhysicalInputMonitor? = nil,
         onPhysicalInput: (@Sendable (ObservedPhysicalInputEvent) -> Void)? = nil,
         onPassThroughKeyDown: (@MainActor (_ keyCode: CGKeyCode, _ flags: CGEventFlags, _ isAutoRepeat: Bool, _ isSynthetic: Bool, _ timestamp: CFAbsoluteTime) -> Void)? = nil,
+        onRelease: (@MainActor (UInt32) -> Void)? = nil,
         onTrigger: @escaping @MainActor (UInt32) -> Void
     ) {
         self.matcher = GlobalHotKeyMatcher(bindings: bindings)
@@ -195,6 +199,7 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         self.physicalMonitor = physicalMonitor
         self.onPhysicalInput = onPhysicalInput
         self.onPassThroughKeyDown = onPassThroughKeyDown
+        self.onRelease = onRelease
         self.onTrigger = onTrigger
     }
 
@@ -257,6 +262,8 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
             carbonHotKeyRefs.removeAll()
             wakeObserver = nil
             observationObserverID = nil
+            pressedHotKeyIDByKeyCode.removeAll()
+            heldHotKeyIDs.removeAll()
             return state
         }
         if let obsID { physicalMonitor?.removeObservationStateObserver(obsID) }
@@ -290,6 +297,12 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
 
         if type == .keyUp {
             if let code = UInt32(exactly: event.getIntegerValueField(.keyboardEventKeycode)) {
+                let releasedHotKeyID = lock.withLock { pressedHotKeyIDByKeyCode.removeValue(forKey: code) }
+                if let releasedHotKeyID {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.deliverRelease(id: releasedHotKeyID)
+                    }
+                }
                 let upInterceptor = lock.withLock { keyUpInterceptor }
                 if let upInterceptor, upInterceptor(CGKeyCode(code), false) {
                     return true
@@ -322,6 +335,12 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         }
         if type == .keyUp {
             guard let code = UInt32(exactly: event.getIntegerValueField(.keyboardEventKeycode)) else { return false }
+            let releasedHotKeyID = lock.withLock { pressedHotKeyIDByKeyCode.removeValue(forKey: code) }
+            if let releasedHotKeyID {
+                DispatchQueue.main.async { [weak self] in
+                    self?.deliverRelease(id: releasedHotKeyID)
+                }
+            }
             let upInterceptor = lock.withLock { keyUpInterceptor }
             if let upInterceptor, upInterceptor(CGKeyCode(code), false) {
                 return true
@@ -386,6 +405,9 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         case .swallowOnly:
             return true
         case .triggerAndSwallow(let binding):
+            if onRelease != nil {
+                lock.withLock { pressedHotKeyIDByKeyCode[binding.keyCode] = binding.id }
+            }
             physicalMonitor?.recordGlobalHotKeyTriggered()
             DispatchQueue.main.async { [weak self] in
                 self?.deliverTrigger(id: binding.id, source: .cgEventTap)
@@ -702,7 +724,10 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
     }
 
     private func installCarbonFallback() {
-        var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        var eventTypes = [
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased)),
+        ]
         let callback: EventHandlerUPP = { _, eventRef, userData -> OSStatus in
             guard let eventRef, let userData else { return OSStatus(eventNotHandledErr) }
             var hkID = EventHotKeyID()
@@ -714,12 +739,17 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
             let mgr = Unmanaged<GlobalHotKeyManager>.fromOpaque(userData).takeUnretainedValue()
             guard hkID.signature == mgr.hotKeySignature else { return OSStatus(eventNotHandledErr) }
             let firedID = hkID.id
-            DispatchQueue.main.async { [weak mgr] in mgr?.deliverTrigger(id: firedID, source: .carbon) }
+            let kind = GetEventKind(eventRef)
+            if kind == UInt32(kEventHotKeyReleased) {
+                DispatchQueue.main.async { [weak mgr] in mgr?.deliverRelease(id: firedID) }
+            } else {
+                DispatchQueue.main.async { [weak mgr] in mgr?.deliverTrigger(id: firedID, source: .carbon) }
+            }
             return noErr
         }
         let target = GetEventDispatcherTarget()
         var handler: EventHandlerRef?
-        guard InstallEventHandler(target, callback, 1, &eventType, Unmanaged.passUnretained(self).toOpaque(), &handler) == noErr,
+        guard InstallEventHandler(target, callback, eventTypes.count, &eventTypes, Unmanaged.passUnretained(self).toOpaque(), &handler) == noErr,
               let handler else { return }
         var refs: [EventHotKeyRef] = []
         for binding in matcher.bindings {
@@ -759,7 +789,20 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
     internal func deliverTrigger(id: UInt32, source: TriggerSource) {
         _ = source
         guard lock.withLock({ isActive }), deduplicator.shouldTrigger(id: id) else { return }
+        if onRelease != nil {
+            lock.withLock { _ = heldHotKeyIDs.insert(id) }
+        }
         MainActor.assumeIsolated { onTrigger(id) }
+    }
+
+    internal func deliverRelease(id: UInt32) {
+        guard let onRelease else { return }
+        let shouldDeliver = lock.withLock { () -> Bool in
+            guard isActive else { return false }
+            return heldHotKeyIDs.remove(id) != nil
+        }
+        guard shouldDeliver else { return }
+        MainActor.assumeIsolated { onRelease(id) }
     }
 
     internal func deliverPassThroughKeyDown(

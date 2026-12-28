@@ -276,6 +276,7 @@ public final class AppState: ObservableObject {
     public var onSubmittedInk: ((SubmittedInkSnapshot) -> Void)?
     public var onVoiceCueSoundsEnabledChanged: ((Bool) -> Void)?
     public var onVoiceInteractionModeChanged: ((VoiceInteractionMode) -> Void)?
+    public var onPushToTalkStateChanged: ((Bool) -> Void)?
     public var onClearSpeakerProfiles: (() -> Void)?
     public var onFocusText: (() -> Void)?
     public var onReleaseFocus: (() -> Void)?

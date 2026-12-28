@@ -898,11 +898,15 @@ final class VoiceAdmissionAndDualRailTests: XCTestCase {
         XCTAssertEqual(state.voiceInteractionMode, .pushToTalk)
         XCTAssertEqual(menuBar.voiceInteractionModeMenuState(for: .pushToTalk), .on)
 
-        // Trigger one-click "清除本机声纹" -> calls SpeakerProfileStore.clearAllProfiles() and deletes file!
+        // Trigger one-click "清除本机声纹" -> runs async off MainActor and deletes file cleanly!
         let clearIdx = try XCTUnwrap(submenu.items.firstIndex(where: { $0.title == "清除本机声纹" }))
         submenu.performActionForItem(at: clearIdx)
-        XCTAssertFalse(store.isCalibrated(for: .builtInMic))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: profileURL.path))
+        let cleared = await waitUntil {
+            !store.isCalibrated(for: .builtInMic)
+                && !FileManager.default.fileExists(atPath: profileURL.path)
+                && state.statusText == "已清除本机声纹"
+        }
+        XCTAssertTrue(cleared, "Async clearAllProfiles must delete profile file and update status cleanly")
     }
 
     // MARK: - 9. VoiceSpeakerAudioTap Isolation (Zero Cross-Utterance Contamination)
@@ -1271,6 +1275,8 @@ final class VoiceAdmissionAndDualRailTests: XCTestCase {
         let degradedLogs = events.filter { ($0["name"] as? String) == "voice.dual_rail_degraded" }
         XCTAssertEqual(degradedLogs.count, 1, "Exactly one voice.dual_rail_degraded telemetry event should be emitted")
         XCTAssertEqual(degradedLogs.first?["reason"] as? String, "diarization_not_supported")
+        // Sanitized telemetry invariant: never log raw server message strings.
+        XCTAssertNil(degradedLogs.first?["message"], "voice.dual_rail_degraded must not log raw server message strings")
 
         // Also verify `invalid_include_configuration` triggers identical graceful session auto-degrade.
         let client2 = DualRailDiarizationClient(
@@ -1309,5 +1315,421 @@ final class VoiceAdmissionAndDualRailTests: XCTestCase {
         let reason2 = await client2.degradedReason
         XCTAssertTrue(degraded2)
         XCTAssertEqual(reason2, "invalid_include_configuration")
+    }
+
+    // MARK: - 11. Playbook B Round-1 Hardening Negative-Control Tests (Fixes #1-#6)
+
+    @MainActor
+    func testPushToTalkRealHotKeyWiringOnsetBindingAndShadowModeEnforcement() async throws {
+        _ = NSApplication.shared
+        let (state, cleanupState) = try makeIsolatedState()
+        defer { cleanupState() }
+
+        // Default shadow mode (`SKYDIVE_SPEAKER_ADMISSION_MODE` unset -> "shadow"):
+        // selecting `.pushToTalk` must STILL enforce PTT privacy gating!
+        let shadowConfig = EnvConfig(values: ["SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0"])
+        XCTAssertEqual(shadowConfig.speakerAdmissionMode, .shadow)
+
+        let mockTransport = AdmissionMockRealtimeTransport()
+        let frame = try makeSolidFrame()
+        let session = DesktopSession(
+            state: state,
+            config: shadowConfig,
+            realtime: mockTransport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(captureFrame: { _ in frame })
+        )
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+
+        let menuBar = MenuBarController(state: state, config: shadowConfig, onToggleComposer: {}, onFocusText: {})
+        defer { menuBar.stop() }
+        state.setVoiceInteractionMode(.pushToTalk, persist: false)
+
+        // 1. Unpressed ambient utterance in PTT mode MUST be rejected even in `.shadow` mode!
+        await mockTransport.emit(.speechStarted, utteranceID: "utt_ptt_ambient")
+        await mockTransport.emit(
+            .userTranscript("打开 Chrome", isFinal: true, utteranceMetrics: nil, itemID: "item_ptt_1"),
+            utteranceID: "utt_ptt_ambient"
+        )
+        try await Task.sleep(nanoseconds: 60_000_000)
+        let sentWhileUnpressed = await mockTransport.sentUserTexts.count
+        XCTAssertEqual(sentWhileUnpressed, 0, "Unpressed Push-to-Talk must reject ambient speech even in shadow mode")
+
+        // 2. Press voice hotkey via GlobalHotKeyManager -> onset binds PTT=true -> release BEFORE late Final -> MUST ADMIT!
+        let hotKeyMgr = try XCTUnwrap(menuBar.hotKeyManagerForTesting)
+        hotKeyMgr.deliverTrigger(id: 1, source: .cgEventTap)
+        XCTAssertTrue(session.isPushToTalkActive, "Voice hotkey press in PTT mode must activate session.isPushToTalkActive")
+
+        await mockTransport.emit(.speechStarted, utteranceID: "utt_ptt_held")
+        // User releases PTT key before the ASR Final arrives.
+        hotKeyMgr.deliverRelease(id: 1)
+        XCTAssertFalse(session.isPushToTalkActive, "Voice hotkey release in PTT mode must deactivate session.isPushToTalkActive")
+
+        await mockTransport.emit(
+            .userTranscript("打开 Safari", isFinal: true, utteranceMetrics: nil, itemID: "item_ptt_2"),
+            utteranceID: "utt_ptt_held"
+        )
+        let admittedAfterRelease = await waitUntil {
+            await mockTransport.sentUserTexts.count == 1
+        }
+        XCTAssertTrue(admittedAfterRelease, "Late Final arriving after PTT key release must be admitted via speechStarted onset binding")
+    }
+
+    func testOwnerDesktopEditCommandsAfterColleagueQuestionAreAdmittedWhileExplicitReplySuppressed() {
+        let policy = VoiceAdmissionPolicy(catalog: makeTestCatalog())
+        let buffer = RecentAmbientBuffer()
+        buffer.append(
+            speakerTag: "other_1",
+            proximity: .far,
+            text: "中午去哪吃啊？",
+            timestampMonotonic: 96.0,
+            now: 96.0
+        )
+        let ambient = buffer.activeEntries(now: 100.0)
+        let ownerHigh = makeMatch(
+            speaker: .owner,
+            similarity: 0.85,
+            confidence: .high,
+            isCalibrated: true,
+            voicedMs: 2_000,
+            bucket: .builtInMic,
+            snrDB: 19.0,
+            proximityBand: .near
+        )
+
+        // Genuine Owner desktop edit/control directives right after a colleague's lunch question MUST `.admit`!
+        let mustAdmitOwnerDirectives = [
+            "把文字改成红色",
+            "撤销上一步",
+            "把字体调大两号",
+            "第三个方案" // Ambiguous utterance must default to `.admit` so LLM judges with `[Recent ambient]`.
+        ]
+        for directive in mustAdmitOwnerDirectives {
+            let decision = policy.evaluateAddressee(
+                transcript: directive,
+                match: ownerHigh,
+                recentAmbient: ambient,
+                mode: .personal,
+                hasActiveTurn: false,
+                nowMonotonic: 100.0
+            )
+            guard case .admit(let header?) = decision else {
+                XCTFail("Owner directive '\(directive)' after colleague question must return .admit, got \(decision)")
+                continue
+            }
+            XCTAssertTrue(header.contains("[Recent ambient"))
+        }
+
+        // Explicit edit directives in Meeting Assist mode also admit cleanly.
+        for editCmd in ["把文字改成红色", "撤销上一步", "把字体调大两号"] {
+            let decision = policy.evaluateAddressee(
+                transcript: editCmd,
+                match: ownerHigh,
+                recentAmbient: [],
+                mode: .meetingAssist,
+                hasActiveTurn: false,
+                nowMonotonic: 100.0
+            )
+            if case .admit = decision {
+                // Pass
+            } else {
+                XCTFail("Edit directive '\(editCmd)' in Meeting Assist must return .admit, got \(decision)")
+            }
+        }
+
+        // Explicit conversational reply to colleague remains `.ignoreAmbient`.
+        let replyDecision = policy.evaluateAddressee(
+            transcript: "随便，楼下日料吧",
+            match: ownerHigh,
+            recentAmbient: ambient,
+            mode: .personal,
+            hasActiveTurn: false,
+            nowMonotonic: 100.0
+        )
+        if case .ignoreAmbient = replyDecision {
+            // Pass
+        } else {
+            XCTFail("Explicit colleague reply '随便，楼下日料吧' must remain .ignoreAmbient, got \(replyDecision)")
+        }
+    }
+
+    func testVoiceSpeakerAudioTapNoNilBorrowingSessionGenerationResetFenceZeroPCMRetentionAndNonBlockingTimeout() async throws {
+        let embOwner = [Float](repeating: 0.0, count: SpeakerEmbeddingMath.embeddingDimension).enumerated().map {
+            $0.offset == 0 ? Float(1.0) : 0
+        }
+        let embOther = [Float](repeating: 0.0, count: SpeakerEmbeddingMath.embeddingDimension).enumerated().map {
+            $0.offset == 1 ? Float(1.0) : 0
+        }
+        let (dir, cleanup) = try makeTempDir()
+        defer { cleanup() }
+        let store = SpeakerProfileStore(storageURL: dir.appendingPathComponent("p.json"), loadFromDisk: false)
+        XCTAssertTrue(store.enrollOwnerPrototype(embedding: embOwner, deviceBucket: .builtInMic))
+
+        // 1. Default `dualRailEnabled == false`: zero PCM retained AND `nil` UID NEVER borrows previous `other_1`.
+        let fastTap = VoiceSpeakerAudioTap(
+            engine: SpeakerEmbeddingEngine(backend: ClosureSpeakerEmbeddingBackend { _ in embOther }),
+            profileStore: store,
+            dualRailEnabled: false,
+            deviceBucketProvider: { .builtInMic }
+        )
+        let chunk = Data(repeating: 0x10, count: 960 * 2)
+        fastTap.markSpeechStarted(utteranceID: "utt_bystander")
+        for _ in 0..<25 { fastTap.appendPCM24kChunk(chunk) }
+        fastTap.markSpeechStopped(utteranceID: "utt_bystander", voicedDurationMs: 1_500)
+
+        let ready = await waitUntil { fastTap.latestEvaluation(forUtteranceID: "utt_bystander") != nil }
+        XCTAssertTrue(ready)
+        let evalBystander = try XCTUnwrap(fastTap.latestEvaluation(forUtteranceID: "utt_bystander"))
+        XCTAssertNil(evalBystander.pcm24kData, "When dualRailEnabled == false, raw PCM must NOT be retained")
+        XCTAssertNil(fastTap.consumeRetainedPCM(forUtteranceID: "utt_bystander"))
+        XCTAssertNil(fastTap.latestEvaluation(forUtteranceID: nil), "Anonymous nil UID must NEVER borrow previous bystander evaluation")
+        let nilAsyncEval = await fastTap.evaluation(forUtteranceID: nil, maxWaitMs: 20.0)
+        XCTAssertNil(nilAsyncEval, "Async evaluation(forUtteranceID: nil) must NEVER borrow previous bystander evaluation")
+
+        // 2. When `dualRailEnabled == true`, PCM is retained until consumed once or past 15s TTL.
+        let clockBox = AdmissionTestLockedBox<TimeInterval>(100.0)
+        let dualTap = VoiceSpeakerAudioTap(
+            engine: SpeakerEmbeddingEngine(backend: ClosureSpeakerEmbeddingBackend { _ in embOwner }),
+            profileStore: store,
+            dualRailEnabled: true,
+            pcmRetentionTTLSeconds: 15.0,
+            nowProvider: { clockBox.value },
+            deviceBucketProvider: { .builtInMic }
+        )
+        dualTap.markSpeechStarted(utteranceID: "utt_dual_pcm")
+        for _ in 0..<10 { dualTap.appendPCM24kChunk(chunk) }
+        dualTap.markSpeechStopped(utteranceID: "utt_dual_pcm", voicedDurationMs: 2_000)
+        let dualReady = await waitUntil { dualTap.latestEvaluation(forUtteranceID: "utt_dual_pcm") != nil }
+        XCTAssertTrue(dualReady)
+        let takenPCM = dualTap.consumeRetainedPCM(forUtteranceID: "utt_dual_pcm")
+        XCTAssertNotNil(takenPCM)
+        XCTAssertNil(dualTap.consumeRetainedPCM(forUtteranceID: "utt_dual_pcm"), "PCM must be released immediately after consumption")
+        XCTAssertNil(dualTap.latestEvaluation(forUtteranceID: "utt_dual_pcm")?.pcm24kData)
+
+        // 3. Slow backend: verify BOTH true non-blocking timeout AND `sessionGeneration` post-reset fence!
+        let enteredBackend = DispatchSemaphore(value: 0)
+        let releaseBackend = DispatchSemaphore(value: 0)
+        let slowBackend = ClosureSpeakerEmbeddingBackend { _ in
+            enteredBackend.signal()
+            _ = releaseBackend.wait(timeout: .now() + 2.0)
+            return embOther
+        }
+        let slowTap = VoiceSpeakerAudioTap(
+            engine: SpeakerEmbeddingEngine(backend: slowBackend),
+            profileStore: store,
+            dualRailEnabled: true,
+            deviceBucketProvider: { .builtInMic }
+        )
+        slowTap.markSpeechStarted(utteranceID: "utt_slow")
+        for _ in 0..<10 { slowTap.appendPCM24kChunk(chunk) }
+        slowTap.markSpeechStopped(utteranceID: "utt_slow", voicedDurationMs: 1_500)
+        XCTAssertEqual(enteredBackend.wait(timeout: .now() + 2.0), .success)
+
+        // True non-blocking timeout must return nil promptly without waiting for `releaseBackend`!
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let timedOut = await slowTap.evaluation(forUtteranceID: "utt_slow", maxWaitMs: 30.0)
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        XCTAssertNil(timedOut)
+        XCTAssertLessThan(elapsedMs, 350.0, "Timeout must return promptly without blocking on slow CoreML backend")
+
+        // Reset bumps sessionGeneration; releasing the slow backend afterwards must NOT publish stale state!
+        let genBefore = slowTap.currentSessionGeneration
+        slowTap.reset()
+        XCTAssertEqual(slowTap.currentSessionGeneration, genBefore + 1)
+        releaseBackend.signal()
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertNil(slowTap.latestEvaluation(forUtteranceID: "utt_slow"), "Post-reset late evaluation must be discarded by sessionGeneration")
+    }
+
+    @MainActor
+    func testClearSpeakerProfilesFailureIsHonestAndPreClearAutoEnrollCannotResurrectDeletedProfile() async throws {
+        _ = NSApplication.shared
+        let (state, cleanupState) = try makeIsolatedState()
+        defer { cleanupState() }
+        let (tempDir, cleanupDir) = try makeTempDir()
+        defer { cleanupDir() }
+
+        // 1. Honest failure: point storageURL at a non-empty directory so POSIX unlink fails cleanly.
+        let blockerDir = tempDir.appendingPathComponent("undeletable-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: blockerDir, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: blockerDir.appendingPathComponent("child.txt"))
+
+        let failingStore = SpeakerProfileStore(storageURL: blockerDir, loadFromDisk: false)
+        let frame = try makeSolidFrame()
+        let session = DesktopSession(
+            state: state,
+            realtime: AdmissionMockRealtimeTransport(),
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(captureFrame: { _ in frame }),
+            speakerProfileStore: failingStore
+        )
+        session.recentAmbientBuffer.append(
+            speakerTag: "other_1",
+            proximity: .far,
+            text: "keep until clear succeeds",
+            timestampMonotonic: 10.0,
+            now: 10.0
+        )
+
+        let menuBar = MenuBarController(state: state, onToggleComposer: {}, onFocusText: {})
+        defer { menuBar.stop() }
+        let submenu = try XCTUnwrap(menuBar.voiceModeSubmenuForTesting)
+        let clearIdx = try XCTUnwrap(submenu.items.firstIndex(where: { $0.title == "清除本机声纹" }))
+        submenu.performActionForItem(at: clearIdx)
+
+        let failedReported = await waitUntil {
+            state.statusText == "清除本机声纹失败，请检查文件权限"
+        }
+        XCTAssertTrue(failedReported, "Failed profile clear must report failure rather than false success")
+        XCTAssertNotEqual(state.statusText, "已清除本机声纹")
+        XCTAssertEqual(state.lastError, "清除本机声纹失败，请检查文件权限")
+
+        // 2. Anti-resurrection: pre-clear queued auto-enrollment capturing old `profileGeneration` MUST abort!
+        let realURL = tempDir.appendingPathComponent("profiles-gen.json")
+        let store = SpeakerProfileStore(storageURL: realURL, loadFromDisk: false)
+        let emb = [Float](repeating: 0.0, count: SpeakerEmbeddingMath.embeddingDimension).enumerated().map {
+            $0.offset == 0 ? Float(1.0) : 0
+        }
+        XCTAssertTrue(store.enrollOwnerPrototype(embedding: emb, deviceBucket: .builtInMic))
+        let preClearGeneration = store.currentProfileGeneration
+
+        // User clears profiles -> bumps `currentProfileGeneration` and removes file.
+        let clearedDone = AdmissionTestLockedBox<Bool?>(nil)
+        store.clearAllProfilesAsync { ok in clearedDone.value = ok }
+        let didClear = await waitUntil { clearedDone.value == true }
+        XCTAssertTrue(didClear)
+        XCTAssertGreaterThan(store.currentProfileGeneration, preClearGeneration)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: realURL.path))
+
+        // Delayed pre-clear auto-enrollment task finally runs with stale `expectedGeneration` -> MUST return false & NOT re-create file!
+        let resurrected = store.recordAutoEnrollmentCandidate(
+            embedding: emb,
+            deviceBucket: .builtInMic,
+            voicedMs: 2_500,
+            snrDB: 22.0,
+            isWakeConfirmed: true,
+            isMixedSpeaker: false,
+            hasCompleteWindowCoverage: true,
+            expectedGeneration: preClearGeneration
+        )
+        XCTAssertFalse(resurrected, "Pre-clear queued auto-enrollment must NEVER resurrect deleted speaker profiles")
+        XCTAssertFalse(store.isCalibrated(for: .builtInMic))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: realURL.path))
+    }
+
+    func testDualRailCrossRequestSpeakerTrackingFalseNeverSilentlyOverriddenToTrue() throws {
+        let refPCM = Data(repeating: 0x33, count: 320)
+        let cfg = DualRailDiarizationConfiguration(
+            enabled: true,
+            model: "mai-transcribe-2",
+            diarization: true,
+            crossRequestSpeakerTracking: false,
+            speakerReferences: [
+                DualRailSpeakerReference(id: "owner", name: "Owner", pcm16At16k: refPCM)
+            ]
+        )
+        let payload = DualRailDiarizationClient.makeSessionUpdatePayload(configuration: cfg)
+        let sessionObj = try XCTUnwrap(payload["session"] as? [String: Any])
+        let audioObj = try XCTUnwrap(sessionObj["audio"] as? [String: Any])
+        let inputObj = try XCTUnwrap(audioObj["input"] as? [String: Any])
+        let transcriptionObj = try XCTUnwrap(inputObj["transcription"] as? [String: Any])
+
+        XCTAssertEqual(
+            transcriptionObj["cross_request_speaker_tracking"] as? Bool,
+            false,
+            "Explicit crossRequestSpeakerTracking == false must NEVER be silently flipped to true"
+        )
+        XCTAssertNil(
+            transcriptionObj["speaker_references"],
+            "speaker_references must be omitted when caller opted out of cross_request_speaker_tracking"
+        )
+    }
+
+    @MainActor
+    func testConsumeTime15sTTLPruningPreventsExpiredAmbientFromLeakingIntoTier2Header() async throws {
+        let (state, cleanupState) = try makeIsolatedState()
+        defer { cleanupState() }
+
+        let activeConfig = EnvConfig(values: [
+            "SKYDIVE_SPEAKER_ADMISSION_MODE": "active",
+            "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0"
+        ])
+        let mockTransport = AdmissionMockRealtimeTransport()
+        let frame = try makeSolidFrame()
+
+        // Use an async continuation gate to delay frame capture until clock crosses the 15s TTL
+        // between Final receipt (t = 512.0, valid) and `buildTurnHeader` consumption (t = 516.0, expired).
+        let captureGate = AdmissionTestLockedBox<(released: Bool, waiters: [CheckedContinuation<Void, Never>])>((false, []))
+        let delayedSession = DesktopSession(
+            state: state,
+            config: activeConfig,
+            realtime: mockTransport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(captureFrame: { _ in
+                await withCheckedContinuation { cont in
+                    let shouldResumeImmediately: Bool = {
+                        var immediate = false
+                        captureGate.mutate { state in
+                            if state.released {
+                                immediate = true
+                            } else {
+                                state.waiters.append(cont)
+                            }
+                        }
+                        return immediate
+                    }()
+                    if shouldResumeImmediately {
+                        cont.resume()
+                    }
+                }
+                return frame
+            })
+        )
+        var delayedMono: TimeInterval = 500.0
+        delayedSession.monotonicNowProvider = { delayedMono }
+        await delayedSession.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        delayedSession.speakerMatchOverrideForTesting = { [self] uid, _ in
+            if uid == "utt_old_ambient" {
+                return self.makeMatch(speaker: .other(1), similarity: 0.10, confidence: .high, voicedMs: 2_000, proximityBand: .far)
+            }
+            return self.makeMatch(speaker: .owner, similarity: 0.88, confidence: .high, voicedMs: 2_100, proximityBand: .near)
+        }
+
+        // t = 500.0: Colleague speaks -> stored in volatile RecentAmbientBuffer.
+        await mockTransport.emit(.speechStarted, utteranceID: "utt_old_ambient")
+        await mockTransport.emit(
+            .userTranscript("中午去哪吃啊？", isFinal: true, utteranceMetrics: nil, itemID: "item_old_amb"),
+            utteranceID: "utt_old_ambient"
+        )
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(delayedSession.recentAmbientBuffer.activeCount(now: 500.0), 1)
+
+        // t = 512.0: Owner speaks while ambient entry is still 12s old (< 15s TTL at Final arrival).
+        delayedMono = 512.0
+        await mockTransport.emit(.speechStarted, utteranceID: "utt_owner_late")
+        await mockTransport.emit(
+            .userTranscript("打开 Chrome", isFinal: true, utteranceMetrics: nil, itemID: "item_owner_late"),
+            utteranceID: "utt_owner_late"
+        )
+        try await Task.sleep(nanoseconds: 40_000_000)
+        // Before `buildTurnHeader` consumes the header, clock crosses 15s TTL (t = 516.0).
+        delayedMono = 516.0
+        var toResume: [CheckedContinuation<Void, Never>] = []
+        captureGate.mutate { state in
+            state.released = true
+            toResume = state.waiters
+            state.waiters.removeAll()
+        }
+        for waiter in toResume { waiter.resume() }
+
+        let delivered = await waitUntil { await mockTransport.sentUserTexts.count == 1 }
+        XCTAssertTrue(delivered)
+        let sentTexts = await mockTransport.sentUserTexts
+        let sent = try XCTUnwrap(sentTexts.first)
+        XCTAssertTrue(sent.contains("[Voice admission]"))
+        XCTAssertFalse(sent.contains("[Recent ambient"), "Ambient entries > 15s old must be pruned at consumption time and never leak into Tier-2")
+        XCTAssertFalse(sent.contains("中午去哪吃啊"))
     }
 }

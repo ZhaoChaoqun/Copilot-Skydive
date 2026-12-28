@@ -348,18 +348,17 @@ public actor DualRailDiarizationClient {
             transcription["language"] = lang
         }
 
-        // Cross-request speaker tracking & explicit opt-in speaker references (omitted unless explicitly opted in).
-        // Voice Live rejects `cross_request_speaker_tracking: false` paired with non-empty `speaker_references`.
-        let hasSpeakerRefs = !(configuration.speakerReferences?.isEmpty ?? true)
-        if let tracking = configuration.crossRequestSpeakerTracking {
-            if hasSpeakerRefs {
-                transcription["cross_request_speaker_tracking"] = true
-            } else {
+        // Honor explicit caller privacy opt-out: when `crossRequestSpeakerTracking == false`,
+        // NEVER silently flip it to `true` — omit `speaker_references` instead.
+        if configuration.crossRequestSpeakerTracking == false {
+            transcription["cross_request_speaker_tracking"] = false
+        } else {
+            if let tracking = configuration.crossRequestSpeakerTracking {
                 transcription["cross_request_speaker_tracking"] = tracking
             }
-        }
-        if let refs = configuration.speakerReferences, !refs.isEmpty {
-            transcription["speaker_references"] = Array(refs.prefix(10)).map { $0.toWireObject() }
+            if let refs = configuration.speakerReferences, !refs.isEmpty {
+                transcription["speaker_references"] = Array(refs.prefix(10)).map { $0.toWireObject() }
+            }
         }
 
         // Sanitize keywords per Voice Live standalone MAI limits (no commas, <= 50 chars each).
@@ -534,7 +533,8 @@ public actor DualRailDiarizationClient {
         } catch {
             telemetry.logEvent("voice.dual_rail_skipped", fields: [
                 "reason": "endpoint_or_auth_unavailable",
-                "error": error.localizedDescription
+                "model": configuration.model,
+                "error_code": Self.structuredErrorCode(from: error)
             ])
             return nil
         }
@@ -549,7 +549,8 @@ public actor DualRailDiarizationClient {
         } catch {
             telemetry.logEvent("voice.dual_rail_error", fields: [
                 "stage": "connect",
-                "error": error.localizedDescription
+                "model": configuration.model,
+                "error_code": Self.structuredErrorCode(from: error)
             ])
             return nil
         }
@@ -588,7 +589,7 @@ public actor DualRailDiarizationClient {
                 } else if eventType == "session.updated" {
                     sessionReady = true
                 } else if let err = Self.extractError(from: obj) {
-                    handleServerError(code: err.code, message: err.message)
+                    handleServerError(code: err.code, httpStatus: err.httpStatus)
                     return nil
                 }
             }
@@ -628,40 +629,65 @@ public actor DualRailDiarizationClient {
                     return result
                 }
                 if let err = Self.extractError(from: obj) {
-                    handleServerError(code: err.code, message: err.message)
+                    handleServerError(code: err.code, httpStatus: err.httpStatus)
                     return nil
                 }
             }
         } catch {
             telemetry.logEvent("voice.dual_rail_error", fields: [
                 "stage": "turn",
-                "error": error.localizedDescription
+                "model": configuration.model,
+                "error_code": Self.structuredErrorCode(from: error)
             ])
             return nil
         }
     }
 
-    private func handleServerError(code: String?, message: String) {
+    /// Logs strictly structured error code / HTTP status (never raw server message strings).
+    private func handleServerError(code: String?, httpStatus: Int?) {
         let normalizedCode = code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let normalizedCode, Self.autoDegradeErrorCodes.contains(normalizedCode) {
             if !isDegradedForSession {
                 isDegradedForSession = true
                 degradedReason = normalizedCode
                 degradationEventCount += 1
-                telemetry.logEvent("voice.dual_rail_degraded", fields: [
+                var fields: [String: Any] = [
                     "reason": normalizedCode,
-                    "model": configuration.model,
-                    "message": String(message.prefix(200))
-                ])
+                    "model": configuration.model
+                ]
+                if let httpStatus {
+                    fields["http_status"] = httpStatus
+                }
+                telemetry.logEvent("voice.dual_rail_degraded", fields: fields)
             }
             return
         }
 
-        telemetry.logEvent("voice.dual_rail_error", fields: [
+        var fields: [String: Any] = [
             "code": normalizedCode ?? "unknown",
-            "model": configuration.model,
-            "message": String(message.prefix(200))
-        ])
+            "model": configuration.model
+        ]
+        if let httpStatus {
+            fields["http_status"] = httpStatus
+        }
+        telemetry.logEvent("voice.dual_rail_error", fields: fields)
+    }
+
+    private static func structuredErrorCode(from error: Error) -> String {
+        if let urlError = error as? URLError {
+            return "url_error_\(urlError.errorCode)"
+        }
+        if let txError = error as? AzureTranscriptionError {
+            switch txError {
+            case .missingEndpoint: return "missing_endpoint"
+            case .invalidURL: return "invalid_url"
+            case .notConnected: return "not_connected"
+            case .handshakeTimeout: return "handshake_timeout"
+            case .serverError(let code, _): return code ?? "server_error"
+            }
+        }
+        let nsErr = error as NSError
+        return "\(nsErr.domain):\(nsErr.code)"
     }
 
     // MARK: - Live URLSessionWebSocketTask Transport
@@ -714,19 +740,19 @@ public actor DualRailDiarizationClient {
         return obj
     }
 
-    private static func extractError(from obj: [String: Any]) -> (code: String?, message: String)? {
+    private static func extractError(from obj: [String: Any]) -> (code: String?, httpStatus: Int?)? {
         let type = (obj["type"] as? String) ?? ""
         guard type == "error" || type == "conversation.item.input_audio_transcription.failed" else {
             return nil
         }
         if let errObj = obj["error"] as? [String: Any] {
             let code = errObj["code"] as? String
-            let message = (errObj["message"] as? String) ?? "Unknown server error"
-            return (code, message)
+            let status = intValue(errObj["status"]) ?? intValue(errObj["http_status"])
+            return (code, status)
         }
         let code = obj["code"] as? String
-        let message = (obj["message"] as? String) ?? "Unknown server error"
-        return (code, message)
+        let status = intValue(obj["status"]) ?? intValue(obj["http_status"])
+        return (code, status)
     }
 
     private static func doubleValue(_ raw: Any?) -> Double? {

@@ -839,31 +839,40 @@ public final class VoiceAdmissionPolicy: @unchecked Sendable {
             }
         }
 
-        // 2. Bilingual desktop action verbs & UI manipulation keywords.
+        // 2. Bilingual desktop action verbs & UI/editing manipulation keywords.
         let cnDesktopMarkers = [
             "打开", "启动", "切到", "切换", "关掉", "关闭", "退出", "最小化", "最大化",
             "点击", "点一下", "点这个", "点那个", "双击", "右键", "拖到", "拖动",
             "发消息", "发个消息", "发邮件", "发送", "回复", "输入", "打字", "写一下", "填一下",
-            "搜索", "搜一下", "查一下", "查找", "看看", "看一下", "看下", "读一下", "总结", "翻译",
+            "搜索", "搜一下", "查一下", "查下", "查询", "查找", "看看", "看一下", "看下", "查看", "读一下", "总结", "翻译",
             "截图", "截屏", "画一", "画个", "画框", "画圆", "画线", "画图", "画笔", "画板",
             "圈出", "标一下", "标注", "高亮", "清屏", "清空",
-            "滚动", "往上滚", "往下滚", "翻页", "复制", "粘贴", "剪切", "保存", "新建", "删除",
-            "屏幕", "窗口", "页面", "网页", "标签页", "这张图", "这个图", "这个按钮", "这个文件", "文件夹", "桌面", "光标"
+            "改成", "改为", "调大", "调小", "放大", "缩小", "撤销", "撤回", "重做",
+            "换个", "换成", "换一", "替换", "删掉", "删除", "删一", "上一步",
+            "滚动", "往上滚", "往下滚", "翻页", "复制", "粘贴", "剪切", "保存", "新建",
+            "文字", "字体", "字号", "屏幕", "窗口", "页面", "网页", "标签页",
+            "这张图", "这个图", "这个按钮", "这个文件", "文件夹", "桌面", "光标"
         ]
         for marker in cnDesktopMarkers where trimmed.contains(marker) {
             return true
         }
 
-        // Check short CN action patterns like "给 X 发..." / "把 X ...".
+        // Check short CN action patterns like "给 X 发..." / "把 X 改/换/删/调/查/看...".
         if trimmed.contains("给") && (trimmed.contains("发") || trimmed.contains("写") || trimmed.contains("回")) {
             return true
         }
+        if trimmed.contains("把") && (trimmed.contains("改") || trimmed.contains("换") || trimmed.contains("删")
+            || trimmed.contains("调") || trimmed.contains("移") || trimmed.contains("关")
+            || trimmed.contains("开") || trimmed.contains("发") || trimmed.contains("查")) {
+            return true
+        }
 
-        // 3. English desktop action verbs & screen-deictic markers (word-boundary checked).
+        // 3. English desktop action & edit verbs + screen-deictic markers (word-boundary checked).
         let enActionVerbs = [
             "open", "launch", "switch", "close", "quit", "minimize", "maximize",
             "click", "double-click", "right-click", "drag", "scroll", "swipe",
-            "type", "write", "send", "reply", "paste", "copy", "cut", "save", "delete",
+            "type", "write", "send", "reply", "paste", "copy", "cut", "save", "delete", "remove", "erase",
+            "undo", "redo", "edit", "rename", "replace", "resize", "enlarge", "shrink",
             "search", "find", "lookup", "check", "summarize", "translate", "explain",
             "draw", "circle", "highlight", "annotate", "screenshot", "capture", "clear",
             "press", "zoom", "move", "select", "focus", "navigate", "browse"
@@ -940,15 +949,15 @@ public final class VoiceAdmissionPolicy: @unchecked Sendable {
         let nonOwnerEntries = recentAmbient.filter(\.isNonOwner)
         guard !nonOwnerEntries.isEmpty else { return false }
 
-        // Require either a recent non-owner question OR a clear short conversational reply marker.
-        let hasRecentQuestion = nonOwnerEntries.contains(where: \.isLikelyQuestion)
         let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
 
-        // Explicit conversational reply cues (bilingual EN/ZH).
+        // Only suppress Owner speech on explicit conversational-reply signals.
+        // Ambiguous utterances MUST default to `.admit` so the LLM can judge using `[Recent ambient]`.
         let cnReplyMarkers = [
             "随便", "都行", "都可以", "好啊", "好的", "行啊", "可以啊", "没问题", "等会", "待会", "一会儿",
-            "马上", "走吧", "一起", "算我一个", "不去", "不了", "不用", "吃", "日料", "咖啡", "奶茶", "午饭", "晚饭",
+            "马上", "走吧", "一起", "算我一个", "不去", "不了", "不用", "你去吧", "你先去",
+            "吃日料", "吃面", "吃火锅", "楼下日料", "日料", "咖啡", "奶茶", "午饭", "晚饭",
             "知道了", "收到", "没事", "好的好的", "行吧", "嗯嗯", "对对", "是啊", "没错", "太好了", "哈哈"
         ]
         let enReplyMarkers = [
@@ -957,21 +966,8 @@ public final class VoiceAdmissionPolicy: @unchecked Sendable {
             "got it", "all good", "see you", "fine by me", "works for me"
         ]
 
-        let hasReplyCue = cnReplyMarkers.contains(where: { trimmed.contains($0) })
+        return cnReplyMarkers.contains(where: { trimmed.contains($0) })
             || enReplyMarkers.contains(where: { containsWordBoundaryPhrase($0, in: lower) })
-
-        if hasReplyCue {
-            return true
-        }
-
-        // If a colleague just asked a question within the TTL window and the Owner responds with a
-        // short/medium non-question statement containing zero wake words and zero desktop command intent,
-        // treat it as answering the colleague rather than addressing Skydive.
-        if hasRecentQuestion && trimmed.count <= 48 && !looksLikeQuestion(trimmed) {
-            return true
-        }
-
-        return false
     }
 
     private static func containsWordBoundaryPhrase(_ phrase: String, in lowerText: String) -> Bool {
@@ -1006,44 +1002,86 @@ public final class VoiceAdmissionPolicy: @unchecked Sendable {
 // MARK: - Parallel Non-Blocking 24 kHz PCM Speaker Audio Tap
 
 /// Result computed asynchronously on a background serial queue for a single voice utterance.
+/// Privacy & memory invariant: `pcm24kData` is `nil` unless `dualRailEnabled == true`, and any
+/// retained PCM is immediately cleared upon consumption or after 15s TTL.
 public struct VoiceSpeakerUtteranceEvaluation: Sendable, Equatable {
     public let utteranceID: String
     public let match: SpeakerMatchResult
     public let analysis: SpeakerWindowAnalysis?
-    public let pcm24kData: Data
+    public let pcm24kData: Data?
+    public let completedAtMonotonic: TimeInterval
 
     public init(
         utteranceID: String,
         match: SpeakerMatchResult,
         analysis: SpeakerWindowAnalysis?,
-        pcm24kData: Data
+        pcm24kData: Data? = nil,
+        completedAtMonotonic: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) {
         self.utteranceID = utteranceID
         self.match = match
         self.analysis = analysis
         self.pcm24kData = pcm24kData
+        self.completedAtMonotonic = completedAtMonotonic
+    }
+
+    internal func strippingPCM() -> VoiceSpeakerUtteranceEvaluation {
+        VoiceSpeakerUtteranceEvaluation(
+            utteranceID: utteranceID,
+            match: match,
+            analysis: analysis,
+            pcm24kData: nil,
+            completedAtMonotonic: completedAtMonotonic
+        )
+    }
+}
+
+private final class TapOnceContinuationBox<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T?, Never>?
+
+    init(_ continuation: CheckedContinuation<T?, Never>) {
+        self.continuation = continuation
+    }
+
+    func resumeOnce(with value: T?) {
+        let cont: CheckedContinuation<T?, Never>? = lock.withLock {
+            let current = continuation
+            continuation = nil
+            return current
+        }
+        cont?.resume(returning: value)
     }
 }
 
 /// Dedicated serial background tap consuming 24 kHz mono PCM16 chunks in parallel with ASR uplink.
-/// Guarantees zero blocking on `AudioCaptureEngine`'s 24 kHz FIFO or WebSocket audio send.
+/// Guarantees zero blocking on `AudioCaptureEngine`'s 24 kHz FIFO or WebSocket audio send,
+/// strict per-utterance ID isolation (never borrowing previous utterances), `sessionGeneration`
+/// fencing across `reset()`, and zero raw PCM retention when Dual-Rail is disabled.
 public final class VoiceSpeakerAudioTap: @unchecked Sendable {
     public static let sampleRate24k: Int = 24_000
     /// Cap buffered utterance PCM to 15 seconds @ 24 kHz PCM16 mono (`720,000` bytes).
     public static let maxBufferedPCMBytes: Int = 15 * 24_000 * 2
     /// Keep up to 0.5 seconds of pre-speech roll so speech onset isn't clipped before `.speechStarted`.
     public static let preRollBytes: Int = (24_000 / 2) * 2
+    /// Maximum retention TTL (seconds) for completed Dual-Rail PCM snapshots before eviction.
+    public static let defaultPCMRetentionTTLSeconds: TimeInterval = 15.0
+
+    public let dualRailEnabled: Bool
+    public let pcmRetentionTTLSeconds: TimeInterval
 
     private let engine: SpeakerEmbeddingEngine
     private let profileStore: SpeakerProfileStore
     private let proximityEstimator: AcousticProximityEstimator
     private let deviceBucketProvider: @Sendable () -> AudioDeviceBucket
+    private let nowProvider: @Sendable () -> TimeInterval
     private let queue = DispatchQueue(
         label: "copilot.skydive.voice.speaker-pcm-tap",
         qos: .utility
     )
 
     private let stateLock = NSLock()
+    private var sessionGeneration: UInt64 = 0
     private var preRollBuffer = Data()
     private var activeUtterancePCM = Data()
     private var activeUtteranceID: String?
@@ -1051,12 +1089,18 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
     private var completedByUtteranceID: [String: VoiceSpeakerUtteranceEvaluation] = [:]
     private var completedOrder: [String] = []
     private var inFlightTasksByUtteranceID: [String: Task<VoiceSpeakerUtteranceEvaluation?, Never>] = [:]
-    private var lastCompletedEvaluation: VoiceSpeakerUtteranceEvaluation?
+
+    public var currentSessionGeneration: UInt64 {
+        stateLock.withLock { sessionGeneration }
+    }
 
     public init(
         engine: SpeakerEmbeddingEngine,
         profileStore: SpeakerProfileStore,
         proximityEstimator: AcousticProximityEstimator = AcousticProximityEstimator(),
+        dualRailEnabled: Bool = false,
+        pcmRetentionTTLSeconds: TimeInterval = VoiceSpeakerAudioTap.defaultPCMRetentionTTLSeconds,
+        nowProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         deviceBucketProvider: @escaping @Sendable () -> AudioDeviceBucket = {
             AudioDeviceBucket.currentDefaultInputDeviceBucket()
         }
@@ -1064,6 +1108,11 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
         self.engine = engine
         self.profileStore = profileStore
         self.proximityEstimator = proximityEstimator
+        self.dualRailEnabled = dualRailEnabled
+        self.pcmRetentionTTLSeconds = (pcmRetentionTTLSeconds.isFinite && pcmRetentionTTLSeconds > 0)
+            ? pcmRetentionTTLSeconds
+            : Self.defaultPCMRetentionTTLSeconds
+        self.nowProvider = nowProvider
         self.deviceBucketProvider = deviceBucketProvider
     }
 
@@ -1071,16 +1120,20 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
     /// Returns immediately and performs all DSP/buffering on a dedicated utility queue.
     public func appendPCM24kChunk(_ data: Data) {
         guard !data.isEmpty else { return }
+        let expectedGeneration = stateLock.withLock { sessionGeneration }
         queue.async { [weak self] in
-            self?.ingestChunkOnQueue(data)
+            self?.ingestChunkOnQueue(data, expectedGeneration: expectedGeneration)
         }
     }
 
     /// Marks speech start for `utteranceID`, moving recent pre-roll into the utterance buffer.
     public func markSpeechStarted(utteranceID: String) {
+        guard !utteranceID.isEmpty else { return }
+        let expectedGeneration = stateLock.withLock { sessionGeneration }
         queue.async { [weak self] in
             guard let self else { return }
             self.stateLock.withLock {
+                guard self.sessionGeneration == expectedGeneration else { return }
                 self.isSpeechActive = true
                 self.activeUtteranceID = utteranceID
                 self.activeUtterancePCM = self.preRollBuffer
@@ -1091,9 +1144,12 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
 
     /// Marks speech end for `utteranceID` and triggers non-blocking CAM++ embedding + proximity scoring.
     public func markSpeechStopped(utteranceID: String, voicedDurationMs: Int?) {
+        guard !utteranceID.isEmpty else { return }
+        let expectedGeneration = stateLock.withLock { sessionGeneration }
         queue.async { [weak self] in
             guard let self else { return }
             let capturedPCM: Data? = self.stateLock.withLock {
+                guard self.sessionGeneration == expectedGeneration else { return nil }
                 if let current = self.activeUtteranceID, current != utteranceID {
                     return nil
                 }
@@ -1110,83 +1166,126 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
                 return await self.evaluateCapturedPCM(
                     utteranceID: utteranceID,
                     pcm24kData: capturedPCM,
-                    voicedDurationMs: voicedDurationMs
+                    voicedDurationMs: voicedDurationMs,
+                    expectedGeneration: expectedGeneration
                 )
             }
 
             self.stateLock.withLock {
+                guard self.sessionGeneration == expectedGeneration else {
+                    evalTask.cancel()
+                    return
+                }
                 self.inFlightTasksByUtteranceID[utteranceID] = evalTask
             }
         }
     }
 
-    /// Retrieves a completed evaluation strictly matched to `utteranceID` (never cross-contaminates
-    /// across distinct utterances so an older non-owner match can NEVER suppress a newer Owner utterance).
-    /// When `utteranceID` is `nil` (anonymous transport), consumes the most recent unconsumed evaluation once.
+    /// Retrieves a completed evaluation strictly matched to `utteranceID`.
+    /// NEVER borrows or falls back to a previous utterance's evaluation when `utteranceID` is `nil`,
+    /// empty, or missing (so missing attribution always fails safe to `.unknown / .low`).
     public func latestEvaluation(forUtteranceID utteranceID: String?) -> VoiceSpeakerUtteranceEvaluation? {
-        stateLock.withLock {
-            if let uid = utteranceID, !uid.isEmpty {
-                return completedByUtteranceID[uid]
-            }
-            let latest = lastCompletedEvaluation
-            lastCompletedEvaluation = nil
-            return latest
+        guard let uid = utteranceID, !uid.isEmpty else {
+            return nil
+        }
+        let now = nowProvider()
+        return stateLock.withLock {
+            pruneExpiredPCMRetentionLocked(now: now)
+            return completedByUtteranceID[uid]
         }
     }
 
-    /// Awaits an in-flight evaluation for `utteranceID` up to `timeoutMs` (default 40ms) without stalling ASR.
+    /// Atomically takes and releases retained Dual-Rail PCM for `utteranceID` (returns `nil` when
+    /// `dualRailEnabled == false`, already consumed, or past the 15s retention TTL).
+    public func consumeRetainedPCM(forUtteranceID utteranceID: String?) -> Data? {
+        guard dualRailEnabled, let uid = utteranceID, !uid.isEmpty else {
+            return nil
+        }
+        let now = nowProvider()
+        return stateLock.withLock {
+            pruneExpiredPCMRetentionLocked(now: now)
+            guard let existing = completedByUtteranceID[uid], let pcm = existing.pcm24kData else {
+                return nil
+            }
+            completedByUtteranceID[uid] = existing.strippingPCM()
+            return pcm
+        }
+    }
+
+    /// True non-blocking bounded await for an in-flight evaluation of `utteranceID`.
+    /// Returns immediately at `maxWaitMs` via a single-resume continuation box without waiting for
+    /// slow CoreML tasks to finish. Always returns `nil` when `utteranceID` is `nil` or empty.
     public func evaluation(
         forUtteranceID utteranceID: String?,
         maxWaitMs: Double = 40.0
     ) async -> VoiceSpeakerUtteranceEvaluation? {
-        if let uid = utteranceID, !uid.isEmpty {
-            let existing: (VoiceSpeakerUtteranceEvaluation?, Task<VoiceSpeakerUtteranceEvaluation?, Never>?) =
-                stateLock.withLock {
-                    (completedByUtteranceID[uid], inFlightTasksByUtteranceID[uid])
-                }
-            if let done = existing.0 {
-                return done
+        guard let uid = utteranceID, !uid.isEmpty else {
+            return nil
+        }
+        let now = nowProvider()
+        let existing: (VoiceSpeakerUtteranceEvaluation?, Task<VoiceSpeakerUtteranceEvaluation?, Never>?) =
+            stateLock.withLock {
+                pruneExpiredPCMRetentionLocked(now: now)
+                return (completedByUtteranceID[uid], inFlightTasksByUtteranceID[uid])
             }
-            if let task = existing.1 {
-                let waitNs = UInt64(max(1.0, maxWaitMs) * 1_000_000.0)
-                return await withTaskGroup(of: VoiceSpeakerUtteranceEvaluation?.self) { group in
-                    group.addTask { await task.value }
-                    group.addTask {
-                        try? await Task.sleep(nanoseconds: waitNs)
-                        return nil
-                    }
-                    let first = await group.next() ?? nil
-                    group.cancelAll()
-                    return first ?? self.latestEvaluation(forUtteranceID: uid)
-                }
+        if let done = existing.0 {
+            return done
+        }
+        guard let task = existing.1 else {
+            return nil
+        }
+
+        let waitNs = UInt64(max(1.0, maxWaitMs) * 1_000_000.0)
+        return await withCheckedContinuation { continuation in
+            let box = TapOnceContinuationBox<VoiceSpeakerUtteranceEvaluation>(continuation)
+            Task.detached(priority: .utility) {
+                let result = await task.value
+                box.resumeOnce(with: result)
+            }
+            let deadline = DispatchTime.now() + .nanoseconds(Int(min(waitNs, UInt64(Int.max))))
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: deadline) {
+                box.resumeOnce(with: nil)
             }
         }
-        return latestEvaluation(forUtteranceID: utteranceID)
     }
 
-    /// Resets transient buffers and cancels in-flight evaluations on session stop.
+    /// Immediately bumps `sessionGeneration`, cancels in-flight evaluations, and wipes all buffered
+    /// PCM and completed evaluations so post-reset completions can NEVER resurrect state or retain PCM.
     public func reset() {
+        let tasksToCancel: [Task<VoiceSpeakerUtteranceEvaluation?, Never>] = stateLock.withLock {
+            sessionGeneration &+= 1
+            isSpeechActive = false
+            activeUtteranceID = nil
+            preRollBuffer.removeAll(keepingCapacity: false)
+            activeUtterancePCM.removeAll(keepingCapacity: false)
+            let tasks = Array(inFlightTasksByUtteranceID.values)
+            inFlightTasksByUtteranceID.removeAll()
+            completedByUtteranceID.removeAll()
+            completedOrder.removeAll()
+            return tasks
+        }
+        for task in tasksToCancel {
+            task.cancel()
+        }
         queue.async { [weak self] in
-            guard let self else { return }
-            self.stateLock.withLock {
-                self.isSpeechActive = false
-                self.activeUtteranceID = nil
-                self.preRollBuffer.removeAll(keepingCapacity: false)
-                self.activeUtterancePCM.removeAll(keepingCapacity: false)
-                for task in self.inFlightTasksByUtteranceID.values {
-                    task.cancel()
-                }
-                self.inFlightTasksByUtteranceID.removeAll()
-                self.completedByUtteranceID.removeAll()
-                self.completedOrder.removeAll()
-                self.lastCompletedEvaluation = nil
-            }
-            self.proximityEstimator.reset()
+            self?.proximityEstimator.reset()
         }
     }
 
-    private func ingestChunkOnQueue(_ data: Data) {
-        let speaking = stateLock.withLock { () -> Bool in
+    private func pruneExpiredPCMRetentionLocked(now: TimeInterval) {
+        guard dualRailEnabled else { return }
+        for uid in completedOrder {
+            if let entry = completedByUtteranceID[uid],
+               entry.pcm24kData != nil,
+               (now - entry.completedAtMonotonic) > pcmRetentionTTLSeconds {
+                completedByUtteranceID[uid] = entry.strippingPCM()
+            }
+        }
+    }
+
+    private func ingestChunkOnQueue(_ data: Data, expectedGeneration: UInt64) {
+        let speaking: Bool? = stateLock.withLock {
+            guard sessionGeneration == expectedGeneration else { return nil }
             if isSpeechActive {
                 activeUtterancePCM.append(data)
                 if activeUtterancePCM.count > Self.maxBufferedPCMBytes {
@@ -1202,7 +1301,7 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
             }
         }
 
-        if !speaking {
+        if speaking == false {
             let samples = SpeakerEmbeddingMath.decodeLittleEndianPCM16(data)
             proximityEstimator.observeAmbientPCM24k(samples)
         }
@@ -1211,8 +1310,14 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
     private func evaluateCapturedPCM(
         utteranceID: String,
         pcm24kData: Data,
-        voicedDurationMs: Int?
+        voicedDurationMs: Int?,
+        expectedGeneration: UInt64
     ) async -> VoiceSpeakerUtteranceEvaluation? {
+        guard !Task.isCancelled,
+              stateLock.withLock({ sessionGeneration == expectedGeneration }) else {
+            return nil
+        }
+
         let bucket = deviceBucketProvider()
         let pcmSamples = SpeakerEmbeddingMath.decodeLittleEndianPCM16(pcm24kData)
         let waveform16k = SpeakerEmbeddingMath.resample24kPCM16To16kFloat(pcmSamples)
@@ -1258,14 +1363,22 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
             )
         }
 
+        let completedAt = nowProvider()
+        let retainedPCM: Data? = dualRailEnabled ? pcm24kData : nil
         let evaluation = VoiceSpeakerUtteranceEvaluation(
             utteranceID: utteranceID,
             match: match,
             analysis: analysis,
-            pcm24kData: pcm24kData
+            pcm24kData: retainedPCM,
+            completedAtMonotonic: completedAt
         )
-        stateLock.withLock {
+
+        let published: Bool = stateLock.withLock {
             inFlightTasksByUtteranceID.removeValue(forKey: utteranceID)
+            guard !Task.isCancelled, sessionGeneration == expectedGeneration else {
+                return false
+            }
+            pruneExpiredPCMRetentionLocked(now: completedAt)
             if completedByUtteranceID[utteranceID] == nil {
                 completedOrder.append(utteranceID)
                 while completedOrder.count > 8 {
@@ -1274,8 +1387,8 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
                 }
             }
             completedByUtteranceID[utteranceID] = evaluation
-            lastCompletedEvaluation = evaluation
+            return true
         }
-        return evaluation
+        return published ? evaluation : nil
     }
 }
