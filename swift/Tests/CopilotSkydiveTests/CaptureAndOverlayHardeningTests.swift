@@ -773,6 +773,30 @@ final class CaptureAndOverlayHardeningTests: XCTestCase {
             "Without observed motion, stray quiet frame at 32ms must still wait full 95ms quiet window"
         )
         XCTAssertLessThan(outcome.elapsedMs, 120.0)
+
+        // Intermediate repaint negative control (settleThreshold=3.0 <= MAD=3.5 < motionThreshold=4.0):
+        // resets quiet timer at 48ms so t=96ms (only 48ms after repaint) must stay .keepWaiting!
+        let fIntermediate = makeThumbnail(base: 80, patches: [
+            (x: 0..<4, y: 0..<3, value: 84), // 12 pixels * +4 = 48
+            (x: 0..<4, y: 3..<4, value: 82), // 4 pixels * +2 = 8 -> tile MAD = 56/16 = 3.5
+        ])
+        XCTAssertEqual(ScreenCaptureManager.thumbnailMaxBlockMAD(f0, fIntermediate), 3.5, accuracy: 0.01)
+        var intermediateDetector = ScreenCaptureManager.MotionStabilizationDetector(
+            baselineThumb: f0,
+            initialSequence: 50
+        )
+        XCTAssertEqual(intermediateDetector.observe(elapsedMs: 48.0, currentThumb: fIntermediate, sequence: 51), .keepWaiting)
+        XCTAssertFalse(intermediateDetector.sawMotion)
+        XCTAssertEqual(
+            intermediateDetector.observe(elapsedMs: 96.0, currentThumb: fIntermediate, sequence: 51),
+            .keepWaiting,
+            "Intermediate repaint at 48ms must reset quiet window and not settle at 96ms"
+        )
+        XCTAssertEqual(
+            intermediateDetector.observe(elapsedMs: 112.0, currentThumb: fIntermediate, sequence: 52),
+            .keepWaiting,
+            "Quiet seq at 112ms is only 64ms after 48ms intermediate repaint (< 95ms)"
+        )
     }
 
     @MainActor
@@ -1023,6 +1047,19 @@ final class CaptureAndOverlayHardeningTests: XCTestCase {
         XCTAssertTrue(drawings.contains(where: { $0.id == "app_a_new_card" }))
         XCTAssertTrue(drawings.contains(where: { $0.id == "app_b_hidden_card" }), "App B's platter must remain untouched")
         XCTAssertTrue(drawings.contains(where: { $0.id == "app_b_lbl" }), "App B's label must remain untouched")
+
+        // 3. Cross-PID same-ID takeover: when App A reuses App B's exact platter ID (`app_b_hidden_card`),
+        //    the old platter is replaced in the display namespace AND App B's old contained label is cascaded
+        //    cleanly instead of being left orphaned!
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("platter 120,130,900,320 tint blue radius 16 id app_b_hidden_card", pictureBounds: pictureBounds)
+        )
+        let afterTakeover = session.drawingOverlay.drawings(forDisplay: displayID)
+        XCTAssertFalse(
+            afterTakeover.contains(where: { $0.id == "app_b_lbl" }),
+            "Cross-PID same-ID platter takeover must cascade old contained labels rather than leaving orphans"
+        )
+        XCTAssertEqual(afterTakeover.first(where: { $0.id == "app_b_hidden_card" })?.ownerPID, 6100)
     }
 
     @MainActor
@@ -1068,5 +1105,33 @@ final class CaptureAndOverlayHardeningTests: XCTestCase {
         XCTAssertTrue(session.projectStreamingInkText1(id: streamID, preview: p2))
         let anchor2 = try XCTUnwrap(session.inkLayer.texts(forDisplay: displayID).first(where: { $0.id == streamID })?.anchor)
         XCTAssertEqual(anchor2, anchor1, "In-flight streaming pill must retain its resolved anchor/side as text grows when overlap-free")
+
+        // Horizontal side-by-side fallback beneath a tall full-width platter when vertical room fits only 1 row.
+        let tallWidePlatter = CGRect(x: 20, y: 20, width: 1240, height: 590) // maxY = 610
+        let safeRect = CGRect(x: 8, y: 24, width: 1264, height: 636)       // maxY = 660
+        let pillSize = CGSize(width: 180, height: 28)
+        let pill1Origin = DesktopSession.resolvePlatterAvoidingText1Anchor(
+            requestedAnchor: CGPoint(x: 180, y: 120),
+            pillSize: pillSize,
+            platterRects: [tallWidePlatter],
+            safePictureRect: safeRect,
+            pictureSize: picSize
+        )
+        let pill1Rect = CGRect(origin: pill1Origin, size: pillSize)
+        XCTAssertEqual(pill1Origin.y, 622.0, accuracy: 0.5)
+
+        let pill2Origin = DesktopSession.resolvePlatterAvoidingText1Anchor(
+            requestedAnchor: CGPoint(x: 180, y: 120),
+            pillSize: pillSize,
+            platterRects: [tallWidePlatter],
+            additionalObstacleRects: [pill1Rect],
+            safePictureRect: safeRect,
+            pictureSize: picSize
+        )
+        let pill2Rect = CGRect(origin: pill2Origin, size: pillSize)
+        XCTAssertFalse(pill2Rect.intersects(tallWidePlatter), "Horizontal fallback pill must stay clear of tall full-width platter")
+        XCTAssertFalse(pill2Rect.intersects(pill1Rect), "Second pill beneath tall full-width platter must sit side-by-side without colliding")
+        XCTAssertEqual(pill2Origin.y, pill1Origin.y, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(pill2Origin.x, pill1Rect.maxX + DesktopSession.defaultInkPlatterAvoidanceGapPx - 0.5)
     }
 }

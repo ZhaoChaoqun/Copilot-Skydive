@@ -561,9 +561,41 @@ extension DesktopSession {
             }
         }
 
-        // 4. Last resort (screen completely blanketed): minimize platter overlap first, then obstacle overlap.
-        let fallbackBottom = CGPoint(x: clampedX, y: maxSafeY)
-        let fallbackTop = CGPoint(x: clampedX, y: minSafeY)
+        // 4. Last resort (vertical stack & side margins exhausted): probe horizontal sibling slots
+        //    along the bottom/top bands around colliding obstacles so multiple pills beneath a tall
+        //    full-width platter sit side-by-side instead of colliding on the same Y.
+        func firstFreeHorizontalSlot(atRowY rowY: CGFloat) -> CGPoint? {
+            let initialHits = overlappingObstacles(for: CGRect(x: clampedX, y: rowY, width: w, height: h))
+            guard !initialHits.isEmpty else { return CGPoint(x: clampedX, y: rowY) }
+            if let startRight = initialHits.map(\.maxX).max() {
+                var candidateX = startRight + gap
+                for _ in 0..<maxSteps where candidateX <= maxSafeX {
+                    let hits = overlappingObstacles(for: CGRect(x: candidateX, y: rowY, width: w, height: h))
+                    if hits.isEmpty { return CGPoint(x: candidateX, y: rowY) }
+                    guard let nextX = hits.map(\.maxX).max(), nextX + gap > candidateX else { break }
+                    candidateX = nextX + gap
+                }
+            }
+            if let startLeft = initialHits.map(\.minX).min() {
+                var candidateX = startLeft - gap - w
+                for _ in 0..<maxSteps where candidateX >= minSafeX {
+                    let hits = overlappingObstacles(for: CGRect(x: candidateX, y: rowY, width: w, height: h))
+                    if hits.isEmpty { return CGPoint(x: candidateX, y: rowY) }
+                    guard let nextX = hits.map(\.minX).min(), (nextX - gap - w) < candidateX else { break }
+                    candidateX = nextX - gap - w
+                }
+            }
+            return nil
+        }
+
+        let bottomRowY = (clusterUnion.maxY + gap <= maxSafeY) ? (clusterUnion.maxY + gap) : maxSafeY
+        let topRowY = (clusterUnion.minY - gap - h >= minSafeY) ? (clusterUnion.minY - gap - h) : minSafeY
+        if let horizontalSlot = firstFreeHorizontalSlot(atRowY: bottomRowY) ?? firstFreeHorizontalSlot(atRowY: topRowY) {
+            return clampPoint(horizontalSlot)
+        }
+
+        let fallbackBottom = CGPoint(x: clampedX, y: bottomRowY)
+        let fallbackTop = CGPoint(x: clampedX, y: topRowY)
         func overlapScore(at origin: CGPoint, against rects: [CGRect]) -> CGFloat {
             let probe = CGRect(origin: origin, size: CGSize(width: w, height: h))
             return rects.reduce(0.0) { acc, r in

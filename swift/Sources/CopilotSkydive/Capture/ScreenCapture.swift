@@ -541,7 +541,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         private let baselineThumb: [UInt8]
         private var previousThumb: [UInt8]
         private var lastSequence: UInt64?
-        private var lastSequenceChangeElapsedMs: Double = 0.0
+        private var lastNonQuietElapsedMs: Double = 0.0
         public private(set) var sawMotion: Bool = false
         public private(set) var consecutiveStableFrames: Int = 0
         public private(set) var lastMaxBlockMAD: Double = 0.0
@@ -576,7 +576,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             }
             previousThumb = currentThumb
             lastSequence = sequence
-            lastSequenceChangeElapsedMs = 0.0
+            lastNonQuietElapsedMs = 0.0
         }
 
         public mutating func observe(
@@ -589,9 +589,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             // Live 15 fps SCStream mode: ignore repeated polls of the exact same sequence buffer
             // until either a new distinct sequence arrives or a full no-damage quiet window elapses.
             if let seq = sequence, let prevSeq = lastSequence, seq == prevSeq {
-                let quietElapsed = sawMotion ? (elapsedMs - lastSequenceChangeElapsedMs) : elapsedMs
                 let requiredQuiet = sawMotion ? noDamageQuietMs : staticQuietFloorMs
-                if quietElapsed >= requiredQuiet {
+                if (elapsedMs - lastNonQuietElapsedMs) >= requiredQuiet {
                     lastMaxBlockMAD = 0.0
                     return .stabilizedEarly
                 }
@@ -611,19 +610,22 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
                 consecutiveStableFrames += 1
             } else {
                 consecutiveStableFrames = 0
+                lastNonQuietElapsedMs = elapsedMs
             }
             previousThumb = currentThumb
             if let seq = sequence {
                 lastSequence = seq
-                lastSequenceChangeElapsedMs = elapsedMs
             }
 
             // Fast 1-frame settle requires observed visual motion; without motion, enforce the
-            // full no-damage quiet window so a stray low-diff frame before render never cuts short.
+            // full quiet window since the last non-quiet frame so neither stray quiet frames nor
+            // intermediate repaints (settleThreshold <= MAD < motionThreshold) cut capture short.
             if sawMotion && consecutiveStableFrames >= requiredStableFrames {
                 return .stabilizedEarly
             }
-            if !sawMotion && consecutiveStableFrames >= requiredStableFrames && elapsedMs >= staticQuietFloorMs {
+            if !sawMotion
+                && consecutiveStableFrames >= requiredStableFrames
+                && (elapsedMs - lastNonQuietElapsedMs) >= staticQuietFloorMs {
                 return .stabilizedEarly
             }
             if elapsedMs >= maxWaitMs {

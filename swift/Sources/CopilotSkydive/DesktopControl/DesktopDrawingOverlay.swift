@@ -579,13 +579,15 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
             if drawing.kind == .platter && resolvedTarget.isDesktopTarget, let incomingRect = drawing.rect {
                 let candidates = list.filter { existing in
                     guard existing.drawing.kind == .platter else { return false }
+                    if existing.drawing.id == drawing.id {
+                        // Unconditional same-ID replacement in the display namespace: preserve contained
+                        // labels only for same-owner pure style upserts at the exact same rect; otherwise
+                        // (moved/resized or cross-PID takeover of the same ID) cascade old labels cleanly.
+                        let sameOwner = Self.areOwnerPIDsCompatible(existing.drawing.ownerPID, drawing.ownerPID)
+                        return !(sameOwner && existing.drawing.boundingRect.equalTo(incomingRect))
+                    }
                     guard Self.areOwnerPIDsCompatible(existing.drawing.ownerPID, drawing.ownerPID) else {
                         return false
-                    }
-                    if existing.drawing.id == drawing.id {
-                        // Pure style upsert (tint/radius) at the exact same rect preserves contained labels;
-                        // moving or resizing a same-ID platter replaces its old card atomically.
-                        return !existing.drawing.boundingRect.equalTo(incomingRect)
                     }
                     return Self.shouldReplaceOverlappingPlatter(
                         existingRect: existing.drawing.boundingRect,
