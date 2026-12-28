@@ -712,8 +712,24 @@ public final class MenuBarController: NSObject {
             )
         ]
 
+        let reviewKeyInterceptor = state.reviewKeyInterceptor
+        let doubleEscapeDetector = shortcutDoubleEscapeDetector
+        reviewKeyInterceptor.setOnConsumedEscape {
+            doubleEscapeDetector.reset()
+        }
         let manager = GlobalHotKeyManager(
             bindings: bindings,
+            keyDownInterceptor: { keyCode, flags, isAutoRepeat, isSynthetic in
+                reviewKeyInterceptor.handleKeyDown(
+                    keyCode: keyCode,
+                    flags: flags,
+                    isAutoRepeat: isAutoRepeat,
+                    isSynthetic: isSynthetic
+                )
+            },
+            keyUpInterceptor: { keyCode, isSynthetic in
+                reviewKeyInterceptor.handleKeyUp(keyCode: keyCode, isSynthetic: isSynthetic)
+            },
             onPassThroughKeyDown: { [weak self] keyCode, flags, isAutoRepeat, isSynthetic, timestamp in
                 self?.handleObservedKeyDown(
                     keyCode: keyCode,
@@ -797,6 +813,18 @@ public final class MenuBarController: NSObject {
         timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     ) -> Bool {
         guard !isSynthetic else { return false }
+        if state.reviewKeyInterceptor.handleKeyDown(
+            keyCode: keyCode,
+            flags: flags,
+            isAutoRepeat: isAutoRepeat,
+            isSynthetic: isSynthetic
+        ) {
+            shortcutDoubleEscapeDetector.reset()
+            if keyCode == DoubleEscapeDetector.escapeKeyCode {
+                lastSuppressedEscapeTimestamp = timestamp
+            }
+            return true
+        }
         if state.isTextComposing {
             shortcutDoubleEscapeDetector.reset()
             if keyCode == DoubleEscapeDetector.escapeKeyCode {
@@ -830,12 +858,16 @@ public final class MenuBarController: NSObject {
 
     @MainActor
     private func installLocalKeyMonitor() {
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
             guard let self else { return event }
             let isSynthetic = event.cgEvent?.getIntegerValueField(.eventSourceUserData) == VirtualInput.syntheticEventUserData
+            let keyCode = CGKeyCode(event.keyCode)
+            if event.type == .keyUp {
+                let swallowed = self.state.reviewKeyInterceptor.handleKeyUp(keyCode: keyCode, isSynthetic: isSynthetic)
+                return swallowed ? nil : event
+            }
             let flags = event.cgEvent?.flags ?? []
             let isRepeat = event.isARepeat
-            let keyCode = CGKeyCode(event.keyCode)
             let now = CFAbsoluteTimeGetCurrent()
             let intercepted = MainActor.assumeIsolated { () -> Bool in
                 self.handleLocalKeyDown(

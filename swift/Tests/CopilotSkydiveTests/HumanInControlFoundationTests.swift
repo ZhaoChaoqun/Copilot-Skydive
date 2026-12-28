@@ -579,8 +579,12 @@ final class HumanInControlFoundationTests: XCTestCase {
             "Pending countdown text must not appear in Confirmed commands: \(continuationPrompt)"
         )
         XCTAssertTrue(
-            continuationPrompt.contains("Review: confirm pending (hard_approval)"),
-            "Tier 2 header should honestly report the pending hard-approval review: \(continuationPrompt)"
+            continuationPrompt.contains("Review: confirm pending (soft_pacing)"),
+            "Tier 2 header should honestly report the pending soft-pacing confirm review: \(continuationPrompt)"
+        )
+        XCTAssertTrue(
+            continuationPrompt.contains("[Action review] status=pending mode=soft_pacing"),
+            "Tier 2 header should emit dynamic [Action review] pending status: \(continuationPrompt)"
         )
 
         // 2. Normal turn completion (`stop`) MUST invalidate any leftover pending review.

@@ -271,6 +271,9 @@ public final class AppState: ObservableObject {
     public var onDismissOverlay: (() -> Void)?
     public var onClearDesktopAnnotations: (() -> Void)?
     public var onDoubleEscape: (() -> Void)?
+    /// Synchronous thread-safe key interceptor active ONLY while a Confirm Review HUD is awaiting
+    /// resolution (`Esc` cancel, `Tab` Soft Review continue, `⌘↩` Hard Approval approve).
+    public let reviewKeyInterceptor = ConfirmReviewKeyInterceptorBox()
     public var onFloatingLabelDismissed: ((String) -> Void)?
     public var onShapeGroupDismissed: ((Set<String>) -> Void)?
     public var onGlassPlatterDismissed: ((String) -> Void)?

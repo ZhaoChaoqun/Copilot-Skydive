@@ -248,6 +248,8 @@ public final class DesktopSession {
     public let voiceCuePlayer: VoiceCueSoundPlayer
 
     public let appSession: SkydiveAppSession
+    public let actionSafetyPolicy: ActionSafetyPolicy
+    public let confirmHUDController: ConfirmReviewHUDController
     public let drawingOverlay: DesktopDrawingOverlay
     public let canvasWindows: DesktopCanvasWindows
     public let inkLayer: InkLayer
@@ -280,6 +282,59 @@ public final class DesktopSession {
     internal var nowProvider: () -> CFAbsoluteTime = { CFAbsoluteTimeGetCurrent() }
     /// Monotonic uptime clock (seconds) for latency milestones and speculative cooldowns.
     internal var monotonicNowProvider: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    /// Default timeout (ms) for Enterprise Guardrail Hard Approval gates (overridable in unit tests).
+    internal var hardApprovalDurationMs: Double = 15_000.0
+    /// Lightweight polling cadence (ns) for target window/app drift detection while Hard Approval HUD is shown.
+    internal var reviewTargetDriftPollIntervalNs: UInt64 = 120_000_000
+
+    private struct ApprovedGuardrailDispatchContext {
+        let review: SkydiveAppSession.PendingConfirmReview
+        let source: String
+        let ruleID: String
+        let clickPoint: CGPoint?
+    }
+
+    private struct ReviewExecutionBlockNotice {
+        let reviewID: UUID
+        let turnEpoch: UInt64
+        let responseGeneration: UInt64?
+        let reason: String
+    }
+
+    private struct PartialCancelledReviewUtterance: Equatable {
+        let uid: String?
+        let itemID: String?
+    }
+
+    private enum PendingReviewWaitOutcome: Equatable {
+        case approved(review: SkydiveAppSession.PendingConfirmReview, source: String)
+        case elapsed(review: SkydiveAppSession.PendingConfirmReview)
+        case expired(reviewID: UUID)
+        case cancelled(reviewID: UUID, source: String)
+        case invalidated(reviewID: UUID, reason: String)
+    }
+
+    private enum EnterpriseGuardrailOutcome {
+        case allow
+        case approvedPendingFinalVerify(ApprovedGuardrailDispatchContext)
+        case approvedButBlocked(reviewID: UUID, source: String, ruleID: String, reason: String, message: String)
+        case blocked(String)
+    }
+
+    private var activeReviewDeadlineTask: Task<Void, Never>?
+    private var activeReviewDriftMonitorTask: Task<Void, Never>?
+    private var activeReviewAXEnrichmentTask: Task<Void, Never>?
+    private var activeReviewWorkspaceObserver: NSObjectProtocol?
+    private var activeReviewWaiter: (reviewID: UUID, continuation: CheckedContinuation<PendingReviewWaitOutcome, Never>)?
+    private var lastReportedReviewOutcomeID: UUID?
+    private var lastReviewExecutionBlock: ReviewExecutionBlockNotice?
+    private var pendingConfirmDispatchContext: (epoch: UInt64, responseGeneration: UInt64?)?
+    private var softReviewClosedGeneration: UInt64?
+    private var reviewIDAtSpeechStartByUID: [String: UUID?] = [:]
+    private var reviewIDAtSpeechStartOrder: [String] = []
+    private var latestSpeechStartReviewID: UUID? = nil
+    private var hasLatestSpeechStartReviewBinding: Bool = false
+    private var partialCancelledReviewUtterances: [PartialCancelledReviewUtterance] = []
 
     internal let config: EnvConfig
     private let auth: AuthProvider
@@ -677,6 +732,7 @@ public final class DesktopSession {
         var rapidPressRunInitialReading: RapidPressBurstWatchdog.ThumbnailReading? = nil
         var batchBaselineThumb: [UInt8]? = nil
         var dismissedAnnotationInTurn = false
+        var closedBySoftReview = false
         var stoppedByControlCommand = false
         var hungUpByControlCommand = false
         var terminationQueued = false
@@ -724,6 +780,7 @@ public final class DesktopSession {
             rapidPressRunInitialReading = nil
             batchBaselineThumb = nil
             dismissedAnnotationInTurn = false
+            closedBySoftReview = false
             stoppedByControlCommand = false
             hungUpByControlCommand = false
             terminationQueued = false
@@ -816,7 +873,9 @@ public final class DesktopSession {
         maxContinuationTurns: Int? = nil,
         maxCommandsPerBatch: Int? = nil,
         maxBatchScreenshots: Int? = nil,
-        executorSettings: DesktopInput.Settings = DesktopInput.Settings()
+        executorSettings: DesktopInput.Settings = DesktopInput.Settings(),
+        actionSafetyPolicy: ActionSafetyPolicy? = nil,
+        confirmHUDController: ConfirmReviewHUDController? = nil
     ) {
         self.state = state
         self.config = config
@@ -880,6 +939,13 @@ public final class DesktopSession {
         }
 
         self.appSession = SkydiveAppSession()
+        self.actionSafetyPolicy = actionSafetyPolicy ?? ActionSafetyPolicy(
+            isEnterpriseGuardrailEnabled: config.enterpriseGuardrailEnabled
+        )
+        self.confirmHUDController = confirmHUDController ?? ConfirmReviewHUDController(
+            config: config,
+            ownWindowRegistry: .shared
+        )
         self.drawingOverlay = DesktopDrawingOverlay()
         self.canvasWindows = DesktopCanvasWindows()
         self.inkLayer = InkLayer()
@@ -1331,29 +1397,46 @@ public final class DesktopSession {
 
         delegates.onConfirm = { [weak self] durationMs, point in
             guard let self else { return "Confirm unavailable." }
-            let review = try self.appSession.startConfirmReview(durationMs: durationMs, screenPoint: point)
-            let expectedEpoch = self.currentCursorDismissEpoch()
-            Task { @MainActor [weak self] in
-                guard let self,
-                      self.currentCursorDismissEpoch() == expectedEpoch,
-                      (self.hasActiveTurn || self.isExecutingStandaloneCommandForTesting),
-                      !Task.isCancelled,
-                      !PhysicalInputMonitor.shared.isInterrupted() else {
-                    return
+            return try await MainActor.run {
+                let epoch = self.turnEpoch
+                let gen = self.activeResponseGeneration
+                if let expected = self.pendingConfirmDispatchContext,
+                   expected.epoch != epoch || expected.responseGeneration != gen {
+                    return "Confirm skipped (stale turn)."
                 }
+                guard (self.hasActiveTurn || self.isExecutingStandaloneCommandForTesting),
+                      !Task.isCancelled,
+                      !self.executionPermit.isRevoked,
+                      !PhysicalInputMonitor.shared.isInterrupted() else {
+                    return "Confirm skipped (turn inactive or interrupted)."
+                }
+                let front = self.currentFrontmostIdentity()
+                let winID = self.currentFrontmostWindowID(forPID: front.pid)
+                let rev = try self.appSession.startConfirmReview(
+                    durationMs: durationMs,
+                    screenPoint: point,
+                    mode: .softPacing,
+                    turnEpoch: epoch,
+                    responseGeneration: gen,
+                    actionSummary: "操作前审阅 (\(Int(point.x)),\(Int(point.y)))",
+                    targetBundleID: front.bundleID,
+                    targetWindowID: winID,
+                    nowMonotonic: self.monotonicNowProvider()
+                )
+                self.replyState.closedBySoftReview = true
+                self.softReviewClosedGeneration = gen
                 self.state.statusText = "等待确认 (\(Int(durationMs))ms)…"
                 self.activateAgentCursorIfNeeded(target: point)
+                self.activatePendingReviewGate(rev, epoch: epoch)
+                return "Started review countdown (\(Int(rev.durationMs))ms) at (\(Int(point.x)),\(Int(point.y)))."
             }
-            return "Started review countdown (\(Int(review.durationMs))ms) at (\(Int(point.x)),\(Int(point.y)))."
         }
 
         delegates.onConfirmCancel = { [weak self] in
             guard let self else { return "No pending review." }
-            let msg = self.appSession.cancelActiveReview(source: "command")
-            Task { @MainActor [weak self] in
-                self?.state.statusText = "已取消确认"
+            return await MainActor.run {
+                self.cancelActiveReviewFromModelCommand()
             }
-            return msg
         }
 
         delegates.onTaskCommand = { [weak self] command in
@@ -2130,7 +2213,10 @@ public final class DesktopSession {
         resetTurnLatencyMilestones()
         clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: discardSpeechHolds && !wasActive)
         _ = commandExecutor.releaseAllHeldInputs()
-        _ = appSession.invalidatePendingReview(reason: "turn_interrupted")
+        softReviewClosedGeneration = nil
+        lastReviewExecutionBlock = nil
+        partialCancelledReviewUtterances.removeAll()
+        invalidatePendingReviewForLifecycle(reason: "turn_interrupted")
         dismissAgentCursor(physicalTakeover: effectivePhysicalTakeover)
         PhysicalInputMonitor.shared.reset()
         responseInFlight = false
@@ -2421,6 +2507,7 @@ public final class DesktopSession {
     }
 
     public func shutdown() {
+        invalidatePendingReviewForLifecycle(reason: "session_shutdown")
         stopAll(triggerConsolidation: false, playCue: false)
         pcmForwardingContinuation?.finish()
         pcmForwardingContinuation = nil
@@ -2581,7 +2668,9 @@ public final class DesktopSession {
         cancelAllStreamingInkTexts()
         finishVisualActions(interrupted: true)
         _ = commandExecutor.releaseAllHeldInputs()
-        _ = appSession.invalidatePendingReview(reason: "turn_swapped")
+        softReviewClosedGeneration = nil
+        lastReviewExecutionBlock = nil
+        invalidatePendingReviewForLifecycle(reason: "turn_swapped")
         dismissAgentCursor(physicalTakeover: PhysicalInputMonitor.shared.isInterrupted())
         if let oldPromotedID = activePromotedSpeculativeID {
             activePromotedSpeculativeID = nil
@@ -2593,6 +2682,806 @@ public final class DesktopSession {
             telemetry.finishTurn(status: "interrupted", interrupted: true, generation: interruptedGeneration)
         }
         return invalidatedPrewarmedFrame
+    }
+
+    // MARK: - Dual-Semantics Action Review Gate & Enterprise Guardrail
+
+    /// Explicitly approves a live review bound to `reviewID`.
+    /// Enforces atomic at-most-once claim, target snapshot re-verification (`bundleID`/`windowID`),
+    /// `turnEpoch` match, and explicit approval source for `.hardApproval`.
+    @discardableResult
+    public func approvePendingReview(reviewID: UUID, source: String) -> Bool {
+        guard !executionPermit.isRevoked, !PhysicalInputMonitor.shared.isInterrupted() else {
+            invalidatePendingReviewForLifecycle(reason: "interrupted_or_revoked")
+            return false
+        }
+        guard let current = appSession.currentPendingReview, current.id == reviewID else {
+            return false
+        }
+        let liveFront = currentFrontmostIdentity()
+        let liveWinID = currentFrontmostWindowID(forPID: liveFront.pid)
+        let claim = appSession.claimApprovedReview(
+            expectedReviewID: reviewID,
+            source: source,
+            expectedTurnEpoch: turnEpoch,
+            currentTargetBundleID: liveFront.bundleID,
+            currentTargetWindowID: liveWinID,
+            verifyTargetSnapshot: current.mode == .hardApproval,
+            nowMonotonic: monotonicNowProvider()
+        )
+        switch claim {
+        case .approved(let approvedReview):
+            clearPendingReviewGate(
+                expectedReviewID: reviewID,
+                resumeWith: .approved(review: approvedReview, source: source)
+            )
+            state.statusText = (approvedReview.mode == .hardApproval) ? "已确认，执行中…" : "继续执行…"
+            telemetry.logEvent("action_review.approved", fields: [
+                "review_id": reviewID.uuidString,
+                "mode": approvedReview.mode.rawValue,
+                "source": source,
+            ])
+            return true
+
+        case .rejected(let reason):
+            if reason == "target_changed" || reason == "turn_changed" {
+                clearPendingReviewGate(
+                    expectedReviewID: reviewID,
+                    resumeWith: .invalidated(reviewID: reviewID, reason: reason)
+                )
+                state.statusText = "目标已变化，审批已失效"
+            } else if reason == "expired" {
+                clearPendingReviewGate(
+                    expectedReviewID: reviewID,
+                    resumeWith: .expired(reviewID: reviewID)
+                )
+                state.statusText = "确认已超时，操作未执行"
+            }
+            telemetry.logEvent("action_review.approval_rejected", fields: [
+                "review_id": reviewID.uuidString,
+                "reason": reason,
+                "source": source,
+            ])
+            return false
+        }
+    }
+
+    /// Explicitly cancels a live review bound to `reviewID`.
+    @discardableResult
+    public func cancelPendingReview(reviewID: UUID, source: String) -> Bool {
+        guard appSession.currentPendingReview?.id == reviewID else { return false }
+        _ = appSession.cancelPendingReview(
+            expectedReviewID: reviewID,
+            source: source,
+            nowMonotonic: monotonicNowProvider()
+        )
+        clearPendingReviewGate(
+            expectedReviewID: reviewID,
+            resumeWith: .cancelled(reviewID: reviewID, source: source)
+        )
+        state.statusText = "已取消确认"
+        telemetry.logEvent("action_review.cancelled", fields: [
+            "review_id": reviewID.uuidString,
+            "source": source,
+        ])
+        return true
+    }
+
+    /// Handles model-issued `confirm.cancel` commands. Strictly cancels only — never approves or bypasses.
+    private func cancelActiveReviewFromModelCommand() -> String {
+        let existingID = appSession.currentPendingReview?.id
+        let msg = appSession.cancelActiveReview(source: "command", nowMonotonic: monotonicNowProvider())
+        if let id = existingID {
+            clearPendingReviewGate(
+                expectedReviewID: id,
+                resumeWith: .cancelled(reviewID: id, source: "command")
+            )
+            telemetry.logEvent("action_review.cancelled", fields: [
+                "review_id": id.uuidString,
+                "source": "command",
+            ])
+        } else {
+            clearPendingReviewGate()
+        }
+        state.statusText = "已取消确认"
+        return msg
+    }
+
+    /// Invalidates any active review cleanly across turn/focus/disconnect/steering/shutdown boundaries.
+    private func invalidatePendingReviewForLifecycle(reason: String) {
+        let existingID = appSession.currentPendingReview?.id
+        let didInvalidate = appSession.invalidatePendingReview(
+            reason: reason,
+            nowMonotonic: monotonicNowProvider()
+        )
+        if let id = existingID {
+            clearPendingReviewGate(
+                expectedReviewID: id,
+                resumeWith: .invalidated(reviewID: id, reason: reason)
+            )
+        } else if confirmHUDController.isVisible || executionPermit.hasBlocker(.pendingApproval) {
+            clearPendingReviewGate()
+        }
+        if didInvalidate {
+            telemetry.logEvent("action_review.invalidated", fields: [
+                "reason": reason,
+                "review_id": existingID?.uuidString ?? "",
+            ])
+        }
+    }
+
+    private func activatePendingReviewGate(
+        _ review: SkydiveAppSession.PendingConfirmReview,
+        epoch: UInt64
+    ) {
+        activeReviewDeadlineTask?.cancel()
+        activeReviewDeadlineTask = nil
+        activeReviewDriftMonitorTask?.cancel()
+        activeReviewDriftMonitorTask = nil
+        activeReviewAXEnrichmentTask?.cancel()
+        activeReviewAXEnrichmentTask = nil
+        if let obs = activeReviewWorkspaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            activeReviewWorkspaceObserver = nil
+        }
+
+        executionPermit.addBlocker(.pendingApproval)
+
+        state.reviewKeyInterceptor.setActiveReview(
+            id: review.id,
+            mode: review.mode,
+            onAction: { [weak self] action in
+                Task { @MainActor [weak self] in
+                    self?.handleReviewKeyAction(action)
+                }
+            }
+        )
+
+        confirmHUDController.present(
+            review: review,
+            nowMonotonic: monotonicNowProvider(),
+            onApprove: { [weak self] reviewID, source in
+                _ = self?.approvePendingReview(reviewID: reviewID, source: source)
+            },
+            onCancel: { [weak self] reviewID, source in
+                _ = self?.cancelPendingReview(reviewID: reviewID, source: source)
+            }
+        )
+
+        let reviewID = review.id
+        let durationNs = UInt64(max(1.0, review.durationMs) * 1_000_000.0)
+        activeReviewDeadlineTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: durationNs)
+            guard !Task.isCancelled, let self else { return }
+            guard self.appSession.currentPendingReview?.id == reviewID else { return }
+            let now = max(self.monotonicNowProvider(), review.deadlineMonotonic)
+            guard let updated = self.appSession.evaluatePendingReview(nowMonotonic: now) else { return }
+            switch updated.phase {
+            case .expired:
+                self.clearPendingReviewGate(
+                    expectedReviewID: reviewID,
+                    resumeWith: .expired(reviewID: reviewID)
+                )
+                self.state.statusText = "确认已超时，操作未执行"
+                self.telemetry.logEvent("action_review.expired", fields: [
+                    "review_id": reviewID.uuidString,
+                    "mode": updated.mode.rawValue,
+                ])
+            case .elapsed:
+                // Soft Review elapsed: clear pacing pause cleanly and prompt fresh screenshot re-evaluation
+                // — NEVER auto-clicks!
+                _ = try? self.appSession.ensureNoPendingReview(nowMonotonic: now)
+                self.clearPendingReviewGate(
+                    expectedReviewID: reviewID,
+                    resumeWith: .elapsed(review: updated)
+                )
+                self.state.statusText = "审阅窗口结束，重新检查屏幕…"
+                self.telemetry.logEvent("action_review.elapsed", fields: [
+                    "review_id": reviewID.uuidString,
+                    "mode": updated.mode.rawValue,
+                ])
+            case .awaitingUser:
+                break
+            }
+        }
+
+        if review.mode == .hardApproval {
+            activeReviewWorkspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.checkActiveHardApprovalTargetDrift()
+                }
+            }
+
+            let pollNs = max(10_000_000, reviewTargetDriftPollIntervalNs)
+            activeReviewDriftMonitorTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: pollNs)
+                    guard !Task.isCancelled, let self else { break }
+                    guard self.appSession.currentPendingReview?.id == reviewID else { break }
+                    if self.turnEpoch != epoch {
+                        self.invalidatePendingReviewForLifecycle(reason: "turn_changed")
+                        break
+                    }
+                    self.checkActiveHardApprovalTargetDrift()
+                    if self.appSession.currentPendingReview?.id != reviewID { break }
+                }
+            }
+        }
+
+        if review.axLabelBestEffort == nil {
+            let policy = actionSafetyPolicy
+            let targetPoint = review.screenPoint
+            let targetPID = currentFrontmostIdentity().pid
+            activeReviewAXEnrichmentTask = Task { @MainActor [weak self] in
+                guard let label = await policy.fetchBestEffortAXLabel(at: targetPoint, pid: targetPID),
+                      !Task.isCancelled,
+                      let self else { return }
+                guard self.appSession.updateAXLabelBestEffort(label, for: reviewID) else { return }
+                self.confirmHUDController.updateAXLabel(label, for: reviewID)
+            }
+        }
+    }
+
+    private func clearPendingReviewGate(
+        expectedReviewID: UUID? = nil,
+        resumeWith outcome: PendingReviewWaitOutcome? = nil
+    ) {
+        let shouldDismissUI: Bool = {
+            guard let expectedReviewID else { return true }
+            if let shown = confirmHUDController.activeReviewForTesting {
+                return shown.id == expectedReviewID
+            }
+            return appSession.currentPendingReview == nil || appSession.currentPendingReview?.id == expectedReviewID
+        }()
+
+        if shouldDismissUI {
+            activeReviewDeadlineTask?.cancel()
+            activeReviewDeadlineTask = nil
+            activeReviewDriftMonitorTask?.cancel()
+            activeReviewDriftMonitorTask = nil
+            activeReviewAXEnrichmentTask?.cancel()
+            activeReviewAXEnrichmentTask = nil
+            if let obs = activeReviewWorkspaceObserver {
+                NSWorkspace.shared.notificationCenter.removeObserver(obs)
+                activeReviewWorkspaceObserver = nil
+            }
+            state.reviewKeyInterceptor.clear()
+            confirmHUDController.dismiss()
+            executionPermit.removeBlocker(.pendingApproval)
+        }
+
+        if let waiter = activeReviewWaiter {
+            if expectedReviewID == nil || waiter.reviewID == expectedReviewID {
+                activeReviewWaiter = nil
+                waiter.continuation.resume(
+                    returning: outcome ?? .invalidated(reviewID: waiter.reviewID, reason: "cleared")
+                )
+            }
+        }
+    }
+
+    private func handleReviewKeyAction(_ action: ConfirmReviewKeyAction) {
+        switch action {
+        case .passThrough, .swallowOnly:
+            break
+        case .cancel(let reviewID, _):
+            _ = cancelPendingReview(reviewID: reviewID, source: "hotkey_escape")
+        case .approve(let reviewID, _, let source):
+            _ = approvePendingReview(reviewID: reviewID, source: source)
+        }
+    }
+
+    internal func checkActiveHardApprovalTargetDrift() {
+        guard let review = appSession.currentPendingReview,
+              review.mode == .hardApproval,
+              review.phase == .awaitingUser else {
+            return
+        }
+        let liveFront = currentFrontmostIdentity()
+        let liveWinID = currentFrontmostWindowID(forPID: liveFront.pid)
+        let targetMatches = review.matchesTarget(
+            bundleID: liveFront.bundleID,
+            windowID: liveWinID,
+            requireWindowID: true
+        )
+        let turnMatches = (review.turnEpoch == 0 || review.turnEpoch == turnEpoch)
+        if !targetMatches {
+            invalidatePendingReviewForLifecycle(reason: "target_changed")
+        } else if !turnMatches {
+            invalidatePendingReviewForLifecycle(reason: "turn_changed")
+        } else if executionPermit.isRevoked || PhysicalInputMonitor.shared.isInterrupted() {
+            invalidatePendingReviewForLifecycle(reason: "interrupted_or_revoked")
+        }
+    }
+
+    private func waitForReviewResolution(
+        review: SkydiveAppSession.PendingConfirmReview,
+        epoch: UInt64
+    ) async -> PendingReviewWaitOutcome {
+        if let immediate = immediateWaitOutcomeIfResolved(review: review, epoch: epoch) {
+            return immediate
+        }
+        let reviewID = review.id
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if let immediate = immediateWaitOutcomeIfResolved(review: review, epoch: epoch) {
+                    continuation.resume(returning: immediate)
+                    return
+                }
+                if let prior = activeReviewWaiter {
+                    activeReviewWaiter = nil
+                    prior.continuation.resume(
+                        returning: .invalidated(reviewID: prior.reviewID, reason: "superseded")
+                    )
+                }
+                activeReviewWaiter = (reviewID: reviewID, continuation: continuation)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let waiter = self.activeReviewWaiter, waiter.reviewID == reviewID {
+                    self.activeReviewWaiter = nil
+                    waiter.continuation.resume(
+                        returning: .invalidated(reviewID: reviewID, reason: "task_cancelled")
+                    )
+                }
+            }
+        }
+    }
+
+    private func immediateWaitOutcomeIfResolved(
+        review: SkydiveAppSession.PendingConfirmReview,
+        epoch: UInt64
+    ) -> PendingReviewWaitOutcome? {
+        let reviewID = review.id
+        if Task.isCancelled || epoch != turnEpoch {
+            return .invalidated(reviewID: reviewID, reason: "turn_changed")
+        }
+        if let current = appSession.currentPendingReview, current.id == reviewID {
+            switch current.phase {
+            case .awaitingUser:
+                return nil
+            case .expired:
+                return .expired(reviewID: reviewID)
+            case .elapsed:
+                return .elapsed(review: current)
+            }
+        }
+        if let outcome = appSession.latestReviewOutcome, outcome.reviewID == reviewID {
+            switch outcome.resolution {
+            case .approved(let source):
+                if source == "soft_pacing_elapsed" {
+                    return .elapsed(review: review)
+                }
+                return .approved(review: review, source: source)
+            case .cancelled(let source):
+                return .cancelled(reviewID: reviewID, source: source)
+            case .expired:
+                return .expired(reviewID: reviewID)
+            case .invalidated(let reason):
+                return .invalidated(reviewID: reviewID, reason: reason)
+            }
+        }
+        return .invalidated(reviewID: reviewID, reason: "review_absent")
+    }
+
+    private func resolveAnchorPointForReview(
+        command: SkydiveAppEvent.Command,
+        screenPoint: CGPoint?
+    ) -> CGPoint {
+        if let screenPoint {
+            return screenPoint
+        }
+        if let pt = command.point {
+            let space = lastCapturedGeometry.map(DisplayCoordinateSpace.init(geometry:)) ?? commandExecutor.coordinateSpace
+            return CoordinateResolver.resolve(
+                pt.toCoordinateSpec(),
+                in: space,
+                currentCursor: lastPointerScreenPoint
+            )
+        }
+        let cursor = lastPointerScreenPoint ?? currentLiveCursorPoint()
+        if cursor != .zero {
+            return cursor
+        }
+        if let geom = lastCapturedGeometry {
+            return CGPoint(
+                x: geom.originX + geom.screenWidth * 0.5,
+                y: geom.originY + geom.screenHeight * 0.5
+            )
+        }
+        let bounds = CGDisplayBounds(CGMainDisplayID())
+        return CGPoint(x: bounds.midX, y: bounds.midY)
+    }
+
+    /// Evaluates opt-in Enterprise Guardrail for `cmd`. When OFF, returns `.allow` immediately.
+    /// When ON and a high-confidence irreversible action matches, upgrades to a local `.hardApproval`
+    /// `PendingActionReview` bound to `(turnEpoch, targetBundleID, targetWindowID, cmd)` and waits
+    /// fail-closed for explicit approval (re-verifying target & permit atomically before dispatch).
+    private func enforceEnterpriseGuardrailIfNeeded(
+        for cmd: SkydiveAppEvent.Command,
+        epoch: UInt64,
+        activeModFlags: CGEventFlags
+    ) async -> EnterpriseGuardrailOutcome {
+        guard actionSafetyPolicy.isEnterpriseGuardrailEnabled else { return .allow }
+
+        let resolvedClickPoint: CGPoint? = {
+            guard cmd.kind == .click else { return nil }
+            if let pt = cmd.point {
+                let space = lastCapturedGeometry.map(DisplayCoordinateSpace.init(geometry:)) ?? commandExecutor.coordinateSpace
+                return CoordinateResolver.resolve(
+                    pt.toCoordinateSpec(),
+                    in: space,
+                    currentCursor: lastPointerScreenPoint
+                )
+            }
+            return lastPointerScreenPoint ?? currentLiveCursorPoint()
+        }()
+
+        let frontBefore = currentFrontmostIdentity()
+        let windowIDBefore = currentFrontmostWindowID(forPID: frontBefore.pid)
+        let spotlightActive = isSpotlightVisibleForRecheck()
+
+        let clickTargetPID = resolvedClickPoint.flatMap { ActionSafetyPolicy.topmostWindowOwnerPID(at: $0) }
+        let evalContext = ActionSafetyEvaluationContext(
+            command: cmd,
+            activeModifierFlags: activeModFlags,
+            frontmostBundleID: frontBefore.bundleID,
+            frontmostAppName: frontBefore.name,
+            frontmostPID: clickTargetPID ?? frontBefore.pid,
+            screenPoint: resolvedClickPoint,
+            isSpotlightActive: spotlightActive
+        )
+
+        let decision = await actionSafetyPolicy.evaluate(context: evalContext)
+        guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !executionPermit.isRevoked else {
+            return .blocked("Turn changed before guardrail evaluation completed.")
+        }
+
+        guard case .requireHardApproval(let requirement) = decision else {
+            return .allow
+        }
+
+        // Strict fail-closed binding: never treat `nil` / `0` windowID or empty bundleID as a wildcard pass.
+        guard !frontBefore.bundleID.isEmpty, let verifiedWindowID = windowIDBefore, verifiedWindowID != 0 else {
+            telemetry.logEvent("action_review.target_unverified_blocked", fields: [
+                "rule_id": requirement.ruleID,
+                "bundle_id": frontBefore.bundleID,
+            ])
+            return .blocked("Hard approval blocked fail-closed: target window could not be verified.")
+        }
+
+        let anchorPoint = resolveAnchorPointForReview(command: cmd, screenPoint: resolvedClickPoint)
+        let review: SkydiveAppSession.PendingConfirmReview
+        do {
+            review = try appSession.startConfirmReview(
+                durationMs: hardApprovalDurationMs,
+                screenPoint: anchorPoint,
+                mode: .hardApproval,
+                turnEpoch: epoch,
+                responseGeneration: activeResponseGeneration,
+                ruleID: requirement.ruleID,
+                actionSummary: requirement.actionSummary,
+                targetBundleID: frontBefore.bundleID,
+                targetWindowID: verifiedWindowID,
+                axLabelBestEffort: requirement.axLabelBestEffort,
+                expectedAXRole: requirement.expectedAXRole,
+                boundCommand: cmd,
+                isPaymentOrHighTrustBoundary: requirement.isPaymentOrHighTrustBoundary,
+                nowMonotonic: monotonicNowProvider()
+            )
+        } catch {
+            return .blocked(error.localizedDescription)
+        }
+
+        activatePendingReviewGate(review, epoch: epoch)
+        state.statusText = "等待确认：\(requirement.actionSummary)"
+        telemetry.logEvent("action_review.hard_approval_requested", fields: [
+            "review_id": review.id.uuidString,
+            "rule_id": requirement.ruleID,
+            "action": requirement.actionSummary,
+            "bundle_id": frontBefore.bundleID,
+            "window_id": Int(verifiedWindowID),
+        ])
+
+        let outcome = await waitForReviewResolution(review: review, epoch: epoch)
+        switch outcome {
+        case .approved(let approvedReview, let source):
+            // Verify epoch, permit, and strict command/target binding BEFORE returning for final pre-dispatch verification.
+            guard !Task.isCancelled,
+                  epoch == turnEpoch,
+                  !yieldingToSteering,
+                  !executionPermit.isRevoked,
+                  !PhysicalInputMonitor.shared.isInterrupted(),
+                  approvedReview.boundCommand == cmd else {
+                return .approvedButBlocked(
+                    reviewID: review.id,
+                    source: source,
+                    ruleID: requirement.ruleID,
+                    reason: "turn_or_permit_changed",
+                    message: "Hard approval approved but execution blocked (turn or permit changed)."
+                )
+            }
+            let liveFront = currentFrontmostIdentity()
+            let liveWinID = currentFrontmostWindowID(forPID: liveFront.pid)
+            guard approvedReview.matchesTarget(
+                bundleID: liveFront.bundleID,
+                windowID: liveWinID,
+                requireWindowID: true
+            ) else {
+                let reason = (liveWinID == nil || liveWinID == 0) ? "window_unverified" : "target_changed"
+                return .approvedButBlocked(
+                    reviewID: review.id,
+                    source: source,
+                    ruleID: requirement.ruleID,
+                    reason: reason,
+                    message: "Hard approval approved but execution blocked (\(reason))."
+                )
+            }
+            return .approvedPendingFinalVerify(ApprovedGuardrailDispatchContext(
+                review: approvedReview,
+                source: source,
+                ruleID: requirement.ruleID,
+                clickPoint: resolvedClickPoint
+            ))
+
+        case .expired:
+            return .blocked("Hard approval expired without explicit user confirmation (action NOT executed).")
+
+        case .cancelled(_, let source):
+            return .blocked("Hard approval cancelled (\(source); action NOT executed).")
+
+        case .invalidated(_, let reason):
+            return .blocked("Hard approval invalidated (\(reason); action NOT executed).")
+
+        case .elapsed:
+            // Defensive fail-closed guard: `.hardApproval` can NEVER proceed via elapsed timeout.
+            return .blocked("Hard approval rejected without explicit user confirmation.")
+        }
+    }
+
+    /// Final atomic pre-dispatch verification run right after `mayDispatch()` and immediately before
+    /// `executeSingleCommand`: re-verifies bundleID + windowID + (for AX-triggered clicks) AX button
+    /// role & title. Returns `nil` when verified, or a block reason string when execution must be blocked.
+    private func verifyApprovedGuardrailTargetBeforeDispatch(
+        _ ctx: ApprovedGuardrailDispatchContext,
+        epoch: UInt64
+    ) async -> String? {
+        guard !Task.isCancelled,
+              epoch == turnEpoch,
+              !yieldingToSteering,
+              !executionPermit.isRevoked,
+              !PhysicalInputMonitor.shared.isInterrupted() else {
+            return "turn_or_permit_changed"
+        }
+        let liveFront = currentFrontmostIdentity()
+        let liveWinID = currentFrontmostWindowID(forPID: liveFront.pid)
+        guard ctx.review.matchesTarget(
+            bundleID: liveFront.bundleID,
+            windowID: liveWinID,
+            requireWindowID: true
+        ) else {
+            return (liveWinID == nil || liveWinID == 0) ? "window_unverified" : "target_changed"
+        }
+
+        if ctx.ruleID == "ax_high_risk_button", let clickPoint = ctx.clickPoint {
+            let clickOwnerPID = ActionSafetyPolicy.topmostWindowOwnerPID(at: clickPoint) ?? liveFront.pid
+            let liveHit = await actionSafetyPolicy.probeAXHitWithBudget(at: clickPoint, pid: clickOwnerPID)
+            guard !Task.isCancelled,
+                  epoch == turnEpoch,
+                  !yieldingToSteering,
+                  !executionPermit.isRevoked,
+                  !PhysicalInputMonitor.shared.isInterrupted() else {
+                return "turn_or_permit_changed"
+            }
+            let postProbeFront = currentFrontmostIdentity()
+            let postProbeWinID = currentFrontmostWindowID(forPID: postProbeFront.pid)
+            guard ctx.review.matchesTarget(
+                bundleID: postProbeFront.bundleID,
+                windowID: postProbeWinID,
+                requireWindowID: true
+            ) else {
+                return (postProbeWinID == nil || postProbeWinID == 0) ? "window_unverified" : "target_changed"
+            }
+            guard ActionSafetyPolicy.axHitMatchesApprovedTarget(
+                liveHit,
+                expectedRole: ctx.review.expectedAXRole,
+                expectedLabel: ctx.review.axLabelBestEffort
+            ) else {
+                return "target_changed"
+            }
+        }
+        return nil
+    }
+
+    private func recordApprovedButBlockedExecution(
+        reviewID: UUID,
+        source: String,
+        ruleID: String,
+        reason: String,
+        epoch: UInt64
+    ) {
+        lastReviewExecutionBlock = ReviewExecutionBlockNotice(
+            reviewID: reviewID,
+            turnEpoch: epoch,
+            responseGeneration: activeResponseGeneration,
+            reason: reason
+        )
+        telemetry.logEvent("action_review.approved_but_blocked", fields: [
+            "review_id": reviewID.uuidString,
+            "source": source,
+            "rule_id": ruleID,
+            "reason": reason,
+        ])
+    }
+
+    private func recordSpeechStartReviewBinding(uid: String?, reviewID: UUID?) {
+        if let uid, !uid.isEmpty {
+            reviewIDAtSpeechStartByUID[uid] = reviewID
+            reviewIDAtSpeechStartOrder.removeAll { $0 == uid }
+            reviewIDAtSpeechStartOrder.append(uid)
+            while reviewIDAtSpeechStartOrder.count > 16 {
+                let evicted = reviewIDAtSpeechStartOrder.removeFirst()
+                reviewIDAtSpeechStartByUID.removeValue(forKey: evicted)
+            }
+        } else {
+            latestSpeechStartReviewID = reviewID
+            hasLatestSpeechStartReviewBinding = true
+        }
+    }
+
+    private func consumeSpeechStartReviewBinding(uid: String?) -> UUID? {
+        if let uid, !uid.isEmpty {
+            reviewIDAtSpeechStartOrder.removeAll { $0 == uid }
+            // Non-empty UID missing from onset map: fail closed (never borrow a newer utterance's onset!).
+            guard let entry = reviewIDAtSpeechStartByUID.removeValue(forKey: uid) else {
+                return nil
+            }
+            return entry
+        }
+        guard hasLatestSpeechStartReviewBinding else { return nil }
+        let bound = latestSpeechStartReviewID
+        hasLatestSpeechStartReviewBinding = false
+        latestSpeechStartReviewID = nil
+        return bound
+    }
+
+    private func recordPartialCancelledReviewUtterance(uid: String?, itemID: String?) {
+        let normalizedUID = (uid?.isEmpty == false) ? uid : nil
+        let normalizedItemID = (itemID?.isEmpty == false) ? itemID : nil
+        let entry = PartialCancelledReviewUtterance(uid: normalizedUID, itemID: normalizedItemID)
+        partialCancelledReviewUtterances.removeAll {
+            (normalizedUID != nil && $0.uid == normalizedUID)
+                || (normalizedItemID != nil && $0.itemID == normalizedItemID)
+        }
+        partialCancelledReviewUtterances.append(entry)
+        if partialCancelledReviewUtterances.count > 8 {
+            partialCancelledReviewUtterances.removeFirst(partialCancelledReviewUtterances.count - 8)
+        }
+    }
+
+    private func matchesPartialCancelledReviewUtterance(uid: String?, itemID: String?) -> Bool {
+        let normalizedUID = (uid?.isEmpty == false) ? uid : nil
+        let normalizedItemID = (itemID?.isEmpty == false) ? itemID : nil
+        return partialCancelledReviewUtterances.contains { entry in
+            if let normalizedUID, let entryUID = entry.uid, entryUID == normalizedUID { return true }
+            if let normalizedItemID, let entryItem = entry.itemID, entryItem == normalizedItemID { return true }
+            return normalizedUID == nil && normalizedItemID == nil && entry.uid == nil && entry.itemID == nil
+        }
+    }
+
+    private func consumePartialCancelledReviewUtterance(uid: String?, itemID: String?) -> Bool {
+        let normalizedUID = (uid?.isEmpty == false) ? uid : nil
+        let normalizedItemID = (itemID?.isEmpty == false) ? itemID : nil
+        guard let idx = partialCancelledReviewUtterances.firstIndex(where: { entry in
+            if let normalizedUID, let entryUID = entry.uid, entryUID == normalizedUID { return true }
+            if let normalizedItemID, let entryItem = entry.itemID, entryItem == normalizedItemID { return true }
+            return normalizedUID == nil && normalizedItemID == nil && entry.uid == nil && entry.itemID == nil
+        }) else {
+            return false
+        }
+        partialCancelledReviewUtterances.remove(at: idx)
+        return true
+    }
+
+    /// Evaluates incoming Partial ASR against an active review.
+    /// Partial ASR can ONLY cancel — NEVER approve!
+    /// On partial cancel, keeps a tombstone instead of marking the utterance `.resolved` so a
+    /// compound correction Final (e.g. "别发，改成明天下午再发") still flows into steering.
+    private func handlePartialTranscriptDuringActiveReview(
+        _ text: String,
+        metrics: SpeechUtteranceMetrics?,
+        uid: String?,
+        itemID: String?
+    ) -> Bool {
+        if matchesPartialCancelledReviewUtterance(uid: uid, itemID: itemID) {
+            return true
+        }
+        guard let pending = appSession.currentPendingReview,
+              pending.phase == .awaitingUser else {
+            return false
+        }
+        guard !state.isMuted else { return true }
+        if let itemID, cancelledUtteranceIDs.contains(itemID) || stoppedOrSupersededUtteranceIDs.contains(itemID) {
+            return true
+        }
+        if voiceRouter.policy.allowsBasePeak(metrics?.peakRMS),
+           ActionReviewVoiceMatcher.shouldCancelOnPartial(text) {
+            _ = cancelPendingReview(reviewID: pending.id, source: "partial_voice_cancel")
+            recordPartialCancelledReviewUtterance(
+                uid: uid ?? activeVoiceTelemetryUtteranceID,
+                itemID: itemID
+            )
+        }
+        // Always absorb non-cancel partials (e.g. Partial "确认") while review is pending so
+        // Partial ASR NEVER approves and NEVER prematurely triggers steering!
+        return true
+    }
+
+    /// Evaluates a **Final** ASR transcript while a review is active.
+    /// - Rejects far-field background ghosts below `minUtterancePeakRMS`.
+    /// - Negation/cancel -> cancels review (0 execution).
+    /// - Explicit approval phrase with zero negation -> requires BOTH utterance-start `reviewID` match
+    ///   AND compatible typed `ApprovalIntent` (rejecting pre-review speech, cross-review late Finals,
+    ///   mismatched send/delete intents, and voice approval on payment/high-trust boundaries).
+    /// - Unrelated speech / spoken correction -> invalidates review (`spoken_correction`) and returns `false`
+    ///   so the caller routes the correction through normal steering/submission.
+    private func handleFinalTranscriptDuringActiveReview(
+        _ finalPrompt: String,
+        metrics: SpeechUtteranceMetrics?,
+        finalUID: String?
+    ) -> Bool {
+        let onsetReviewID = consumeSpeechStartReviewBinding(uid: finalUID)
+        guard let pending = appSession.currentPendingReview,
+              pending.phase == .awaitingUser else {
+            return false
+        }
+        guard !state.isMuted else { return true }
+        guard voiceRouter.policy.allowsBasePeak(metrics?.peakRMS) else {
+            telemetry.logEvent("action_review.voice_ignored_far_field", fields: [
+                "review_id": pending.id.uuidString,
+                "text_preview": String(finalPrompt.prefix(60)),
+            ])
+            return true
+        }
+        switch ActionReviewVoiceMatcher.evaluateFinalTranscript(finalPrompt) {
+        case .cancel:
+            _ = cancelPendingReview(reviewID: pending.id, source: "final_voice_cancel")
+            return true
+
+        case .approve(let intent):
+            guard onsetReviewID == pending.id else {
+                telemetry.logEvent("action_review.voice_approval_rejected_onset_mismatch", fields: [
+                    "review_id": pending.id.uuidString,
+                    "onset_review_id": onsetReviewID?.uuidString ?? "none",
+                    "intent": intent.rawValue,
+                ])
+                return true
+            }
+            guard ActionReviewVoiceMatcher.isIntentCompatible(intent, with: pending) else {
+                telemetry.logEvent("action_review.voice_approval_rejected_intent_mismatch", fields: [
+                    "review_id": pending.id.uuidString,
+                    "rule_id": pending.ruleID ?? "",
+                    "intent": intent.rawValue,
+                ])
+                return true
+            }
+            // Release this utterance's voice hold before approving so `executionPermit` is not held
+            // by `.voiceCorrection` from the approval utterance itself.
+            releaseVoiceHold(finalUID)
+            _ = approvePendingReview(reviewID: pending.id, source: "final_voice")
+            return true
+
+        case .none:
+            // Spoken correction while awaiting approval immediately invalidates the pending review
+            // and discards the queued submission tail, then lets normal routing steer the model.
+            invalidatePendingReviewForLifecycle(reason: "spoken_correction")
+            return false
+        }
     }
 
     // MARK: - Cooperative voice steering
@@ -2879,6 +3768,7 @@ public final class DesktopSession {
 
         // Close only the old response. Keep the user turn, task, effects, epoch and completion callback.
         executionPermit.yieldPlan()
+        invalidatePendingReviewForLifecycle(reason: "voice_steering_redirect")
         recordCancelledCommands(pendingCommands.map(\.command))
         pendingCommands.removeAll()
         if yieldingResponseGeneration == nil {
@@ -4144,6 +5034,7 @@ public final class DesktopSession {
             if hasActiveTurn {
                 failActiveTurn("Disconnected: \(reason)")
             } else {
+                invalidatePendingReviewForLifecycle(reason: "disconnected")
                 clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: false)
                 state.blossomStatus.clearTaskTitle()
                 state.phase = .idle
@@ -4179,6 +5070,10 @@ public final class DesktopSession {
             // UID/itemID-keyed pending partial-brake revisions across newer speech onsets.
             hasAnonymousPartialBrake = false
             if let incomingUID, voiceUtteranceLedger.contains(incomingUID, .resolved) { return }
+            let speechStartReviewID: UUID? = (appSession.currentPendingReview?.phase == .awaitingUser)
+                ? appSession.currentPendingReview?.id
+                : nil
+            recordSpeechStartReviewBinding(uid: incomingUID, reviewID: speechStartReviewID)
             discardPendingSpeculative(reason: "cancelled")
             guard state.isVoiceActive, !state.isMuted else { return }
             let previousTelemetryUID = activeVoiceTelemetryUtteranceID
@@ -4203,6 +5098,7 @@ public final class DesktopSession {
             }
             let startedTelemetryUID = incomingUID ?? telemetry.allocateVoiceUtteranceID()
             activeVoiceTelemetryUtteranceID = startedTelemetryUID
+            recordSpeechStartReviewBinding(uid: startedTelemetryUID, reviewID: speechStartReviewID)
             if !isIdleOrReady { holdVoiceCommit(startedTelemetryUID, timeout: 90) }
             telemetry.logEvent("voice.speech_started", fields: [
                 "utterance_id": startedTelemetryUID,
@@ -4302,6 +5198,9 @@ public final class DesktopSession {
             let normalizedItemID = (itemID?.isEmpty == false) ? itemID : nil
             if matchPartialBrake(uid: incomingUID, itemID: normalizedItemID, consume: false) { return }
             if let uid = incomingUID, voiceUtteranceLedger.contains(uid, .resolved) { return }
+            if handlePartialTranscriptDuringActiveReview(text, metrics: metrics, uid: incomingUID, itemID: normalizedItemID) {
+                return
+            }
             if hasActiveTurn || isPromotingSpeculative {
                 checkPartialBrake(text, metrics: metrics, uid: incomingUID, itemID: normalizedItemID)
                 return
@@ -4379,9 +5278,14 @@ public final class DesktopSession {
                 return
             }
             if let uid = incomingUID, voiceUtteranceLedger.contains(uid, .resolved) { return }
-            if !isFinal && (hasActiveTurn || isPromotingSpeculative) {
-                checkPartialBrake(text, metrics: utteranceMetrics, uid: incomingUID, itemID: normalizedItemID)
-                return
+            if !isFinal {
+                if handlePartialTranscriptDuringActiveReview(text, metrics: utteranceMetrics, uid: incomingUID, itemID: normalizedItemID) {
+                    return
+                }
+                if hasActiveTurn || isPromotingSpeculative {
+                    checkPartialBrake(text, metrics: utteranceMetrics, uid: incomingUID, itemID: normalizedItemID)
+                    return
+                }
             }
             if isFinal {
                 // A cancelled item without a UID may belong to an older utterance, not the current hold.
@@ -4516,6 +5420,27 @@ public final class DesktopSession {
                         voiceUtteranceActive = false
                         activeUtteranceID = nil
                         activeVoiceTelemetryUtteranceID = nil
+                    }
+                    let wasPartialCancelledReview = consumePartialCancelledReviewUtterance(
+                        uid: incomingUID ?? finalUID,
+                        itemID: normalizedItemID
+                    )
+                    if wasPartialCancelledReview {
+                        _ = consumeSpeechStartReviewBinding(uid: finalUID)
+                        switch voiceRouter.route(finalPrompt, metrics: utteranceMetrics, unacted: false) {
+                        case .brake, .ignore:
+                            // Pure cancel phrase already cancelled the review on partial; no duplicate interrupt.
+                            return
+                        case .steer, .merge:
+                            // Compound correction (e.g. "别发，改成明天下午再发"): flow into normal steering/submission!
+                            break
+                        }
+                    } else if handleFinalTranscriptDuringActiveReview(
+                        finalPrompt,
+                        metrics: utteranceMetrics,
+                        finalUID: finalUID
+                    ) {
+                        return
                     }
                     if hasActiveTurn || isPromotingSpeculative {
                         guard !state.isMuted else { return }
@@ -5202,6 +6127,27 @@ public final class DesktopSession {
             var dispatchFailure: Error?
 
             while true {
+                // Fail-closed immediately if a prior review is still pending/expired OR if a Soft Review
+                // already closed execution for this response generation — late SSE commands in the SAME
+                // generation after countdown elapses MUST wait for a fresh screenshot in the next turn.
+                if Self.observationRequiringCommands.contains(cmd.kind)
+                    && cmd.kind != .confirmCancel {
+                    if cmd.kind != .confirm && appSession.currentPendingReview != nil {
+                        do {
+                            try appSession.ensureNoPendingReview(nowMonotonic: monotonicNowProvider())
+                        } catch {
+                            dispatchFailure = error
+                            break
+                        }
+                    }
+                    let closedSameGeneration = replyState.closedBySoftReview
+                        || (softReviewClosedGeneration != nil && softReviewClosedGeneration == activeResponseGeneration)
+                    if closedSameGeneration {
+                        dispatchFailure = DesktopControlError.reviewInProgress
+                        break
+                    }
+                }
+
                 // A held command has already left pendingCommands but is not a confirmed effect.
                 guard await mayDispatch(cmd, epoch: epoch, focusBaseline: preSettleFocus),
                       await verifySpotlightBeforeCommandIfNeeded(cmd, epoch: epoch),
@@ -5210,6 +6156,107 @@ public final class DesktopSession {
                         recordCancelledCommands([cmd])
                     }
                     return
+                }
+
+                // Opt-in Enterprise Guardrail (default OFF): upgrade verified high-confidence irreversible
+                // commands into a local fail-closed `.hardApproval` gate before dispatch.
+                var verifiedGuardrailContext: ApprovedGuardrailDispatchContext? = nil
+                if actionSafetyPolicy.isEnterpriseGuardrailEnabled {
+                    let guardrailOutcome = await enforceEnterpriseGuardrailIfNeeded(
+                        for: cmd,
+                        epoch: epoch,
+                        activeModFlags: commandExecutor.state.activeModifierFlags
+                    )
+                    var guardrailBlockMessage: String? = nil
+                    switch guardrailOutcome {
+                    case .allow:
+                        break
+                    case .approvedPendingFinalVerify(let ctx):
+                        let mayProceed = await mayDispatch(cmd, epoch: epoch, focusBaseline: preSettleFocus)
+                        if !mayProceed {
+                            recordApprovedButBlockedExecution(
+                                reviewID: ctx.review.id,
+                                source: ctx.source,
+                                ruleID: ctx.ruleID,
+                                reason: "permit_or_turn_changed",
+                                epoch: epoch
+                            )
+                            guardrailBlockMessage = "Hard approval approved but execution blocked (permit or turn changed)."
+                        } else if let finalBlockReason = await verifyApprovedGuardrailTargetBeforeDispatch(ctx, epoch: epoch) {
+                            recordApprovedButBlockedExecution(
+                                reviewID: ctx.review.id,
+                                source: ctx.source,
+                                ruleID: ctx.ruleID,
+                                reason: finalBlockReason,
+                                epoch: epoch
+                            )
+                            guardrailBlockMessage = "Hard approval approved but execution blocked (\(finalBlockReason))."
+                        } else {
+                            verifiedGuardrailContext = ctx
+                        }
+                    case .approvedButBlocked(let reviewID, let source, let ruleID, let reason, let message):
+                        recordApprovedButBlockedExecution(
+                            reviewID: reviewID,
+                            source: source,
+                            ruleID: ruleID,
+                            reason: reason,
+                            epoch: epoch
+                        )
+                        guardrailBlockMessage = message
+                    case .blocked(let reasonMessage):
+                        guardrailBlockMessage = reasonMessage
+                    }
+
+                    if let reasonMessage = guardrailBlockMessage {
+                        guard !Task.isCancelled, epoch == turnEpoch else { return }
+                        stepCount += 1
+                        replyState.batchExecutedCount += 1
+                        turnCommandIndex += 1
+                        let currentIndex = turnCommandIndex
+                        replyState.executedCommands.append(cmd.kind)
+                        replyState.executedCommandEntries.append(cmd)
+                        recordCancelledCommands([cmd] + pendingCommands.map(\.command))
+                        pendingCommands.removeAll()
+                        replyState.abortedBatchOnError = true
+                        replyState.activeStreamingInkText = nil
+                        replyState.dismissedStreamingText1 = false
+                        cancelAllStreamingInkTexts()
+                        replyState.errorDiagnostics.append("\(cmd.kind.rawValue): \(reasonMessage)")
+                        let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+                        let frontAfter = currentFrontmostIdentity()
+                        let record = ToolExecutionRecord(
+                            index: currentIndex,
+                            name: cmd.kind.rawValue,
+                            argumentsJSON: argsJSON,
+                            ok: false,
+                            durationMs: durationMs,
+                            screenChanged: nil,
+                            noEffect: false,
+                            appSwitchedUnexpectedly: false,
+                            frontmostApp: frontAfter.name,
+                            error: reasonMessage
+                        )
+                        onToolExecuted?(record)
+                        telemetry.logToolCall(
+                            step: stepCount,
+                            tool: cmd.kind.rawValue,
+                            ok: false,
+                            durationMs: durationMs,
+                            frontmostApp: frontAfter.name,
+                            screenChanged: nil,
+                            screenshot: nil,
+                            error: reasonMessage,
+                            rawLine: rawLine,
+                            argsJSON: argsJSON,
+                            screenPoint: lastPointerScreenPoint,
+                            generation: epochCoordinator.currentEpoch,
+                            composerHoldsKeyFocus: state.isTextComposing || (state.isComposerHoldingKeyboardFocus?() ?? false),
+                            bundleID: frontAfter.bundleID,
+                            round: activeTurnRound > 0 ? activeTurnRound : nil,
+                            callID: activeTurnCallID
+                        )
+                        return
+                    }
                 }
 
                 // Guarded speculative micro-batch watchdog for rapid consecutive unmodified `press` bursts (>= 3 steps).
@@ -5242,7 +6289,7 @@ public final class DesktopSession {
                 let preDispatchFocus = holdFocusBaseline ?? preSettleFocus
                 do {
                     if Self.observationRequiringCommands.contains(cmd.kind) && cmd.kind != .confirm && cmd.kind != .confirmCancel {
-                        try appSession.ensureNoPendingReview()
+                        try appSession.ensureNoPendingReview(nowMonotonic: monotonicNowProvider())
                     }
                     let spotlight = isSpotlightHotkey && shouldVerifySpotlightFocus() ? spotlightPreflight() : nil
                     if isExternalOSAction {
@@ -5271,6 +6318,13 @@ public final class DesktopSession {
                     } else {
                         // Visibility alone may be Siri. Use the normal shortcut and verify against
                         // the preflight window IDs before allowing follow-up input.
+                        if let verifiedCtx = verifiedGuardrailContext {
+                            telemetry.logEvent("action_review.approved_dispatched", fields: [
+                                "review_id": verifiedCtx.review.id.uuidString,
+                                "source": verifiedCtx.source,
+                                "rule_id": verifiedCtx.ruleID,
+                            ])
+                        }
                         completed = try await executeSingleCommand(cmd, streamingInkTextID: streamingInkTextID)
                     }
                     if epoch == turnEpoch {
@@ -5553,6 +6607,21 @@ public final class DesktopSession {
                 callID: activeTurnCallID
             )
 
+            if cmd.kind == .confirmCancel,
+               completed.summary == "Cancelled pending review.",
+               appSession.latestReviewOutcome?.mode == .hardApproval,
+               !pendingCommands.isEmpty {
+                // `confirm.cancel` can ONLY cancel — never bypass a Hard Approval gate to run queued tail actions.
+                let skippedCount = pendingCommands.count
+                recordCancelledCommands(pendingCommands.map(\.command))
+                pendingCommands.removeAll()
+                replyState.abortedBatchOnError = true
+                replyState.errorDiagnostics.append(
+                    "confirm.cancel dismissed hard approval and discarded \(skippedCount) queued trailing command(s)."
+                )
+                return
+            }
+
             if cmd.kind == .stop || cmd.kind == .hangup {
                 if cmd.kind == .stop {
                     replyState.stoppedByControlCommand = true
@@ -5603,6 +6672,14 @@ public final class DesktopSession {
         }
         setFinalizingStreamingInkTextID(streamingInkTextID)
         defer { setFinalizingStreamingInkTextID(nil) }
+        if command.kind == .confirm {
+            pendingConfirmDispatchContext = (epoch: turnEpoch, responseGeneration: activeResponseGeneration)
+        }
+        defer {
+            if command.kind == .confirm {
+                pendingConfirmDispatchContext = nil
+            }
+        }
         let result = try await performSingleCommandExecution(command)
         if isExternalOSAction {
             recordExternalOSActionExecuted()
@@ -5807,6 +6884,20 @@ public final class DesktopSession {
                 }
             }
             guard !Task.isCancelled, epoch == self.turnEpoch else { return }
+
+            // Clean Soft Review (`confirm MS X,Y` with no batch error): pause continuation while the
+            // hollow countdown ring is visible until user presses Tab/Esc or deadline elapses, then
+            // capture a fresh screenshot for model re-evaluation (NEVER auto-clicks).
+            if let pending = self.appSession.evaluatePendingReview(nowMonotonic: self.monotonicNowProvider()),
+               pending.mode == .softPacing,
+               pending.phase == .awaitingUser,
+               !self.replyState.abortedBatchOnError,
+               self.replyState.errorDiagnostics.isEmpty,
+               !self.replyState.stoppedByControlCommand,
+               !self.replyState.hungUpByControlCommand {
+                _ = await self.waitForReviewResolution(review: pending, epoch: epoch)
+                guard !Task.isCancelled, epoch == self.turnEpoch else { return }
+            }
 
             self.responseInFlight = false
             self.completedModelTurns += 1
@@ -6156,7 +7247,7 @@ public final class DesktopSession {
             yieldingResponseGeneration = nil
             executionPermit.revoke()
             executionPermit = ExecutionPermit()
-            _ = appSession.invalidatePendingReview(reason: "voice_steering_redirect")
+            invalidatePendingReviewForLifecycle(reason: "voice_steering_redirect")
             focusDriftedDuringVoiceHold = false
             if !voiceHolds.isEmpty {
                 if holdFocusBaseline == nil { holdFocusBaseline = captureFocusSnapshot() }
@@ -6203,6 +7294,7 @@ public final class DesktopSession {
         // focus is valid only for this batch, and a stop/recheck always starts clean.
         let pendingLaunch = recheck == nil && !stopErrorSelfHeal && (steering || replyState.preHotkeySpotlightSnapshot?.queryFocus == nil)
         replyState.reset(preserveSpotlightVerification: pendingLaunch)
+        softReviewClosedGeneration = nil
         let callCtx = telemetry.beginLLMRound()
         activeTurnRound = callCtx.round
         activeTurnCallID = callCtx.callID
@@ -6268,7 +7360,10 @@ public final class DesktopSession {
         resetSteering(discardSpeech: false)
         releaseVoiceHolds(discard: false)
         executionPermit = ExecutionPermit()
-        _ = appSession.invalidatePendingReview(reason: "turn_completed")
+        softReviewClosedGeneration = nil
+        lastReviewExecutionBlock = nil
+        partialCancelledReviewUtterances.removeAll()
+        invalidatePendingReviewForLifecycle(reason: "turn_completed")
         hasActiveTurn = false
         responseInFlight = false
         activePromotedSpeculativeID = nil
@@ -6463,7 +7558,10 @@ public final class DesktopSession {
         state.isStreamingAnswer = false
         state.blossomStatus.clearTaskTitle()
         _ = commandExecutor.releaseAllHeldInputs()
-        _ = appSession.invalidatePendingReview(reason: "turn_failed")
+        softReviewClosedGeneration = nil
+        lastReviewExecutionBlock = nil
+        partialCancelledReviewUtterances.removeAll()
+        invalidatePendingReviewForLifecycle(reason: "turn_failed")
         dismissAgentCursor(physicalTakeover: PhysicalInputMonitor.shared.isInterrupted())
         state.lastError = message
         state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
@@ -6510,7 +7608,8 @@ public final class DesktopSession {
             return "\(front.name) (\(front.bundleID))"
         }()
 
-        let reviewSummary: String? = appSession.evaluatePendingReview().map { rev in
+        let evaluatedReview = appSession.evaluatePendingReview(nowMonotonic: monotonicNowProvider())
+        let reviewSummary: String? = evaluatedReview.map { rev in
             switch rev.phase {
             case .awaitingUser:
                 return String(
@@ -6534,6 +7633,48 @@ public final class DesktopSession {
                 )
             }
         }
+        let actionReviewStatus: String? = {
+            if let block = lastReviewExecutionBlock, block.turnEpoch == turnEpoch {
+                if consumePendingNotices {
+                    lastReviewExecutionBlock = nil
+                    lastReportedReviewOutcomeID = block.reviewID
+                }
+                return "Approval: approved / Execution: blocked / Reason: \(block.reason)"
+            }
+            if let rev = evaluatedReview, rev.turnEpoch == 0 || rev.turnEpoch == turnEpoch {
+                let summaryNote = rev.actionSummary.isEmpty ? "" : " action=\"\(rev.actionSummary)\""
+                switch rev.phase {
+                case .awaitingUser:
+                    return "status=pending mode=\(rev.mode.rawValue)\(summaryNote) (NOT executed)"
+                case .expired:
+                    return "status=expired mode=\(rev.mode.rawValue)\(summaryNote) (NOT executed; do NOT auto-retry)"
+                case .elapsed:
+                    return "status=elapsed mode=\(rev.mode.rawValue)\(summaryNote) (review window finished; inspect fresh screenshot before acting)"
+                }
+            }
+            guard let outcome = appSession.latestReviewOutcome,
+                  outcome.turnEpoch == turnEpoch,
+                  outcome.reviewID != lastReportedReviewOutcomeID else {
+                return nil
+            }
+            if consumePendingNotices {
+                lastReportedReviewOutcomeID = outcome.reviewID
+            }
+            switch outcome.resolution {
+            case .approved(let source):
+                if source == "soft_pacing_elapsed" {
+                    return "status=elapsed mode=\(outcome.mode.rawValue) (review window finished; inspect fresh screenshot before acting)"
+                }
+                return "status=approved mode=\(outcome.mode.rawValue) source=\(source)"
+            case .cancelled(let source):
+                let statusLabel = (source == "command") ? "cancelled_by_command" : "cancelled_by_user"
+                return "status=\(statusLabel) mode=\(outcome.mode.rawValue) source=\(source) (NOT executed; do NOT auto-retry)"
+            case .expired:
+                return "status=expired mode=\(outcome.mode.rawValue) (NOT executed; do NOT auto-retry)"
+            case .invalidated(let reason):
+                return "status=invalidated mode=\(outcome.mode.rawValue) reason=\(reason) (NOT executed; target or turn changed)"
+            }
+        }()
 
         let geometry = frameOverride?.geometry ?? lastCapturedGeometry
         let pictureW = (frameOverride == nil ? lastMultiDisplayLayout?.compositeWidth : nil) ?? geometry?.imageWidth
@@ -6576,6 +7717,7 @@ public final class DesktopSession {
             activeTaskSummary: appSession.taskSummaryLine(),
             displayChangeNotice: displayChangeNotice,
             pendingReviewSummary: reviewSummary,
+            actionReviewStatus: actionReviewStatus,
             dismissedAnnotationNotice: replyState.dismissedAnnotationInTurn,
             userClearedDesktopAnnotationsNotice: userClearedNotice,
             pictureWidth: pictureW,
