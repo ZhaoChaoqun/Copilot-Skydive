@@ -500,10 +500,28 @@ final class HumanInControlFoundationTests: XCTestCase {
             mode: .softPacing,
             nowMonotonic: 201.0
         )
-        XCTAssertEqual(appSession.cancelPendingReview(source: "user_escape", nowMonotonic: 201.1), "Cancelled pending review.")
+        XCTAssertEqual(
+            appSession.cancelPendingReview(expectedReviewID: cancelled.id, source: "user_escape", nowMonotonic: 201.1),
+            "Cancelled pending review."
+        )
         XCTAssertNil(appSession.currentPendingReview)
         XCTAssertEqual(appSession.latestReviewOutcome?.reviewID, cancelled.id)
         XCTAssertEqual(appSession.latestReviewOutcome?.resolution, .cancelled(source: "user_escape"))
+
+        // Model-issued `confirm.cancel` uses explicit `cancelActiveReview`.
+        let modelCancelTarget = try appSession.startConfirmReview(
+            durationMs: 300,
+            screenPoint: pt,
+            mode: .hardApproval,
+            nowMonotonic: 202.0
+        )
+        XCTAssertEqual(
+            appSession.cancelActiveReview(source: "command", nowMonotonic: 202.1),
+            "Cancelled pending review."
+        )
+        XCTAssertNil(appSession.currentPendingReview)
+        XCTAssertEqual(appSession.latestReviewOutcome?.reviewID, modelCancelTarget.id)
+        XCTAssertEqual(appSession.latestReviewOutcome?.resolution, .cancelled(source: "command"))
     }
 
     @MainActor

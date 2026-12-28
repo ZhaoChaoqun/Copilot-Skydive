@@ -1349,7 +1349,7 @@ public final class DesktopSession {
 
         delegates.onConfirmCancel = { [weak self] in
             guard let self else { return "No pending review." }
-            let msg = self.appSession.cancelPendingReview()
+            let msg = self.appSession.cancelActiveReview(source: "command")
             Task { @MainActor [weak self] in
                 self?.state.statusText = "已取消确认"
             }

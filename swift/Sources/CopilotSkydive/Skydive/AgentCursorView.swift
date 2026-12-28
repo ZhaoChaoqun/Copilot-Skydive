@@ -555,15 +555,14 @@ public final class AgentCursorPanelController {
     }
 
     /// Returns `true` when an observed mouse event targets one of Copilot Skydive's own interactive
-    /// auxiliary windows (by positive `windowNumber`, WindowServer hit-test fallback, or visible
-    /// CG screen rect) or occurs while inline text composing is active.
+    /// auxiliary windows (by positive `resolvedWindowNumber` or visible CG screen rect) or occurs
+    /// while inline text composing is active.
     @MainActor
     internal func shouldIgnoreMouseEventForTakeover(
-        windowNumber: Int,
+        resolvedWindowNumber: Int,
         at cgPoint: CGPoint
     ) -> Bool {
         if isTextComposingBox.value || state.isTextComposing { return true }
-        let resolvedWindowNumber = windowNumber > 0 ? windowNumber : windowNumberAtPointProvider(cgPoint)
         return ownWindowRegistry.isOwnWindowEvent(
             windowNumber: resolvedWindowNumber > 0 ? resolvedWindowNumber : nil,
             at: cgPoint
@@ -581,7 +580,9 @@ public final class AgentCursorPanelController {
         windowNumber: Int,
         timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     ) -> Bool {
-        guard !shouldIgnoreMouseEventForTakeover(windowNumber: windowNumber, at: cgPoint) else {
+        if isTextComposingBox.value || state.isTextComposing { return false }
+        let resolvedWindowNumber = windowNumber > 0 ? windowNumber : windowNumberAtPointProvider(cgPoint)
+        guard !shouldIgnoreMouseEventForTakeover(resolvedWindowNumber: resolvedWindowNumber, at: cgPoint) else {
             return false
         }
         if physicalMonitor.recordObservedMouseEvent(
@@ -591,7 +592,7 @@ public final class AgentCursorPanelController {
             isSyntheticEvent: isSyntheticEvent,
             deltaX: deltaX,
             deltaY: deltaY,
-            targetWindowNumber: windowNumber > 0 ? windowNumber : nil
+            targetWindowNumber: resolvedWindowNumber > 0 ? resolvedWindowNumber : nil
         ) {
             handlePhysicalTakeover()
             return true
@@ -610,10 +611,11 @@ public final class AgentCursorPanelController {
         windowNumber: Int = 0,
         timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     ) -> Bool {
-        guard !shouldIgnoreMouseEventForTakeover(windowNumber: windowNumber, at: cgPoint) else {
+        if isTextComposingBox.value || state.isTextComposing { return false }
+        let effectiveWindowNumber = windowNumber > 0 ? windowNumber : windowNumberAtPointProvider(cgPoint)
+        guard !shouldIgnoreMouseEventForTakeover(resolvedWindowNumber: effectiveWindowNumber, at: cgPoint) else {
             return false
         }
-        let effectiveWindowNumber = windowNumber > 0 ? windowNumber : windowNumberAtPointProvider(cgPoint)
         if physicalMonitor.recordObservedMouseEvent(
             at: cgPoint,
             isMouseButtonDown: isMouseButtonDown,

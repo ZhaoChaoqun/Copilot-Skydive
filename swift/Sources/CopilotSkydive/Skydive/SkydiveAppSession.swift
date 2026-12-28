@@ -338,20 +338,18 @@ public final class SkydiveAppSession: @unchecked Sendable {
         }
     }
 
-    /// Explicitly approves the pending review (e.g. user clicked Approve or pressed Tab).
-    /// When `expectedReviewID` is provided, rejects mismatched stale callbacks under the lock.
+    /// Explicitly approves the pending review bound to `expectedReviewID` (e.g. user clicked
+    /// Approve or pressed Tab). Requires a non-optional `UUID` so stale callbacks can never omit
+    /// review identity and accidentally approve a replacement review.
     /// Fail-closed for expired `.hardApproval` reviews: returns `false` once expired.
     @discardableResult
     public func approvePendingReview(
-        expectedReviewID: UUID? = nil,
+        expectedReviewID: UUID,
         source: String = "user",
         nowMonotonic: Double = ProcessInfo.processInfo.systemUptime
     ) -> Bool {
         lock.withLock {
-            guard var review = pendingReview else { return false }
-            if let expectedReviewID, review.id != expectedReviewID {
-                return false
-            }
+            guard var review = pendingReview, review.id == expectedReviewID else { return false }
             if review.mode == .hardApproval && (review.phase == .expired || review.isPastDeadline(at: nowMonotonic)) {
                 review.phase = .expired
                 pendingReview = review
@@ -372,33 +370,60 @@ public final class SkydiveAppSession: @unchecked Sendable {
         }
     }
 
-    /// Cancels the pending review via `confirm cancel` or explicit user cancellation.
-    /// When `expectedReviewID` is provided, rejects mismatched stale callbacks under the lock.
+    /// Cancels the pending review bound to `expectedReviewID` (e.g. explicit user cancel callback).
     /// Preserves any already-recorded terminal resolution (e.g., `.expired`) rather than overwriting it.
     @discardableResult
     public func cancelPendingReview(
-        expectedReviewID: UUID? = nil,
+        expectedReviewID: UUID,
         source: String = "command",
         nowMonotonic: Double = ProcessInfo.processInfo.systemUptime
     ) -> String {
         lock.withLock {
-            guard let review = pendingReview else {
-                return "No pending review to cancel."
-            }
-            if let expectedReviewID, review.id != expectedReviewID {
-                return "Pending review ID mismatch; ignored stale cancel."
-            }
-            pendingReview = nil
-            let resolution: ActionReviewResolution = (
-                review.mode == .hardApproval && (review.phase == .expired || review.isPastDeadline(at: nowMonotonic))
-            ) ? .expired : .cancelled(source: source)
-            recordTerminalOutcomeIfUnrecordedLocked(
-                review: review,
-                resolution: resolution,
-                at: nowMonotonic
+            cancelPendingReviewLocked(
+                expectedReviewID: expectedReviewID,
+                source: source,
+                nowMonotonic: nowMonotonic
             )
-            return "Cancelled pending review."
         }
+    }
+
+    /// Cancels whichever review is currently active without a bound review ID.
+    /// Intended strictly for model-issued `confirm.cancel` commands and session teardown.
+    @discardableResult
+    public func cancelActiveReview(
+        source: String = "command",
+        nowMonotonic: Double = ProcessInfo.processInfo.systemUptime
+    ) -> String {
+        lock.withLock {
+            cancelPendingReviewLocked(
+                expectedReviewID: nil,
+                source: source,
+                nowMonotonic: nowMonotonic
+            )
+        }
+    }
+
+    private func cancelPendingReviewLocked(
+        expectedReviewID: UUID?,
+        source: String,
+        nowMonotonic: Double
+    ) -> String {
+        guard let review = pendingReview else {
+            return "No pending review to cancel."
+        }
+        if let expectedReviewID, review.id != expectedReviewID {
+            return "Pending review ID mismatch; ignored stale cancel."
+        }
+        pendingReview = nil
+        let resolution: ActionReviewResolution = (
+            review.mode == .hardApproval && (review.phase == .expired || review.isPastDeadline(at: nowMonotonic))
+        ) ? .expired : .cancelled(source: source)
+        recordTerminalOutcomeIfUnrecordedLocked(
+            review: review,
+            resolution: resolution,
+            at: nowMonotonic
+        )
+        return "Cancelled pending review."
     }
 
     /// Invalidates any leftover pending review across turn boundaries (normal completion,
