@@ -114,7 +114,7 @@ public struct ToolExecutionRecord: Codable, Equatable, Sendable {
 @MainActor
 public final class DesktopSession {
     /// Default maximum number of LLM turns per user request (`SKYDIVE_MAX_CONTINUATION_TURNS`; `0` disables the cap).
-    public nonisolated static let defaultMaxContinuationTurns: Int = 60
+    public nonisolated static let defaultMaxContinuationTurns: Int = 150
     /// Default safety cap on atomic commands executed within a single LLM response batch (`SKYDIVE_MAX_COMMANDS_PER_BATCH`).
     public nonisolated static let defaultMaxCommandsPerBatch: Int = 100
     /// Default maximum screenshots sent per continuation turn (`SKYDIVE_MAX_BATCH_SCREENSHOTS`).

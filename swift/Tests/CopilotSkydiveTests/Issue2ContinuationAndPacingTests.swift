@@ -273,7 +273,7 @@ final class Issue2ContinuationAndPacingTests: XCTestCase {
 
     func testEnvConfigIssue2DefaultsAndOverrides() {
         let defaults = EnvConfig(values: [:])
-        XCTAssertEqual(defaults.maxContinuationTurns, 60)
+        XCTAssertEqual(defaults.maxContinuationTurns, 150)
         XCTAssertEqual(defaults.maxCommandsPerBatch, 100)
         XCTAssertEqual(defaults.maxBatchScreenshots, 1)
 
@@ -292,7 +292,7 @@ final class Issue2ContinuationAndPacingTests: XCTestCase {
             "SKYDIVE_MAX_COMMANDS_PER_BATCH": "0",
             "SKYDIVE_MAX_BATCH_SCREENSHOTS": "99",
         ])
-        XCTAssertEqual(invalidAndClamped.maxContinuationTurns, 60)
+        XCTAssertEqual(invalidAndClamped.maxContinuationTurns, 150)
         XCTAssertEqual(invalidAndClamped.maxCommandsPerBatch, 100)
         XCTAssertEqual(invalidAndClamped.maxBatchScreenshots, 5)
     }
