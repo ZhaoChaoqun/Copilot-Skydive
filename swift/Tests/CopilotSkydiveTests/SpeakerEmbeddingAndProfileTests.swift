@@ -1,4 +1,5 @@
 import CoreAudio
+import CoreML
 import Foundation
 import XCTest
 @testable import CopilotSkydive
@@ -1146,6 +1147,138 @@ final class SpeakerEmbeddingAndProfileTests: XCTestCase {
                 hasCompleteWindowCoverage: true
             ).confidence,
             .high
+        )
+    }
+
+    // MARK: - 11. CAM++ v2 Kaldi int16 Preprocessor Waveform Scale (32768.0)
+
+    func testPreprocessorWaveformScalingMapsNormalizedSamplesToKaldiInt16Range() throws {
+        XCTAssertEqual(SpeakerEmbeddingEngine.preprocessorWaveformScale, 32_768.0)
+        XCTAssertEqual(CoreMLSpeakerEmbeddingBackend.preprocessorWaveformScale, 32_768.0)
+
+        // Normalized [-1.0, 1.0] samples scale linearly by 32_768.0; out-of-range samples clamp first;
+        // non-finite values map cleanly to 0.0.
+        XCTAssertEqual(SpeakerEmbeddingEngine.scaledPreprocessorSample(0.0), 0.0, accuracy: 1e-6)
+        XCTAssertEqual(SpeakerEmbeddingEngine.scaledPreprocessorSample(0.5), 16_384.0, accuracy: 1e-4)
+        XCTAssertEqual(SpeakerEmbeddingEngine.scaledPreprocessorSample(-0.25), -8_192.0, accuracy: 1e-4)
+        XCTAssertEqual(SpeakerEmbeddingEngine.scaledPreprocessorSample(1.0), 32_768.0, accuracy: 1e-4)
+        XCTAssertEqual(SpeakerEmbeddingEngine.scaledPreprocessorSample(-1.0), -32_768.0, accuracy: 1e-4)
+        XCTAssertEqual(SpeakerEmbeddingEngine.scaledPreprocessorSample(2.5), 32_768.0, accuracy: 1e-4)
+        XCTAssertEqual(SpeakerEmbeddingEngine.scaledPreprocessorSample(-3.0), -32_768.0, accuracy: 1e-4)
+        XCTAssertEqual(SpeakerEmbeddingEngine.scaledPreprocessorSample(.nan), 0.0, accuracy: 1e-6)
+        XCTAssertEqual(SpeakerEmbeddingEngine.scaledPreprocessorSample(.infinity), 0.0, accuracy: 1e-6)
+        XCTAssertEqual(SpeakerEmbeddingEngine.scaledPreprocessorSample(-.infinity), 0.0, accuracy: 1e-6)
+
+        // Verify the actual MLMultiArray tensor builder rejects < 400 samples and populates scaled
+        // Kaldi int16 values while keeping the caller's [-1.0, 1.0] input buffer and proximity math unscaled.
+        XCTAssertNil(
+            CoreMLSpeakerEmbeddingBackend.makePreprocessorWaveformArray(
+                from: [Float](repeating: 0.1, count: SpeakerEmbeddingMath.minWaveformSamples - 1)
+            )
+        )
+
+        var waveform = [Float](repeating: 0.06, count: SpeakerEmbeddingMath.minWaveformSamples)
+        waveform[0] = 0.0
+        waveform[1] = 0.002 // realistic hardware mic noise floor
+        waveform[2] = 0.5
+        waveform[3] = -0.25
+        waveform[4] = 1.5
+        waveform[5] = -2.0
+        waveform[6] = .nan
+        waveform[7] = .infinity
+        waveform[8] = -.infinity
+
+        let array = try XCTUnwrap(CoreMLSpeakerEmbeddingBackend.makePreprocessorWaveformArray(from: waveform))
+        XCTAssertEqual(array.dataType, .float32)
+        XCTAssertEqual(array.shape.map(\.intValue), [1, SpeakerEmbeddingMath.minWaveformSamples])
+
+        let ptr = array.dataPointer.assumingMemoryBound(to: Float.self)
+        let stride = array.strides.last?.intValue ?? 1
+        XCTAssertEqual(ptr[0 * stride], 0.0, accuracy: 1e-6)
+        XCTAssertEqual(ptr[1 * stride], 0.002 * 32_768.0, accuracy: 1e-2)
+        XCTAssertEqual(ptr[2 * stride], 16_384.0, accuracy: 1e-4)
+        XCTAssertEqual(ptr[3 * stride], -8_192.0, accuracy: 1e-4)
+        XCTAssertEqual(ptr[4 * stride], 32_768.0, accuracy: 1e-4)
+        XCTAssertEqual(ptr[5 * stride], -32_768.0, accuracy: 1e-4)
+        XCTAssertEqual(ptr[6 * stride], 0.0, accuracy: 1e-6)
+        XCTAssertEqual(ptr[7 * stride], 0.0, accuracy: 1e-6)
+        XCTAssertEqual(ptr[8 * stride], 0.0, accuracy: 1e-6)
+        XCTAssertEqual(ptr[9 * stride], 0.06 * 32_768.0, accuracy: 1e-2)
+
+        // Proximity estimator RMS math must remain strictly on unscaled [-1.0, 1.0] samples.
+        let unscaledSpeech = makeDrySpeechLikeWaveform16k(durationMs: 600, activeRMS: 0.06)
+        let proximity = AcousticProximityEstimator.computeMetrics(
+            voicedWaveform16k: unscaledSpeech,
+            noiseFloorRMS: 0.002
+        )
+        XCTAssertLessThan(proximity.speechRMS, 1.0)
+        XCTAssertEqual(proximity.proximity, .near)
+    }
+
+    func testRealCoreMLCamPlusV2EmbeddingsDoNotCollapseAcrossDistinctSignals() throws {
+        let modelsRoot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".copilot-skydive/models", isDirectory: true)
+        let prepURL = modelsRoot.appendingPathComponent("\(CoreMLSpeakerEmbeddingBackend.preprocessorModelName).mlmodelc", isDirectory: true)
+        let embedURL = modelsRoot.appendingPathComponent("\(CoreMLSpeakerEmbeddingBackend.embedderModelName).mlmodelc", isDirectory: true)
+
+        try XCTSkipUnless(
+            CoreMLSpeakerEmbeddingBackend.isValidCompiledModelDirectory(prepURL)
+                && CoreMLSpeakerEmbeddingBackend.isValidCompiledModelDirectory(embedURL),
+            "Local CAM++ v2 CoreML models not present in ~/.copilot-skydive/models; skipping real-model smoke test"
+        )
+
+        let backend = CoreMLSpeakerEmbeddingBackend(
+            preprocessorURL: prepURL,
+            embedderURL: embedURL
+        )
+        let engine = SpeakerEmbeddingEngine(backend: backend)
+        XCTAssertTrue(engine.isAvailable)
+
+        // Two acoustically distinct 2.0 s normalized [-1.0, 1.0] signals at realistic speech RMS (~0.05).
+        // Without the * 32768.0 Kaldi waveform scale, CamPlusPreprocessor_v2 clips every mel bin to
+        // log(eps) == -15.9424 and collapses both signals to identical embeddings (cosine == 1.0000).
+        let sampleCount = SpeakerEmbeddingMath.sampleRate16k * 2
+        var lowVoiceSignal = [Float](repeating: 0.0, count: sampleCount)
+        var highVoiceSignal = [Float](repeating: 0.0, count: sampleCount)
+        for i in 0..<sampleCount {
+            let t = Double(i) / Double(SpeakerEmbeddingMath.sampleRate16k)
+            let lowEnv = (i % 4_000) < 2_800 ? 1.0 : 0.08
+            let lowRaw = 0.55 * sin(2.0 * .pi * 115.0 * t)
+                + 0.35 * sin(2.0 * .pi * 460.0 * t)
+                + 0.25 * sin(2.0 * .pi * 1_050.0 * t)
+                + 0.15 * sin(2.0 * .pi * 2_250.0 * t)
+            lowVoiceSignal[i] = Float(0.06 * lowEnv * lowRaw)
+
+            let highEnv = (i % 2_600) < 1_700 ? 1.0 : 0.06
+            let highRaw = 0.45 * sin(2.0 * .pi * 285.0 * t)
+                + 0.35 * sin(2.0 * .pi * 920.0 * t)
+                + 0.30 * sin(2.0 * .pi * 2_450.0 * t)
+                + 0.25 * sin(2.0 * .pi * 3_800.0 * t)
+            highVoiceSignal[i] = Float(0.06 * highEnv * highRaw)
+        }
+
+        let embLow = try XCTUnwrap(engine.extractEmbedding(waveform16k: lowVoiceSignal))
+        let embLowRepeat = try XCTUnwrap(engine.extractEmbedding(waveform16k: lowVoiceSignal))
+        let embHigh = try XCTUnwrap(engine.extractEmbedding(waveform16k: highVoiceSignal))
+
+        XCTAssertEqual(embLow.count, SpeakerEmbeddingMath.embeddingDimension)
+        XCTAssertEqual(embHigh.count, SpeakerEmbeddingMath.embeddingDimension)
+        XCTAssertTrue(embLow.allSatisfy(\.isFinite))
+        XCTAssertTrue(embHigh.allSatisfy(\.isFinite))
+
+        let normLow = sqrt(embLow.reduce(0.0) { $0 + Double($1) * Double($1) })
+        let normHigh = sqrt(embHigh.reduce(0.0) { $0 + Double($1) * Double($1) })
+        XCTAssertEqual(normLow, 1.0, accuracy: 1e-4)
+        XCTAssertEqual(normHigh, 1.0, accuracy: 1e-4)
+
+        let repeatCosine = SpeakerEmbeddingEngine.cosineSimilarity(embLow, embLowRepeat)
+        XCTAssertGreaterThan(repeatCosine, 0.999, "Identical input must produce deterministic embeddings")
+
+        let crossCosine = SpeakerEmbeddingEngine.cosineSimilarity(embLow, embHigh)
+        XCTAssertLessThan(
+            crossCosine,
+            0.99,
+            "Distinct signals must NOT collapse to identical CAM++ v2 embeddings (got cosine=\(crossCosine))"
         )
     }
 }

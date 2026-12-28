@@ -212,7 +212,7 @@ public struct UnavailableSpeakerEmbeddingBackend: SpeakerEmbeddingBackend, Senda
 
 /// Thread-safe, lazily-loaded CoreML backend for `FluidInference/campplus-coreml` v2:
 /// 1. `CamPlusPreprocessor_v2.mlmodelc` (`MLComputeUnits.cpuOnly`):
-///    `"waveform"` `Float32 [1, N]` (`N ∈ [400, 960000]`) → `"features"` `Float32 [1, T, 80]`
+///    `"waveform"` `Float32 [1, N]` (`N ∈ [400, 960000]`, scaled to Kaldi int16 range `[-32768, 32768]`) → `"features"` `Float32 [1, T, 80]`
 /// 2. Host per-utterance mean normalization across `0..<T` per mel bin (`T ∈ [32, 5998]`, reject `T < 32`)
 /// 3. `CamPlusPlus_v2.mlmodelc` (`MLComputeUnits.cpuAndGPU` / `.all`, configurable):
 ///    `"feats"` `Float32 [1, T, 80]` → `"embedding"` `Float32 [1, 192]` → L2-normalized.
@@ -223,6 +223,43 @@ public final class CoreMLSpeakerEmbeddingBackend: SpeakerEmbeddingBackend, @unch
     public static let preprocessorOutputName = "features"
     public static let embedderInputName = "feats"
     public static let embedderOutputName = "embedding"
+    /// Kaldi int16 waveform amplitude scale required by `CamPlusPreprocessor_v2.mlmodelc`, whose
+    /// STFT convolution weights embed `1 / 32768` (matching upstream FluidAudio `CampPlusEmbedder`).
+    public static let preprocessorWaveformScale: Float = 32_768.0
+
+    /// Clamps a normalized `[-1.0, 1.0]` sample (mapping non-finite values to `0.0`) and scales
+    /// it to Kaldi int16 range (`[-32768.0, 32768.0]`) for `CamPlusPreprocessor_v2`.
+    public static func scaledPreprocessorSample(_ sample: Float) -> Float {
+        let clamped: Float = sample.isFinite ? min(1.0, max(-1.0, sample)) : 0.0
+        return clamped * preprocessorWaveformScale
+    }
+
+    /// Builds the `Float32 [1, clampedCount]` `MLMultiArray` fed to `CamPlusPreprocessor_v2`'s
+    /// `"waveform"` input, retaining the trailing `maxWaveformSamples` (60 s) when longer and
+    /// scaling normalized `[-1.0, 1.0]` samples by `preprocessorWaveformScale` (`32_768.0`).
+    internal static func makePreprocessorWaveformArray(from waveform16k: [Float]) -> MLMultiArray? {
+        guard waveform16k.count >= SpeakerEmbeddingMath.minWaveformSamples else {
+            return nil
+        }
+
+        let clampedCount = min(waveform16k.count, SpeakerEmbeddingMath.maxWaveformSamples)
+        let startOffset = waveform16k.count - clampedCount
+
+        guard let waveformArray = try? MLMultiArray(
+            shape: [1, NSNumber(value: clampedCount)],
+            dataType: .float32
+        ) else {
+            return nil
+        }
+
+        let waveformPtr = waveformArray.dataPointer.assumingMemoryBound(to: Float.self)
+        let waveformStride = waveformArray.strides.last?.intValue ?? 1
+        for i in 0..<clampedCount {
+            let sample = waveform16k[startOffset + i]
+            waveformPtr[i * waveformStride] = scaledPreprocessorSample(sample)
+        }
+        return waveformArray
+    }
 
     public let preprocessorURL: URL
     public let embedderURL: URL
@@ -327,23 +364,10 @@ public final class CoreMLSpeakerEmbeddingBackend: SpeakerEmbeddingBackend, @unch
             return nil
         }
 
-        // Clamp sample count to [400, 960_000] (retaining trailing 60 s if longer) and clamp amplitude to [-1, 1].
-        let clampedCount = min(waveform16k.count, SpeakerEmbeddingMath.maxWaveformSamples)
-        let startOffset = waveform16k.count - clampedCount
-
-        guard let waveformArray = try? MLMultiArray(
-            shape: [1, NSNumber(value: clampedCount)],
-            dataType: .float32
-        ) else {
+        // Clamp sample count to [400, 960_000] (retaining trailing 60 s if longer) and scale
+        // normalized [-1.0, 1.0] samples to Kaldi int16 range (* 32768.0) for CamPlusPreprocessor_v2.
+        guard let waveformArray = Self.makePreprocessorWaveformArray(from: waveform16k) else {
             return nil
-        }
-
-        let waveformPtr = waveformArray.dataPointer.assumingMemoryBound(to: Float.self)
-        let waveformStride = waveformArray.strides.last?.intValue ?? 1
-        for i in 0..<clampedCount {
-            let sample = waveform16k[startOffset + i]
-            let clamped = sample.isFinite ? min(1.0, max(-1.0, sample)) : 0.0
-            waveformPtr[i * waveformStride] = clamped
         }
 
         guard let prepProvider = try? MLDictionaryFeatureProvider(dictionary: [
@@ -1050,6 +1074,16 @@ public final class SpeakerEmbeddingEngine: @unchecked Sendable {
     }
 
     // MARK: - Math Convenience Forwarders
+
+    /// Kaldi int16 waveform amplitude scale (`32_768.0`) applied when feeding `[-1.0, 1.0]` samples
+    /// to `CamPlusPreprocessor_v2` (matching upstream FluidAudio `CampPlusEmbedder`).
+    public static let preprocessorWaveformScale: Float = CoreMLSpeakerEmbeddingBackend.preprocessorWaveformScale
+
+    /// Clamps a normalized `[-1.0, 1.0]` sample (mapping non-finite values to `0.0`) and scales
+    /// it to Kaldi int16 range (`* 32_768.0`) for `CamPlusPreprocessor_v2`.
+    public static func scaledPreprocessorSample(_ sample: Float) -> Float {
+        CoreMLSpeakerEmbeddingBackend.scaledPreprocessorSample(sample)
+    }
 
     public static func cosineSimilarity(_ lhs: [Float], _ rhs: [Float]) -> Float {
         SpeakerEmbeddingMath.cosineSimilarity(lhs, rhs)
