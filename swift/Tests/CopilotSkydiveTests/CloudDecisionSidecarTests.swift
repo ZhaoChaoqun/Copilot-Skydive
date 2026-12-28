@@ -1128,9 +1128,14 @@ final class CloudDecisionSidecarTests: XCTestCase {
 
     @MainActor
     func testP1_1RevisedPartialSearchAliceToBobDiscardsStaleVerdictAndEvaluatesBob() async throws {
-        // Round-2 #1: Word/token-boundary prefix checks must reject mid-word & mid-number extensions.
+        // Round-2 #1: Word/token-boundary prefix checks must reject mid-word, mid-number, and token-joining extensions.
         XCTAssertFalse(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Search Ann", currentText: "Search Anna"))
         XCTAssertFalse(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Type 1", currentText: "Type 10"))
+        XCTAssertFalse(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Type 1", currentText: "Type 1.5"))
+        XCTAssertFalse(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Open a", currentText: "Open a.com"))
+        XCTAssertFalse(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "file", currentText: "file_2"))
+        XCTAssertFalse(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "1", currentText: "1,000"))
+        XCTAssertFalse(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Set 10", currentText: "Set 10%"))
         XCTAssertTrue(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Search Ann", currentText: "Search Ann and reply"))
         XCTAssertTrue(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Type 1", currentText: "Type 1, then save"))
         if case .contradictionOrCancel = EarlyTurnFinalClassification.classify(dispatchedPartial: "Search Ann", fullFinal: "Search Anna") {
@@ -1142,6 +1147,16 @@ final class CloudDecisionSidecarTests: XCTestCase {
             // Expected
         } else {
             XCTFail("'Type 1' -> 'Type 10' must not classify as additive")
+        }
+        if case .contradictionOrCancel = EarlyTurnFinalClassification.classify(dispatchedPartial: "Type 1", fullFinal: "Type 1.5") {
+            // Expected
+        } else {
+            XCTFail("'Type 1' -> 'Type 1.5' must not classify as additive")
+        }
+        if case .contradictionOrCancel = EarlyTurnFinalClassification.classify(dispatchedPartial: "Open a", fullFinal: "Open a.com") {
+            // Expected
+        } else {
+            XCTFail("'Open a' -> 'Open a.com' must not classify as additive")
         }
 
         // Round-2 #2: Even when Alice completes in 100ms (<400ms cadence) while Bob is pending,

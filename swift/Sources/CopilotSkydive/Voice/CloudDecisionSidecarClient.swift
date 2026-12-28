@@ -787,21 +787,36 @@ public actor CloudDecisionSidecarClient {
     }
 
     /// Returns `true` when `full` equals `prefix` or extends `prefix` at a clean token/clause boundary
-    /// (rejects ASCII alphanumeric continuation such as `"Search Ann"` -> `"Search Anna"` or `"Type 1"` -> `"Type 10"`).
+    /// (rejects ASCII alphanumeric continuation such as `"Search Ann"` -> `"Search Anna"`, `"Type 1"` -> `"Type 10"`,
+    /// digit+`%` like `"10"` -> `"10%"`, and token-joining punctuation followed by an alphanumeric such as
+    /// `"Type 1"` -> `"Type 1.5"`, `"Open a"` -> `"Open a.com"`, `"file"` -> `"file_2"`, or `"1"` -> `"1,000"`).
     public static func hasBoundaryAlignedPrefix(_ full: String, prefix: String) -> Bool {
         guard !prefix.isEmpty, full.hasPrefix(prefix) else { return false }
         guard full.count > prefix.count else { return true }
         let afterStart = full.index(full.startIndex, offsetBy: prefix.count)
+        let tailScalars = full[afterStart...].unicodeScalars
         guard let lastPrefixScalar = prefix.unicodeScalars.last,
-              let nextScalar = full[afterStart...].unicodeScalars.first else {
+              let nextScalar = tailScalars.first else {
             return true
         }
+        let isASCIIDigit: (Unicode.Scalar) -> Bool = { $0.value >= 0x30 && $0.value <= 0x39 }
         let isASCIIAlnum: (Unicode.Scalar) -> Bool = { s in
-            (s.value >= 0x30 && s.value <= 0x39)
+            isASCIIDigit(s)
                 || (s.value >= 0x41 && s.value <= 0x5A)
                 || (s.value >= 0x61 && s.value <= 0x7A)
         }
-        return !(isASCIIAlnum(lastPrefixScalar) && isASCIIAlnum(nextScalar))
+        if isASCIIAlnum(lastPrefixScalar) {
+            if isASCIIAlnum(nextScalar) { return false }
+            if isASCIIDigit(lastPrefixScalar) && nextScalar == "%" { return false }
+            let tokenJoiners: Set<Unicode.Scalar> = [".", ",", "_", "-", "/", "@", ":"]
+            if tokenJoiners.contains(nextScalar) {
+                let secondIdx = tailScalars.index(after: tailScalars.startIndex)
+                if secondIdx < tailScalars.endIndex && isASCIIAlnum(tailScalars[secondIdx]) {
+                    return false
+                }
+            }
+        }
+        return true
     }
 
     /// Returns `true` when `evaluatedText` is still a token-boundary-aligned prefix of `currentText`
