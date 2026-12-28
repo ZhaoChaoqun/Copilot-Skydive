@@ -1317,18 +1317,17 @@ extension DesktopSession {
             screenY: Double(screenPoint.y)
         )
         guard imgPt.x.isFinite, imgPt.y.isFinite else { return nil }
-        let x = Int(imgPt.x.rounded())
-        let y = Int(imgPt.y.rounded())
+        let x = min(max(0, Int(imgPt.x.rounded())), geometry.imageWidth - 1)
+        let y = min(max(0, Int(imgPt.y.rounded())), geometry.imageHeight - 1)
         return "\(action.rawValue) at (\(x),\(y)) in picture px"
     }
 
     internal func annotateOutboundJPEGIfNeeded(
         for frame: CapturedFrame,
-        annotatePointer: Bool
+        pointerScreenPoint: CGPoint?
     ) -> Data {
         guard config.pointerMarkerEnabled,
-              annotatePointer,
-              let ptrScreen = lastPointerScreenPoint,
+              let ptrScreen = pointerScreenPoint,
               Self.isPointWithinDisplayBounds(ptrScreen, geometry: frame.geometry) else {
             return frame.jpegData
         }
@@ -1352,7 +1351,7 @@ extension DesktopSession {
         cmd: SkydiveAppEvent.Command,
         rawLine: String,
         epoch: UInt64,
-        annotatePointer: Bool
+        pointerScreenPoint: CGPoint?
     ) async -> (screenChanged: Bool?, screenshotName: String?)? {
         guard batchScreenshotLimit > 1 else {
             return (nil, nil)
@@ -1401,7 +1400,7 @@ extension DesktopSession {
 
         let outboundJPEG = annotateOutboundJPEGIfNeeded(
             for: postFrame,
-            annotatePointer: annotatePointer
+            pointerScreenPoint: pointerScreenPoint
         )
         let postScreenshotName = telemetry.saveScreenshot(
             outboundJPEG,
@@ -1423,7 +1422,13 @@ extension DesktopSession {
                 encodedHeight: postFrame.cgImage.height
             )
         )
-        replyState.batchScreenshotFrames.append((outboundJPEG: outboundJPEG, frame: postFrame))
+        replyState.batchScreenshotMetadata.append(
+            ReplyTurnState.BatchScreenshotMetadata(
+                outboundJPEG: outboundJPEG,
+                geometry: postFrame.geometry,
+                sleepSnapshot: SleepScreenSnapshot(postFrame)
+            )
+        )
         return (changed, postScreenshotName)
     }
 

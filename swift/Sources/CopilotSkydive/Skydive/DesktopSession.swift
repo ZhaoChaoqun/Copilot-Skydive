@@ -624,13 +624,19 @@ public final class DesktopSession {
         var errorDiagnostics: [String] = []
         var executedCommands: [SkydiveAppEvent.Command.Kind] = []
         var executedCommandEntries: [SkydiveAppEvent.Command] = []
+        struct BatchScreenshotMetadata {
+            let outboundJPEG: Data
+            let geometry: DisplayGeometry
+            let sleepSnapshot: SleepScreenSnapshot?
+        }
+
         var batchExecutedCount: Int = 0
         var batchScreenshots: [BatchScreenshot] = []
-        var batchScreenshotFrames: [(outboundJPEG: Data, frame: CapturedFrame)] = []
+        var batchScreenshotMetadata: [BatchScreenshotMetadata] = []
         var lastExecutedCommand: SkydiveAppEvent.Command? = nil
         var lastExecutedCommandAt: CFAbsoluteTime? = nil
-        var lastPointerCommandKind: SkydiveAppEvent.Command.Kind? = nil
-        var hadPointerCommandInBatch: Bool { lastPointerCommandKind != nil }
+        var lastPointerAction: (kind: SkydiveAppEvent.Command.Kind, screenPoint: CGPoint)? = nil
+        var hadPointerCommandInBatch: Bool { lastPointerAction != nil }
         var abortedBatchOnError = false
         var awaitingSpotlightVerification = false
         var preHotkeySpotlightSnapshot: SpotlightWindowSnapshot? = nil
@@ -674,10 +680,10 @@ public final class DesktopSession {
             executedCommandEntries.removeAll()
             batchExecutedCount = 0
             batchScreenshots.removeAll()
-            batchScreenshotFrames.removeAll()
+            batchScreenshotMetadata.removeAll()
             lastExecutedCommand = nil
             lastExecutedCommandAt = nil
-            lastPointerCommandKind = nil
+            lastPointerAction = nil
             abortedBatchOnError = false
             awaitingSpotlightVerification = savedAwaitingSpotlight
             preHotkeySpotlightSnapshot = savedPreHotkeySnapshot
@@ -4561,8 +4567,12 @@ public final class DesktopSession {
                 let isRealPointerCommand = Self.isPointerMarkerCommand(cmd)
                     && completed.telemetryNote != "thumbnail_pointer"
                     && completed.telemetryNote != "thumbnail_peek"
-                if isRealPointerCommand {
-                    replyState.lastPointerCommandKind = cmd.kind
+                let executedPointerPoint: CGPoint? = isRealPointerCommand
+                    ? (completed.screenPoint ?? lastPointerScreenPoint)
+                    : nil
+                if isRealPointerCommand, let executedPointerPoint {
+                    lastPointerScreenPoint = executedPointerPoint
+                    replyState.lastPointerAction = (kind: cmd.kind, screenPoint: executedPointerPoint)
                 }
                 if completed.dismissedAnnotation {
                     replyState.dismissedAnnotationInTurn = true
@@ -4604,7 +4614,7 @@ public final class DesktopSession {
                     cmd: cmd,
                     rawLine: rawLine,
                     epoch: epoch,
-                    annotatePointer: isRealPointerCommand
+                    pointerScreenPoint: executedPointerPoint
                 ) else { return }
                 let screenChanged = postCapture.screenChanged
                 let postScreenshotName = postCapture.screenshotName
@@ -4629,9 +4639,9 @@ public final class DesktopSession {
                     error: nil
                 )
                 onToolExecuted?(record)
-                let loggedScreenPoint: CGPoint? = (Self.isPointerMarkerCommand(cmd) || cmd.kind == .confirm)
-                    ? lastPointerScreenPoint
-                    : nil
+                let loggedScreenPoint: CGPoint? = isRealPointerCommand
+                    ? executedPointerPoint
+                    : (cmd.kind == .confirm ? lastPointerScreenPoint : nil)
                 let composerHasFocus = state.isTextComposing || (state.isComposerHoldingKeyboardFocus?() ?? false)
                 telemetry.logToolCall(
                     step: stepCount,
@@ -4846,7 +4856,11 @@ public final class DesktopSession {
             } else if let hook = env.moveAction {
                 await hook(screenPt)
             }
-            return DesktopInput.CompletedCommand(command: effectiveCommand, summary: "Moved pointer to (\(Int(screenPt.x)),\(Int(screenPt.y))).")
+            return DesktopInput.CompletedCommand(
+                command: effectiveCommand,
+                summary: "Moved pointer to (\(Int(screenPt.x)),\(Int(screenPt.y))).",
+                screenPoint: screenPt
+            )
         }
 
         if effectiveCommand.kind == .click, let clickHook = env.clickAction {
@@ -4870,7 +4884,11 @@ public final class DesktopSession {
             let btn = (effectiveCommand.button ?? .left).rawValue
             let count = effectiveCommand.clickCount ?? 1
             await clickHook(screenPt, btn, count, [])
-            return DesktopInput.CompletedCommand(command: effectiveCommand, summary: "Clicked \(btn) at (\(Int(screenPt.x)),\(Int(screenPt.y))).")
+            return DesktopInput.CompletedCommand(
+                command: effectiveCommand,
+                summary: "Clicked \(btn) at (\(Int(screenPt.x)),\(Int(screenPt.y))).",
+                screenPoint: screenPt
+            )
         }
 
         if effectiveCommand.kind == .text, let textHook = env.textAction, let txt = effectiveCommand.text {
@@ -5181,8 +5199,12 @@ public final class DesktopSession {
             replyState.batchScreenshots,
             maxCount: batchScreenshotLimit
         ) : []
-        var attachedFrame: CapturedFrame? = attachments.last.flatMap { last in
-            replyState.batchScreenshotFrames.last(where: { $0.outboundJPEG == last.jpegData })?.frame
+        var attachedGeometry: DisplayGeometry?
+        var attachedSleepSnapshot: SleepScreenSnapshot?
+        if let lastJPEG = attachments.last?.jpegData,
+           let meta = replyState.batchScreenshotMetadata.last(where: { $0.outboundJPEG == lastJPEG }) {
+            attachedGeometry = meta.geometry
+            attachedSleepSnapshot = meta.sleepSnapshot
         }
         var continuationScreenshotName: String? = attachments.isEmpty ? nil : replyState.batchScreenshots.last?.screenshotName
         var continuationPictureW: Int? = attachments.isEmpty ? nil : replyState.batchScreenshots.last?.pictureWidth
@@ -5221,7 +5243,7 @@ public final class DesktopSession {
                 lastFrameMonotonicSeconds = ProcessInfo.processInfo.systemUptime
                 let outboundJPEG = annotateOutboundJPEGIfNeeded(
                     for: frame,
-                    annotatePointer: replyState.hadPointerCommandInBatch
+                    pointerScreenPoint: replyState.lastPointerAction?.screenPoint
                 )
                 let actionLabel: String
                 if recheck != nil {
@@ -5241,7 +5263,8 @@ public final class DesktopSession {
                 continuationPictureH = frame.geometry.imageHeight
                 continuationEncodedW = frame.cgImage.width
                 continuationEncodedH = frame.cgImage.height
-                attachedFrame = frame
+                attachedGeometry = frame.geometry
+                attachedSleepSnapshot = SleepScreenSnapshot(frame)
                 attachments = [ScreenImageAttachment(jpegData: outboundJPEG)]
             } else if recheck != nil {
                 failActiveTurn("无法获取操作后的屏幕画面，已暂停验证。")
@@ -5251,16 +5274,15 @@ public final class DesktopSession {
 
         // Decouple snapshot identity from raw JPEG byte equality so optional pointer-marker
         // re-encoding (`SKYDIVE_POINTER_MARKER=1`) never breaks subsequent sleep deduplication.
-        let screen = attachments.isEmpty ? nil : attachedFrame.flatMap(SleepScreenSnapshot.init)
+        let screen = attachments.isEmpty ? nil : attachedSleepSnapshot
         let lastPointerHint: String? = {
-            guard let action = replyState.lastPointerCommandKind,
-                  let ptrScreen = lastPointerScreenPoint,
-                  let geometry = attachedFrame?.geometry else {
+            guard let pointerAction = replyState.lastPointerAction,
+                  let geometry = attachedGeometry else {
                 return nil
             }
             return Self.formatLastPointerHint(
-                action: action,
-                screenPoint: ptrScreen,
+                action: pointerAction.kind,
+                screenPoint: pointerAction.screenPoint,
                 geometry: geometry
             )
         }()

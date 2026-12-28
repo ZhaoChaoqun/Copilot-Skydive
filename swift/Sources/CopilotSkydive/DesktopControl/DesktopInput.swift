@@ -114,17 +114,20 @@ public enum DesktopInput {
         public let summary: String
         public let dismissedAnnotation: Bool
         public let telemetryNote: String?
+        public let screenPoint: CGPoint?
 
         public init(
             command: SkydiveAppEvent.Command,
             summary: String,
             dismissedAnnotation: Bool = false,
-            telemetryNote: String? = nil
+            telemetryNote: String? = nil,
+            screenPoint: CGPoint? = nil
         ) {
             self.command = command
             self.summary = summary
             self.dismissedAnnotation = dismissedAnnotation
             self.telemetryNote = telemetryNote
+            self.screenPoint = screenPoint
         }
     }
 
@@ -518,7 +521,8 @@ public final class CommandExecutor: @unchecked Sendable {
 
         return DesktopInput.CompletedCommand(
             command: command,
-            summary: String(format: "Moved to (%.0f, %.0f) in %d step(s) (%.0fms).", targetScreenPt.x, targetScreenPt.y, steps, duration * 1000.0)
+            summary: String(format: "Moved to (%.0f, %.0f) in %d step(s) (%.0fms).", targetScreenPt.x, targetScreenPt.y, steps, duration * 1000.0),
+            screenPoint: targetScreenPt
         )
     }
 
@@ -619,7 +623,12 @@ public final class CommandExecutor: @unchecked Sendable {
         let baseSummary = dismissed
             ? "Dismissed annotation."
             : String(format: "Clicked %@ (x%d) at (%.0f, %.0f).", button.rawValue, resolvedClickState, screenPoint.x, screenPoint.y)
-        return DesktopInput.CompletedCommand(command: command, summary: baseSummary, dismissedAnnotation: dismissed)
+        return DesktopInput.CompletedCommand(
+            command: command,
+            summary: baseSummary,
+            dismissedAnnotation: dismissed,
+            screenPoint: screenPoint
+        )
     }
 
     private func executeScroll(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
@@ -798,7 +807,11 @@ public final class CommandExecutor: @unchecked Sendable {
             lock.withLock {
                 _state.heldButtons.append(DesktopInput.HeldButton(button: button, lastPoint: pt))
             }
-            return DesktopInput.CompletedCommand(command: command, summary: "Holding mouse \(button.rawValue).")
+            return DesktopInput.CompletedCommand(
+                command: command,
+                summary: "Holding mouse \(button.rawValue).",
+                screenPoint: postEvents ? pt : nil
+            )
         }
 
         try checkSecureInputIfLive()

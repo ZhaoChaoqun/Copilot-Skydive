@@ -1274,13 +1274,23 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         state.singleDisplayMode = false
         state.followsDisplays = true
         let cfg = EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "1"])
+        let eventsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-peek-telemetry-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: eventsURL) }
+        let telemetry = TelemetryLogger(
+            config: cfg,
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: false,
+            eventsFileURL: eventsURL
+        )
 
         let session = DesktopSession(
             state: state,
             config: cfg,
             realtime: transport,
             audio: AudioCaptureEngine(),
-            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            telemetry: telemetry,
             actionGate: ActionGate(),
             captureFrameHook: { _ in
                 let fence = coordinatorBox.value?.snapshot()
@@ -1321,9 +1331,9 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         XCTAssertTrue(display1Rect.contains(ptrOnDisplay1))
         XCTAssertFalse(display2Rect.contains(ptrOnDisplay1))
 
-        // Direct guard check: even with `annotatePointer: true` and `SKYDIVE_POINTER_MARKER=1`,
+        // Direct guard check: even with an explicit pointer screen point and `SKYDIVE_POINTER_MARKER=1`,
         // an out-of-bounds pointer on Display 1 must never be clamped onto Display 2's edge.
-        let unannotatedDisplay2 = session.annotateOutboundJPEGIfNeeded(for: frame2, annotatePointer: true)
+        let unannotatedDisplay2 = session.annotateOutboundJPEGIfNeeded(for: frame2, pointerScreenPoint: ptrOnDisplay1)
         XCTAssertEqual(unannotatedDisplay2, frame2OriginalBytes, "Out-of-bounds pointer must not draw a clamped edge crosshair")
         XCTAssertNil(
             DesktopSession.formatLastPointerHint(
@@ -1354,6 +1364,27 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             "Cross-display Peek must not emit an out-of-bounds Last pointer hint, got:\n\(cont1.text)"
         )
 
+        // Verify telemetry logged screen coordinates for real Display 1 pointer steps,
+        // but NOT for thumbnail hover (`thumbnail_pointer`) or thumbnail peek (`thumbnail_peek`).
+        let jsonl = try String(contentsOf: eventsURL, encoding: .utf8)
+        let toolCalls: [[String: Any]] = jsonl
+            .split(separator: "\n")
+            .compactMap { line in
+                guard let data = line.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      (obj["name"] as? String) == "tool.call" else {
+                    return nil
+                }
+                return obj
+            }
+        XCTAssertEqual(toolCalls.count, 4)
+        XCTAssertNotNil(toolCalls[0]["screen_x"], "Real Display 1 move must log screen_x")
+        XCTAssertNotNil(toolCalls[1]["screen_x"], "Real Display 1 click must log screen_x")
+        XCTAssertNil(toolCalls[2]["screen_x"], "Thumbnail hover must NOT log previous physical cursor screen_x")
+        XCTAssertNil(toolCalls[2]["screen_y"], "Thumbnail hover must NOT log previous physical cursor screen_y")
+        XCTAssertNil(toolCalls[3]["screen_x"], "Thumbnail peek click must NOT log previous physical cursor screen_x")
+        XCTAssertNil(toolCalls[3]["screen_y"], "Thumbnail peek click must NOT log previous physical cursor screen_y")
+
         // Turn 2: committing a real move inside Display 2's main view DOES emit Display 2 picture-pixel hint
         // and draws the opt-in crosshair at (640,360).
         session.dispatchEventForTesting(.responseCreated)
@@ -1378,5 +1409,126 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
             predicate: { r, g, b in r > 180 && g < 85 && b < 85 }
         )
         XCTAssertGreaterThan(commitRedPixels, 80, "Opt-in crosshair must render on Display 2 after real pointer commit")
+    }
+
+    @MainActor
+    func testPointerHintEdgeClampingLightweightBatchMetadataAndAtomicCapture() async throws {
+        // 1. Edge clamping: x=2559, y=1439 on a 2560x1440 -> 1280x720 display maps to (1279.5, 719.5),
+        //    which must clamp to valid pixel indices (1279,719) instead of out-of-bounds (1280,720).
+        let scaledGeom = DisplayGeometry(
+            displayID: 1,
+            originX: 0,
+            originY: 0,
+            screenWidth: 2560,
+            screenHeight: 1440,
+            imageWidth: 1280,
+            imageHeight: 720,
+            backingScaleFactor: 2.0
+        )
+        XCTAssertEqual(
+            DesktopSession.formatLastPointerHint(
+                action: .click,
+                screenPoint: CGPoint(x: 2559, y: 1439),
+                geometry: scaledGeom
+            ),
+            "click at (1279,719) in picture px"
+        )
+        XCTAssertEqual(
+            DesktopSession.formatLastPointerHint(
+                action: .move,
+                screenPoint: CGPoint(x: 0, y: 0),
+                geometry: scaledGeom
+            ),
+            "move at (0,0) in picture px"
+        )
+        XCTAssertNil(
+            DesktopSession.formatLastPointerHint(
+                action: .click,
+                screenPoint: CGPoint(x: 2560, y: 1440),
+                geometry: scaledGeom
+            )
+        )
+
+        let offsetGeom = DisplayGeometry(
+            displayID: 2,
+            originX: 100,
+            originY: 50,
+            screenWidth: 2560,
+            screenHeight: 1440,
+            imageWidth: 1280,
+            imageHeight: 720,
+            backingScaleFactor: 2.0
+        )
+        XCTAssertEqual(
+            DesktopSession.formatLastPointerHint(
+                action: .click,
+                screenPoint: CGPoint(x: 100 + 2559, y: 50 + 1439),
+                geometry: offsetGeom
+            ),
+            "click at (1279,719) in picture px"
+        )
+
+        // 2. Multi-frame debug mode (`maxBatchScreenshots: 3`, `SKYDIVE_POINTER_MARKER=1`) with
+        //    non-hook `commandExecutor` path: lightweight `batchScreenshotMetadata` (no CapturedFrame
+        //    retention) preserves picture-px hint, atomic pointer coordinate capture, and sleep dedup.
+        let frame = try makeCapturedFrameWithGeometry(
+            displayID: 1,
+            originX: 0,
+            originY: 0,
+            screenWidth: 2560,
+            screenHeight: 1440,
+            imageWidth: 1280,
+            imageHeight: 720,
+            r: 255,
+            g: 255,
+            b: 255,
+            thumbByte: 200
+        )
+        let transport = RecordingMockTransport()
+        let cfg = EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "1"])
+        let env = DesktopEnvironment(
+            captureFrame: { _ in frame },
+            postActionSleep: { _ in }
+        )
+        let session = DesktopSession(
+            state: AppState(),
+            config: cfg,
+            realtime: transport,
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env,
+            maxBatchScreenshots: 3
+        )
+
+        session.submitTextPrompt("Multi-frame click then sleep")
+        let initSent = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(initSent)
+
+        // Batch 1: move + click via default CommandExecutor (no move/click hooks) -> captures mid-batch
+        // screenshot metadata without retaining CapturedFrame, annotates pointer, and emits exact hint.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("move 220,140\nclick\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let cont1Sent = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(cont1Sent)
+
+        let cont1 = await transport.userTexts[1]
+        XCTAssertTrue(
+            cont1.text.contains("Last pointer: click at (220,140) in picture px"),
+            "Atomic pointer capture on CommandExecutor path must emit exact picture-px hint, got:\n\(cont1.text)"
+        )
+        XCTAssertTrue(session.replyState.batchScreenshotMetadata.isEmpty, "replyState.reset must clear batchScreenshotMetadata")
+
+        // Batch 2: sleep-only batch on unchanged screen still deduplicates using the lightweight SleepScreenSnapshot!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("sleep 1000\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let cont2Sent = await waitUntil { await transport.userTexts.count == 3 }
+        XCTAssertTrue(cont2Sent)
+
+        let cont2 = await transport.userTexts[2]
+        XCTAssertTrue(cont2.attachedImages.isEmpty, "Multi-frame lightweight SleepScreenSnapshot must still deduplicate sleep")
+        XCTAssertTrue(cont2.text.contains("[Screen unchanged after sleep]"))
     }
 }
