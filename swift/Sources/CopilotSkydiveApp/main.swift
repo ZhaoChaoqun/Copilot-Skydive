@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let vfsMemory: VFSMemoryStore
     private let isQAMode: Bool
     private let qaIsolatedVFSDirectory: URL?
+    private let launchContext: PermissionRelauncher.LaunchContext
     private var transport: ResponsesVoiceDirectTransport!
     private var session: DesktopSession!
     private var composerPanel: ComposerPanelController!
@@ -15,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var agentCursorPanel: AgentCursorPanelController!
     private var menuBar: MenuBarController!
     private var notesWindow: NotesWindowController!
+    private var onboardingCoordinator: PermissionOnboardingCoordinator!
     private var permissionsWindow: PermissionsWindowController!
     private var qaFixtureBridge: QAAudioFixtureBridge?
 
@@ -25,11 +27,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     init(
         demoVariant: String?,
         qaFixtureConfig: QAAudioFixtureConfiguration?,
-        qaSandboxMode: Bool
+        qaSandboxMode: Bool,
+        launchContext: PermissionRelauncher.LaunchContext
     ) {
         self.demoVariant = demoVariant
         self.qaFixtureConfig = qaFixtureConfig
         self.qaSandboxMode = qaSandboxMode
+        self.launchContext = launchContext
         let qaActive = (qaFixtureConfig != nil) || qaSandboxMode
         self.isQAMode = qaActive
         if qaActive {
@@ -45,6 +49,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if !isQAMode && demoVariant == nil {
+            if !PermissionRelauncher.enforceSingleInstance() {
+                NSApp.terminate(nil)
+                return
+            }
+        }
+
         NSApp.setActivationPolicy(AppLifecycle.activationPolicy)
         ExternalAppTracker.shared.startObserving()
 
@@ -63,11 +74,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         canvasPanel = DesktopCanvasPanelController(state: state)
         agentCursorPanel = AgentCursorPanelController(state: state)
         notesWindow = NotesWindowController(state: state, vfsMemory: vfsMemory)
-        permissionsWindow = PermissionsWindowController(state: state)
+        onboardingCoordinator = PermissionOnboardingCoordinator(state: state, config: .shared)
+        permissionsWindow = PermissionsWindowController(state: state, coordinator: onboardingCoordinator)
 
-        // Wire callbacks between UI panels and single-process AgentSession
+        // Wire callbacks between UI panels, permission onboarding coordinator, and DesktopSession
+        onboardingCoordinator.onPresentOnboarding = { [weak self] in
+            guard let self else { return }
+            if self.onboardingCoordinator.isOnboardingBlockingActive {
+                self.composerPanel.hide()
+            }
+            self.permissionsWindow.show()
+        }
+        onboardingCoordinator.onBecameRunning = { [weak self] in
+            guard let self else { return }
+            self.permissionsWindow.close()
+            self.composerPanel.show()
+            self.canvasPanel.show()
+            self.canvasPanel.alignToActiveScreen()
+            if self.onboardingCoordinator.screenCaptureVerified || (self.onboardingCoordinator.isOnboardingBypassed && self.state.permissions.screenRecording) {
+                ScreenCaptureManager.shared.warmUp()
+            }
+        }
+        onboardingCoordinator.onAccessibilityGranted = { [weak self] in
+            self?.menuBar?.refreshHotKeyTapIfNeeded()
+        }
+        onboardingCoordinator.onMicrophoneRevoked = { [weak self] in
+            guard let self else { return }
+            if self.state.isVoiceActive {
+                self.session.stopVoiceSession(playCue: false)
+            }
+        }
+        onboardingCoordinator.onRevocationStopActiveWork = { [weak self] in
+            guard let self else { return }
+            if self.state.isVoiceActive {
+                self.session.stopVoiceSession(playCue: false)
+            }
+            self.session.interrupt(playCue: false)
+            ScreenCaptureManager.shared.stopStream()
+        }
+
+        ScreenCaptureManager.shared.setPermissionDeniedHandler { [weak self] errorCode in
+            Task { @MainActor [weak self] in
+                self?.onboardingCoordinator?.handleRuntimePermissionFailure(
+                    kind: .screenRecording,
+                    errorCode: errorCode
+                )
+            }
+        }
+
         state.onToggleVoice = { [weak self] in
             guard let self else { return }
+            guard !self.onboardingCoordinator.isOnboardingBlockingActive else {
+                self.permissionsWindow.show()
+                return
+            }
             self.composerPanel.show()
             self.canvasPanel.alignToActiveScreen()
             self.session.toggleListening()
@@ -86,6 +146,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         state.onFocusText = { [weak self] in
             guard let self else { return }
+            guard !self.onboardingCoordinator.isOnboardingBlockingActive else {
+                self.permissionsWindow.show()
+                return
+            }
             self.composerPanel.focusTextInput()
             self.canvasPanel.alignToActiveScreen()
         }
@@ -103,9 +167,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.notesWindow.show()
         }
         state.onOpenPermissions = { [weak self] in
-            self?.permissionsWindow.show()
+            self?.onboardingCoordinator.openPermissionsManager()
+        }
+        state.onResetOnboarding = { [weak self] in
+            self?.onboardingCoordinator.resetOnboardingOnly()
+        }
+        state.onResetOnboardingAndTCC = { [weak self] in
+            _ = self?.onboardingCoordinator.resetOnboardingAndSystemTCC()
         }
         state.onQuit = { [weak self] in
+            ScreenCaptureManager.shared.setPermissionDeniedHandler(nil)
+            self?.onboardingCoordinator?.shutdown()
             self?.qaFixtureBridge?.stop()
             self?.session.shutdown()
             self?.agentCursorPanel?.forceCleanupForTermination()
@@ -117,6 +189,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             state: state,
             onToggleComposer: { [weak self] in
                 guard let self else { return }
+                if self.onboardingCoordinator.isOnboardingBlockingActive {
+                    self.permissionsWindow.show()
+                    return
+                }
                 self.composerPanel.toggleVisibility()
                 if self.composerPanel.isPanelVisible {
                     self.canvasPanel.alignToActiveScreen()
@@ -124,13 +200,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onFocusText: { [weak self] in
                 guard let self else { return }
+                if self.onboardingCoordinator.isOnboardingBlockingActive {
+                    self.permissionsWindow.show()
+                    return
+                }
                 self.composerPanel.focusTextInput()
                 self.canvasPanel.alignToActiveScreen()
             }
         )
-
-        composerPanel.show()
-        canvasPanel.show()
 
         if qaSandboxMode || (qaFixtureConfig?.sandboxMode == true) {
             QASandboxPolicy.shared.setEnabled(true)
@@ -213,6 +290,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if let variant = demoVariant {
+            composerPanel.show()
+            canvasPanel.show()
             state.applyDemoState(variant: variant)
             Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
                 Task { @MainActor in
@@ -224,7 +303,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         } else {
-            state.refreshPermissions()
             if let session = self.session, let transport = self.transport {
                 Task {
                     async let authPrewarm: Void = session.prewarmAuth()
@@ -232,18 +310,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     _ = await (authPrewarm, http2Prewarm)
                 }
             }
-            if state.permissions.screenRecording {
-                ScreenCaptureManager.shared.warmUp()
-            }
-            if !state.permissions.screenRecording || !state.permissions.accessibility {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                    self?.permissionsWindow.show()
-                }
-            }
+            onboardingCoordinator.start(launchContext: launchContext)
         }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if onboardingCoordinator?.isOnboardingBlockingActive == true {
+            permissionsWindow?.show()
+            return true
+        }
         if let composerPanel {
             AppLifecycle.handleDockReopen(state: state, composerPanel: composerPanel)
             canvasPanel?.alignToActiveScreen()
@@ -252,6 +327,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        ScreenCaptureManager.shared.setPermissionDeniedHandler(nil)
+        onboardingCoordinator?.shutdown()
         qaFixtureBridge?.stop()
         session?.shutdown()
         agentCursorPanel?.forceCleanupForTermination()
@@ -276,13 +353,15 @@ let args = CommandLine.arguments
 let demoVariant = parseDemoVariant(from: args)
 let qaFixtureConfig = QAAudioFixtureConfiguration.resolve(arguments: args)
 let qaSandboxMode = QASandboxPolicy.parseCLIEnabled(arguments: args)
+let launchContext = PermissionRelauncher.LaunchContext.parse(arguments: args)
 
 MainActor.assumeIsolated {
     let app = NSApplication.shared
     let delegate = AppDelegate(
         demoVariant: demoVariant,
         qaFixtureConfig: qaFixtureConfig,
-        qaSandboxMode: qaSandboxMode
+        qaSandboxMode: qaSandboxMode,
+        launchContext: launchContext
     )
     app.delegate = delegate
     app.run()
