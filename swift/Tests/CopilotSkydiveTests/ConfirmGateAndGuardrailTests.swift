@@ -887,33 +887,44 @@ final class ConfirmGateAndGuardrailTests: XCTestCase {
     func testAXProbeUsesPerPIDWithoutMutatingSystemWideRestoresFallbackTimeoutAndCapsConcurrency() async {
         let systemWide = AXUIElementCreateSystemWide()
 
-        // 1. With valid PID (> 0): systemWide timeout must NEVER be mutated!
+        // 1. Non-frontmost visible window owner PID at (x, y) is probed instead of frontmost PID (systemWide untouched)!
+        let frontPID: pid_t = getpid()
+        let bgWindowOwnerPID: pid_t = frontPID + 1000
+        var probedElementPIDs: [pid_t] = []
         var timeoutCallsPID: [(isSystemWide: Bool, timeout: Float)] = []
-        let dummyChild = AXUIElementCreateApplication(getpid())
+        let dummyChild = AXUIElementCreateApplication(bgWindowOwnerPID)
         let pidHit = ActionSafetyPolicy.liveAXHitAtPoint(
             CGPoint(x: 200, y: 200),
-            pid: getpid(),
+            pid: frontPID,
             timeoutSeconds: 0.015,
+            resolveWindowOwnerPIDAtPoint: { _ in bgWindowOwnerPID },
             isTrusted: { true },
             setMessagingTimeout: { elem, timeout in
                 timeoutCallsPID.append((CFEqual(elem, systemWide), timeout))
                 return .success
             },
-            copyElementAtPosition: { _, _, _ in dummyChild },
+            copyElementAtPosition: { root, _, _ in
+                var rootPID: pid_t = 0
+                AXUIElementGetPid(root, &rootPID)
+                probedElementPIDs.append(rootPID)
+                return dummyChild
+            },
             readElementHit: { _ in ActionSafetyAXHit(role: "AXButton", title: "Send") }
         )
         XCTAssertEqual(pidHit?.title, "Send")
+        XCTAssertEqual(probedElementPIDs, [bgWindowOwnerPID], "Click AX probe must target the topmost visible window owner PID at (x, y), not blindly the frontmost PID")
         XCTAssertFalse(
             timeoutCallsPID.contains(where: { $0.isSystemWide }),
             "Per-PID AX probe must never mutate global AXUIElementCreateSystemWide() timeout"
         )
 
-        // 2. Fallback (pid == nil): systemWide timeout MUST be restored to 0 via defer even on lookup failure!
+        // 2. Fallback (no window owner PID & pid == nil): systemWide timeout MUST be restored to 0 via defer even on lookup failure!
         var timeoutCallsFallback: [(isSystemWide: Bool, timeout: Float)] = []
         let fallbackMiss = ActionSafetyPolicy.liveAXHitAtPoint(
             CGPoint(x: 200, y: 200),
             pid: nil,
             timeoutSeconds: 0.015,
+            resolveWindowOwnerPIDAtPoint: { _ in nil },
             isTrusted: { true },
             setMessagingTimeout: { elem, timeout in
                 timeoutCallsFallback.append((CFEqual(elem, systemWide), timeout))
@@ -1044,6 +1055,16 @@ final class ConfirmGateAndGuardrailTests: XCTestCase {
         XCTAssertEqual(session.appSession.currentPendingReview?.id, review2ID, "'确认删除' must NEVER approve an email send review")
         XCTAssertTrue(dispatchedKeys.value.isEmpty)
 
+        // Late Final with a non-empty UID missing from onset map MUST fail closed (never borrow a newer utterance's onset!).
+        session.dispatchEventForTesting(.speechStarted) // anonymous onset bound to review2ID
+        session.dispatchEventForTesting(
+            .userTranscript("确认发送", isFinal: true, utteranceMetrics: nearField, itemID: "missing-uid-item"),
+            telemetryUtteranceID: "unknown-nonempty-uid"
+        )
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(session.appSession.currentPendingReview?.id, review2ID, "Non-empty missing UID must fail closed and NEVER borrow the latest speech onset")
+        XCTAssertTrue(dispatchedKeys.value.isEmpty)
+
         // 4. Payment / high-trust boundary rejects generic single-word voice approval ("确认" / "approve").
         let paymentReview = SkydiveAppSession.PendingConfirmReview(
             durationMs: 5000,
@@ -1115,13 +1136,13 @@ final class ConfirmGateAndGuardrailTests: XCTestCase {
 
     @MainActor
     func testCmdReturnAndEscapeAutoRepeatsAreSwallowedUntilKeyUpAndResetDoubleEscape() {
-        let box = ConfirmReviewKeyInterceptorBox(safetyTimeoutSeconds: 1.0)
+        let box = ConfirmReviewKeyInterceptorBox(safetyTimeoutSeconds: 1.5)
         let actions = SharedLockedBox<[ConfirmReviewKeyAction]>([])
         let reviewID = UUID()
         let escapeResetCount = SharedLockedBox(0)
         box.setOnConsumedEscape { escapeResetCount.mutate { $0 += 1 } }
 
-        // 1. Cmd+Return initial press consumes & latches keyCode 36; subsequent auto-repeats MUST be swallowed until keyUp!
+        // 1. Sustained Cmd+Return hold (>1.5s) stays swallowed indefinitely via deadline refresh until keyUp!
         box.setActiveReview(id: reviewID, mode: .hardApproval) { action in
             actions.mutate { $0.append(action) }
         }
@@ -1129,32 +1150,37 @@ final class ConfirmGateAndGuardrailTests: XCTestCase {
             box.handleKeyDown(keyCode: 36, flags: .maskCommand, isAutoRepeat: false, isSynthetic: false, now: 100.0),
             "Initial Cmd+Return must be consumed"
         )
-        XCTAssertTrue(
-            box.handleKeyDown(keyCode: 36, flags: .maskCommand, isAutoRepeat: true, isSynthetic: false, now: 100.25),
-            "Auto-repeat Cmd+Return after active target clears must STILL be swallowed until keyUp"
-        )
-        XCTAssertTrue(
-            box.handleKeyDown(keyCode: 36, flags: .maskCommand, isAutoRepeat: true, isSynthetic: false, now: 100.40),
-            "Second auto-repeat Cmd+Return must STILL be swallowed until keyUp"
-        )
-        // Matching keyUp clears latch (and swallows the orphaned keyUp).
-        XCTAssertTrue(box.handleKeyUp(keyCode: 36, isSynthetic: false, now: 100.50))
+        for t in [100.3, 100.7, 101.2, 101.8, 102.4] {
+            XCTAssertTrue(
+                box.handleKeyDown(keyCode: 36, flags: .maskCommand, isAutoRepeat: true, isSynthetic: false, now: t),
+                "Sustained auto-repeat Cmd+Return at t=\(t) (>1.5s hold) must remain swallowed until keyUp"
+            )
+        }
+        // Matching keyUp clears latch immediately (and swallows the orphaned keyUp).
+        XCTAssertTrue(box.handleKeyUp(keyCode: 36, isSynthetic: false, now: 102.5))
         // Subsequent fresh Cmd+Return (no active review) passes through normally!
-        XCTAssertFalse(box.handleKeyDown(keyCode: 36, flags: .maskCommand, isAutoRepeat: false, isSynthetic: false, now: 100.60))
+        XCTAssertFalse(box.handleKeyDown(keyCode: 36, flags: .maskCommand, isAutoRepeat: false, isSynthetic: false, now: 102.6))
 
-        // 2. Escape auto-repeat swallowed until keyUp + triggers onConsumedEscape reset callback.
+        // 2. Escape: lost keyUp recovers after >1.5s silence, AND fresh non-repeat keyDown always passes through!
         let reviewID2 = UUID()
         box.setActiveReview(id: reviewID2, mode: .hardApproval) { action in
             actions.mutate { $0.append(action) }
         }
         XCTAssertTrue(box.handleKeyDown(keyCode: 53, flags: [], isAutoRepeat: false, isSynthetic: false, now: 200.0))
         XCTAssertEqual(escapeResetCount.value, 1)
-        XCTAssertTrue(box.handleKeyDown(keyCode: 53, flags: [], isAutoRepeat: true, isSynthetic: false, now: 200.2))
-        // Safety timeout also releases latch even if OS drops keyUp!
-        XCTAssertFalse(box.handleKeyDown(keyCode: 53, flags: [], isAutoRepeat: true, isSynthetic: false, now: 201.5))
+        XCTAssertTrue(box.handleKeyDown(keyCode: 53, flags: [], isAutoRepeat: true, isSynthetic: false, now: 200.4))
+        // Silence > 1.5s (200.4 -> 202.1) expires lost-keyUp safety deadline cleanly.
+        XCTAssertFalse(box.handleKeyDown(keyCode: 53, flags: [], isAutoRepeat: true, isSynthetic: false, now: 202.1))
+        // Fresh non-repeat keyDown passes through cleanly even immediately after a consumed press if keyUp was dropped.
+        let reviewID3 = UUID()
+        box.setActiveReview(id: reviewID3, mode: .hardApproval) { action in
+            actions.mutate { $0.append(action) }
+        }
+        XCTAssertTrue(box.handleKeyDown(keyCode: 36, flags: .maskCommand, isAutoRepeat: false, isSynthetic: false, now: 300.0))
+        XCTAssertFalse(box.handleKeyDown(keyCode: 36, flags: .maskCommand, isAutoRepeat: false, isSynthetic: false, now: 300.2))
 
         RunLoop.main.run(until: Date().addingTimeInterval(0.03))
-        XCTAssertEqual(actions.value.count, 2, "Only initial presses (never auto-repeats) may dispatch callbacks")
+        XCTAssertEqual(actions.value.count, 3, "Only initial presses (never auto-repeats) may dispatch callbacks")
     }
 
     @MainActor

@@ -3126,12 +3126,13 @@ public final class DesktopSession {
         let windowIDBefore = currentFrontmostWindowID(forPID: frontBefore.pid)
         let spotlightActive = isSpotlightVisibleForRecheck()
 
+        let clickTargetPID = resolvedClickPoint.flatMap { ActionSafetyPolicy.topmostWindowOwnerPID(at: $0) }
         let evalContext = ActionSafetyEvaluationContext(
             command: cmd,
             activeModifierFlags: activeModFlags,
             frontmostBundleID: frontBefore.bundleID,
             frontmostAppName: frontBefore.name,
-            frontmostPID: frontBefore.pid,
+            frontmostPID: clickTargetPID ?? frontBefore.pid,
             screenPoint: resolvedClickPoint,
             isSpotlightActive: spotlightActive
         )
@@ -3268,7 +3269,8 @@ public final class DesktopSession {
         }
 
         if ctx.ruleID == "ax_high_risk_button", let clickPoint = ctx.clickPoint {
-            let liveHit = await actionSafetyPolicy.probeAXHitWithBudget(at: clickPoint, pid: liveFront.pid)
+            let clickOwnerPID = ActionSafetyPolicy.topmostWindowOwnerPID(at: clickPoint) ?? liveFront.pid
+            let liveHit = await actionSafetyPolicy.probeAXHitWithBudget(at: clickPoint, pid: clickOwnerPID)
             guard !Task.isCancelled,
                   epoch == turnEpoch,
                   !yieldingToSteering,
@@ -3318,23 +3320,27 @@ public final class DesktopSession {
     }
 
     private func recordSpeechStartReviewBinding(uid: String?, reviewID: UUID?) {
-        latestSpeechStartReviewID = reviewID
-        hasLatestSpeechStartReviewBinding = true
-        guard let uid, !uid.isEmpty else { return }
-        reviewIDAtSpeechStartByUID[uid] = reviewID
-        reviewIDAtSpeechStartOrder.removeAll { $0 == uid }
-        reviewIDAtSpeechStartOrder.append(uid)
-        while reviewIDAtSpeechStartOrder.count > 16 {
-            let evicted = reviewIDAtSpeechStartOrder.removeFirst()
-            reviewIDAtSpeechStartByUID.removeValue(forKey: evicted)
+        if let uid, !uid.isEmpty {
+            reviewIDAtSpeechStartByUID[uid] = reviewID
+            reviewIDAtSpeechStartOrder.removeAll { $0 == uid }
+            reviewIDAtSpeechStartOrder.append(uid)
+            while reviewIDAtSpeechStartOrder.count > 16 {
+                let evicted = reviewIDAtSpeechStartOrder.removeFirst()
+                reviewIDAtSpeechStartByUID.removeValue(forKey: evicted)
+            }
+        } else {
+            latestSpeechStartReviewID = reviewID
+            hasLatestSpeechStartReviewBinding = true
         }
     }
 
     private func consumeSpeechStartReviewBinding(uid: String?) -> UUID? {
-        if let uid, !uid.isEmpty, let entry = reviewIDAtSpeechStartByUID.removeValue(forKey: uid) {
+        if let uid, !uid.isEmpty {
             reviewIDAtSpeechStartOrder.removeAll { $0 == uid }
-            hasLatestSpeechStartReviewBinding = false
-            latestSpeechStartReviewID = nil
+            // Non-empty UID missing from onset map: fail closed (never borrow a newer utterance's onset!).
+            guard let entry = reviewIDAtSpeechStartByUID.removeValue(forKey: uid) else {
+                return nil
+            }
             return entry
         }
         guard hasLatestSpeechStartReviewBinding else { return nil }

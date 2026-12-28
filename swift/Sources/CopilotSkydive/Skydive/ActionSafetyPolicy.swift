@@ -195,7 +195,8 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
             return .allow
         }
 
-        guard let hit = await probeAXHitWithBudget(at: point, pid: context.frontmostPID) else {
+        let targetPID = Self.topmostWindowOwnerPID(at: point) ?? context.frontmostPID
+        guard let hit = await probeAXHitWithBudget(at: point, pid: targetPID) else {
             return .allow
         }
         return Self.classifyAXButtonHit(hit)
@@ -203,7 +204,8 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
 
     /// Best-effort non-blocking AX label lookup capped at `axTimeoutMs` (<=15ms) for HUD copy enrichment.
     public func fetchBestEffortAXLabel(at point: CGPoint, pid: pid_t? = nil) async -> String? {
-        guard let hit = await probeAXHitWithBudget(at: point, pid: pid) else { return nil }
+        let targetPID = Self.topmostWindowOwnerPID(at: point) ?? pid
+        guard let hit = await probeAXHitWithBudget(at: point, pid: targetPID) else { return nil }
         let candidate = Self.extractCandidateLabel(from: hit)
         return candidate?.isEmpty == false ? candidate : nil
     }
@@ -437,14 +439,46 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
         }
     }
 
+    /// Resolves the owner PID of the topmost visible non-Skydive window containing `point`
+    /// so clicks targeting a visible background app probe that app's AX tree instead of only
+    /// the frontmost app.
+    public static func topmostWindowOwnerPID(
+        at point: CGPoint,
+        excludingPID: pid_t = ProcessInfo.processInfo.processIdentifier
+    ) -> pid_t? {
+        guard let list = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return nil
+        }
+        for info in list {
+            guard let ownerPIDNum = info[kCGWindowOwnerPID as String] as? NSNumber else { continue }
+            let ownerPID = pid_t(ownerPIDNum.int32Value)
+            if ownerPID <= 0 || ownerPID == excludingPID { continue }
+            if let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue, layer != 0 { continue }
+            if let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0.01 { continue }
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  !bounds.isNull, !bounds.isEmpty,
+                  bounds.contains(point) else {
+                continue
+            }
+            return ownerPID
+        }
+        return nil
+    }
+
     /// Live macOS `AXUIElementCopyElementAtPosition` probe with strict IPC messaging timeout.
-    /// Prefers per-PID `AXUIElementCreateApplication(pid)` so the global `AXUIElementCreateSystemWide()`
-    /// singleton timeout is never mutated; when falling back to `systemWide`, serializes and restores
-    /// timeout back to `0` (`defer`) immediately.
+    /// Resolves the topmost visible non-Skydive window owner PID at `point` (falling back to `pid`)
+    /// and probes per-PID `AXUIElementCreateApplication(targetPID)` so the global
+    /// `AXUIElementCreateSystemWide()` singleton timeout is never mutated; falls back to locked
+    /// `systemWide` + `defer { timeout = 0 }` only when no window owner PID resolves.
     internal static func liveAXHitAtPoint(
         _ point: CGPoint,
         pid: pid_t? = nil,
         timeoutSeconds: Float,
+        resolveWindowOwnerPIDAtPoint: (CGPoint) -> pid_t? = { ActionSafetyPolicy.topmostWindowOwnerPID(at: $0) },
         isTrusted: () -> Bool = { AXIsProcessTrusted() },
         setMessagingTimeout: (AXUIElement, Float) -> AXError = { AXUIElementSetMessagingTimeout($0, $1) },
         copyElementAtPosition: (AXUIElement, Float, Float) -> AXUIElement? = { root, x, y in
@@ -460,9 +494,10 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
         }
     ) -> ActionSafetyAXHit? {
         guard isTrusted() else { return nil }
+        let targetPID = resolveWindowOwnerPIDAtPoint(point) ?? pid
         let element: AXUIElement?
-        if let pid, pid > 0 {
-            let appElement = AXUIElementCreateApplication(pid)
+        if let targetPID, targetPID > 0 {
+            let appElement = AXUIElementCreateApplication(targetPID)
             _ = setMessagingTimeout(appElement, timeoutSeconds)
             element = copyElementAtPosition(appElement, Float(point.x), Float(point.y))
         } else {

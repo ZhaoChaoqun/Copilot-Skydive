@@ -205,6 +205,9 @@ public final class ConfirmReviewKeyInterceptorBox: @unchecked Sendable {
             () -> (Bool, (id: UUID, mode: SkydiveAppSession.ActionReviewMode)?, (@Sendable (ConfirmReviewKeyAction) -> Void)?, (@Sendable () -> Void)?) in
             swallowedUntilKeyUp = swallowedUntilKeyUp.filter { $0.value >= now }
             if isAutoRepeat, let expiry = swallowedUntilKeyUp[keyCode], now <= expiry {
+                // Refresh the lost-keyUp safety deadline on every swallowed auto-repeat so sustained
+                // holds (>1.5s) never leak to the foreground app, while silence >1.5s still recovers.
+                swallowedUntilKeyUp[keyCode] = now + safetyTimeoutSeconds
                 return (true, nil, nil, nil)
             }
             if !isAutoRepeat {
