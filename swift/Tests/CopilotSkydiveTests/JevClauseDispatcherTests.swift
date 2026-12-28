@@ -1749,4 +1749,167 @@ final class JevClauseDispatcherTests: XCTestCase {
             .lexicalRewrite
         )
     }
+
+    // MARK: - 13. Round-2 Surgical Fixes Negative Controls
+
+    func testRound2PrepResetDuringFirstAwaitOrFrontmostCheckNeverCallsLauncherOrPollutesNewGeneration() async {
+        let clock = JevFakeClock(start: 900.0)
+        let teams = LocalPrepAppTarget(
+            canonicalName: "Microsoft Teams",
+            bundleID: "com.microsoft.teams2",
+            appURL: URL(fileURLWithPath: "/Applications/Microsoft Teams.app"),
+            matchedAlias: "teams"
+        )
+
+        // Case A: `resetAll()` occurs during `frontmostBundleIDProvider()` -> MUST NOT call launcher or write receipt!
+        let launchesA = JevLaunchRecorder()
+        final class ExecutorBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var ref: LocalAppPrepExecutor?
+            func set(_ e: LocalAppPrepExecutor) { lock.withLock { ref = e } }
+            func get() -> LocalAppPrepExecutor? { lock.withLock { ref } }
+        }
+        let boxA = ExecutorBox()
+        let executorA = LocalAppPrepExecutor(
+            launcher: { target in launchesA.record(target) },
+            frontmostBundleIDProvider: {
+                // Simulate concurrent `resetAll()` firing right during frontmost lookup!
+                boxA.get()?.resetAll()
+                return "com.apple.finder"
+            },
+            monotonicNowProvider: { clock.now }
+        )
+        boxA.set(executorA)
+        let outcomeA = await executorA.executePrep(
+            target: teams,
+            utteranceID: "u_r2_front_reset",
+            clauseText: "打开 Teams",
+            safety: PrepSafetyContext()
+        )
+        XCTAssertEqual(outcomeA, .blocked(reason: "utterance_cancelled_or_reset"))
+        XCTAssertEqual(launchesA.count, 0, "resetAll() during frontmostBundleIDProvider must NEVER invoke launcher")
+        XCTAssertTrue(executorA.peekCompletedPreps(forUtteranceID: "u_r2_front_reset").isEmpty)
+
+        // Case B: `resetAll()` occurs during the FIRST `await safetyProvider()` -> MUST NOT reserve or call launcher!
+        let launchesB = JevLaunchRecorder()
+        let boxB = ExecutorBox()
+        let executorB = LocalAppPrepExecutor(
+            launcher: { target in launchesB.record(target) },
+            frontmostBundleIDProvider: { "com.apple.finder" },
+            monotonicNowProvider: { clock.now }
+        )
+        boxB.set(executorB)
+        let outcomeB = await executorB.executePrep(
+            target: teams,
+            utteranceID: "u_r2_first_await_reset",
+            clauseText: "打开 Teams",
+            safetyProvider: {
+                boxB.get()?.resetAll()
+                return PrepSafetyContext()
+            }
+        )
+        XCTAssertEqual(outcomeB, .blocked(reason: "utterance_cancelled_or_reset"))
+        XCTAssertEqual(launchesB.count, 0, "resetAll() during first safetyProvider await must NEVER invoke launcher")
+
+        // Verify the new generation accepts a fresh utterance with the same ID cleanly (zero stale reservation).
+        let freshAfterReset = await executorB.executePrep(
+            target: teams,
+            utteranceID: "u_r2_first_await_reset",
+            clauseText: "打开 Teams",
+            safety: PrepSafetyContext()
+        )
+        if case .executed = freshAfterReset {
+            XCTAssertEqual(launchesB.count, 1)
+        } else {
+            XCTFail("Fresh post-reset generation must not be poisoned by stale pre-reset reservation, got \(freshAfterReset)")
+        }
+
+        // Case C: Task cancellation during `frontmostBundleIDProvider()` -> MUST NOT call launcher!
+        let launchesC = JevLaunchRecorder()
+        final class TaskBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var task: Task<PrepExecutionOutcome, Never>?
+            var readyCont: CheckedContinuation<Void, Never>?
+            func setAndSignal(_ t: Task<PrepExecutionOutcome, Never>) {
+                let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+                    task = t
+                    let c = readyCont
+                    readyCont = nil
+                    return c
+                }
+                cont?.resume()
+            }
+            func waitUntilReady() async {
+                await withCheckedContinuation { cont in
+                    let alreadyReady: Bool = lock.withLock {
+                        if task != nil { return true }
+                        readyCont = cont
+                        return false
+                    }
+                    if alreadyReady { cont.resume() }
+                }
+            }
+            func cancel() { lock.withLock { task?.cancel() } }
+        }
+        let taskBox = TaskBox()
+        let executorC = LocalAppPrepExecutor(
+            launcher: { target in launchesC.record(target) },
+            frontmostBundleIDProvider: {
+                taskBox.cancel()
+                return "com.apple.finder"
+            },
+            monotonicNowProvider: { clock.now }
+        )
+        let taskC = Task<PrepExecutionOutcome, Never> {
+            await taskBox.waitUntilReady()
+            return await executorC.executePrep(
+                target: teams,
+                utteranceID: "u_r2_front_cancel",
+                clauseText: "打开 Teams",
+                safety: PrepSafetyContext()
+            )
+        }
+        taskBox.setAndSignal(taskC)
+        let outcomeC = await taskC.value
+        XCTAssertEqual(outcomeC, .blocked(reason: "task_cancelled"))
+        XCTAssertEqual(launchesC.count, 0, "Cancellation during frontmostBundleIDProvider must NEVER invoke launcher")
+    }
+
+    func testRound2ASCIIToCJKVariantQualifierAndPoliteCompoundBrakeAndSteer() {
+        let dispatcher = JevClauseDispatcher(catalog: Self.makeInstalledCatalog())
+
+        // 1. ASCII-to-CJK boundary on uninstalled product variant ("打开 Microsoft Teams classic然后查消息") MUST hold!
+        let classicCN1 = dispatcher.evaluatePartial(.init(
+            utteranceID: "u_r2_classic_cn",
+            text: "打开 Microsoft Teams classic然后查消息",
+            timestampMonotonic: 200.0
+        ))
+        let classicCN2 = dispatcher.evaluatePartial(.init(
+            utteranceID: "u_r2_classic_cn",
+            text: "打开 Microsoft Teams classic然后查消息",
+            timestampMonotonic: 200.4
+        ))
+        XCTAssertEqual(classicCN1, .hold(reason: "unresolved_app_entity"), "ASCII-to-CJK 'classic然后查消息' must NOT fall back to new Teams")
+        XCTAssertEqual(classicCN2, .hold(reason: "unresolved_app_entity"))
+
+        // 2. Polite leading prefixes before compound brake+correction MUST return `.brakeAndSteer` (preserving correction)!
+        XCTAssertEqual(
+            JevClauseDispatcher.classifyBrakeIntent("请别发，改成明天下午再发"),
+            .brakeAndSteer(reason: "compound_brake_and_steer", correctionText: "改成明天下午再发")
+        )
+        XCTAssertEqual(
+            JevClauseDispatcher.classifyBrakeIntent("麻烦别发，改给玉林"),
+            .brakeAndSteer(reason: "compound_brake_and_steer", correctionText: "改给玉林")
+        )
+        XCTAssertEqual(
+            JevClauseDispatcher.classifyBrakeIntent("先别发，改成明天下午再发"),
+            .brakeAndSteer(reason: "compound_brake_and_steer", correctionText: "改成明天下午再发")
+        )
+        XCTAssertEqual(
+            JevClauseDispatcher.classifyBrakeIntent("please don't send, change it to tomorrow"),
+            .brakeAndSteer(reason: "compound_brake_and_steer", correctionText: "change it to tomorrow")
+        )
+        // Polite leading prefix on a normal non-brake command remains `.none`.
+        XCTAssertEqual(JevClauseDispatcher.classifyBrakeIntent("先打开 Chrome 然后查天气"), .none)
+    }
 }

@@ -484,16 +484,14 @@ public final class LocalInstalledAppCatalog: @unchecked Sendable {
             }
 
             // Reject falling back to a base app when the speaker named an uninstalled product variant
-            // directly after the app name without punctuation (e.g. "Microsoft Teams classic", "Chrome Canary").
+            // directly after the app name without punctuation — including ASCII-to-CJK boundaries such as
+            // "打开 Microsoft Teams classic然后查消息" or "Open Chrome Canary and search".
             let trimmedRemainder = remainder.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let firstScalar = trimmedRemainder.unicodeScalars.first,
-               !CharacterSet.punctuationCharacters.contains(firstScalar),
-               let firstTrailingWord = trimmedRemainder
-                .lowercased()
-                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-                .first
-                .map(String.init),
-               Self.productVariantQualifiers.contains(firstTrailingWord) {
+            let leadingASCIIToken = String(
+                trimmedRemainder.lowercased().unicodeScalars.prefix(while: Self.isASCIIWordScalar)
+            )
+            if !leadingASCIIToken.isEmpty,
+               Self.productVariantQualifiers.contains(leadingASCIIToken) {
                 continue
             }
 
@@ -1289,7 +1287,12 @@ public final class JevClauseDispatcher: @unchecked Sendable {
     }
 
     private static func extractLeadingBrakePrefix(from text: String) -> LeadingBrakeMatch? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // Strip leading polite / sequencing lead-ins ("请", "麻烦", "先", "please") so compound
+        // directives like "请别发，改成明天下午再发" classify as `.brakeAndSteer` instead of `.brakeOnly`.
+        trimmed = stripLeadingPolitePrefix(from: trimmed)
         guard !trimmed.isEmpty else { return nil }
 
         // Exclude pacing directives like "不要太快" / "不要太慢" from brake matching.
@@ -1356,6 +1359,33 @@ public final class JevClauseDispatcher: @unchecked Sendable {
 
     private static let separatorLeadSet = CharacterSet.whitespacesAndNewlines
         .union(CharacterSet(charactersIn: "，,。.;；:：!！?？、—-"))
+
+    private static func stripLeadingPolitePrefix(from text: String) -> String {
+        var current = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cnPolite = ["麻烦你", "麻烦", "请先", "请", "先"]
+        while !current.isEmpty {
+            var stripped = false
+            for prefix in cnPolite where current.hasPrefix(prefix) {
+                current = String(current.dropFirst(prefix.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                stripped = true
+                break
+            }
+            if !stripped {
+                let lower = current.lowercased()
+                if lower.hasPrefix("please") {
+                    let endIdx = current.index(current.startIndex, offsetBy: 6)
+                    if endIdx == current.endIndex || !CharacterSet.alphanumerics.contains(current[endIdx...].unicodeScalars.first!) {
+                        current = String(current[endIdx...])
+                            .trimmingCharacters(in: separatorLeadSet)
+                        stripped = true
+                    }
+                }
+            }
+            if !stripped { break }
+        }
+        return current
+    }
 
     private static func splitIntoClauses(_ text: String) -> [String] {
         let punctSet = CharacterSet(charactersIn: "，,。.;；!！?？\n")

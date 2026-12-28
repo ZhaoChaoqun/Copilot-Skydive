@@ -168,7 +168,8 @@ public final class LocalAppPrepExecutor: @unchecked Sendable {
     }
 
     /// Executes an idempotent local app launch/focus for `.dispatchPrep` with zero LLM tokens,
-    /// re-evaluating `safetyProvider`, `Task.isCancelled`, and executor `generation` at the exact launch boundary.
+    /// capturing `expectedGeneration` before the first `await` and verifying live `safetyProvider`,
+    /// `Task.isCancelled`, and `expectedGeneration` AFTER `frontmostBundleIDProvider()` right at launch.
     @discardableResult
     public func executePrep(
         target: LocalPrepAppTarget,
@@ -183,6 +184,10 @@ public final class LocalAppPrepExecutor: @unchecked Sendable {
             return .blocked(reason: "task_cancelled")
         }
 
+        // Capture generation synchronously BEFORE the first `await` so a `resetAll()` during
+        // `safetyProvider()` can never reserve or execute into the new generation.
+        let expectedGeneration = lock.withLock { generation }
+
         let initialSafety = await safetyProvider()
         if let reason = initialSafety.blockingReason {
             return .blocked(reason: reason)
@@ -193,34 +198,40 @@ public final class LocalAppPrepExecutor: @unchecked Sendable {
 
         let normalizedBundleID = target.bundleID.lowercased()
 
-        // Atomically capture generation + check cancellation + reserve `(utteranceID, bundleID)`.
-        let reservation: (generation: UInt64, error: PrepExecutionOutcome?) = lock.withLock {
-            let gen = generation
+        // Atomically verify expectedGeneration + check cancellation + reserve `(utteranceID, bundleID)`.
+        let reservationError: PrepExecutionOutcome? = lock.withLock {
+            guard generation == expectedGeneration else {
+                return .blocked(reason: "utterance_cancelled_or_reset")
+            }
             if cancelledUtterances.contains(utteranceID) {
-                return (gen, .blocked(reason: "utterance_cancelled"))
+                return .blocked(reason: "utterance_cancelled")
             }
             var dispatched = dispatchedByUtterance[utteranceID] ?? []
             if !dispatched.insert(normalizedBundleID).inserted {
-                return (gen, .skippedDuplicate(utteranceID: utteranceID, bundleID: target.bundleID))
+                return .skippedDuplicate(utteranceID: utteranceID, bundleID: target.bundleID)
             }
             dispatchedByUtterance[utteranceID] = dispatched
             trackUtteranceOrderLocked(utteranceID)
-            return (gen, nil)
+            return nil
         }
-        if let reservationError = reservation.error {
+        if let reservationError {
             return reservationError
         }
-        let capturedGen = reservation.generation
 
         func releaseReservationIfCurrentGeneration() {
             lock.withLock {
-                guard generation == capturedGen else { return }
+                guard generation == expectedGeneration else { return }
                 _ = dispatchedByUtterance[utteranceID]?.remove(normalizedBundleID)
             }
         }
 
-        // Launch-boundary live re-verification: catches cancellation, turn/reset transitions, or
-        // Composer focus / confirm review / physical takeover arriving between enqueue and launch!
+        // Query frontmost app BEFORE the final safety/cancellation/generation gate so any `resetAll()`
+        // or cancellation occurring during `frontmostBundleIDProvider()` or `safetyProvider()` prevents launch.
+        let liveFrontBundle = frontmostBundleIDProvider()?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        // Final launch-boundary live re-verification right before invoking `launcher`.
         let liveSafety = await safetyProvider()
         if let reason = liveSafety.blockingReason {
             releaseReservationIfCurrentGeneration()
@@ -231,7 +242,7 @@ public final class LocalAppPrepExecutor: @unchecked Sendable {
             return .blocked(reason: "task_cancelled")
         }
         let stillValidBeforeLaunch: Bool = lock.withLock {
-            generation == capturedGen && !cancelledUtterances.contains(utteranceID)
+            generation == expectedGeneration && !cancelledUtterances.contains(utteranceID)
         }
         if !stillValidBeforeLaunch {
             releaseReservationIfCurrentGeneration()
@@ -239,7 +250,7 @@ public final class LocalAppPrepExecutor: @unchecked Sendable {
         }
 
         // Skip `openApplication` completely when the target app is already frontmost.
-        if let liveFrontBundle = frontmostBundleIDProvider()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        if let liveFrontBundle,
            !liveFrontBundle.isEmpty,
            liveFrontBundle == normalizedBundleID {
             let now = monotonicNowProvider()
@@ -253,7 +264,9 @@ public final class LocalAppPrepExecutor: @unchecked Sendable {
                 alreadyFrontmost: true
             )
             let recorded: Bool = lock.withLock {
-                guard generation == capturedGen, !cancelledUtterances.contains(utteranceID) else {
+                guard !Task.isCancelled,
+                      generation == expectedGeneration,
+                      !cancelledUtterances.contains(utteranceID) else {
                     return false
                 }
                 completedByUtterance[utteranceID, default: []].append(record)
@@ -287,7 +300,7 @@ public final class LocalAppPrepExecutor: @unchecked Sendable {
 
         let committed: Bool = lock.withLock {
             guard !Task.isCancelled,
-                  generation == capturedGen,
+                  generation == expectedGeneration,
                   !cancelledUtterances.contains(utteranceID) else {
                 return false
             }
