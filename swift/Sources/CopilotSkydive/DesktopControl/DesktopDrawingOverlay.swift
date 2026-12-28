@@ -361,9 +361,9 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
             let distinct = Set(pts.map { "\(Int($0.x.rounded())),\(Int($0.y.rounded()))" })
             guard distinct.count >= 2 else { throw DesktopControlError.drawingSyntax(kind: "polyline") }
             if style.fillColor != nil {
-                guard pts.count >= 3, distinct.count >= 3 else {
+                guard DesktopCommandSyntax.hasNonZeroPolygonArea(pts) else {
                     throw DesktopControlError.invalidCommandArgument(
-                        "Filled polyline requires at least 3 distinct points. \(DesktopControlError.drawingUsageHint(for: "polyline"))"
+                        "Filled polyline requires at least 3 non-collinear points. \(DesktopControlError.drawingUsageHint(for: "polyline"))"
                     )
                 }
             }

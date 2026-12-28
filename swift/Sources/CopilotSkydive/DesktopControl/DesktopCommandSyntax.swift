@@ -859,10 +859,9 @@ public enum DesktopCommandSyntax {
         }
         let opts = try parseShapeOptions(Array(tokens[idx...]), kindName: "polyline", allowFill: true)
         if opts.fillColor != nil {
-            let distinctPoints = Set(pts.map { "\($0.x),\($0.y)" })
-            guard pts.count >= 3, distinctPoints.count >= 3 else {
+            guard hasNonZeroPolygonArea(pts) else {
                 throw DesktopControlError.invalidCommandArgument(
-                    "Filled polyline requires at least 3 distinct points. \(DesktopControlError.drawingUsageHint(for: "polyline"))"
+                    "Filled polyline requires at least 3 non-collinear points. \(DesktopControlError.drawingUsageHint(for: "polyline"))"
                 )
             }
         }
@@ -2047,10 +2046,9 @@ public enum DesktopCommandSyntax {
             let fill = try validateOptionalColor(rawFill, role: "fill", kindName: "polyline")
             let stroke = try validateOptionalColor(obj["stroke"] as? String, role: "stroke", kindName: "polyline")
             if fill != nil {
-                let distinctPoints = Set(pts.map { "\($0.x),\($0.y)" })
-                guard pts.count >= 3, distinctPoints.count >= 3 else {
+                guard hasNonZeroPolygonArea(pts) else {
                     throw DesktopControlError.invalidCommandArgument(
-                        "Filled polyline requires at least 3 distinct points. \(DesktopControlError.drawingUsageHint(for: "polyline"))"
+                        "Filled polyline requires at least 3 non-collinear points. \(DesktopControlError.drawingUsageHint(for: "polyline"))"
                     )
                 }
             }
@@ -2142,9 +2140,22 @@ public enum DesktopCommandSyntax {
         case .canvas:
             let opStr = (obj["operation"] as? String) ?? (obj["action"] as? String) ?? "open"
             let op = SkydiveAppEvent.CanvasOperation(rawValue: opStr.lowercased()) ?? .open
-            let rawCanvasID = (obj["id"] as? String) ?? (obj["canvas_id"] as? String) ?? (obj["canvasID"] as? String)
-            if let rawCanvasID, !rawCanvasID.isEmpty, !isValidDrawingID(rawCanvasID) {
-                throw DesktopControlError.invalidCommandArgument("Invalid canvas ID.")
+            var rawCanvasID: String? = nil
+            for key in ["id", "canvas_id", "canvasID"] {
+                if let rawVal = obj[key] {
+                    guard let str = rawVal as? String else {
+                        throw DesktopControlError.invalidCommandArgument("Invalid canvas ID.")
+                    }
+                    let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty, isValidDrawingID(trimmed) else {
+                        throw DesktopControlError.invalidCommandArgument("Invalid canvas ID.")
+                    }
+                    let lower = trimmed.lowercased()
+                    if let existing = rawCanvasID, existing != lower {
+                        throw DesktopControlError.invalidCommandArgument("Conflicting canvas IDs.")
+                    }
+                    rawCanvasID = lower
+                }
             }
             let originPt = extractPoint("origin") ?? extractPoint("point")
             if let originPt, !originPt.isAbsolute {
@@ -2762,14 +2773,19 @@ public enum DesktopCommandSyntax {
         private mutating func shouldSuppressPostCommandProse(_ text: String) -> Bool {
             guard hasEmittedCommand else { return false }
             let afterSleep = (lastEmittedCommandKind == .sleep)
-            guard isAfterTerminalControlCommand
-                || DesktopCommandSyntax.isLikelyStrayPostCommandGibberish(text, afterSleep: afterSleep) else {
+            let reason: String
+            if isAfterTerminalControlCommand {
+                reason = "after_terminal_command"
+            } else if DesktopCommandSyntax.isLikelyStrayPostCommandGibberish(text, afterSleep: afterSleep) {
+                reason = afterSleep ? "stray_after_sleep" : "stray_after_command"
+            } else {
                 return false
             }
             suppressedPostCommandLines.append(text)
             let lastCmd = lastEmittedCommandKind?.rawValue ?? "none"
+            let charCount = text.trimmingCharacters(in: .whitespacesAndNewlines).count
             DesktopCommandSyntax.parserLogger.debug(
-                "Suppressed stray post-command narration line after '\(lastCmd, privacy: .public)': '\(text, privacy: .public)'"
+                "Suppressed post-command narration (reason=\(reason, privacy: .public), last_cmd=\(lastCmd, privacy: .public), chars=\(charCount, privacy: .public))"
             )
             return true
         }
@@ -3257,24 +3273,22 @@ public enum DesktopCommandSyntax {
             }
         }
 
-        if afterSleep && trimmed.count <= 32 {
-            if let firstScalar = trimmed.unicodeScalars.first {
-                if CharacterSet.lowercaseLetters.contains(firstScalar) {
-                    return true
-                }
-                if tokens.count == 1 && !firstScalar.isASCII && trimmed.count <= 8 {
-                    return true
-                }
-            }
-            if let firstTok = tokens.first,
-               firstTok.count >= 4,
-               firstTok.unicodeScalars.allSatisfy({ $0.isASCII && $0.value >= 65 && $0.value <= 90 }),
-               tokens.count <= 3 {
-                return true
-            }
-        }
-
         return false
+    }
+
+    /// Returns `true` when `points` span a non-zero polygon area (at least 3 non-collinear vertices
+    /// with triangle cross-product magnitude `> 1e-3`).
+    public static func hasNonZeroPolygonArea(_ points: [SkydiveAppEvent.Point]) -> Bool {
+        guard points.count >= 3 else { return false }
+        let p0 = points[0]
+        guard let p1 = points.dropFirst().first(where: { $0.x != p0.x || $0.y != p0.y }) else {
+            return false
+        }
+        let dx1 = p1.x - p0.x
+        let dy1 = p1.y - p0.y
+        return points.contains { pk in
+            abs(dx1 * (pk.y - p0.y) - dy1 * (pk.x - p0.x)) > 1e-3
+        }
     }
 
     private enum NonCJKLetterScript: Hashable {

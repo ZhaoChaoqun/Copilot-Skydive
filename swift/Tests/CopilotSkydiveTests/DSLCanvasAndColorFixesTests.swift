@@ -538,4 +538,116 @@ final class DSLCanvasAndColorFixesTests: XCTestCase {
             XCTAssertTrue(hasError)
         }
     }
+
+    // MARK: - 4. Round-1 Review P1 Edge Cases
+
+    func testJSONCanvasRejectsMalformedNonStringOrBlankIDWithoutMovingActiveCanvas() throws {
+        let windows = DesktopCanvasWindows(pictureSize: CGSize(width: 1280, height: 720))
+        _ = try windows.handle(
+            command: try DesktopCommandSyntax.parseCommandLine(
+                #"canvas open id active_board title "Active" 80,90,420,330"#,
+                pictureBounds: pictureBounds
+            )
+        )
+
+        let badPayloads = [
+            #"{"command":"canvas","operation":"move","id":123,"x":635,"y":220}"#,
+            #"{"command":"canvas","operation":"move","id":"   ","x":635,"y":220}"#,
+            #"{"command":"canvas","operation":"move","id":null,"x":635,"y":220}"#,
+            #"{"command":"canvas","operation":"move","canvas_id":456,"x":635,"y":220}"#,
+            #"{"command":"canvas","operation":"open","id":"   ","x":100,"y":100}"#,
+        ]
+        for payload in badPayloads {
+            XCTAssertThrowsError(
+                try DesktopCommandSyntax.parseAppActionJSON(Data(payload.utf8), pictureBounds: pictureBounds),
+                "Expected invalid canvas ID rejection for \(payload)"
+            )
+        }
+
+        // Direct `DesktopCanvasWindows.handle` with explicit blank `canvasID` must reject rather than move active canvas.
+        XCTAssertThrowsError(
+            try windows.handle(
+                command: SkydiveAppEvent.Command(
+                    kind: .canvas,
+                    placement: SkydiveAppEvent.Placement(canvasID: "   ", x1: 635, y1: 220),
+                    canvasOperation: .move
+                )
+            )
+        )
+        let untouched = try XCTUnwrap(windows.listCanvases().first(where: { $0.id == "active_board" }))
+        XCTAssertEqual(untouched.frame, CGRect(x: 80, y: 90, width: 340, height: 240))
+    }
+
+    func testCollinearFilledPolylineIsRejectedAcrossDSLJSONAndOverlay() throws {
+        // 3+ collinear points with `fill` must be rejected across text DSL, JSON, and canonical overlay.
+        XCTAssertThrowsError(
+            try DesktopCommandSyntax.parseCommandLine(
+                "polyline 10,10 20,20 30,30 fill peach",
+                pictureBounds: pictureBounds
+            )
+        )
+        XCTAssertThrowsError(
+            try DesktopCommandSyntax.parseCommandLine(
+                "polyline 10,50 40,50 80,50 120,50 green fill green width 2",
+                pictureBounds: pictureBounds
+            )
+        )
+        XCTAssertThrowsError(
+            try DesktopCommandSyntax.parseAppActionJSON(
+                Data(#"{"command":"polyline","points":[{"x":10,"y":10},{"x":20,"y":20},{"x":30,"y":30}],"fill":"peach"}"#.utf8),
+                pictureBounds: pictureBounds
+            )
+        )
+
+        let overlay = DesktopDrawingOverlay(pictureSize: CGSize(width: 1280, height: 720))
+        XCTAssertThrowsError(
+            try overlay.apply(
+                command: SkydiveAppEvent.Command(
+                    kind: .polyline,
+                    points: [
+                        SkydiveAppEvent.Point(x: 10, y: 10),
+                        SkydiveAppEvent.Point(x: 20, y: 20),
+                        SkydiveAppEvent.Point(x: 30, y: 30),
+                    ],
+                    style: SkydiveAppEvent.Style(fillColor: "peach")
+                )
+            )
+        )
+
+        // Positive control: a polygon whose first three vertices are collinear but fourth breaks collinearity succeeds.
+        let nonDegenerate = try DesktopCommandSyntax.parseCommandLine(
+            "polyline 10,10 50,10 100,10 100,80 fill peach",
+            pictureBounds: pictureBounds
+        )
+        XCTAssertEqual(nonDegenerate.style?.fillColor, "peach")
+    }
+
+    func testShortPunctuatedPostSleepStatusSentencesArePreserved() {
+        for statusLine in ["HTTP 404.", "not sent."] {
+            var parser = DesktopCommandSyntax.ReplyStreamParser(pictureBounds: pictureBounds)
+            let items = parser.feed("sleep 800\n\(statusLine)\n") + parser.finish()
+            let prose = items.compactMap { item -> String? in
+                if case .proseLine(let line) = item { return line }
+                return nil
+            }
+            XCTAssertEqual(prose, [statusLine], "Legitimate punctuated post-sleep status '\(statusLine)' must be preserved")
+            XCTAssertTrue(parser.suppressedPostCommandLines.isEmpty, "Unexpected suppression for '\(statusLine)'")
+        }
+    }
+
+    func testUnpunctuatedPostSleepGibberishStillSuppressedWithoutLeakingPreview() {
+        for stray in ["waswo he", "ויע", "THOOK misava", "пүтүн"] {
+            var parser = DesktopCommandSyntax.ReplyStreamParser(pictureBounds: pictureBounds)
+            _ = parser.feed("sleep 800\n")
+            _ = parser.feed(stray)
+            XCTAssertEqual(parser.currentPartialPreview(), .none, "Preview must hold back '\(stray)'")
+            let tail = parser.finish()
+            let prose = tail.compactMap { item -> String? in
+                if case .proseLine(let line) = item { return line }
+                return nil
+            }
+            XCTAssertTrue(prose.isEmpty, "Stray '\(stray)' must stay suppressed")
+            XCTAssertEqual(parser.suppressedPostCommandLines, [stray])
+        }
+    }
 }

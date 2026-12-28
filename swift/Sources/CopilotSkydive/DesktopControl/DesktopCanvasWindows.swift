@@ -363,8 +363,9 @@ public final class DesktopCanvasWindows: @unchecked Sendable {
             return "Resized canvas \(Self.formattedSummary(for: resized))."
 
         case .open:
-            if let rawID, !rawID.isEmpty {
-                guard rawID.unicodeScalars.allSatisfy({ Self.allowedCanvasIDCharacters.contains($0) }) else {
+            if let rawID {
+                guard !rawID.isEmpty,
+                      rawID.unicodeScalars.allSatisfy({ Self.allowedCanvasIDCharacters.contains($0) }) else {
                     throw DesktopControlError.invalidCommandArgument("Canvas ID must match [a-z0-9_-].")
                 }
             }
@@ -429,14 +430,15 @@ public final class DesktopCanvasWindows: @unchecked Sendable {
         rawTitle: String?,
         resolveRect: (Canvas, CGSize) throws -> CGRect
     ) throws -> Canvas {
-        if let rawID, !rawID.isEmpty {
-            guard rawID.unicodeScalars.allSatisfy({ Self.allowedCanvasIDCharacters.contains($0) }) else {
+        if let rawID {
+            guard !rawID.isEmpty,
+                  rawID.unicodeScalars.allSatisfy({ Self.allowedCanvasIDCharacters.contains($0) }) else {
                 throw DesktopControlError.invalidCommandArgument("Canvas ID must match [a-z0-9_-].")
             }
         }
         let trimmedTitle = rawTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
         return try lock.withLock {
-            let targetID = (rawID?.isEmpty == false) ? rawID : activeCanvasID
+            let targetID = rawID ?? activeCanvasID
             guard let id = targetID, !id.isEmpty,
                   let existing = windowsByID[id]?.canvas else {
                 throw DesktopControlError.targetWindowNotVisible
