@@ -116,6 +116,53 @@ private actor MockDirtyTranscriptionTransport: AzureTranscriptionTransport {
     }
 }
 
+private final class HardeningLockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Value
+
+    init(_ value: Value) {
+        self.storage = value
+    }
+
+    var value: Value {
+        get { lock.withLock { storage } }
+        set { lock.withLock { storage = newValue } }
+    }
+
+    @discardableResult
+    func mutate<R>(_ body: (inout Value) -> R) -> R {
+        lock.withLock { body(&storage) }
+    }
+}
+
+private final class HardeningStubSpeechDetector: SpeechActivityDetector, @unchecked Sendable {
+    let name = "hardening_stub_silero"
+    private let threshold: Double
+
+    init(rmsThreshold: Double = 0.02) {
+        self.threshold = rmsThreshold
+    }
+
+    func evaluate(
+        pcm24kMono: Data,
+        startThreshold: Float,
+        stopThreshold: Float,
+        isCurrentlySpeaking: Bool
+    ) -> SpeechActivityEvaluation? {
+        let rms = HybridVoiceActivityDetector.computeEnergy(pcm16Data: pcm24kMono).rms
+        let prob: Float = rms >= threshold ? 0.95 : 0.02
+        let activeThreshold = isCurrentlySpeaking ? stopThreshold : startThreshold
+        return SpeechActivityEvaluation(
+            probability: prob,
+            isSpeech: prob >= activeThreshold,
+            inferenceMs: 0.1,
+            detectorName: name
+        )
+    }
+
+    func reset() {}
+}
+
 private final class RealtimeEventBox: @unchecked Sendable {
     private let lock = NSLock()
     private var storage: [RealtimeEvent] = []
@@ -135,13 +182,18 @@ final class AudioASRHardeningTests: XCTestCase {
 
     // MARK: - Shared Helpers
 
-    /// Generates a deterministic mono 24 kHz PCM16 sine wave calibrated to `targetRMS`.
-    private static func makePCM16(durationMs: Int = 40, sampleRate: Int = 24_000, targetRMS: Double) -> Data {
+    /// Generates a deterministic mono 24 kHz PCM16 sine wave calibrated to `targetRMS` and `frequencyHz`.
+    private static func makePCM16(
+        durationMs: Int = 40,
+        sampleRate: Int = 24_000,
+        targetRMS: Double,
+        frequencyHz: Double = 320.0
+    ) -> Data {
         let sampleCount = (sampleRate * durationMs) / 1000
         let peakAmplitude = min(1.0, max(0.0, targetRMS * sqrt(2.0)))
         var data = Data(capacity: sampleCount * 2)
         for i in 0..<sampleCount {
-            let phase = 2.0 * Double.pi * 320.0 * Double(i) / Double(sampleRate)
+            let phase = 2.0 * Double.pi * frequencyHz * Double(i) / Double(sampleRate)
             let value = peakAmplitude * sin(phase)
             let sample = Int16(clamping: Int((value * 32768.0).rounded()))
             var le = sample.littleEndian
@@ -185,28 +237,36 @@ final class AudioASRHardeningTests: XCTestCase {
         return content.split(separator: "\n").map(String.init)
     }
 
-    /// Computes exact PCM16 audio bytes appended before each `input_audio_buffer.commit`
+    /// Returns exact decoded audio chunk arrays preceding each `input_audio_buffer.commit`
     /// in a captured outbound payload sequence (resetting on `commit`, `clear`, and `session.update`).
-    private func audioBytesPrecedingEachCommit(in payloads: [[String: Any]]) -> [Int] {
-        var bytesSinceReset = 0
-        var results: [Int] = []
+    private func audioChunksPrecedingEachCommit(in payloads: [[String: Any]]) -> [[Data]] {
+        var chunksSinceReset: [Data] = []
+        var results: [[Data]] = []
         for payload in payloads {
             guard let type = payload["type"] as? String else { continue }
             switch type {
             case "session.update", "input_audio_buffer.clear":
-                bytesSinceReset = 0
+                chunksSinceReset.removeAll()
             case "input_audio_buffer.append":
                 if let b64 = payload["audio"] as? String, let decoded = Data(base64Encoded: b64) {
-                    bytesSinceReset += decoded.count
+                    chunksSinceReset.append(decoded)
                 }
             case "input_audio_buffer.commit":
-                results.append(bytesSinceReset)
-                bytesSinceReset = 0
+                results.append(chunksSinceReset)
+                chunksSinceReset.removeAll()
             default:
                 break
             }
         }
         return results
+    }
+
+    /// Computes exact PCM16 audio bytes appended before each `input_audio_buffer.commit`
+    /// in a captured outbound payload sequence (resetting on `commit`, `clear`, and `session.update`).
+    private func audioBytesPrecedingEachCommit(in payloads: [[String: Any]]) -> [Int] {
+        audioChunksPrecedingEachCommit(in: payloads).map { chunks in
+            chunks.reduce(0) { $0 + $1.count }
+        }
     }
 
     private func waitUntil(
@@ -220,6 +280,19 @@ final class AudioASRHardeningTests: XCTestCase {
             try? await Task.sleep(nanoseconds: pollIntervalNs)
         }
         return condition()
+    }
+
+    private func waitUntilAsync(
+        timeoutSeconds: Double = 2.0,
+        pollIntervalNs: UInt64 = 5_000_000,
+        condition: @escaping @Sendable () async -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if await condition() { return true }
+            try? await Task.sleep(nanoseconds: pollIntervalNs)
+        }
+        return await condition()
     }
 
     // MARK: - Issue #117: Dormant Wake Reconnect Audio-Commit Pairing
@@ -461,9 +534,16 @@ final class AudioASRHardeningTests: XCTestCase {
         await client.handleServerEventJSON(#"{"type":"error","error":{"code":"session_idle_timeout","message":"idle"}}"#)
         collector.resetOutbound()
 
+        let u1Speech = Self.makePCM16(durationMs: 40, targetRMS: 0.060, frequencyHz: 260.0)
+        let u2Speech = Self.makePCM16(durationMs: 40, targetRMS: 0.060, frequencyHz: 440.0)
+        let u3Speech = Self.makePCM16(durationMs: 40, targetRMS: 0.060, frequencyHz: 720.0)
+        XCTAssertNotEqual(u1Speech, u2Speech)
+        XCTAssertNotEqual(u2Speech, u3Speech)
+        XCTAssertNotEqual(u1Speech, u3Speech)
+
         for _ in 0..<2 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
-        for _ in 0..<3 {
-            for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.nearFieldSpeech40ms) }
+        for speechChunk in [u1Speech, u2Speech, u3Speech] {
+            for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(speechChunk) }
             for _ in 0..<5 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
             for _ in 0..<2 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
         }
@@ -471,9 +551,47 @@ final class AudioASRHardeningTests: XCTestCase {
         await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"s_fifo_1"}}"#)
         await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"s_fifo_1","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#)
 
-        let commitByteCounts = audioBytesPrecedingEachCommit(in: collector.outboundPayloads)
-        XCTAssertEqual(commitByteCounts.count, 2, "u1 evicted atomically; u2 and u3 must both flush cleanly")
-        XCTAssertTrue(commitByteCounts.allSatisfy { $0 >= 4800 }, "Neither u2 nor u3 may emit an empty or <100ms commit")
+        let commitChunks = audioChunksPrecedingEachCommit(in: collector.outboundPayloads)
+        XCTAssertEqual(commitChunks.count, 2, "u1 evicted atomically; u2 and u3 must both flush cleanly")
+        XCTAssertTrue(commitChunks.allSatisfy { chunks in
+            chunks.reduce(0) { $0 + $1.count } >= 4800
+        }, "Neither u2 nor u3 may emit an empty or <100ms commit")
+
+        // Verify distinct PCM16 signatures in strict FIFO order: commit #1 = u2 ONLY, commit #2 = u3 ONLY, zero u1 bytes.
+        XCTAssertFalse(commitChunks[0].contains(u1Speech), "Evicted u1 audio must not leak into commit #1")
+        XCTAssertEqual(commitChunks[0].filter { $0 == u2Speech }.count, 4, "Commit #1 must contain all 4 u2 speech frames")
+        XCTAssertFalse(commitChunks[0].contains(u3Speech), "Commit #1 must not contain u3 frames")
+
+        XCTAssertFalse(commitChunks[1].contains(u1Speech), "Evicted u1 audio must not leak into commit #2")
+        XCTAssertFalse(commitChunks[1].contains(u2Speech), "Commit #2 must not duplicate u2 frames")
+        XCTAssertEqual(commitChunks[1].filter { $0 == u3Speech }.count, 4, "Commit #2 must contain all 4 u3 speech frames")
+
+        // Verify UID lifecycle: u1 discarded once, u2 & u3 complete in exact FIFO UID order.
+        let startedUIDs = collector.entries.compactMap { entry -> String? in
+            if case .speechStarted = entry.event { return entry.telemetryUtteranceID }
+            return nil
+        }
+        XCTAssertEqual(startedUIDs.count, 3)
+        let u1UID = startedUIDs[0]
+        let u2UID = startedUIDs[1]
+        let u3UID = startedUIDs[2]
+        let discardedUIDs = collector.entries.compactMap { entry -> String? in
+            if case .speechDiscarded(.disconnected) = entry.event { return entry.telemetryUtteranceID }
+            return nil
+        }
+        XCTAssertEqual(discardedUIDs, [u1UID], "Only evicted u1 must emit .speechDiscarded(.disconnected)")
+
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"fifo_u2"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"fifo_u2","transcript":"第二句"}"#)
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"fifo_u3"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"fifo_u3","transcript":"第三句"}"#)
+
+        let completed = collector.entries.compactMap { entry -> (String, String?)? in
+            if case .completed(_, let t, _) = entry.event { return (t, entry.telemetryUtteranceID) }
+            return nil
+        }
+        XCTAssertEqual(completed.map(\.0), ["第二句", "第三句"])
+        XCTAssertEqual(completed.map(\.1), [u2UID, u3UID])
     }
 
     func testIssue117FlushDropsUnderMinimumQueuedCommitAndClearsResidualBytes() async throws {
@@ -1041,5 +1159,438 @@ final class AudioASRHardeningTests: XCTestCase {
             XCTAssertEqual(sanitizedEvents[0]["count"] as? Int, 1)
             XCTAssertEqual(sanitizedEvents[1]["count"] as? Int, 1)
         }
+    }
+
+    // MARK: - Round-1 Review P1 Negative-Control Regressions
+
+    /// Claude P1-1: Evicting an earlier tentative segment A1 ("不要") while continuation segment A2
+    /// ("发送这封邮件") is actively speaking MUST invalidate the entire logical utterance A (suppressing
+    /// A2's buffered + remaining spoken frames until silence) and emit a single clean discard so A2
+    /// can never execute standalone without its negation prefix.
+    func testRound1ClaudeP1_1EvictingPrefixOfActiveContinuationChainInvalidatesEntireUtterance() async throws {
+        let (telemetry, eventsURL, cleanup) = try makeTelemetryLogger()
+        defer { cleanup() }
+
+        let clock = HardeningClock(start: 4000.0)
+        let collector = HardeningEventCollector()
+        // A1 holds through 800ms tentative commit (6 holds across 400..800ms) and through 960ms pause (2 more holds),
+        // then subsequent fresh utterance B commits cleanly at 400ms@0.95.
+        let predictor = HardeningTurnPredictor(
+            responses: [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.95],
+            fallback: 0.95,
+            inferenceMs: 5.0
+        )
+        let envCfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let vadCfg = HybridVoiceActivityDetector.Configuration(
+            speechStartThreshold: 0.018,
+            speechStopThreshold: 0.010,
+            silenceDurationMs: 600,
+            minSpeechMs: 120,
+            preRollChunks: 2,
+            minOnsetFrames: 2,
+            minUtterancePeakRMS: 0.015
+        )
+        // maxBufferedChunks = 30 fits A1 (2 preRoll + 4 speech + 20 silence = 26 chunks),
+        // so when A2 resumes and queues 5+ chunks, A1 + A2 overflows 30 while A is STILL active capture!
+        let client = AzureTranscriptionClient(
+            config: envCfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: vadCfg,
+                maxBufferedChunks: 30,
+                idleDormancySeconds: 0,
+                commitFinalTimeoutSeconds: 3.0
+            ),
+            outboundSenderOverride: { collector.recordOutboundJSON($0) },
+            turnPredictor: predictor,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: telemetry,
+            nowProvider: { clock.now }
+        )
+        await client.setContextualEventHandler { event, uid in
+            collector.recordEvent(event, telemetryUtteranceID: uid)
+        }
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"s_p1_1_0"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"s_p1_1_0","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#)
+        await client.handleServerEventJSON(#"{"type":"error","error":{"code":"session_idle_timeout","message":"idle"}}"#)
+        collector.resetOutbound()
+
+        let a1Speech = Self.makePCM16(durationMs: 40, targetRMS: 0.060, frequencyHz: 260.0)
+        let a2Speech = Self.makePCM16(durationMs: 40, targetRMS: 0.060, frequencyHz: 440.0)
+        let bSpeech = Self.makePCM16(durationMs: 40, targetRMS: 0.060, frequencyHz: 720.0)
+
+        for _ in 0..<2 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+
+        // A1 ("不要"): 160ms speech + 960ms silence -> 800ms tentative commit queued in pendingActions.
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(a1Speech) }
+        for _ in 0..<24 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+
+        // A2 ("发送这封邮件"): resumes speaking while still waking -> exceeds 30 chunks mid-A2!
+        for _ in 0..<10 { clock.advance(ms: 40); await client.appendAudioPCM16(a2Speech) }
+        // Reconnect completes MID-A2 while remaining A2 frames + trailing silence finish!
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"s_p1_1_1"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"s_p1_1_1","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#)
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(a2Speech) }
+        for _ in 0..<30 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+
+        // ZERO commits and ZERO speechStopped may fire for invalidated utterance A!
+        XCTAssertEqual(audioBytesPrecedingEachCommit(in: collector.outboundPayloads).count, 0, "Invalidated continuation chain A (A1+A2) must NEVER transmit a standalone commit for A2")
+        let stoppedCountAfterA = collector.entries.filter {
+            if case .speechStopped = $0.event { return true }
+            return false
+        }.count
+        XCTAssertEqual(stoppedCountAfterA, 0, "Invalidated utterance A must not emit .speechStopped")
+        let startedUIDsAfterA = collector.entries.compactMap { entry -> String? in
+            if case .speechStarted = entry.event { return entry.telemetryUtteranceID }
+            return nil
+        }
+        XCTAssertEqual(startedUIDsAfterA.count, 1, "Suppressed A2 tail must never re-trigger a phantom speechStarted")
+        let aUID = try XCTUnwrap(startedUIDsAfterA.first)
+        let discardedAfterA = collector.entries.compactMap { entry -> String? in
+            if case .speechDiscarded(.disconnected) = entry.event { return entry.telemetryUtteranceID }
+            return nil
+        }
+        XCTAssertEqual(discardedAfterA, [aUID], "Utterance A must emit exactly one clean terminal discard")
+        let hasActiveChain = await client.hasActiveContinuationStateForTesting()
+        XCTAssertFalse(hasActiveChain)
+
+        // Fresh subsequent utterance B ("打开日历") starts and completes cleanly!
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(bSpeech) }
+        for _ in 0..<10 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        let commitChunks = audioChunksPrecedingEachCommit(in: collector.outboundPayloads)
+        XCTAssertEqual(commitChunks.count, 1)
+        XCTAssertFalse(commitChunks[0].contains(a1Speech))
+        XCTAssertFalse(commitChunks[0].contains(a2Speech))
+        XCTAssertEqual(commitChunks[0].filter { $0 == bSpeech }.count, 4)
+
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_p1_1_B"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_p1_1_B","transcript":"打开日历"}"#)
+        let finals = collector.entries.compactMap { entry -> String? in
+            if case .completed(_, let t, _) = entry.event { return t }
+            return nil
+        }
+        XCTAssertEqual(finals, ["打开日历"])
+
+        telemetry.flush()
+        let records = try readTelemetryRecords(at: eventsURL)
+        let evicted = try XCTUnwrap(records.first { ($0["name"] as? String) == "voice.asr_pending_utterance_evicted" })
+        XCTAssertEqual(evicted["invalidated_active_chain"] as? Bool, true)
+        XCTAssertEqual(evicted["utterance_id"] as? String, aUID)
+    }
+
+    /// Claude P1-2: When a promoted/finalized chain `[ready(A), pending(B)]` drops B in
+    /// `flushPendingActions()` due to insufficient audio (<100ms), `cleanupDroppedEmptyPendingCommit`
+    /// MUST re-check `allSegmentsResolved` and immediately deliver ready A instead of hanging forever.
+    func testRound1ClaudeP1_2DroppingShortPendingSegmentFromPromotedChainConvergesReadySegment() async throws {
+        let clock = HardeningClock(start: 4200.0)
+        let collector = HardeningEventCollector()
+        let predictor = HardeningTurnPredictor(responses: [], fallback: 0.10, inferenceMs: 5.0)
+        let speechDetector = HardeningStubSpeechDetector(rmsThreshold: 0.02)
+        let segBSuspendArmed = HardeningLockedBox<Bool>(false)
+        let segBAppendEntered = HardeningLockedBox<Bool>(false)
+        let segBAppendCont = HardeningLockedBox<CheckedContinuation<Void, Error>?>(nil)
+
+        let envCfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let vadCfg = HybridVoiceActivityDetector.Configuration(
+            speechStartThreshold: 0.018,
+            speechStopThreshold: 0.010,
+            silenceDurationMs: 600,
+            minSpeechMs: 120,
+            preRollChunks: 0,
+            minOnsetFrames: 2,
+            neuralMinSpeechMs: 80,
+            neuralMinOnsetFrames: 1,
+            minUtterancePeakRMS: 0.015
+        )
+        let client = AzureTranscriptionClient(
+            config: envCfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .clientEnergyVAD,
+                vadConfiguration: vadCfg,
+                maxBufferedChunks: 80,
+                idleDormancySeconds: 0,
+                commitFinalTimeoutSeconds: 3.0
+            ),
+            outboundSenderOverride: { raw in
+                collector.recordOutboundJSON(raw)
+                if raw.contains("\"input_audio_buffer.commit\"") {
+                    // Once seg A's commit transmits, pause right before seg B's first append so seg A's Final arrives first.
+                    segBSuspendArmed.value = true
+                    return
+                }
+                if raw.contains("\"input_audio_buffer.append\"") && segBSuspendArmed.value {
+                    segBSuspendArmed.value = false
+                    try await withCheckedThrowingContinuation { cont in
+                        segBAppendCont.value = cont
+                        segBAppendEntered.value = true
+                    }
+                }
+            },
+            turnPredictor: predictor,
+            useDefaultTurnPredictor: false,
+            speechDetector: speechDetector,
+            useDefaultSpeechDetector: false,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            nowProvider: { clock.now }
+        )
+        await client.setContextualEventHandler { event, uid in
+            collector.recordEvent(event, telemetryUtteranceID: uid)
+        }
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"s_p1_2_0"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"s_p1_2_0","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#)
+        await client.handleServerEventJSON(#"{"type":"error","error":{"code":"session_idle_timeout","message":"idle"}}"#)
+        collector.resetOutbound()
+
+        // While dormant-waking: Seg A (160ms speech + 840ms silence -> 800ms tentative commit, 24 chunks = 46,080B >= 4800B),
+        // then Seg B (80ms neural speech = 2 chunks = 3840B < 4800B) finalized via flushTurnIfSpeaking()!
+        for _ in 0..<4 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.nearFieldSpeech40ms) }
+        for _ in 0..<21 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.noiseFloor40ms) }
+        for _ in 0..<2 { clock.advance(ms: 40); await client.appendAudioPCM16(Self.nearFieldSpeech40ms) }
+        try await client.flushTurnIfSpeaking()
+
+        // Start reconnect flush: Seg A commits, then flush suspends on Seg B's first append.
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"s_p1_2_1"}}"#)
+        let flushTask = Task {
+            await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"s_p1_2_1","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#)
+        }
+        let pausedOnSegB = await waitUntil { segBAppendEntered.value }
+        XCTAssertTrue(pausedOnSegB)
+
+        // Deliver Seg A's Final while Seg B is still pending -> chain is now `[ready(A), pending(B)]`!
+        await client.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_p1_2_A"}"#)
+        await client.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_p1_2_A","transcript":"打开备忘录"}"#)
+        XCTAssertTrue(collector.entries.allSatisfy {
+            if case .completed = $0.event { return false }
+            return true
+        }, "Chain must hold A while B is still pending")
+
+        // Resume flush: B has only 3840B (< 4800B 100ms minimum), so B is dropped -> chain MUST immediately converge and deliver A!
+        let cont = segBAppendCont.mutate { c -> CheckedContinuation<Void, Error>? in
+            let current = c
+            c = nil
+            return current
+        }
+        cont?.resume()
+        await flushTask.value
+
+        let finals = collector.entries.compactMap { entry -> String? in
+            if case .completed(_, let t, _) = entry.event { return t }
+            return nil
+        }
+        XCTAssertEqual(finals, ["打开备忘录"], "Dropping short pending segment B must immediately finalize ready segment A")
+        let chainStillActive = await client.hasActiveContinuationStateForTesting()
+        XCTAssertFalse(chainStillActive, "Promoted chain must not hang in continuationChains after B is dropped")
+        XCTAssertEqual(audioBytesPrecedingEachCommit(in: collector.outboundPayloads).count, 1, "Only Seg A may commit; <100ms Seg B must never commit")
+    }
+
+    /// Codex P1-1: Azure's 100ms (4800 bytes at 24kHz PCM16) minimum commit threshold MUST be enforced
+    /// consistently in `.manualCommit` (and all non-VAD modes), never letting an 80ms (3840-byte) commit through.
+    func testRound1CodexP1_1Enforces100msMinimumCommitBytesAcrossManualCommitMode() async throws {
+        let (telemetry, eventsURL, cleanup) = try makeTelemetryLogger()
+        defer { cleanup() }
+
+        let collector = HardeningEventCollector()
+        let envCfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let client = AzureTranscriptionClient(
+            config: envCfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .manualCommit,
+                idleDormancySeconds: 0
+            ),
+            outboundSenderOverride: { collector.recordOutboundJSON($0) },
+            turnPredictor: nil,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: telemetry
+        )
+
+        try await client.connect()
+        // Queue 80ms (2 × 40ms = 3840 bytes < 4800 bytes 100ms minimum) + manual commit, then 120ms (3 × 40ms = 5760 bytes >= 4800B) + manual commit.
+        let shortChunk = Self.makePCM16(durationMs: 40, targetRMS: 0.060, frequencyHz: 260.0)
+        let validChunk = Self.makePCM16(durationMs: 40, targetRMS: 0.060, frequencyHz: 520.0)
+        await client.appendAudioPCM16(shortChunk)
+        await client.appendAudioPCM16(shortChunk)
+        try await client.commitAudioBuffer()
+
+        await client.appendAudioPCM16(validChunk)
+        await client.appendAudioPCM16(validChunk)
+        await client.appendAudioPCM16(validChunk)
+        try await client.commitAudioBuffer()
+
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"s_manual_min"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"s_manual_min","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#)
+
+        let commitChunks = audioChunksPrecedingEachCommit(in: collector.outboundPayloads)
+        XCTAssertEqual(commitChunks.count, 1, "80ms manual commit must be dropped; only 120ms manual commit may transmit")
+        XCTAssertEqual(commitChunks[0], [validChunk, validChunk, validChunk])
+        XCTAssertFalse(commitChunks[0].contains(shortChunk))
+
+        let types = collector.outboundPayloads.compactMap { $0["type"] as? String }
+        XCTAssertTrue(types.contains("input_audio_buffer.clear"), "Residual 80ms audio must be cleared before valid manual utterance")
+
+        telemetry.flush()
+        let records = try readTelemetryRecords(at: eventsURL)
+        let dropped = records.filter { ($0["name"] as? String) == "voice.asr_pending_commit_dropped_empty" }
+        XCTAssertEqual(dropped.count, 1)
+        XCTAssertEqual(dropped.first?["buffered_bytes"] as? Int, 3840)
+        XCTAssertEqual(dropped.first?["min_commit_bytes"] as? Int, 4800)
+        XCTAssertEqual(dropped.first?["commit_reason"] as? String, "manual")
+    }
+
+    /// Codex P1-2: If transmitting the residual `input_audio_buffer.clear` fails on a still-open socket,
+    /// the client MUST NOT silently zero local byte accounting and continue flushing the next utterance onto
+    /// the tainted buffer — it must tear down and reconnect cleanly so stale PCM never contaminates u2.
+    func testRound1CodexP1_2FailedResidualClearTriggersReconnectAndPreventsStaleAudioContamination() async throws {
+        struct SimulatedClearFailure: Error {}
+
+        let (telemetry, eventsURL, cleanup) = try makeTelemetryLogger()
+        defer { cleanup() }
+
+        let collector = HardeningEventCollector()
+        let failFirstClear = HardeningLockedBox<Bool>(true)
+        let envCfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let client = AzureTranscriptionClient(
+            config: envCfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .manualCommit,
+                idleDormancySeconds: 0
+            ),
+            outboundSenderOverride: { raw in
+                if raw.contains("\"input_audio_buffer.clear\"") && failFirstClear.value {
+                    failFirstClear.value = false
+                    throw SimulatedClearFailure()
+                }
+                collector.recordOutboundJSON(raw)
+            },
+            turnPredictor: nil,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: telemetry,
+            reconnectBackoffSeconds: [0.01]
+        )
+
+        try await client.connect()
+        let gen1 = await client.currentConnectionGeneration()
+
+        // Queue u1 (80ms < 100ms, 260 Hz) + commit, followed by u2 (120ms >= 100ms, 520 Hz) + commit.
+        let staleChunk = Self.makePCM16(durationMs: 40, targetRMS: 0.060, frequencyHz: 260.0)
+        let cleanChunk = Self.makePCM16(durationMs: 40, targetRMS: 0.060, frequencyHz: 520.0)
+        await client.appendAudioPCM16(staleChunk)
+        await client.appendAudioPCM16(staleChunk)
+        try await client.commitAudioBuffer()
+
+        await client.appendAudioPCM16(cleanChunk)
+        await client.appendAudioPCM16(cleanChunk)
+        await client.appendAudioPCM16(cleanChunk)
+        try await client.commitAudioBuffer()
+
+        // Complete Gen-1 handshake -> flush appends u1 (3840B), drops u1 commit, tries clear -> THROWS!
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"s_clear_g1"}}"#, connectionGeneration: gen1)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"s_clear_g1","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#, connectionGeneration: gen1)
+
+        // On tainted Gen-1: ZERO commits and ZERO u2 audio chunks may be sent!
+        XCTAssertEqual(audioBytesPrecedingEachCommit(in: collector.outboundPayloads).count, 0, "Must never commit u2 on a socket whose residual clear failed")
+        let gen1AppendedClean = collector.outboundPayloads.contains { payload in
+            (payload["type"] as? String) == "input_audio_buffer.append"
+                && (payload["audio"] as? String) == cleanChunk.base64EncodedString()
+        }
+        XCTAssertFalse(gen1AppendedClean, "Must abort flush immediately and never append u2 onto dirty Gen-1 buffer")
+
+        // Wait for clean reconnect onto Gen-2.
+        let reconnectedToGen2 = await waitUntilAsync {
+            let gen = await client.currentConnectionGeneration()
+            let state = await client.currentHandshakeState()
+            return gen > gen1 && state == .awaitingSessionCreated
+        }
+        XCTAssertTrue(reconnectedToGen2, "Failed residual clear must trigger clean reconnect to a fresh generation")
+        let gen2 = await client.currentConnectionGeneration()
+        collector.resetOutbound()
+
+        // Complete Gen-2 handshake -> ONLY clean u2 flushes onto fresh 0-byte server buffer!
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"s_clear_g2"}}"#, connectionGeneration: gen2)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"s_clear_g2","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#, connectionGeneration: gen2)
+
+        let gen2CommitChunks = audioChunksPrecedingEachCommit(in: collector.outboundPayloads)
+        XCTAssertEqual(gen2CommitChunks.count, 1)
+        XCTAssertEqual(gen2CommitChunks[0], [cleanChunk, cleanChunk, cleanChunk], "Gen-2 commit must carry ONLY clean u2 audio with zero stale u1 bytes")
+        XCTAssertFalse(gen2CommitChunks[0].contains(staleChunk))
+
+        telemetry.flush()
+        let records = try readTelemetryRecords(at: eventsURL)
+        let dropEvent = try XCTUnwrap(records.first { ($0["name"] as? String) == "transcription.transient_drop" })
+        XCTAssertEqual(dropEvent["reason"] as? String, "residual_clear_failed")
+    }
+
+    /// Codex P1-3: A fallback intermediate frame (`transcript`/`delta`/`text`) consisting solely of
+    /// `U+FFFD` MUST emit `.intermediateHypothesis("")` to clear stale provisional text instead of
+    /// suppressing to `nil`.
+    func testRound1CodexP1_3PureFFFDFallbackIntermediateEmitsEmptyStringToClearProvisionalSuffix() async throws {
+        let (telemetry, eventsURL, cleanup) = try makeTelemetryLogger()
+        defer { cleanup() }
+
+        let collector = HardeningEventCollector()
+        let envCfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let client = AzureTranscriptionClient(
+            config: envCfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .manualCommit,
+                idleDormancySeconds: 0
+            ),
+            outboundSenderOverride: { collector.recordOutboundJSON($0) },
+            turnPredictor: nil,
+            useDefaultTurnPredictor: false,
+            speechDetector: nil,
+            useDefaultSpeechDetector: false,
+            telemetry: telemetry
+        )
+        await client.setContextualEventHandler { event, uid in
+            collector.recordEvent(event, telemetryUtteranceID: uid)
+        }
+
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"s_fb_fffd"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"s_fb_fffd","audio":{"input":{"transcription":{"model":"azure-streaming-asr"}}}}}"#)
+
+        // 1. Confirmed delta + non-empty fallback intermediate ("设置").
+        await client.handleServerEventJSON(
+            #"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_fb","delta":"打开"}"#
+        )
+        await client.handleServerEventJSON(
+            #"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_fb","transcript":"设置"}"#
+        )
+        // 2. Pure-U+FFFD fallback intermediate MUST emit "" so provisional "设置" is cleared.
+        await client.handleServerEventJSON(
+            #"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_fb","transcript":"\uFFFD\uFFFD"}"#
+        )
+        // 3. Blank non-FFFD fallback intermediate still stays suppressed (nil).
+        await client.handleServerEventJSON(
+            #"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_fb","transcript":"   "}"#
+        )
+
+        let intermediates = collector.entries.compactMap { entry -> String? in
+            if case .intermediateHypothesis(let text, _, _) = entry.event { return text }
+            return nil
+        }
+        XCTAssertEqual(intermediates, ["设置", ""], "Pure-U+FFFD fallback intermediate must emit \"\" to clear stale provisional text")
+
+        telemetry.flush()
+        let records = try readTelemetryRecords(at: eventsURL)
+        let sanitizedEvents = records.filter { ($0["name"] as? String) == "voice.asr_fffd_sanitized" }
+        XCTAssertEqual(sanitizedEvents.count, 1)
+        XCTAssertEqual(sanitizedEvents[0]["stage"] as? String, "intermediate")
+        XCTAssertEqual(sanitizedEvents[0]["count"] as? Int, 2)
     }
 }

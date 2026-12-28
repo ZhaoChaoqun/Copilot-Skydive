@@ -1235,6 +1235,10 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     /// (new connection, `commit`, or `clear`) so suspended `sendAudioAppend` calls cannot
     /// misattribute pre-reset bytes across actor reentrancy boundaries.
     private var outboundAudioBufferResetEpoch: UInt64 = 0
+    /// Set when an earlier segment of an active continuation chain is evicted/dropped so the
+    /// remainder of that spoken utterance is silently drained through VAD until silence rather
+    /// than executing standalone without its leading prefix.
+    private var suppressedEvictedUtteranceActive: Bool = false
     private var committedItemIDs: [String] = []
     private var recentlyFinishedItemIDs: [String] = []
     private var pendingCommitSlots: [PendingCommitSlot] = []
@@ -1784,6 +1788,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         explicitlyDisconnected = false
         confirmedModel = configuration.model
         vad.reset()
+        suppressedEvictedUtteranceActive = false
 
         try await openWebSocketConnection()
     }
@@ -2018,6 +2023,16 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
     private func commitAudioBufferUnlocked() async throws {
         guard !explicitlyDisconnected else { throw AzureTranscriptionError.notConnected }
+        if suppressedEvictedUtteranceActive && configuration.turnDetectionMode == .clientEnergyVAD {
+            vad.reset()
+            activeShadow.reset()
+            activeTelemetryUtteranceID = nil
+            suppressedEvictedUtteranceActive = false
+            if handshakeState == .ready && !isFlushingPending {
+                resetIdleDormancyTimer()
+            }
+            return
+        }
 
         if handshakeState == .ready && !isFlushingPending {
             let now = nowProvider()
@@ -2176,6 +2191,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         audioBufferClearEpoch &+= 1
         wakeFlushTurnWaiters()
         vad.reset()
+        suppressedEvictedUtteranceActive = false
         serverVADSpeechActive = false
         let cancelledActiveUIDs = cancelAllActiveContinuationChains(reason: .cleared)
         if let activeUID = activeTelemetryUtteranceID, cancelledActiveUIDs.contains(activeUID) {
@@ -2212,6 +2228,16 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
     private func flushTurnIfSpeakingUnlocked() async throws {
         guard configuration.turnDetectionMode == .clientEnergyVAD else { return }
+        if suppressedEvictedUtteranceActive {
+            _ = vad.forceEndTurn()
+            activeShadow.reset()
+            activeTelemetryUtteranceID = nil
+            suppressedEvictedUtteranceActive = false
+            if handshakeState == .ready && !isFlushingPending {
+                resetIdleDormancyTimer()
+            }
+            return
+        }
         let now = nowProvider()
         let trailingBeforeForce = vad.trailingSilenceMs
         let decision = vad.forceEndTurn()
@@ -2522,7 +2548,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     )
                 }
                 let trimmed = sanitized.trimmingCharacters(in: .whitespacesAndNewlines)
-                parsedIntermediate = trimmed.isEmpty ? nil : trimmed
+                parsedIntermediate = trimmed.isEmpty ? (fffdCount > 0 ? "" : nil) : trimmed
             } else {
                 parsedIntermediate = nil
             }
@@ -2980,6 +3006,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     /// Returns `true` if speech activity occurred (meaning wake-up reconnect is needed).
     @discardableResult
     private func processVADAndQueueRawActions(_ pcmData: Data) -> Bool {
+        if suppressedEvictedUtteranceActive {
+            let decision = vad.process(pcmData)
+            if decision.didEndSpeech || !vad.isSpeaking {
+                suppressedEvictedUtteranceActive = false
+            }
+            return false
+        }
         let now = nowProvider()
         let decision = vad.process(pcmData)
         updateShadowStateForClientVADDecision(decision, at: now)
@@ -3013,7 +3046,14 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             markActiveChainContinued(pauseMs: decision.tentativeResumePauseMs, at: now)
         }
         for chunk in decision.chunksToSend {
+            guard !suppressedEvictedUtteranceActive else { break }
             enqueuePendingRawAudio(chunk)
+        }
+        if suppressedEvictedUtteranceActive {
+            if decision.didEndSpeech || !vad.isSpeaking {
+                suppressedEvictedUtteranceActive = false
+            }
+            return false
         }
         if decision.shouldTentativeCommit {
             let shadowItemID = activeShadow.latestItemID
@@ -3305,6 +3345,28 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         trimPendingAudioIfNeeded()
     }
 
+    /// Invalidates an active continuation chain whose prefix segment was evicted/dropped so
+    /// trailing continuation speech (e.g. "send the email" after evicted "don't") can never
+    /// execute standalone without its leading prefix.
+    private func invalidateActiveContinuationChainOnEviction(
+        at chainIdx: Int,
+        fallbackUID: String?
+    ) -> String? {
+        let removed = continuationChains.remove(at: chainIdx)
+        for priorToken in removed.pendingSlotTokens {
+            quarantinePendingCommitSlot(token: priorToken)
+        }
+        let resolvedUID = removed.telemetryUtteranceID ?? fallbackUID
+        if activeTelemetryUtteranceID == removed.telemetryUtteranceID {
+            activeShadow.reset()
+            activeTelemetryUtteranceID = nil
+        }
+        if vad.isSpeaking {
+            suppressedEvictedUtteranceActive = true
+        }
+        return resolvedUID
+    }
+
     private func trimPendingAudioIfNeeded() {
         var audioCount = bufferedChunkCount()
         while audioCount > configuration.maxBufferedChunks {
@@ -3329,20 +3391,17 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 case .commit(_, _, let uid, let commitReason, let preallocatedToken, _, _):
                     var evictEndIndex = boundaryIdx
                     var evictedUID: String? = uid
-                    var partialChainSegment = false
+                    var invalidatedActiveChain = false
 
                     if let token = preallocatedToken,
                        let chainIdx = continuationChains.firstIndex(where: { $0.contains(slotToken: token) }) {
                         if continuationChains[chainIdx].isActiveCapture {
-                            // Utterance is still actively capturing a continuation segment; drop only
-                            // this evicted tentative segment so the active utterance can still commit
-                            // its remaining audio without double-emitting a terminal event.
-                            continuationChains[chainIdx].segments.removeAll { $0.slotToken == token }
-                            if continuationChains[chainIdx].segments.isEmpty {
-                                continuationChains.remove(at: chainIdx)
-                            }
-                            evictedUID = nil
-                            partialChainSegment = true
+                            // Evicting an earlier segment of an active continuation chain invalidates
+                            // the ENTIRE logical utterance (prefix + buffered continuation chunks +
+                            // any remaining spoken tail until VAD detects silence).
+                            evictedUID = invalidateActiveContinuationChainOnEviction(at: chainIdx, fallbackUID: uid)
+                            evictEndIndex = pendingActions.count - 1
+                            invalidatedActiveChain = true
                         } else {
                             let removed = continuationChains.remove(at: chainIdx)
                             let chainTokens = Set(removed.pendingSlotTokens)
@@ -3383,7 +3442,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                         "dropped_bytes": droppedBytes,
                         "remaining_chunks": audioCount,
                         "max_buffered_chunks": configuration.maxBufferedChunks,
-                        "partial_chain_segment": partialChainSegment
+                        "invalidated_active_chain": invalidatedActiveChain
                     ]
                     if let resolvedUID = evictedUID ?? uid, !resolvedUID.isEmpty {
                         evictFields["utterance_id"] = resolvedUID
@@ -3420,24 +3479,69 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     ) {
         if let token = preallocatedToken,
            let chainIdx = continuationChains.firstIndex(where: { $0.contains(slotToken: token) }) {
-            if continuationChains[chainIdx].isActiveCapture || continuationChains[chainIdx].segments.count > 1 {
-                continuationChains[chainIdx].segments.removeAll { $0.slotToken == token }
-                if continuationChains[chainIdx].segments.isEmpty {
-                    let removed = continuationChains.remove(at: chainIdx)
-                    if !removed.isActiveCapture {
-                        notifySpeechDiscarded(removed.telemetryUtteranceID ?? telemetryUtteranceID, reason: .disconnected)
-                    }
-                }
-            } else {
+            if continuationChains[chainIdx].isActiveCapture {
+                let evictedUID = invalidateActiveContinuationChainOnEviction(
+                    at: chainIdx,
+                    fallbackUID: telemetryUtteranceID
+                )
+                pendingActions.removeAll()
+                notifySpeechDiscarded(evictedUID, reason: .disconnected)
+                return
+            }
+
+            let segIdx = continuationChains[chainIdx].segments.firstIndex(where: { $0.slotToken == token })
+            let isTrailingSegment = (segIdx == continuationChains[chainIdx].segments.count - 1)
+            if !isTrailingSegment && continuationChains[chainIdx].segments.count > 1 {
+                // Dropping a non-trailing prefix segment of a multi-segment chain invalidates the
+                // entire logical utterance so trailing segments cannot execute without their prefix.
                 let removed = continuationChains.remove(at: chainIdx)
+                let remainingTokens = Set(removed.pendingSlotTokens)
+                if !remainingTokens.isEmpty,
+                   let lastIdx = pendingActions.lastIndex(where: { action in
+                       if case .commit(_, _, _, _, let pendingToken?, _, _) = action {
+                           return remainingTokens.contains(pendingToken)
+                       }
+                       return false
+                   }) {
+                    pendingActions.removeSubrange(0...lastIdx)
+                }
                 for priorToken in removed.pendingSlotTokens {
                     quarantinePendingCommitSlot(token: priorToken)
                 }
                 notifySpeechDiscarded(removed.telemetryUtteranceID ?? telemetryUtteranceID, reason: .disconnected)
+                return
+            }
+
+            continuationChains[chainIdx].segments.removeAll { $0.slotToken == token }
+            if continuationChains[chainIdx].segments.isEmpty {
+                let removed = continuationChains.remove(at: chainIdx)
+                notifySpeechDiscarded(removed.telemetryUtteranceID ?? telemetryUtteranceID, reason: .disconnected)
+            } else if continuationChains[chainIdx].speechStoppedEmitted && continuationChains[chainIdx].allSegmentsResolved {
+                let completed = continuationChains.remove(at: chainIdx)
+                emitTerminalOutcome(for: completed)
             }
             return
         }
         notifySpeechDiscarded(telemetryUtteranceID, reason: .disconnected)
+    }
+
+    private func handleFailedPendingClear(reason: String) async {
+        // If any remaining queued actions belong to a continuation chain that `handleTransportDrop`
+        // will clear, discard pending actions cleanly first; otherwise preserve standalone queued
+        // utterances so they flush onto the clean reconnected WebSocket generation.
+        let queuedChainTokens = Set(continuationChains.flatMap(\.pendingSlotTokens))
+        let hasQueuedChainCommit = !queuedChainTokens.isEmpty && pendingActions.contains { action in
+            if case .commit(_, _, _, _, let token?, _, _) = action {
+                return queuedChainTokens.contains(token)
+            }
+            return false
+        }
+        if hasQueuedChainCommit {
+            discardPendingActions(reason: .disconnected)
+        }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        await handleTransportDrop(reason: reason)
     }
 
     private func flushPendingActions() async {
@@ -3468,14 +3572,11 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 if queuedTelemetryUID == nil {
                     activeTelemetryUtteranceID = nil
                 }
-                let requiredMinBytes = (configuration.turnDetectionMode == .clientEnergyVAD && queuedCommitReason != "manual")
-                    ? minCommitAudioBytes
-                    : 1
-                if outboundAudioBytesSinceLastReset < requiredMinBytes {
+                if outboundAudioBytesSinceLastReset < minCommitAudioBytes {
                     let bufferedBytes = outboundAudioBytesSinceLastReset
                     var dropFields: [String: Any] = [
                         "buffered_bytes": bufferedBytes,
-                        "min_commit_bytes": requiredMinBytes
+                        "min_commit_bytes": minCommitAudioBytes
                     ]
                     if let resolvedCommitUID, !resolvedCommitUID.isEmpty {
                         dropFields["utterance_id"] = resolvedCommitUID
@@ -3493,7 +3594,12 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                         telemetryUtteranceID: resolvedCommitUID
                     )
                     if bufferedBytes > 0 {
-                        try? await sendJSON(["type": "input_audio_buffer.clear"])
+                        do {
+                            try await sendJSON(["type": "input_audio_buffer.clear"])
+                        } catch {
+                            await handleFailedPendingClear(reason: "residual_clear_failed")
+                            break
+                        }
                     }
                     continue
                 }
@@ -3539,7 +3645,15 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     // Rollback & single terminal `.commitFailed` already handled inside `sendCommit`.
                 }
             case .clear:
-                try? await sendJSON(["type": "input_audio_buffer.clear"])
+                let hadUnflushedAudio = outboundAudioBytesSinceLastReset > 0
+                do {
+                    try await sendJSON(["type": "input_audio_buffer.clear"])
+                } catch {
+                    if hadUnflushedAudio {
+                        await handleFailedPendingClear(reason: "pending_clear_failed")
+                        break
+                    }
+                }
             }
         }
     }
@@ -3548,6 +3662,16 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         let now = nowProvider()
         switch configuration.turnDetectionMode {
         case .clientEnergyVAD:
+            if suppressedEvictedUtteranceActive {
+                let decision = vad.process(pcmData)
+                if decision.didEndSpeech || !vad.isSpeaking {
+                    suppressedEvictedUtteranceActive = false
+                }
+                if !vad.isSpeaking && idleDormancyTask == nil {
+                    scheduleIdleDormancyTimerIfNeeded()
+                }
+                return
+            }
             let sendGen = beginInFlightOutboundVADSend()
             defer { endInFlightOutboundVADSend(generation: sendGen) }
             let startClearEpoch = audioBufferClearEpoch
@@ -4973,6 +5097,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         continuationChains.removeAll()
         // Preserve idle pre-roll, but never carry an abandoned utterance into a reconnect.
         if vad.isSpeaking { vad.reset() }
+        suppressedEvictedUtteranceActive = false
         if let activeUID = activeTelemetryUtteranceID, notifiedUIDs.contains(activeUID) {
             activeShadow.reset()
             activeTelemetryUtteranceID = nil
@@ -5246,17 +5371,28 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         } else {
             resetsServerAudioBuffer = false
         }
+        let priorBytes = outboundAudioBytesSinceLastReset
+        var epochAfterReset: UInt64 = outboundAudioBufferResetEpoch
         if resetsServerAudioBuffer {
             resetOutboundAudioByteCounter()
+            epochAfterReset = outboundAudioBufferResetEpoch
         }
-        if let override = outboundSenderOverride {
-            try await override(text)
-            return
+        do {
+            if let override = outboundSenderOverride {
+                try await override(text)
+                return
+            }
+            guard let ws = task, handshakeState != .idle else {
+                throw AzureTranscriptionError.notConnected
+            }
+            try await ws.send(.string(text))
+        } catch {
+            // Never silently zero local byte accounting if `.clear` / `.commit` failed to transmit.
+            if resetsServerAudioBuffer && outboundAudioBufferResetEpoch == epochAfterReset {
+                outboundAudioBytesSinceLastReset += priorBytes
+            }
+            throw error
         }
-        guard let ws = task, handshakeState != .idle else {
-            throw AzureTranscriptionError.notConnected
-        }
-        try await ws.send(.string(text))
     }
 
     private func runReceiveLoop(_ ws: URLSessionWebSocketTask, connectionGeneration wsGeneration: UInt64) async {
