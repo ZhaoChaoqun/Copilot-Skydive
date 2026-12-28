@@ -297,6 +297,10 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     public static let defaultMaxWidth: Int = 1280
     public static let highDetailMaxWidth: Int = 1600
     public static let defaultStreamFrameRate: Int = 15
+    /// Minimum interval between `makeLumaThumbnail` / `thumbnailBuffer.recordFrame` calls while
+    /// `SCStream` is boosted above `defaultStreamFrameRate` (e.g. 30fps Vision face tracking),
+    /// ensuring `AdaptiveWaitController` and `RapidPressBurstWatchdog` never see >15fps frame counts.
+    public static let boostedThumbnailMinInterval: TimeInterval = (1.0 / Double(defaultStreamFrameRate)) - 0.002
     public static let lumaThumbnailWidth: Int = 32
     public static let lumaThumbnailHeight: Int = 20
     public static let lumaThumbnailBlockSize: Int = 4
@@ -360,6 +364,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         public private(set) var excludedSelf: Bool = false
         public private(set) var sequence: UInt64 = 0
         public private(set) var lastAliveTimestamp: CFAbsoluteTime = 0
+        public private(set) var lastRecordedFrameTimestamp: CFAbsoluteTime = 0
         public private(set) var samples: [StreamThumbnailSample] = []
 
         public init(capacity: Int = 8) {
@@ -375,11 +380,22 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             self.displayID = displayID
             self.excludedSelf = excludedSelf
             lastAliveTimestamp = now
+            lastRecordedFrameTimestamp = 0
         }
 
         public mutating func recordIdleHeartbeat(at now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
             guard isRunning else { return }
             lastAliveTimestamp = max(lastAliveTimestamp, now)
+        }
+
+        /// Returns `true` when recording a new thumbnail at `now` obeys `minInterval` (`<= 15fps` throttle).
+        public func shouldRecordFrame(
+            at now: CFAbsoluteTime,
+            minInterval: TimeInterval
+        ) -> Bool {
+            guard isRunning else { return false }
+            guard minInterval > 0, lastRecordedFrameTimestamp > 0 else { return true }
+            return (now - lastRecordedFrameTimestamp) >= minInterval
         }
 
         @discardableResult
@@ -390,6 +406,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             guard isRunning else { return nil }
             sequence &+= 1
             lastAliveTimestamp = max(lastAliveTimestamp, now)
+            lastRecordedFrameTimestamp = max(lastRecordedFrameTimestamp, now)
             let sample = StreamThumbnailSample(
                 sequence: sequence,
                 displayID: displayID,
@@ -403,11 +420,32 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             return sample
         }
 
+        /// Throttled variant that skips invoking `makeThumbnail` when `minInterval` has not elapsed,
+        /// refreshing `lastAliveTimestamp` via `recordIdleHeartbeat` instead.
+        @discardableResult
+        public mutating func recordFrameIfAllowed(
+            at now: CFAbsoluteTime,
+            minInterval: TimeInterval,
+            makeThumbnail: () -> [UInt8]?
+        ) -> StreamThumbnailSample? {
+            guard isRunning else { return nil }
+            guard shouldRecordFrame(at: now, minInterval: minInterval) else {
+                recordIdleHeartbeat(at: now)
+                return nil
+            }
+            if let thumb = makeThumbnail() {
+                return recordFrame(thumbnail: thumb, at: now)
+            }
+            recordIdleHeartbeat(at: now)
+            return nil
+        }
+
         public mutating func reset() {
             isRunning = false
             displayID = 0
             excludedSelf = false
             lastAliveTimestamp = 0
+            lastRecordedFrameTimestamp = 0
             samples.removeAll()
         }
 
@@ -604,10 +642,48 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         }
     }
 
+    struct StreamConfigSpec: Sendable {
+        let width: Int
+        let height: Int
+        let queueDepth: Int
+        let showsCursor: Bool
+        let pixelFormat: OSType
+
+        func makeSCStreamConfiguration(fps: Int) -> SCStreamConfiguration {
+            let cfg = SCStreamConfiguration()
+            cfg.width = width
+            cfg.height = height
+            cfg.minimumFrameInterval = CMTime(
+                value: 1,
+                timescale: CMTimeScale(max(ScreenCaptureManager.defaultStreamFrameRate, fps))
+            )
+            cfg.queueDepth = queueDepth
+            cfg.showsCursor = showsCursor
+            cfg.pixelFormat = pixelFormat
+            return cfg
+        }
+    }
+
     struct StartedStream {
         let source: DisplayCaptureStream
         let pixelWidth: Int
         let overlays: CaptureVisibleOverlayWindowRegistry.Snapshot
+        let configSpec: StreamConfigSpec?
+        let initialFrameRate: Int
+
+        init(
+            source: DisplayCaptureStream,
+            pixelWidth: Int,
+            overlays: CaptureVisibleOverlayWindowRegistry.Snapshot,
+            configSpec: StreamConfigSpec? = nil,
+            initialFrameRate: Int = ScreenCaptureManager.defaultStreamFrameRate
+        ) {
+            self.source = source
+            self.pixelWidth = pixelWidth
+            self.overlays = overlays
+            self.configSpec = configSpec
+            self.initialFrameRate = initialFrameRate
+        }
     }
     typealias StreamStarter = @Sendable (CGDirectDisplayID) async throws -> StartedStream
     private let streamStarter: StreamStarter?
@@ -619,6 +695,11 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     private var streamDisplayID: CGDirectDisplayID = 0
     private var streamPixelWidth: Int = 0
     private var streamOverlays: CaptureVisibleOverlayWindowRegistry.Snapshot?
+    private var streamConfigSpec: StreamConfigSpec?
+    private var desiredFrameRate: Int = ScreenCaptureManager.defaultStreamFrameRate
+    private var frameRateUpdateEpoch: UInt64 = 0
+    private var frameRateUpdateTask: Task<Void, Never>?
+    private var liveFrameListener: (@Sendable (CVPixelBuffer, CGDirectDisplayID, TimeInterval) -> Void)?
     // A stream retains its own filter even when the screenshot cache has been invalidated.
     private var streamFilterIsCurrent: Bool {
         streamOverlays === overlays.snapshot
@@ -636,9 +717,69 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         super.init()
     }
 
-    /// Target frame rate for the persistent `SCStream` (15 fps).
+    /// Current target frame rate for the persistent `SCStream` (`15` idle default, `30` while live face tracking is active).
     public var currentDesiredFrameRate: Int {
-        Self.defaultStreamFrameRate
+        lock.withLock { desiredFrameRate }
+    }
+
+    /// Returns `true` while a live frame callback (e.g. opt-in Vision face tracking) is attached.
+    public var hasLiveFrameListener: Bool {
+        lock.withLock { liveFrameListener != nil }
+    }
+
+    /// Dynamically boosts the existing persistent `SCStream` to `fps` (e.g. 30fps) and forwards live
+    /// `CVPixelBuffer` frames with their exact `streamDisplayID` and monotonic timestamp to `onFrame` with zero extra stream;
+    /// immediately detaches the callback and restores `15fps` when `enabled == false` (strict 0-FPS idle dormancy).
+    /// While boosted above 15fps, downstream `thumbnailBuffer` extraction remains throttled to `<= 15fps`.
+    public func setLiveFrameTracking(
+        enabled: Bool,
+        fps: Int = 30,
+        targetDisplayID: CGDirectDisplayID? = nil,
+        onFrame: (@Sendable (CVPixelBuffer, CGDirectDisplayID, TimeInterval) -> Void)? = nil
+    ) {
+        let targetFPS = enabled
+            ? max(Self.defaultStreamFrameRate, min(60, fps))
+            : Self.defaultStreamFrameRate
+        let (hasActiveStream, currentDisplayID, hasCustomStarter) = lock.withLock {
+            () -> (Bool, CGDirectDisplayID, Bool) in
+            self.desiredFrameRate = targetFPS
+            self.liveFrameListener = enabled ? onFrame : nil
+            self.frameRateUpdateEpoch &+= 1
+            let updateEpoch = self.frameRateUpdateEpoch
+            if self.stream is SCStream, self.streamConfigSpec != nil {
+                let previousTask = self.frameRateUpdateTask
+                self.frameRateUpdateTask = Task { [weak self] in
+                    await previousTask?.value
+                    guard let self else { return }
+                    let pending: (SCStream, SCStreamConfiguration)? = self.lock.withLock {
+                        guard self.frameRateUpdateEpoch == updateEpoch,
+                              let scStream = self.stream as? SCStream,
+                              let spec = self.streamConfigSpec else {
+                            return nil
+                        }
+                        return (scStream, spec.makeSCStreamConfiguration(fps: self.desiredFrameRate))
+                    }
+                    if let (scStream, cfg) = pending {
+                        try? await scStream.updateConfiguration(cfg)
+                    }
+                }
+            }
+            return (
+                self.stream != nil,
+                self.streamDisplayID,
+                self.streamStarter != nil
+            )
+        }
+
+        guard enabled else { return }
+        let resolvedDisplayID = (targetDisplayID ?? 0) != 0
+            ? targetDisplayID!
+            : (currentDisplayID != 0 ? currentDisplayID : activeDisplayBounds().displayID)
+        if !hasActiveStream || (currentDisplayID != 0 && currentDisplayID != resolvedDisplayID) {
+            if hasCustomStarter || !TelemetryLogger.isRunningUnderXCTest {
+                requestStream(for: resolvedDisplayID)
+            }
+        }
     }
 
     /// Invalidates the cached `SCContentFilter` (normally triggered automatically on display change).
@@ -722,6 +863,8 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         streamDisplayID = 0
         streamPixelWidth = 0
         streamOverlays = nil
+        streamConfigSpec = nil
+        frameRateUpdateEpoch &+= 1
         latestPixelBuffer = nil
         latestTimestamp = 0
         latestTimestampMonotonic = 0
@@ -1489,7 +1632,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
 
             // Keep the old stream until its replacement is ready. A superseded start owns
             // only its candidate, never the stream installed by a later epoch.
-            let retired = lock.withLock { () -> DisplayCaptureStream? in
+            let retired: DisplayCaptureStream? = lock.withLock {
                 guard streamEpoch == epoch, desiredStreamDisplayID == target,
                       candidate.overlays === overlays.snapshot else { return candidate.source }
                 let old = detachStreamLocked()
@@ -1497,7 +1640,30 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
                 streamDisplayID = target
                 streamPixelWidth = candidate.pixelWidth
                 streamOverlays = candidate.overlays
+                streamConfigSpec = candidate.configSpec
                 thumbnailBuffer.start(displayID: target, excludedSelf: true, at: CFAbsoluteTimeGetCurrent())
+                let effectiveDesired = max(Self.defaultStreamFrameRate, desiredFrameRate)
+                if candidate.source is SCStream, candidate.configSpec != nil,
+                   candidate.initialFrameRate != effectiveDesired {
+                    frameRateUpdateEpoch &+= 1
+                    let updateEpoch = frameRateUpdateEpoch
+                    let previousTask = frameRateUpdateTask
+                    frameRateUpdateTask = Task { [weak self] in
+                        await previousTask?.value
+                        guard let self else { return }
+                        let pending: (SCStream, SCStreamConfiguration)? = self.lock.withLock {
+                            guard self.frameRateUpdateEpoch == updateEpoch,
+                                  let scStream = self.stream as? SCStream,
+                                  let spec = self.streamConfigSpec else {
+                                return nil
+                            }
+                            return (scStream, spec.makeSCStreamConfiguration(fps: self.desiredFrameRate))
+                        }
+                        if let (scStream, cfg) = pending {
+                            try? await scStream.updateConfiguration(cfg)
+                        }
+                    }
+                }
                 return old
             }
             await retired?.stopSampling()
@@ -1508,7 +1674,6 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     private func startStream(for displayID: CGDirectDisplayID) async throws -> StartedStream {
         let (resolved, _) = try await resolveContentFilter(for: displayID)
         try Task.checkCancellation()
-        let cfg = SCStreamConfiguration()
         let backingScale = Self.backingScaleFactor(for: displayID)
         let pixelSize = Self.computeCapturePixelSize(
             logicalWidth: resolved.logicalWidth,
@@ -1516,17 +1681,26 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             backingScale: backingScale,
             targetMaxWidth: maxSendWidth
         )
-        cfg.width = pixelSize.width
-        cfg.height = pixelSize.height
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(Self.defaultStreamFrameRate))
-        cfg.queueDepth = 2
-        cfg.showsCursor = false
-        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        let targetFPS = max(Self.defaultStreamFrameRate, lock.withLock { self.desiredFrameRate })
+        let spec = StreamConfigSpec(
+            width: pixelSize.width,
+            height: pixelSize.height,
+            queueDepth: 2,
+            showsCursor: false,
+            pixelFormat: kCVPixelFormatType_32BGRA
+        )
+        let cfg = spec.makeSCStreamConfiguration(fps: targetFPS)
 
         let newStream = SCStream(filter: resolved.filter, configuration: cfg, delegate: self)
         try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: streamQueue)
         try await newStream.startCapture()
-        return StartedStream(source: newStream, pixelWidth: pixelSize.width, overlays: resolved.overlays)
+        return StartedStream(
+            source: newStream,
+            pixelWidth: pixelSize.width,
+            overlays: resolved.overlays,
+            configSpec: spec,
+            initialFrameRate: targetFPS
+        )
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -1541,18 +1715,65 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             }
             return
         }
-        let thumb = makeLumaThumbnail(from: pb, w: Self.lumaThumbnailWidth, h: Self.lumaThumbnailHeight)
-        lock.withLock {
-            guard self.stream === stream else { return }
+        ingestLivePixelBuffer(
+            pb,
+            fromStream: stream,
+            at: now,
+            nowMonotonic: ProcessInfo.processInfo.systemUptime
+        )
+    }
+
+    /// Processes an incoming `CVPixelBuffer` from `SCStream` (or a synthetic test frame),
+    /// throttling downstream `makeLumaThumbnail` / `thumbnailBuffer.recordFrame` strictly to `<= 15fps`
+    /// while the stream is boosted (e.g. 30fps face tracking), and forwarding full-rate frames with
+    /// their monotonic timestamp (`nowMonotonic`) to `liveFrameListener`.
+    internal func ingestLivePixelBuffer(
+        _ pb: CVPixelBuffer,
+        fromStream sourceStream: DisplayCaptureStream? = nil,
+        at now: CFAbsoluteTime,
+        nowMonotonic: TimeInterval,
+        thumbnailExtractor: ((CVPixelBuffer) -> [UInt8]?)? = nil
+    ) {
+        let (shouldAccept, shouldExtractThumb, dispID, listener): (
+            Bool,
+            Bool,
+            CGDirectDisplayID,
+            (@Sendable (CVPixelBuffer, CGDirectDisplayID, TimeInterval) -> Void)?
+        ) = lock.withLock {
+            if let sourceStream, self.stream !== sourceStream {
+                return (false, false, 0, nil)
+            }
+            let minInterval = self.desiredFrameRate > Self.defaultStreamFrameRate
+                ? Self.boostedThumbnailMinInterval
+                : 0.0
+            let allowThumb = self.thumbnailBuffer.shouldRecordFrame(at: now, minInterval: minInterval)
+            return (true, allowThumb, self.streamDisplayID, self.liveFrameListener)
+        }
+        guard shouldAccept else { return }
+
+        let thumb: [UInt8]? = shouldExtractThumb
+            ? (thumbnailExtractor?(pb) ?? makeLumaThumbnail(from: pb, w: Self.lumaThumbnailWidth, h: Self.lumaThumbnailHeight))
+            : nil
+
+        let isCurrentStream: Bool = lock.withLock {
+            if let sourceStream, self.stream !== sourceStream { return false }
             latestPixelBuffer = pb
             latestTimestamp = now
-            latestTimestampMonotonic = ProcessInfo.processInfo.systemUptime
+            latestTimestampMonotonic = nowMonotonic
             if let thumb {
                 _ = thumbnailBuffer.recordFrame(thumbnail: thumb, at: now)
             } else {
                 thumbnailBuffer.recordIdleHeartbeat(at: now)
             }
+            return true
         }
+        guard isCurrentStream else { return }
+
+        listener?(pb, dispID, nowMonotonic)
+    }
+
+    internal var currentThumbnailSequenceForTesting: UInt64 {
+        lock.withLock { thumbnailBuffer.sequence }
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {

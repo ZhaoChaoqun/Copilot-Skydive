@@ -174,11 +174,36 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
     public func apply(
         command: SkydiveAppEvent.Command,
         target: Target = .desktop,
+        ownerPID: pid_t? = nil,
         validateInstalledFont: (String) -> Bool = DrawingLabelLayer.isInstalledFont
     ) throws -> String {
         if command.kind == .annotationsClear {
-            if let cid = command.placement?.canvasID, !cid.isEmpty {
-                clearAll(target: .canvas(cid.lowercased()))
+            let targetCanvas = command.placement?.canvasID?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let effectiveTarget: Target = {
+                if let cid = targetCanvas, !cid.isEmpty {
+                    return .canvas(cid)
+                }
+                return target
+            }()
+            if let rawID = command.placement?.id?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased(),
+               !rawID.isEmpty {
+                if removeDrawing(id: rawID, target: effectiveTarget) {
+                    return "Cleared annotation (id=\(rawID))."
+                }
+                let scope: String
+                if case .canvas(let cid) = effectiveTarget {
+                    scope = "canvas '\(cid)'"
+                } else {
+                    scope = "active desktop"
+                }
+                return "No annotation found with id '\(rawID)' on \(scope); nothing cleared."
+            }
+            if let cid = targetCanvas, !cid.isEmpty {
+                clearAll(target: .canvas(cid))
             } else if target != .desktop {
                 clearAll(target: target)
             } else if currentActiveDisplayID() != 0 {
@@ -197,10 +222,12 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
         }
         let drawingID = try validateID(command.placement?.id, target: resolvedTarget)
         let style = command.style ?? SkydiveAppEvent.Style()
+        let trackFace = command.placement?.trackFace ?? false
         let canvasName: String? = {
             if case .canvas(let id) = resolvedTarget { return id }
             return nil
         }()
+        let pinnedOwnerPID: pid_t? = (canvasName == nil) ? ownerPID : nil
 
         let drawing: DesktopDrawing
         switch command.kind {
@@ -237,7 +264,9 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
                 rect: CGRect(x: x1, y: y1, width: x2 - x1, height: y2 - y1),
                 strokeColor: style.strokeColor ?? style.color,
                 fillColor: kind == .fill ? (style.fillColor ?? style.color) : style.fillColor,
-                lineWidth: CGFloat(style.width ?? 3.0)
+                lineWidth: CGFloat(style.width ?? 3.0),
+                trackFace: trackFace,
+                ownerPID: pinnedOwnerPID
             )
 
         case .line:
@@ -264,7 +293,9 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
                 startPoint: CGPoint(x: p1.x, y: p1.y),
                 endPoint: CGPoint(x: p2.x, y: p2.y),
                 strokeColor: style.strokeColor ?? style.color,
-                lineWidth: CGFloat(style.width ?? 3.0)
+                lineWidth: CGFloat(style.width ?? 3.0),
+                trackFace: trackFace,
+                ownerPID: pinnedOwnerPID
             )
 
         case .circle:
@@ -288,7 +319,9 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
                 radius: CGFloat(r),
                 strokeColor: style.strokeColor ?? style.color,
                 fillColor: style.fillColor,
-                lineWidth: CGFloat(style.width ?? 3.0)
+                lineWidth: CGFloat(style.width ?? 3.0),
+                trackFace: trackFace,
+                ownerPID: pinnedOwnerPID
             )
 
         case .arc:
@@ -316,7 +349,9 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
                 startAngle: s,
                 endAngle: e,
                 strokeColor: style.strokeColor ?? style.color,
-                lineWidth: CGFloat(style.width ?? 3.0)
+                lineWidth: CGFloat(style.width ?? 3.0),
+                trackFace: trackFace,
+                ownerPID: pinnedOwnerPID
             )
 
         case .polyline:
@@ -331,7 +366,9 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
                 targetCanvasID: canvasName,
                 points: pts.map { CGPoint(x: $0.x, y: $0.y) },
                 strokeColor: style.strokeColor ?? style.color,
-                lineWidth: CGFloat(style.width ?? 3.0)
+                lineWidth: CGFloat(style.width ?? 3.0),
+                trackFace: trackFace,
+                ownerPID: pinnedOwnerPID
             )
 
         case .platter:
@@ -361,7 +398,9 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
                 targetCanvasID: canvasName,
                 rect: CGRect(x: x1, y: y1, width: x2 - x1, height: y2 - y1),
                 tintColor: style.tintColor ?? style.color,
-                cornerRadius: CGFloat(rad)
+                cornerRadius: CGFloat(rad),
+                trackFace: trackFace,
+                ownerPID: pinnedOwnerPID
             )
 
         case .label:
@@ -404,7 +443,9 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
                 targetCanvasID: canvasName,
                 rect: CGRect(x: pos.x, y: pos.y, width: max(60, maxLineWidth), height: CGFloat(lineCount) * fontSize * 1.4),
                 text: text,
-                textStyle: ts
+                textStyle: ts,
+                trackFace: trackFace,
+                ownerPID: pinnedOwnerPID
             )
 
         default:
@@ -441,6 +482,105 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
                 }
             }
             return false
+        }
+    }
+
+    /// Returns the kind of a drawing matching `id` strictly within `target` (no cross-target fallback).
+    public func drawingKind(id rawID: String, target: Target) -> DesktopDrawing.Kind? {
+        let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return nil }
+        return lock.withLock {
+            let resolved = resolveTargetLocked(target)
+            return nodesByTarget[resolved]?.first(where: { $0.drawing.id == normalized })?.drawing.kind
+        }
+    }
+
+    /// Strictly target-scoped removal of a single drawing matching `id` on `target`.
+    /// Never falls back to other displays or canvases, and never triggers a full clear on miss.
+    /// When `matchingOwnerPID` is supplied (> 0) and the existing drawing carries a pinned `ownerPID`,
+    /// refuses to delete another app's drawing.
+    /// Preserves PR #129's atomic platter deletion: removing a `.platter` deletes its unshared
+    /// contained `.label` drawings on the same target, while removing a `.label` never deletes its platter.
+    @discardableResult
+    public func removeDrawing(
+        id rawID: String,
+        target: Target,
+        matchingOwnerPID: pid_t? = nil
+    ) -> Bool {
+        let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return false }
+        let requiredPID: pid_t? = (matchingOwnerPID ?? 0) > 0 ? matchingOwnerPID : nil
+        return lock.withLock {
+            let resolved = resolveTargetLocked(target)
+            guard var list = nodesByTarget[resolved], !list.isEmpty else { return false }
+            guard let matched = list.first(where: { $0.drawing.id == normalized }) else {
+                return false
+            }
+            if let requiredPID, let existingPID = matched.drawing.ownerPID, existingPID != requiredPID {
+                return false
+            }
+            if matched.drawing.kind == .platter {
+                return removePlatterLocked(normalizedID: normalized, from: resolved)?.removed ?? false
+            }
+            let before = list.count
+            list.removeAll { $0.drawing.id == normalized }
+            guard list.count != before else { return false }
+            if list.isEmpty {
+                nodesByTarget.removeValue(forKey: resolved)
+            } else {
+                nodesByTarget[resolved] = list
+            }
+            return true
+        }
+    }
+
+    /// Translates a drawing matching `id` in picture coordinates strictly within `target` (clamped to `pictureSize`).
+    /// Returns the actual applied delta in picture pixels, or `nil` if the drawing was not found.
+    @discardableResult
+    public func translateDrawing(id rawID: String, delta: CGPoint, target: Target = .desktop) -> CGPoint? {
+        let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty, delta.x.isFinite, delta.y.isFinite else { return nil }
+        return lock.withLock {
+            let resolved = resolveTargetLocked(target)
+            guard var list = nodesByTarget[resolved],
+                  let idx = list.firstIndex(where: { $0.drawing.id == normalized }) else {
+                return nil
+            }
+            var drawing = list[idx].drawing
+            let bounds = drawing.boundingRect
+            let maxW = max(1.0, pictureSize.width)
+            let maxH = max(1.0, pictureSize.height)
+            let clampedDX = min(max(-bounds.minX, delta.x), max(0, maxW - bounds.maxX))
+            let clampedDY = min(max(-bounds.minY, delta.y), max(0, maxH - bounds.maxY))
+            if abs(clampedDX) < 1e-4 && abs(clampedDY) < 1e-4 {
+                return .zero
+            }
+            if var r = drawing.rect {
+                r.origin.x += clampedDX
+                r.origin.y += clampedDY
+                drawing.rect = r
+            }
+            if var c = drawing.center {
+                c.x += clampedDX
+                c.y += clampedDY
+                drawing.center = c
+            }
+            if var s = drawing.startPoint {
+                s.x += clampedDX
+                s.y += clampedDY
+                drawing.startPoint = s
+            }
+            if var e = drawing.endPoint {
+                e.x += clampedDX
+                e.y += clampedDY
+                drawing.endPoint = e
+            }
+            if !drawing.points.isEmpty {
+                drawing.points = drawing.points.map { CGPoint(x: $0.x + clampedDX, y: $0.y + clampedDY) }
+            }
+            list[idx].drawing = drawing
+            nodesByTarget[resolved] = list
+            return CGPoint(x: clampedDX, y: clampedDY)
         }
     }
 
@@ -547,79 +687,107 @@ public final class DesktopDrawingOverlay: @unchecked Sendable {
         }
     }
 
-    /// Atomically removes the `.platter` drawing matching `id` (searching the active desktop/display
-    /// target first, then other targets) AND any `.label` drawings on the same target whose origin or
-    /// center falls inside that platter's picture rect and not inside any other surviving `.platter`.
-    public func removePlatterAndContainedLabels(id rawID: String) -> (
+    private typealias PlatterRemovalResult = (
         removed: Bool,
         platterRect: CGRect?,
+        platterOwnerPID: pid_t?,
+        otherPlatterRects: [CGRect],
+        target: Target?,
+        removedLabelIDs: [String]
+    )
+
+    private func removePlatterLocked(normalizedID: String, from key: Target) -> PlatterRemovalResult? {
+        guard var list = nodesByTarget[key], !list.isEmpty else { return nil }
+        guard let platterIndex = list.firstIndex(where: {
+            $0.drawing.id == normalizedID && $0.drawing.kind == .platter
+        }) else {
+            return nil
+        }
+        let platterRect = list[platterIndex].drawing.boundingRect
+        let platterOwnerPID = list[platterIndex].drawing.ownerPID
+        let otherPlatterRects = list
+            .filter { $0.drawing.kind == .platter && $0.drawing.id != normalizedID }
+            .map { $0.drawing.boundingRect }
+
+        let expandedPlatter = platterRect.insetBy(dx: -4, dy: -4)
+        var removedLabelIDs: [String] = []
+        list.removeAll { node in
+            if node.drawing.id == normalizedID && node.drawing.kind == .platter {
+                return true
+            }
+            guard node.drawing.kind == .label else { return false }
+            if let pPID = platterOwnerPID, let lPID = node.drawing.ownerPID, pPID != lPID {
+                return false
+            }
+            let labelRect = node.drawing.boundingRect
+            let origin = node.drawing.rect?.origin ?? node.drawing.points.first ?? labelRect.origin
+            let center = CGPoint(x: labelRect.midX, y: labelRect.midY)
+            let insideRemoved = expandedPlatter.contains(origin) || expandedPlatter.contains(center)
+            guard insideRemoved else { return false }
+            let insideOther = otherPlatterRects.contains { other in
+                let expandedOther = other.insetBy(dx: -4, dy: -4)
+                return expandedOther.contains(origin) || expandedOther.contains(center)
+            }
+            if insideOther {
+                return false
+            }
+            removedLabelIDs.append(node.drawing.id)
+            return true
+        }
+        if list.isEmpty {
+            nodesByTarget.removeValue(forKey: key)
+        } else {
+            nodesByTarget[key] = list
+        }
+        return (true, platterRect, platterOwnerPID, otherPlatterRects, key, removedLabelIDs)
+    }
+
+    /// Strictly target-scoped atomic removal of a `.platter` drawing and its unshared contained `.label` drawings.
+    /// Never falls back to other displays or canvases.
+    public func removePlatterAndContainedLabels(id rawID: String, target: Target) -> (
+        removed: Bool,
+        platterRect: CGRect?,
+        platterOwnerPID: pid_t?,
         otherPlatterRects: [CGRect],
         target: Target?,
         removedLabelIDs: [String]
     ) {
         let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty else {
-            return (false, nil, [], nil, [])
+            return (false, nil, nil, [], nil, [])
         }
         return lock.withLock {
-            func removeFromTarget(_ key: Target) -> (
-                removed: Bool,
-                platterRect: CGRect?,
-                otherPlatterRects: [CGRect],
-                target: Target?,
-                removedLabelIDs: [String]
-            )? {
-                guard var list = nodesByTarget[key], !list.isEmpty else { return nil }
-                guard let platterIndex = list.firstIndex(where: {
-                    $0.drawing.id == normalized && $0.drawing.kind == .platter
-                }) else {
-                    return nil
-                }
-                let platterRect = list[platterIndex].drawing.boundingRect
-                let otherPlatterRects = list
-                    .filter { $0.drawing.kind == .platter && $0.drawing.id != normalized }
-                    .map { $0.drawing.boundingRect }
+            let resolved = resolveTargetLocked(target)
+            return removePlatterLocked(normalizedID: normalized, from: resolved) ?? (false, nil, nil, [], nil, [])
+        }
+    }
 
-                let expandedPlatter = platterRect.insetBy(dx: -4, dy: -4)
-                var removedLabelIDs: [String] = []
-                list.removeAll { node in
-                    if node.drawing.id == normalized && node.drawing.kind == .platter {
-                        return true
-                    }
-                    guard node.drawing.kind == .label else { return false }
-                    let labelRect = node.drawing.boundingRect
-                    let origin = node.drawing.rect?.origin ?? node.drawing.points.first ?? labelRect.origin
-                    let center = CGPoint(x: labelRect.midX, y: labelRect.midY)
-                    let insideRemoved = expandedPlatter.contains(origin) || expandedPlatter.contains(center)
-                    guard insideRemoved else { return false }
-                    let insideOther = otherPlatterRects.contains { other in
-                        let expandedOther = other.insetBy(dx: -4, dy: -4)
-                        return expandedOther.contains(origin) || expandedOther.contains(center)
-                    }
-                    if insideOther {
-                        return false
-                    }
-                    removedLabelIDs.append(node.drawing.id)
-                    return true
-                }
-                if list.isEmpty {
-                    nodesByTarget.removeValue(forKey: key)
-                } else {
-                    nodesByTarget[key] = list
-                }
-                return (true, platterRect, otherPlatterRects, key, removedLabelIDs)
-            }
-
+    /// Atomically removes the `.platter` drawing matching `id` (searching the active desktop/display
+    /// target first, then other targets) AND any `.label` drawings on the same target whose origin or
+    /// center falls inside that platter's picture rect and not inside any other surviving `.platter`.
+    public func removePlatterAndContainedLabels(id rawID: String) -> (
+        removed: Bool,
+        platterRect: CGRect?,
+        platterOwnerPID: pid_t?,
+        otherPlatterRects: [CGRect],
+        target: Target?,
+        removedLabelIDs: [String]
+    ) {
+        let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else {
+            return (false, nil, nil, [], nil, [])
+        }
+        return lock.withLock {
             let activeTarget = resolveTargetLocked(.desktop)
-            if let result = removeFromTarget(activeTarget) {
+            if let result = removePlatterLocked(normalizedID: normalized, from: activeTarget) {
                 return result
             }
             for key in Array(nodesByTarget.keys) where key != activeTarget {
-                if let result = removeFromTarget(key) {
+                if let result = removePlatterLocked(normalizedID: normalized, from: key) {
                     return result
                 }
             }
-            return (false, nil, [], nil, [])
+            return (false, nil, nil, [], nil, [])
         }
     }
 

@@ -283,6 +283,7 @@ public enum SkydiveAppEvent {
         public let radius: Double?
         public let startAngle: Double?
         public let endAngle: Double?
+        public let trackFace: Bool
 
         public init(
             id: String? = nil,
@@ -296,7 +297,8 @@ public enum SkydiveAppEvent {
             centerY: Double? = nil,
             radius: Double? = nil,
             startAngle: Double? = nil,
-            endAngle: Double? = nil
+            endAngle: Double? = nil,
+            trackFace: Bool = false
         ) {
             self.id = id
             self.canvasID = canvasID
@@ -310,6 +312,30 @@ public enum SkydiveAppEvent {
             self.radius = radius
             self.startAngle = startAngle
             self.endAngle = endAngle
+            self.trackFace = trackFace
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case id, canvasID, title, x1, y1, x2, y2, centerX, centerY, radius, startAngle, endAngle, trackFace
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(
+                id: try c.decodeIfPresent(String.self, forKey: .id),
+                canvasID: try c.decodeIfPresent(String.self, forKey: .canvasID),
+                title: try c.decodeIfPresent(String.self, forKey: .title),
+                x1: try c.decodeIfPresent(Double.self, forKey: .x1),
+                y1: try c.decodeIfPresent(Double.self, forKey: .y1),
+                x2: try c.decodeIfPresent(Double.self, forKey: .x2),
+                y2: try c.decodeIfPresent(Double.self, forKey: .y2),
+                centerX: try c.decodeIfPresent(Double.self, forKey: .centerX),
+                centerY: try c.decodeIfPresent(Double.self, forKey: .centerY),
+                radius: try c.decodeIfPresent(Double.self, forKey: .radius),
+                startAngle: try c.decodeIfPresent(Double.self, forKey: .startAngle),
+                endAngle: try c.decodeIfPresent(Double.self, forKey: .endAngle),
+                trackFace: try c.decodeIfPresent(Bool.self, forKey: .trackFace) ?? false
+            )
         }
     }
 
@@ -411,6 +437,8 @@ public enum SkydiveAppEvent {
         public let points: [Point]
         public let text: String?
         public let instant: Bool
+        public let id: String?
+        public let trackFace: Bool
 
         public init(
             tool: Tool,
@@ -420,7 +448,9 @@ public enum SkydiveAppEvent {
             speed: Double? = nil,
             points: [Point] = [],
             text: String? = nil,
-            instant: Bool = false
+            instant: Bool = false,
+            id: String? = nil,
+            trackFace: Bool = false
         ) {
             self.tool = tool
             self.gesture = gesture
@@ -430,6 +460,29 @@ public enum SkydiveAppEvent {
             self.points = points
             self.text = text
             self.instant = instant
+            let trimmedID = id?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            self.id = (trimmedID?.isEmpty == false) ? trimmedID : nil
+            self.trackFace = trackFace
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case tool, gesture, color, size, speed, points, text, instant, id, trackFace
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(
+                tool: try c.decode(Tool.self, forKey: .tool),
+                gesture: try c.decode(Gesture.self, forKey: .gesture),
+                color: try c.decodeIfPresent(String.self, forKey: .color),
+                size: try c.decodeIfPresent(Double.self, forKey: .size),
+                speed: try c.decodeIfPresent(Double.self, forKey: .speed),
+                points: try c.decodeIfPresent([Point].self, forKey: .points) ?? [],
+                text: try c.decodeIfPresent(String.self, forKey: .text),
+                instant: try c.decodeIfPresent(Bool.self, forKey: .instant) ?? false,
+                id: try c.decodeIfPresent(String.self, forKey: .id),
+                trackFace: try c.decodeIfPresent(Bool.self, forKey: .trackFace) ?? false
+            )
         }
     }
 

@@ -352,14 +352,14 @@ public enum SkydiveSystemPrompt {
             - hotkey NAME (enabled: \(config.symbolicHotkeysEnabled ? "yes" : "no"); 34 names: \(allHotkeys))
             Control (6):
             - sleep [MS] [hard] | confirm MS X,Y (local Mac soft review ring; never auto-clicks on expiry) | confirm cancel (confirm.cancel; cancels only, never approves) | inspect (fresh AX diff, no args) | stop (end run) | hangup
-            Annotations (10, options: [COLOR] [fill C] [stroke C] [width N] [id NAME]):
+            Annotations (10, options: [COLOR] [fill C] [stroke C] [width N] [id NAME] [track=face]):
             - box X1,Y1,X2,Y2 | rect X1,Y1,X2,Y2 | fill X1,Y1,X2,Y2 | line X1,Y1,X2,Y2 | circle CX,CY,R | arc CX,CY,R,START,END | polyline X1,Y1 X2,Y2 ...
             - platter X1,Y1,X2,Y2 [tint COLOR] [radius N] [id NAME]
-            - label X,Y [COLOR] [style STYLE|size N] [font "NAME"] [emphasized] [id NAME] : TEXT (inline `[[sf:symbol.name]]`)
-            - clear (annotations.clear, no args)
+            - label X,Y [COLOR] [style STYLE|size N] [font "NAME"] [emphasized] [id NAME] [track=face] : TEXT (inline `[[sf:symbol.name]]`)
+            - clear [id NAME [canvas CID]] (annotations.clear): reuse stable `id` for in-place replacement or `clear id NAME [canvas CID]` to remove a single item without wiping freehand `ink`; bare `clear` wipes ALL desktop annotations and freehand `ink` strokes—never cover old objects with filled rects.
             Canvas & Ink (3):
             - canvas [open|close|focus|clear|move|resize|rename] [id NAME] [title "T"] [X1,Y1,X2,Y2] | canvas.list
-            - ink (11 tools: pen, pen2..pen7, bg, eraser, selection, text1): `pen [down|move|up] [COLOR] [SIZE] [@1..@10000] X,Y ...`, `bg on [COLOR]|off|move|down|up` (`text1` pill bg), `selection down|move|up|copy|cut|paste`, `text1 [COLOR] [SIZE] X,Y:TEXT`
+            - ink (11 tools: pen, pen2..pen7, bg, eraser, selection, text1): `pen [down|move|up] [COLOR] [SIZE] [@1..@10000] [track=face] X,Y ...`, `bg on [COLOR]|off|move|down|up` (`text1` pill bg), `selection down|move|up|copy|cut|paste`, `text1 [COLOR] [SIZE] X,Y [id NAME] [track=face]:TEXT` (unnamed `text1` auto-clears next turn; `id NAME` persists across turns until `clear id NAME`, and optional `track=face` tracks a live face)
             - Tool choice: `ink text1` for short replies/callouts; box/circle/line/platter/label for UI callouts/multi-item cards/diagrams; `ink` (`pen..pen7`) or smooth `polyline` for freehand sketches and drawings.
             Tasks (3): task.activate ID | task.dismiss ID | task.finish [ID]
             """,

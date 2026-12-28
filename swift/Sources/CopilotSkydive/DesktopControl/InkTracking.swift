@@ -9,6 +9,9 @@ public struct InkStroke: Equatable, Identifiable, Sendable {
     public let color: String?
     public let lineWidth: CGFloat
     public var targetCanvasID: String?
+    public var anchorName: String?
+    public var trackFace: Bool
+    public var ownerPID: pid_t?
 
     public init(
         id: UUID = UUID(),
@@ -16,7 +19,10 @@ public struct InkStroke: Equatable, Identifiable, Sendable {
         points: [CGPoint],
         color: String? = nil,
         lineWidth: CGFloat = 4.0,
-        targetCanvasID: String? = nil
+        targetCanvasID: String? = nil,
+        anchorName: String? = nil,
+        trackFace: Bool = false,
+        ownerPID: pid_t? = nil
     ) {
         self.id = id
         self.tool = tool
@@ -25,6 +31,10 @@ public struct InkStroke: Equatable, Identifiable, Sendable {
         self.lineWidth = lineWidth
         let trimmedCanvas = targetCanvasID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.targetCanvasID = (trimmedCanvas?.isEmpty == false) ? trimmedCanvas : nil
+        let trimmedAnchor = anchorName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.anchorName = (trimmedAnchor?.isEmpty == false) ? trimmedAnchor : nil
+        self.trackFace = trackFace
+        self.ownerPID = (ownerPID ?? 0) > 0 ? ownerPID : nil
     }
 
     fileprivate var hasDrawnPath: Bool {
@@ -53,6 +63,15 @@ public struct InkBackground: Equatable, Sendable {
     }
 }
 
+/// Lifetime policy for `ink text1` pills:
+/// - `.turnReply`: unnamed pills auto-cleared on the next user turn (`clearDesktopInkTexts()`), preserving Issue #16.
+/// - `.persistent`: explicitly named pills (`ink text1 ... id <NAME>:TEXT`) that survive across turns until
+///   `clear id <NAME>`, hover-X close, idle Double-Escape, explicit user Clear All, or session end.
+public enum InkTextPersistence: String, Codable, Equatable, Hashable, Sendable {
+    case turnReply
+    case persistent
+}
+
 public struct InkText: Equatable, Identifiable, Sendable {
     public let id: UUID
     public var anchor: CGPoint
@@ -64,6 +83,14 @@ public struct InkText: Equatable, Identifiable, Sendable {
     public var explicitBackground: Bool
     public var isStreaming: Bool
     public var targetCanvasID: String?
+    public var name: String?
+    public var persistence: InkTextPersistence
+    public var ownerPID: pid_t?
+    public var trackFace: Bool
+
+    public var syncID: String {
+        "ink_text_\(id.uuidString.prefix(8).lowercased())"
+    }
 
     public init(
         id: UUID = UUID(),
@@ -75,7 +102,11 @@ public struct InkText: Equatable, Identifiable, Sendable {
         backgroundColor: String? = nil,
         explicitBackground: Bool = false,
         isStreaming: Bool = false,
-        targetCanvasID: String? = nil
+        targetCanvasID: String? = nil,
+        name: String? = nil,
+        persistence: InkTextPersistence? = nil,
+        ownerPID: pid_t? = nil,
+        trackFace: Bool = false
     ) {
         self.id = id
         self.anchor = anchor
@@ -88,6 +119,12 @@ public struct InkText: Equatable, Identifiable, Sendable {
         self.isStreaming = isStreaming
         let trimmedCanvas = targetCanvasID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.targetCanvasID = (trimmedCanvas?.isEmpty == false) ? trimmedCanvas : nil
+        let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolvedName = (trimmedName?.isEmpty == false) ? trimmedName : nil
+        self.name = resolvedName
+        self.persistence = persistence ?? (resolvedName != nil ? .persistent : .turnReply)
+        self.ownerPID = (ownerPID ?? 0) > 0 ? ownerPID : nil
+        self.trackFace = trackFace
     }
 
     /// Estimates the picture-coordinate bounding box of this top-left anchored `ink text1` pill
@@ -460,13 +497,18 @@ public final class InkLayer: @unchecked Sendable {
     }
 
     /// Removes any ink stroke matching a synced `DrawnShape` ID (`ink_<8-char-uuid-prefix>`) or full stroke UUID.
-    /// Searches the active display first, then falls back to other displays if no match exists on the active display.
+    /// When `desktopOnly == true`, skips canvas-scoped strokes and only searches `targetDisplayID ?? _activeDisplayID`.
     @discardableResult
-    public func removeStroke(matchingSyncID syncID: String) -> Bool {
+    public func removeStroke(
+        matchingSyncID syncID: String,
+        desktopOnly: Bool = false,
+        forDisplay targetDisplayID: CGDirectDisplayID? = nil
+    ) -> Bool {
         let normalized = syncID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty, !normalized.hasPrefix("ink_text_") else { return false }
         return lock.withLock {
             func matches(_ stroke: InkStroke) -> Bool {
+                if desktopOnly && stroke.targetCanvasID != nil { return false }
                 let uuidLower = stroke.id.uuidString.lowercased()
                 return "ink_\(uuidLower.prefix(8))" == normalized || uuidLower == normalized
             }
@@ -492,11 +534,13 @@ public final class InkLayer: @unchecked Sendable {
                 statesByDisplay[displayID] = state
                 return true
             }
-            if removeFromDisplay(_activeDisplayID) {
+            let primaryDisplay = (targetDisplayID ?? 0) != 0 ? targetDisplayID! : _activeDisplayID
+            if removeFromDisplay(primaryDisplay) {
                 return true
             }
+            guard !desktopOnly && targetDisplayID == nil else { return false }
             var removedAny = false
-            for displayID in Array(statesByDisplay.keys) where displayID != _activeDisplayID {
+            for displayID in Array(statesByDisplay.keys) where displayID != primaryDisplay {
                 if removeFromDisplay(displayID) {
                     removedAny = true
                 }
@@ -505,10 +549,139 @@ public final class InkLayer: @unchecked Sendable {
         }
     }
 
-    /// Removes any `ink text1` entry matching a synced `FloatingLabel` ID (`ink_text_<8-char-uuid-prefix>`).
-    /// Searches the active display first, then falls back to other displays if no match exists on the active display.
+    /// Strictly target-scoped removal of named persistent `ink text1` entries (`clear id <NAME> [canvas <CID>]`).
+    /// Never resets strokes, never falls back to other displays/canvases, and never deletes unnamed pills.
     @discardableResult
-    public func removeText(matchingSyncID syncID: String) -> Bool {
+    public func removeText(
+        named rawName: String,
+        forDisplay displayID: CGDirectDisplayID? = nil,
+        canvasID: String? = nil,
+        ownerPID: pid_t? = nil
+    ) -> [InkText] {
+        let normalizedName = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedName.isEmpty else { return [] }
+        let normalizedCanvas: String? = {
+            guard let trimmed = canvasID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !trimmed.isEmpty else {
+                return nil
+            }
+            return trimmed
+        }()
+        let activePID: pid_t? = (ownerPID ?? 0) > 0 ? ownerPID : nil
+
+        return lock.withLock {
+            let targetDisplays: [CGDirectDisplayID] = (normalizedCanvas != nil)
+                ? Array(statesByDisplay.keys)
+                : [displayID ?? _activeDisplayID]
+            var removed: [InkText] = []
+            for targetDisplay in targetDisplays {
+                guard var state = statesByDisplay[targetDisplay], !state.texts.isEmpty else {
+                    continue
+                }
+                var kept: [InkText] = []
+                var mutated = false
+                for entry in state.texts {
+                    let matchesTarget: Bool
+                    if let cid = normalizedCanvas {
+                        matchesTarget = (entry.targetCanvasID?.lowercased() == cid) && (entry.name == normalizedName)
+                    } else {
+                        let pidMatches = (activePID == nil) || (entry.ownerPID == nil) || (entry.ownerPID == activePID)
+                        matchesTarget = (entry.targetCanvasID == nil) && (entry.name == normalizedName) && pidMatches
+                    }
+                    if matchesTarget {
+                        removed.append(entry)
+                        mutated = true
+                        stashedTextsByStreamingID[targetDisplay]?.removeValue(forKey: entry.id)
+                    } else {
+                        kept.append(entry)
+                    }
+                }
+                if mutated {
+                    state.texts = kept
+                    statesByDisplay[targetDisplay] = state
+                }
+            }
+            return removed
+        }
+    }
+
+    /// Strictly target-scoped removal of named `ink pen` strokes (`clear id <NAME> [canvas <CID>]`).
+    /// Never resets unrelated strokes or texts and never falls back across displays or canvases.
+    @discardableResult
+    public func removeStrokes(
+        named rawName: String,
+        forDisplay displayID: CGDirectDisplayID? = nil,
+        canvasID: String? = nil,
+        ownerPID: pid_t? = nil
+    ) -> [InkStroke] {
+        let normalizedName = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedName.isEmpty else { return [] }
+        let normalizedCanvas: String? = {
+            guard let trimmed = canvasID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !trimmed.isEmpty else {
+                return nil
+            }
+            return trimmed
+        }()
+        let activePID: pid_t? = (ownerPID ?? 0) > 0 ? ownerPID : nil
+        return removeStrokes(
+            forDisplay: normalizedCanvas == nil ? (displayID ?? _activeDisplayID) : nil,
+            allDisplays: normalizedCanvas != nil
+        ) { stroke in
+            guard stroke.anchorName == normalizedName else { return false }
+            if let cid = normalizedCanvas {
+                return stroke.targetCanvasID?.lowercased() == cid
+            }
+            let pidMatches = (activePID == nil) || (stroke.ownerPID == nil) || (stroke.ownerPID == activePID)
+            return stroke.targetCanvasID == nil && pidMatches
+        }
+    }
+
+    /// Translates any ink stroke matching `syncID` (`ink_<8-char-uuid-prefix>`) on `displayID` (or active display)
+    /// by `delta` in picture coordinates, clamped inside `pictureSize`. Returns the applied delta or `nil` on miss.
+    @discardableResult
+    public func translateStroke(
+        matchingSyncID syncID: String,
+        delta: CGPoint,
+        forDisplay displayID: CGDirectDisplayID? = nil
+    ) -> CGPoint? {
+        let normalized = syncID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty, !normalized.hasPrefix("ink_text_"), delta.x.isFinite, delta.y.isFinite else {
+            return nil
+        }
+        return lock.withLock {
+            let targetDisplay = displayID ?? _activeDisplayID
+            guard var state = statesByDisplay[targetDisplay],
+                  let idx = state.strokes.firstIndex(where: {
+                      let uuidLower = $0.id.uuidString.lowercased()
+                      return "ink_\(uuidLower.prefix(8))" == normalized || uuidLower == normalized
+                  }) else {
+                return nil
+            }
+            let bounds = state.strokes[idx].boundingRect
+            let maxW = max(1.0, pictureSize.width)
+            let maxH = max(1.0, pictureSize.height)
+            let clampedDX = min(max(-bounds.minX, delta.x), max(0, maxW - bounds.maxX))
+            let clampedDY = min(max(-bounds.minY, delta.y), max(0, maxH - bounds.maxY))
+            if abs(clampedDX) < 1e-4 && abs(clampedDY) < 1e-4 {
+                return .zero
+            }
+            state.strokes[idx].points = state.strokes[idx].points.map {
+                CGPoint(x: $0.x + clampedDX, y: $0.y + clampedDY)
+            }
+            statesByDisplay[targetDisplay] = state
+            return CGPoint(x: clampedDX, y: clampedDY)
+        }
+    }
+
+    /// Removes any `ink text1` entry matching a synced `FloatingLabel` ID (`ink_text_<8-char-uuid-prefix>`).
+    /// When `desktopOnly == true`, only removes desktop-scoped entries on `targetDisplayID ?? _activeDisplayID`.
+    @discardableResult
+    public func removeText(
+        matchingSyncID syncID: String,
+        desktopOnly: Bool = false,
+        forDisplay targetDisplayID: CGDirectDisplayID? = nil
+    ) -> Bool {
         let normalized = syncID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard normalized.hasPrefix("ink_text_") else { return false }
         return lock.withLock {
@@ -516,6 +689,7 @@ public final class InkLayer: @unchecked Sendable {
                 guard var state = statesByDisplay[displayID] else { return false }
                 let before = state.texts.count
                 state.texts.removeAll { entry in
+                    if desktopOnly && entry.targetCanvasID != nil { return false }
                     let matched = "ink_text_\(entry.id.uuidString.prefix(8).lowercased())" == normalized
                     if matched {
                         stashedTextsByStreamingID[displayID]?.removeValue(forKey: entry.id)
@@ -526,11 +700,13 @@ public final class InkLayer: @unchecked Sendable {
                 statesByDisplay[displayID] = state
                 return true
             }
-            if removeFromDisplay(_activeDisplayID) {
+            let primaryDisplay = (targetDisplayID ?? 0) != 0 ? targetDisplayID! : _activeDisplayID
+            if removeFromDisplay(primaryDisplay) {
                 return true
             }
+            guard !desktopOnly && targetDisplayID == nil else { return false }
             var removedAny = false
-            for displayID in Array(statesByDisplay.keys) where displayID != _activeDisplayID {
+            for displayID in Array(statesByDisplay.keys) where displayID != primaryDisplay {
                 if removeFromDisplay(displayID) {
                     removedAny = true
                 }
@@ -895,6 +1071,7 @@ public final class InkLayer: @unchecked Sendable {
         _ cmd: InkCommand,
         canvasFrames: [CGRect] = [],
         targetCanvasID: String? = nil,
+        ownerPID: pid_t? = nil,
         resolvePasteCanvasID: (([CGPoint]) -> String?)? = nil
     ) throws -> String {
         if let speed = cmd.speed {
@@ -908,7 +1085,13 @@ public final class InkLayer: @unchecked Sendable {
             case .bg:
                 output = try handleBackground(cmd, state: &state, targetCanvasID: targetCanvasID)
             case .text1:
-                output = try handleText1(cmd, state: &state, canvasFrames: canvasFrames, targetCanvasID: targetCanvasID)
+                output = try handleText1(
+                    cmd,
+                    state: &state,
+                    canvasFrames: canvasFrames,
+                    targetCanvasID: targetCanvasID,
+                    ownerPID: ownerPID
+                )
             case .selection:
                 output = try handleSelection(
                     cmd,
@@ -919,7 +1102,7 @@ public final class InkLayer: @unchecked Sendable {
             case .eraser:
                 output = try handleEraser(cmd, state: &state)
             case .pen, .pen2, .pen3, .pen4, .pen5, .pen6, .pen7:
-                output = try handlePen(cmd, state: &state, targetCanvasID: targetCanvasID)
+                output = try handlePen(cmd, state: &state, targetCanvasID: targetCanvasID, ownerPID: ownerPID)
             }
             statesByDisplay[displayID] = state
             return output
@@ -1027,13 +1210,17 @@ public final class InkLayer: @unchecked Sendable {
         color: String?,
         size: Double?,
         canvasFrames: [CGRect] = [],
-        targetCanvasID: String? = nil
+        targetCanvasID: String? = nil,
+        name: String? = nil,
+        ownerPID: pid_t? = nil,
+        trackFace: Bool = false
     ) throws -> InkText {
         return try lock.withLock {
             let displayID = _activeDisplayID
             var state = statesByDisplay[displayID] ?? DisplayInkState()
             let anchor = try validatePoint(point)
             let bg = resolveText1Background(color: color, state: state)
+            let pinnedOwnerPID: pid_t? = (targetCanvasID == nil) ? ownerPID : nil
             let entry = InkText(
                 id: id,
                 anchor: anchor,
@@ -1044,7 +1231,10 @@ public final class InkLayer: @unchecked Sendable {
                 backgroundColor: bg.color,
                 explicitBackground: bg.explicit,
                 isStreaming: true,
-                targetCanvasID: targetCanvasID
+                targetCanvasID: targetCanvasID,
+                name: name,
+                ownerPID: pinnedOwnerPID,
+                trackFace: trackFace
             )
             let newBounds = entry.estimatedPictureBounds(in: pictureSize)
             let newCanvasIndex = canvasFrames.lastIndex { $0.contains(entry.anchor) }
@@ -1059,6 +1249,29 @@ public final class InkLayer: @unchecked Sendable {
                     sameScope = existingCanvasIndex == newCanvasIndex
                 }
                 guard sameScope else { return false }
+
+                let samePersistentKey: Bool = {
+                    guard let entryName = entry.name, let existingName = existing.name, entryName == existingName else {
+                        return false
+                    }
+                    if entry.targetCanvasID != nil {
+                        return true
+                    }
+                    return existing.ownerPID == entry.ownerPID
+                }()
+
+                if samePersistentKey {
+                    if !existing.isStreaming && !stashed.contains(where: { $0.id == existing.id }) {
+                        stashed.append(existing)
+                    }
+                    return true
+                }
+
+                // Never displace another persistent named pill via bounding-box overlap.
+                if existing.persistence == .persistent {
+                    return false
+                }
+
                 guard existing.estimatedPictureBounds(in: pictureSize).intersects(newBounds) else {
                     return false
                 }
@@ -1106,10 +1319,11 @@ public final class InkLayer: @unchecked Sendable {
         id: UUID,
         command cmd: InkCommand,
         canvasFrames: [CGRect] = [],
-        targetCanvasID: String? = nil
+        targetCanvasID: String? = nil,
+        ownerPID: pid_t? = nil
     ) throws -> String {
         guard cmd.tool == .text1 else {
-            return try execute(cmd, canvasFrames: canvasFrames, targetCanvasID: targetCanvasID)
+            return try execute(cmd, canvasFrames: canvasFrames, targetCanvasID: targetCanvasID, ownerPID: ownerPID)
         }
         if let speed = cmd.speed {
             _ = try InkPlayback.validateSpeed(speed)
@@ -1123,7 +1337,8 @@ public final class InkLayer: @unchecked Sendable {
                     state: &state,
                     canvasFrames: canvasFrames,
                     existingID: id,
-                    targetCanvasID: targetCanvasID
+                    targetCanvasID: targetCanvasID,
+                    ownerPID: ownerPID
                 )
                 stashedTextsByStreamingID[displayID]?.removeValue(forKey: id)
                 if stashedTextsByStreamingID[displayID]?.isEmpty == true {
@@ -1194,7 +1409,8 @@ public final class InkLayer: @unchecked Sendable {
         state: inout DisplayInkState,
         canvasFrames: [CGRect] = [],
         existingID: UUID? = nil,
-        targetCanvasID: String? = nil
+        targetCanvasID: String? = nil,
+        ownerPID: pid_t? = nil
     ) throws -> String {
         guard let txt = cmd.text, !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DesktopControlError.invalidText1Syntax
@@ -1209,7 +1425,30 @@ public final class InkLayer: @unchecked Sendable {
             anchor = CGPoint(x: pictureSize.width * 0.5, y: pictureSize.height * 0.85)
         }
         let bg = resolveText1Background(color: cmd.color, state: state)
-        let resolvedID = existingID ?? UUID()
+        let normalizedCanvas = targetCanvasID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let effectiveCanvas = (normalizedCanvas?.isEmpty == false) ? normalizedCanvas : nil
+        let pinnedOwnerPID: pid_t? = (effectiveCanvas == nil && (ownerPID ?? 0) > 0) ? ownerPID : nil
+        let normalizedName: String? = {
+            guard let trimmed = cmd.id?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !trimmed.isEmpty else {
+                return nil
+            }
+            return trimmed
+        }()
+
+        // For named persistent pills, upsert in-place by `(display, ownerPID, name)` or `(canvasID, name)`.
+        let reusedPersistentID: UUID? = {
+            guard existingID == nil, let name = normalizedName else { return nil }
+            return state.texts.first(where: { existing in
+                guard existing.name == name else { return false }
+                if let cid = effectiveCanvas {
+                    return existing.targetCanvasID == cid
+                }
+                return existing.targetCanvasID == nil && existing.ownerPID == pinnedOwnerPID
+            })?.id
+        }()
+
+        let resolvedID = existingID ?? reusedPersistentID ?? UUID()
         let entry = InkText(
             id: resolvedID,
             anchor: anchor,
@@ -1220,7 +1459,10 @@ public final class InkLayer: @unchecked Sendable {
             backgroundColor: bg.color,
             explicitBackground: bg.explicit,
             isStreaming: false,
-            targetCanvasID: targetCanvasID
+            targetCanvasID: effectiveCanvas,
+            name: normalizedName,
+            ownerPID: pinnedOwnerPID,
+            trackFace: cmd.trackFace
         )
         let newBounds = entry.estimatedPictureBounds(in: pictureSize)
         let newCanvasIndex = canvasFrames.lastIndex { $0.contains(entry.anchor) }
@@ -1234,6 +1476,19 @@ public final class InkLayer: @unchecked Sendable {
                 sameScope = existingCanvasIndex == newCanvasIndex
             }
             guard sameScope else { return false }
+
+            // Replace any prior entry with the exact same persistent identity `(scope, ownerPID, name)`.
+            if let entryName = entry.name, existing.name == entryName {
+                if entry.targetCanvasID != nil || existing.ownerPID == entry.ownerPID {
+                    return true
+                }
+            }
+
+            // Never delete other named persistent pills due to bounding-box overlap.
+            if existing.persistence == .persistent {
+                return false
+            }
+
             return existing.estimatedPictureBounds(in: pictureSize).intersects(newBounds)
         }
         if let existingIdx = state.texts.firstIndex(where: { $0.id == resolvedID }) {
@@ -1244,7 +1499,13 @@ public final class InkLayer: @unchecked Sendable {
         return "Rendered text1: \(txt)"
     }
 
-    private func handlePen(_ cmd: InkCommand, state: inout DisplayInkState, targetCanvasID: String? = nil) throws -> String {
+    private func handlePen(
+        _ cmd: InkCommand,
+        state: inout DisplayInkState,
+        targetCanvasID: String? = nil,
+        ownerPID: pid_t? = nil
+    ) throws -> String {
+        let pinnedOwnerPID: pid_t? = (targetCanvasID == nil && (ownerPID ?? 0) > 0) ? ownerPID : nil
         switch cmd.gesture {
         case .stroke:
             guard !cmd.points.isEmpty else { throw DesktopControlError.supplyAtLeastOneDrawingPoint }
@@ -1258,7 +1519,10 @@ public final class InkLayer: @unchecked Sendable {
                 points: cgPoints,
                 color: cmd.color,
                 lineWidth: width,
-                targetCanvasID: targetCanvasID
+                targetCanvasID: targetCanvasID,
+                anchorName: cmd.id,
+                trackFace: cmd.trackFace,
+                ownerPID: pinnedOwnerPID
             )
             state.strokes.append(stroke)
             if let last = cgPoints.last {
@@ -1282,7 +1546,10 @@ public final class InkLayer: @unchecked Sendable {
                 points: cgPoints,
                 color: cmd.color,
                 lineWidth: width,
-                targetCanvasID: targetCanvasID
+                targetCanvasID: targetCanvasID,
+                anchorName: cmd.id,
+                trackFace: cmd.trackFace,
+                ownerPID: pinnedOwnerPID
             )
             state.platterCursor = InkPlatterCursor(position: last, activeTool: cmd.tool)
             return "Ink \(cmd.tool.rawValue) down at (\(Int(first.x)),\(Int(first.y)))\(cgPoints.count > 1 ? " (\(cgPoints.count) pts)" : "")."

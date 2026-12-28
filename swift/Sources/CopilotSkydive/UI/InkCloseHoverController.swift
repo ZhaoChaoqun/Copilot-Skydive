@@ -347,7 +347,8 @@ public enum InkCloseHitTester {
         for label: FloatingLabel,
         displayBounds: CGRect,
         visibleBounds: CGRect? = nil,
-        platterLocalRects: [CGRect] = []
+        platterLocalRects: [CGRect] = [],
+        faceTrackingOffsets: [String: CGSize] = [:]
     ) -> CGRect {
         let visibleLocalRect: CGRect? = visibleBounds.map { vb in
             CGRect(
@@ -365,7 +366,11 @@ public enum InkCloseHitTester {
             topInset: 0,
             platterLocalRects: platterLocalRects
         )
-        return layout.estimatedRect.offsetBy(dx: displayBounds.minX, dy: displayBounds.minY)
+        let faceDelta: CGSize = label.resolvedFaceAnchorID.flatMap { faceTrackingOffsets[$0] } ?? .zero
+        return layout.estimatedRect.offsetBy(
+            dx: displayBounds.minX + faceDelta.width,
+            dy: displayBounds.minY + faceDelta.height
+        )
     }
 
     public static func closeButtonCenterCG(
@@ -431,7 +436,8 @@ public enum InkCloseHitTester {
         displayBounds: CGRect,
         visibleBounds: CGRect? = nil,
         platterLocalRects: [CGRect] = [],
-        activeTarget: InkCloseTarget? = nil
+        activeTarget: InkCloseTarget? = nil,
+        faceTrackingOffsets: [String: CGSize] = [:]
     ) -> InkCloseTarget? {
         // 0. If the user is moving onto an already-visible `×` button (`activeTarget.closeRect`),
         //    keep that target pinned first so a higher z-order stroke/dot can never steal the close click.
@@ -464,7 +470,8 @@ public enum InkCloseHitTester {
                 for: label,
                 displayBounds: displayBounds,
                 visibleBounds: visibleBounds,
-                platterLocalRects: effectivePlatterLocalRects
+                platterLocalRects: effectivePlatterLocalRects,
+                faceTrackingOffsets: faceTrackingOffsets
             )
             if bounds.insetBy(dx: -hoverSlop, dy: -hoverSlop).contains(cursorCGPoint) {
                 if let owner = enclosingPlatter(
@@ -538,18 +545,44 @@ public enum InkCloseHitTester {
         for candidate in candidates {
             switch candidate {
             case .ink(let cluster, let memberShapes, _):
-                if memberShapes.contains(where: { pointHitsShape(cursorCGPoint, shape: $0, slop: hoverSlop) }) {
+                if memberShapes.contains(where: { shape in
+                    let delta = shape.resolvedFaceAnchorID.flatMap { faceTrackingOffsets[$0] } ?? .zero
+                    let adjustedCursor = CGPoint(x: cursorCGPoint.x - delta.width, y: cursorCGPoint.y - delta.height)
+                    return pointHitsShape(adjustedCursor, shape: shape, slop: hoverSlop)
+                }) {
+                    let offsetMemberBounds: [CGRect] = memberShapes.map { shape in
+                        let delta = shape.resolvedFaceAnchorID.flatMap { faceTrackingOffsets[$0] } ?? .zero
+                        return shape.screenBounds.offsetBy(dx: delta.width, dy: delta.height)
+                    }
+                    let unionBounds = offsetMemberBounds.first.map { first in
+                        offsetMemberBounds.dropFirst().reduce(first) { $0.union($1) }
+                    } ?? cluster.bounds
                     return .inkCluster(
                         key: cluster.key,
                         shapeIDs: cluster.shapeIDs,
-                        bounds: cluster.bounds,
-                        strokeBounds: cluster.strokeBounds
+                        bounds: unionBounds,
+                        strokeBounds: offsetMemberBounds
                     )
                 }
 
             case .group(let key, let ids, let bounds, let memberShapes, _):
-                if memberShapes.contains(where: { pointHitsShape(cursorCGPoint, shape: $0, slop: hoverSlop) }) {
-                    return .shapeGroup(key: key, shapeIDs: ids, bounds: bounds)
+                if memberShapes.contains(where: { shape in
+                    let delta = shape.resolvedFaceAnchorID.flatMap { faceTrackingOffsets[$0] } ?? .zero
+                    let adjustedCursor = CGPoint(x: cursorCGPoint.x - delta.width, y: cursorCGPoint.y - delta.height)
+                    return pointHitsShape(adjustedCursor, shape: shape, slop: hoverSlop)
+                }) {
+                    let offsetMemberBounds: [CGRect] = memberShapes.map { shape in
+                        let delta = shape.resolvedFaceAnchorID.flatMap { faceTrackingOffsets[$0] } ?? .zero
+                        return shape.screenBounds.offsetBy(dx: delta.width, dy: delta.height)
+                    }
+                    let unionBounds = offsetMemberBounds.first.map { first in
+                        offsetMemberBounds.dropFirst().reduce(first) { $0.union($1) }
+                    } ?? bounds
+                    return .shapeGroup(
+                        key: key,
+                        shapeIDs: ids,
+                        bounds: unionBounds
+                    )
                 }
             }
         }
@@ -563,6 +596,9 @@ public enum InkCloseHitTester {
 private final class InkCloseHoverModel: ObservableObject {
     @Published var target: InkCloseTarget? = nil
     @Published var isHoveringButton: Bool = false
+    /// Display ID bound at the moment `target` was captured so switching from Display A to Display B
+    /// can never dismiss Display B's identically named annotation.
+    var targetDisplayID: CGDirectDisplayID = 0
 }
 
 /// Manages the lightweight 24×24pt interactive hover-close `×` panel (`InkClosePanel`),
@@ -580,6 +616,13 @@ internal final class InkCloseHoverController {
     private var hideTask: Task<Void, Never>? = nil
 
     internal var panelForTesting: NSPanel { panel }
+    internal var activeTargetForTesting: InkCloseTarget? { model.target }
+    internal var activeTargetDisplayIDForTesting: CGDirectDisplayID { model.targetDisplayID }
+
+    internal func setActiveTargetForTesting(_ target: InkCloseTarget?, displayID: CGDirectDisplayID? = nil) {
+        model.target = target
+        model.targetDisplayID = target == nil ? 0 : (displayID ?? state.activeCapturedDisplayID)
+    }
 
     internal init(state: AppState, geometry: CanvasGeometryModel, level: NSWindow.Level) {
         self.state = state
@@ -653,6 +696,30 @@ internal final class InkCloseHoverController {
         hideImmediately()
     }
 
+    private func isTargetStillLiveOnDesktop(_ target: InkCloseTarget, displayID: CGDirectDisplayID) -> Bool {
+        if displayID != 0 && state.activeCapturedDisplayID != 0 && displayID != state.activeCapturedDisplayID {
+            return false
+        }
+        let matchesDisplay: (CGDirectDisplayID?) -> Bool = { itemDisplayID in
+            guard displayID != 0, let itemDisplayID, itemDisplayID != 0 else { return true }
+            return itemDisplayID == displayID
+        }
+        let shapes = state.visibleDesktopShapes.filter { matchesDisplay($0.displayID) }
+        let labels = state.visibleDesktopLabels.filter { matchesDisplay($0.displayID) }
+        let platters = state.visibleDesktopPlatters.filter { matchesDisplay($0.displayID) }
+        switch target {
+        case .label(let id, _):
+            return labels.contains(where: { $0.id == id })
+        case .platter(let id, _):
+            return platters.contains(where: { $0.id == id })
+        case .inkCluster(let key, _, _, _):
+            return InkCloseHitTester.inkClusters(from: shapes).contains(where: { $0.key == key })
+        case .shapeGroup(let key, let ids, _):
+            let idSet = Set(ids)
+            return shapes.contains(where: { idSet.contains($0.id) || InkCloseHitTester.clusterKey(for: $0) == key })
+        }
+    }
+
     internal func syncMonitor() {
         let hasTargets = isShown && (
             !state.visibleDesktopShapes.isEmpty
@@ -661,6 +728,11 @@ internal final class InkCloseHoverController {
         )
         if hasTargets {
             startMonitorIfNeeded()
+            // Re-validate active hover target immediately on overlay or display mutations
+            // so a removed or other-display item's stale `×` button never lingers.
+            if let active = model.target, !isTargetStillLiveOnDesktop(active, displayID: model.targetDisplayID) {
+                hideImmediately()
+            }
         } else {
             stopMonitor()
             hideImmediately()
@@ -680,6 +752,7 @@ internal final class InkCloseHoverController {
         hideTask = nil
         model.isHoveringButton = false
         model.target = nil
+        model.targetDisplayID = 0
         if panel.isVisible {
             panel.orderOut(nil)
             panel.alphaValue = 1.0
@@ -688,12 +761,27 @@ internal final class InkCloseHoverController {
     }
 
     internal func dismiss(_ target: InkCloseTarget) {
+        let currentDisplayID = state.activeCapturedDisplayID
+        guard let liveTarget = model.target,
+              liveTarget == target,
+              (currentDisplayID == 0 || (model.targetDisplayID != 0 && model.targetDisplayID == currentDisplayID)),
+              isTargetStillLiveOnDesktop(target, displayID: model.targetDisplayID) else {
+            hideImmediately()
+            return
+        }
+        let effectiveDisplayID = model.targetDisplayID
         switch target {
         case .inkCluster(_, let ids, _, _), .shapeGroup(_, let ids, _):
             let uuidSet = Set(ids)
             let canonicalIDs = Set(
                 state.drawnShapes
-                    .filter { uuidSet.contains($0.id) }
+                    .filter { shape in
+                        guard uuidSet.contains(shape.id), shape.canvasID == nil else { return false }
+                        if effectiveDisplayID != 0, let sd = shape.displayID, sd != 0, sd != effectiveDisplayID {
+                            return false
+                        }
+                        return true
+                    }
                     .map { shape -> String in
                         if let sid = shape.shapeID?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
                             return sid
@@ -703,20 +791,32 @@ internal final class InkCloseHoverController {
             )
             state.removeShapes(ids: uuidSet)
             if !canonicalIDs.isEmpty {
-                state.onShapeGroupDismissed?(canonicalIDs)
+                if let scoped = state.onShapeGroupDismissedOnDisplay {
+                    scoped(canonicalIDs, effectiveDisplayID)
+                } else {
+                    state.onShapeGroupDismissed?(canonicalIDs)
+                }
             }
         case .label(let id, _):
-            _ = state.removeFloatingLabel(id: id)
-            state.onFloatingLabelDismissed?(id)
+            _ = state.removeFloatingLabel(id: id, desktopOnly: true, displayID: effectiveDisplayID)
+            if let scoped = state.onFloatingLabelDismissedOnDisplay {
+                scoped(id, effectiveDisplayID)
+            } else {
+                state.onFloatingLabelDismissed?(id)
+            }
         case .platter(let id, _):
-            let primaryHeight = geometry.primaryScreenHeight
-            let desktopCG = CGRect(
-                x: geometry.panelFrame.minX,
-                y: primaryHeight - geometry.panelFrame.maxY,
-                width: geometry.panelFrame.width,
-                height: geometry.panelFrame.height
-            )
-            _ = state.removeGlassPlatter(id: id, desktopBounds: desktopCG)
+            if let scoped = state.onGlassPlatterDismissedOnDisplay {
+                scoped(id, effectiveDisplayID)
+            } else {
+                let primaryHeight = geometry.primaryScreenHeight
+                let desktopCG = CGRect(
+                    x: geometry.panelFrame.minX,
+                    y: primaryHeight - geometry.panelFrame.maxY,
+                    width: geometry.panelFrame.width,
+                    height: geometry.panelFrame.height
+                )
+                _ = state.removeGlassPlatter(id: id, desktopBounds: desktopCG)
+            }
         }
         hideImmediately()
     }
@@ -787,11 +887,13 @@ internal final class InkCloseHoverController {
             displayBounds: screenBoundsCG,
             visibleBounds: visibleBoundsCG,
             platterLocalRects: platterLocalRects,
-            activeTarget: panel.isVisible ? model.target : nil
+            activeTarget: panel.isVisible ? model.target : nil,
+            faceTrackingOffsets: state.faceTrackingOffsets
         ) {
             hideTask?.cancel()
             hideTask = nil
             model.target = hit
+            model.targetDisplayID = state.activeCapturedDisplayID
             let centerCG = InkCloseHitTester.closeButtonCenterCG(
                 for: hit.bounds,
                 displayBounds: screenBoundsCG,
@@ -847,6 +949,7 @@ internal final class InkCloseHoverController {
                     self.panel.orderOut(nil)
                     self.panel.alphaValue = 1.0
                     self.model.target = nil
+                    self.model.targetDisplayID = 0
                     self.syncOwnAuxiliaryWindow()
                 }
             })

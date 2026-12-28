@@ -304,6 +304,20 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
     public var isStreaming: Bool
     /// Origin layer (`.drawing` for vector `label` drawings, `.ink` for `ink text1` overlays).
     public var source: FloatingLabelSource
+    /// Optional explicit persistent name for named `ink text1 ... id <name>` pills (`nil` for unnamed turn replies).
+    public var persistentName: String?
+    /// `true` when opted into live 30fps Apple Vision face tracking (`track=face`).
+    public var trackFace: Bool
+    /// Optional shared face-tracking anchor identifier (defaults to `id` when `trackFace == true`).
+    public var faceAnchorID: String?
+
+    public var resolvedFaceAnchorID: String? {
+        guard trackFace else { return nil }
+        if let custom = faceAnchorID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !custom.isEmpty {
+            return custom
+        }
+        return id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
 
     public var semanticKey: FloatingLabelSemanticKey {
         FloatingLabelSemanticKey(
@@ -329,7 +343,10 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
         attachedAppPID: pid_t? = nil,
         displayID: CGDirectDisplayID? = nil,
         isStreaming: Bool = false,
-        source: FloatingLabelSource = .drawing
+        source: FloatingLabelSource = .drawing,
+        persistentName: String? = nil,
+        trackFace: Bool = false,
+        faceAnchorID: String? = nil
     ) {
         self.id = id
         self.text = text
@@ -352,11 +369,17 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
         self.displayID = (displayID ?? 0) != 0 ? displayID : nil
         self.isStreaming = isStreaming
         self.source = source
+        let trimmedName = persistentName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.persistentName = (trimmedName?.isEmpty == false) ? trimmedName : nil
+        self.trackFace = trackFace
+        let trimmedAnchor = faceAnchorID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.faceAnchorID = (trimmedAnchor?.isEmpty == false) ? trimmedAnchor : nil
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, text, x, y, color, fontSize, fontStyle, fontName, emphasized
         case backing, backgroundColor, anchorTopLeft, canvasID, attachedAppPID, displayID, isStreaming, source
+        case persistentName, trackFace, faceAnchorID
     }
 
     public init(from decoder: Decoder) throws {
@@ -378,7 +401,10 @@ public struct FloatingLabel: Identifiable, Equatable, Codable, Sendable {
             attachedAppPID: try c.decodeIfPresent(pid_t.self, forKey: .attachedAppPID),
             displayID: try c.decodeIfPresent(CGDirectDisplayID.self, forKey: .displayID),
             isStreaming: try c.decodeIfPresent(Bool.self, forKey: .isStreaming) ?? false,
-            source: try c.decodeIfPresent(FloatingLabelSource.self, forKey: .source) ?? .drawing
+            source: try c.decodeIfPresent(FloatingLabelSource.self, forKey: .source) ?? .drawing,
+            persistentName: try c.decodeIfPresent(String.self, forKey: .persistentName),
+            trackFace: try c.decodeIfPresent(Bool.self, forKey: .trackFace) ?? false,
+            faceAnchorID: try c.decodeIfPresent(String.self, forKey: .faceAnchorID)
         )
     }
 }
@@ -570,9 +596,24 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
     public var attachedAppPID: pid_t?
     /// Optional CoreGraphics display ID (`nil` = untagged / primary display).
     public var displayID: CGDirectDisplayID?
+    /// `true` when opted into live 30fps Apple Vision face tracking (`track=face`).
+    public var trackFace: Bool
+    /// Optional shared face-tracking anchor identifier (defaults to `shapeID` when `trackFace == true`).
+    public var faceAnchorID: String?
     public let durationSeconds: Double?
     public let animationDelay: Double
     public let createdAt: Date
+
+    public var resolvedFaceAnchorID: String? {
+        guard trackFace else { return nil }
+        if let custom = faceAnchorID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !custom.isEmpty {
+            return custom
+        }
+        if let sid = shapeID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !sid.isEmpty {
+            return sid
+        }
+        return id.uuidString.lowercased()
+    }
 
     public init(
         id: UUID = UUID(),
@@ -600,7 +641,9 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
         durationSeconds: Double? = nil,
         animationDelay: Double = 0.0,
         createdAt: Date = Date(),
-        displayID: CGDirectDisplayID? = nil
+        displayID: CGDirectDisplayID? = nil,
+        trackFace: Bool = false,
+        faceAnchorID: String? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -628,9 +671,53 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
         self.canvasID = (trimmedCanvas?.isEmpty == false) ? trimmedCanvas : nil
         self.attachedAppPID = (attachedAppPID ?? 0) > 0 ? attachedAppPID : nil
         self.displayID = (displayID ?? 0) != 0 ? displayID : nil
+        self.trackFace = trackFace
+        let trimmedAnchor = faceAnchorID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.faceAnchorID = (trimmedAnchor?.isEmpty == false) ? trimmedAnchor : nil
         self.durationSeconds = durationSeconds
         self.animationDelay = max(0.0, animationDelay)
         self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, color, fillColor, hasStroke, lineWidth, fillOpacity
+        case center, radius, rect, startPoint, endPoint, points, startAngle, endAngle
+        case closed, smooth, label, group, shapeID, canvasID, attachedAppPID, displayID
+        case trackFace, faceAnchorID, durationSeconds, animationDelay, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID(),
+            kind: try c.decode(DrawnShapeKind.self, forKey: .kind),
+            color: try c.decodeIfPresent(DrawnShapeColor.self, forKey: .color) ?? .defaultCyan,
+            fillColor: try c.decodeIfPresent(DrawnShapeColor.self, forKey: .fillColor),
+            hasStroke: try c.decodeIfPresent(Bool.self, forKey: .hasStroke) ?? true,
+            lineWidth: try c.decodeIfPresent(CGFloat.self, forKey: .lineWidth) ?? 4.0,
+            fillOpacity: try c.decodeIfPresent(Double.self, forKey: .fillOpacity) ?? 0.10,
+            center: try c.decodeIfPresent(CGPoint.self, forKey: .center),
+            radius: try c.decodeIfPresent(CGFloat.self, forKey: .radius),
+            rect: try c.decodeIfPresent(CGRect.self, forKey: .rect),
+            startPoint: try c.decodeIfPresent(CGPoint.self, forKey: .startPoint),
+            endPoint: try c.decodeIfPresent(CGPoint.self, forKey: .endPoint),
+            points: try c.decodeIfPresent([CGPoint].self, forKey: .points),
+            startAngle: try c.decodeIfPresent(Double.self, forKey: .startAngle),
+            endAngle: try c.decodeIfPresent(Double.self, forKey: .endAngle),
+            closed: try c.decodeIfPresent(Bool.self, forKey: .closed) ?? false,
+            smooth: try c.decodeIfPresent(Bool.self, forKey: .smooth) ?? true,
+            label: try c.decodeIfPresent(String.self, forKey: .label) ?? "",
+            group: try c.decodeIfPresent(String.self, forKey: .group),
+            shapeID: try c.decodeIfPresent(String.self, forKey: .shapeID),
+            canvasID: try c.decodeIfPresent(String.self, forKey: .canvasID),
+            attachedAppPID: try c.decodeIfPresent(pid_t.self, forKey: .attachedAppPID),
+            durationSeconds: try c.decodeIfPresent(Double.self, forKey: .durationSeconds),
+            animationDelay: try c.decodeIfPresent(Double.self, forKey: .animationDelay) ?? 0.0,
+            createdAt: try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date(),
+            displayID: try c.decodeIfPresent(CGDirectDisplayID.self, forKey: .displayID),
+            trackFace: try c.decodeIfPresent(Bool.self, forKey: .trackFace) ?? false,
+            faceAnchorID: try c.decodeIfPresent(String.self, forKey: .faceAnchorID)
+        )
     }
 
     public func matchesIdentifier(_ identifier: String) -> Bool {
@@ -676,7 +763,9 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
             durationSeconds: durationSeconds,
             animationDelay: animationDelay,
             createdAt: createdAt,
-            displayID: displayID
+            displayID: displayID,
+            trackFace: trackFace,
+            faceAnchorID: faceAnchorID
         )
     }
 
@@ -707,7 +796,9 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
             durationSeconds: durationSeconds,
             animationDelay: animationDelay,
             createdAt: createdAt,
-            displayID: displayID
+            displayID: displayID,
+            trackFace: trackFace,
+            faceAnchorID: faceAnchorID
         )
     }
 
@@ -738,7 +829,9 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
             durationSeconds: durationSeconds,
             animationDelay: animationDelay ?? self.animationDelay,
             createdAt: createdAt,
-            displayID: displayID
+            displayID: displayID,
+            trackFace: trackFace,
+            faceAnchorID: faceAnchorID
         )
     }
 
@@ -790,6 +883,8 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
             && canvasID == other.canvasID
             && attachedAppPID == other.attachedAppPID
             && displayID == other.displayID
+            && trackFace == other.trackFace
+            && faceAnchorID == other.faceAnchorID
             && durationSeconds == other.durationSeconds
     }
 
@@ -822,7 +917,9 @@ public struct DrawnShape: Identifiable, Equatable, Codable, Sendable {
             durationSeconds: durationSeconds,
             animationDelay: 0.0,
             createdAt: existing.createdAt,
-            displayID: displayID
+            displayID: displayID,
+            trackFace: trackFace,
+            faceAnchorID: faceAnchorID
         )
     }
 

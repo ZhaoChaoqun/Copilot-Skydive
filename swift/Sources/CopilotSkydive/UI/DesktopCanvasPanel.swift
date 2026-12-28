@@ -129,7 +129,22 @@ public final class DesktopCanvasPanelController {
     }
 
     internal func dismissInkCloseTargetForTesting(_ target: InkCloseTarget) {
+        if !isShown && inkCloseController.activeTargetForTesting == nil {
+            inkCloseController.setActiveTargetForTesting(target, displayID: state.activeCapturedDisplayID)
+        }
         inkCloseController.dismiss(target)
+    }
+
+    internal var activeInkCloseTargetForTesting: InkCloseTarget? {
+        inkCloseController.activeTargetForTesting
+    }
+
+    internal func setInkCloseTargetForTesting(_ target: InkCloseTarget?, displayID: CGDirectDisplayID? = nil) {
+        inkCloseController.setActiveTargetForTesting(target, displayID: displayID)
+    }
+
+    internal func syncInkCloseMonitorForTesting() {
+        inkCloseController.syncMonitor()
     }
 
     private static var canvasLevel: NSWindow.Level {
