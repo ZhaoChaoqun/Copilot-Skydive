@@ -252,6 +252,9 @@ public protocol RealtimeTransport: Sendable {
     /// Immediately disconnects the voice transcription WebSocket (if active) without disconnecting
     /// or resetting the Responses reasoning transport or conversation history.
     func stopVoiceTranscription() async
+    /// Clears any in-progress local VAD / tentative continuation buffer and uncommitted server audio
+    /// (for example when muting mid-utterance) without tearing down the transcription WebSocket.
+    func clearVoiceAudioBuffer() async
     /// Compacts committed history at the end of a user turn, after all continuations.
     func compactAfterCompletedTurn() async
     /// Resets conversation history and server response chain state (optional; no-op for stateless mocks).
@@ -348,6 +351,7 @@ public extension RealtimeTransport {
     nonisolated func abortPromotedSpeculativeAdoption(responseGeneration: UInt64) {}
     func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async {}
     func stopVoiceTranscription() async {}
+    func clearVoiceAudioBuffer() async {}
     func compactAfterCompletedTurn() async {}
     func resetConversation(rotateCacheKey: Bool) async {}
 

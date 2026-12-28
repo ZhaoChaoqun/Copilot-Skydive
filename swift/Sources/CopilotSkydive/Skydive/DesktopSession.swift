@@ -344,6 +344,7 @@ public final class DesktopSession {
     }
 
     private var voiceHolds: [String: Task<Void, Never>] = [:]
+    internal var activeVoiceHoldCountForTesting: Int { voiceHolds.count }
     private var pendingPartialBrakes: [PendingPartialBrake] = []
     private var hasAnonymousPartialBrake = false
     private var holdFocusBaseline: FocusSnapshot?
@@ -370,7 +371,11 @@ public final class DesktopSession {
     private var cursorSpeedCancellable: AnyCancellable?
     private var screenParametersCancellable: AnyCancellable?
 
-    private var pcmForwardingContinuation: AsyncStream<(UInt64, Data)>.Continuation?
+    private enum VoiceAudioForwardItem: Sendable {
+        case pcm(UInt64, Data)
+        case clearBuffer
+    }
+    private var pcmForwardingContinuation: AsyncStream<VoiceAudioForwardItem>.Continuation?
     private var pcmForwardingTask: Task<Void, Never>?
     private var activeTurnTask: Task<Void, Never>?
     private var activeTurnTaskID: UInt64 = 0
@@ -1044,13 +1049,18 @@ public final class DesktopSession {
         let transport = self.realtime
         self.pcmForwardingContinuation?.finish()
         self.pcmForwardingTask?.cancel()
-        let (pcmStream, pcmContinuation) = AsyncStream<(UInt64, Data)>.makeStream()
+        let (pcmStream, pcmContinuation) = AsyncStream<VoiceAudioForwardItem>.makeStream()
         self.pcmForwardingContinuation = pcmContinuation
         self.pcmForwardingTask = Task(priority: .userInitiated) {
-            for await (generation, data) in pcmStream {
+            for await item in pcmStream {
                 guard !Task.isCancelled else { break }
-                guard forwardingGate.isEnabled(for: generation) else { continue }
-                await transport.appendAudioPCM16(data)
+                switch item {
+                case .pcm(let generation, let data):
+                    guard forwardingGate.isEnabled(for: generation) else { continue }
+                    await transport.appendAudioPCM16(data)
+                case .clearBuffer:
+                    await transport.clearVoiceAudioBuffer()
+                }
             }
         }
         self.audio.onPCMChunk = { data in
@@ -1058,7 +1068,7 @@ public final class DesktopSession {
             guard let generation = forwardingGate.activeGenerationIfEnabled() else {
                 return
             }
-            pcmContinuation.yield((generation, data))
+            pcmContinuation.yield(.pcm(generation, data))
         }
     }
 
@@ -1744,6 +1754,14 @@ public final class DesktopSession {
             cancelSpeculativePromotionInFlight()
             clearDeferredPreemptedVoiceState(clearBuffer: !hasActiveTurn)
             activeVoiceTelemetryUtteranceID = nil
+            if let pcmContinuation = pcmForwardingContinuation {
+                pcmContinuation.yield(.clearBuffer)
+            } else {
+                let transport = realtime
+                Task {
+                    await transport.clearVoiceAudioBuffer()
+                }
+            }
             if !hasActiveTurn {
                 clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: true)
             }

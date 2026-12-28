@@ -728,7 +728,10 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             metrics: SpeechUtteranceMetrics?,
             shadowSnapshot: PartialASRShadowSnapshot?,
             telemetryUtteranceID: String? = nil,
-            commitReason: String? = nil
+            commitReason: String? = nil,
+            preallocatedToken: UUID? = nil,
+            preallocatedUtteranceID: String? = nil,
+            isTentative: Bool = false
         )
         case clear
     }
@@ -742,11 +745,107 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
     private struct PendingCommitSlot {
         let token: UUID
+        let commitSequence: UInt64
         var commit: PendingASRCommit
         let context: CommittedTurnContext
         var deadlineTask: Task<Void, Never>?
 
         var boundItemID: String? { commit.itemID }
+    }
+
+    private struct ContinuationUtteranceChain: Sendable {
+        enum Phase: Sendable, Equatable {
+            case tentativeGuarded
+            case speakingNextSegment
+            case promotingAfterNoiseClear
+            case finalized(speechStoppedEmitted: Bool)
+        }
+
+        enum SegmentResolution: Sendable {
+            case pending(slotToken: UUID, utteranceID: String, metrics: SpeechUtteranceMetrics?)
+            case ready(itemID: String, utteranceID: String, transcript: String, metrics: SpeechUtteranceMetrics?)
+            case timedOut(utteranceID: String, itemID: String?, connectionGeneration: UInt64, elapsedMs: Double)
+            case failed(code: String?, message: String, itemID: String?)
+
+            var slotToken: UUID? {
+                if case .pending(let token, _, _) = self { return token }
+                return nil
+            }
+
+            var isPending: Bool {
+                if case .pending = self { return true }
+                return false
+            }
+
+            var utteranceID: String? {
+                switch self {
+                case .pending(_, let uid, _), .ready(_, let uid, _, _), .timedOut(let uid, _, _, _):
+                    return uid
+                case .failed:
+                    return nil
+                }
+            }
+
+            var metrics: SpeechUtteranceMetrics? {
+                switch self {
+                case .pending(_, _, let m), .ready(_, _, _, let m):
+                    return m
+                case .timedOut, .failed:
+                    return nil
+                }
+            }
+        }
+
+        let id: UUID
+        let telemetryUtteranceID: String?
+        var connectionGeneration: UInt64
+        var phase: Phase
+        var segments: [SegmentResolution]
+        var latestTentativeCommittedAt: TimeInterval?
+        var latestTentativePreCommitSnapshot: PartialASRShadowSnapshot?
+        var latestTentativeUtteranceID: String?
+        var latestTentativeMetrics: SpeechUtteranceMetrics?
+        var stoppedUtteranceID: String?
+        var terminalEmitted: Bool = false
+
+        var isActiveCapture: Bool {
+            switch phase {
+            case .tentativeGuarded, .speakingNextSegment: return true
+            case .promotingAfterNoiseClear, .finalized: return false
+            }
+        }
+
+        var speechStoppedEmitted: Bool {
+            if case .finalized(let emitted) = phase { return emitted }
+            return false
+        }
+
+        var allSegmentsResolved: Bool {
+            !segments.contains(where: \.isPending)
+        }
+
+        var allSegmentsReady: Bool {
+            !segments.isEmpty && segments.allSatisfy {
+                if case .ready = $0 { return true }
+                return false
+            }
+        }
+
+        var pendingSlotTokens: [UUID] {
+            segments.compactMap(\.slotToken)
+        }
+
+        func contains(slotToken: UUID) -> Bool {
+            segments.contains { $0.slotToken == slotToken }
+        }
+
+        mutating func resolve(slotToken: UUID, with resolution: SegmentResolution) -> Bool {
+            guard let idx = segments.firstIndex(where: { $0.slotToken == slotToken }) else {
+                return false
+            }
+            segments[idx] = resolution
+            return true
+        }
     }
 
     private struct TimedOutCommitRecord: Sendable {
@@ -934,6 +1033,15 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private var committedItemIDs: [String] = []
     private var recentlyFinishedItemIDs: [String] = []
     private var pendingCommitSlots: [PendingCommitSlot] = []
+    private var continuationChains: [ContinuationUtteranceChain] = []
+    private var suppressedItemIDs: Set<String> = []
+    private var suppressedItemIDOrder: [String] = []
+    private var nextCommitSequence: UInt64 = 0
+    private var oldestUnacknowledgedSuppressedCommit: (generation: UInt64, sequence: UInt64)?
+    private var inFlightOutboundVADSendCount = 0
+    private var turnOperationGeneration: UInt64 = 0
+    private var audioBufferClearEpoch: UInt64 = 0
+    private var flushTurnWaiters: [CheckedContinuation<Void, Never>] = []
     private var timedOutCommitRecords: [TimedOutCommitRecord] = []
     private var timedOutItemIDs: Set<String> = []
     private var timedOutItemIDOrder: [String] = []
@@ -1072,7 +1180,81 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
            let envShadowEnabled = envConfig.smartTurnShadowProbesEnabledOverride {
             resolved.smartTurnShadowProbesEnabled = envShadowEnabled
         }
+        if resolved.smartTurnTentativeCommitMs == HybridVoiceActivityDetector.Configuration.defaultSmartTurnTentativeCommitMs,
+           let envTentativeMs = envConfig.smartTurnTentativeCommitMsOverride {
+            resolved.smartTurnTentativeCommitMs = envTentativeMs
+        }
         return resolved
+    }
+
+    /// Joins consecutive speech segments from a tentative-commit continuation chain,
+    /// inserting a single ASCII space between space-delimited scripts (e.g. Latin/digits)
+    /// while joining CJK / kana scripts without spurious spaces.
+    public static func joinContinuationSegments(_ segments: [String]) -> String {
+        let nonEmpty = segments
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard var result = nonEmpty.first else { return "" }
+        for segment in nonEmpty.dropFirst() {
+            if let prevLast = result.unicodeScalars.last,
+               let nextFirst = segment.unicodeScalars.first,
+               !isNoSpaceJoinScalar(prevLast),
+               !isNoSpaceJoinScalar(nextFirst),
+               !isLeadingNoSpacePunctuation(nextFirst) {
+                result.append(" ")
+            }
+            result.append(segment)
+        }
+        return result
+    }
+
+    /// Combines per-segment acoustic metrics across a multi-segment continuation utterance
+    /// (`peakRMS = max`, `speechDurationMs = sum`, `frameCount = sum`, weighted `meanRMS`).
+    public static func mergeUtteranceMetrics(_ list: [SpeechUtteranceMetrics]) -> SpeechUtteranceMetrics? {
+        guard let first = list.first else { return nil }
+        guard list.count > 1 else { return first }
+        var peakRMS = first.peakRMS
+        var totalDurationMs = first.speechDurationMs
+        var totalFrames = first.frameCount
+        var weightedRMSSum = first.meanRMS * Double(max(0, first.frameCount))
+        for item in list.dropFirst() {
+            peakRMS = max(peakRMS, item.peakRMS)
+            totalDurationMs += item.speechDurationMs
+            totalFrames += item.frameCount
+            weightedRMSSum += item.meanRMS * Double(max(0, item.frameCount))
+        }
+        let meanRMS = totalFrames > 0 ? (weightedRMSSum / Double(totalFrames)) : 0.0
+        return SpeechUtteranceMetrics(
+            peakRMS: peakRMS,
+            meanRMS: meanRMS,
+            speechDurationMs: totalDurationMs,
+            frameCount: totalFrames
+        )
+    }
+
+    private static func isNoSpaceJoinScalar(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x3000...0x303F,   // CJK Symbols and Punctuation
+             0x3040...0x30FF,   // Hiragana & Katakana
+             0x3400...0x4DBF,   // CJK Unified Ideographs Extension A
+             0x4E00...0x9FFF,   // CJK Unified Ideographs
+             0xF900...0xFAFF,   // CJK Compatibility Ideographs
+             0xFF01...0xFF60,   // Fullwidth Forms & CJK Punctuation
+             0xFF66...0xFF9F,   // Halfwidth Katakana
+             0x20000...0x2FA1F: // CJK Extensions B..F & Compatibility Supplement
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isLeadingNoSpacePunctuation(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar {
+        case ".", ",", "!", "?", ";", ":", ")", "]", "}":
+            return true
+        default:
+            return false
+        }
     }
 
     // MARK: - Pure Static Builders
@@ -1263,8 +1445,20 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     }
 
     private func discardPendingActions(reason: SpeechDiscardReason) {
-        for case .commit(_, _, let uid, _) in pendingActions {
-            notifySpeechDiscarded(uid, reason: reason)
+        var notifiedUIDs = Set<String>()
+        for case .commit(_, _, let uid, _, let preallocatedToken, _, _) in pendingActions {
+            if let token = preallocatedToken,
+               let idx = continuationChains.firstIndex(where: { $0.contains(slotToken: token) }) {
+                let removed = continuationChains.remove(at: idx)
+                for priorToken in removed.pendingSlotTokens where priorToken != token {
+                    quarantinePendingCommitSlot(token: priorToken)
+                }
+                if let chainUID = removed.telemetryUtteranceID, notifiedUIDs.insert(chainUID).inserted {
+                    notifySpeechDiscarded(chainUID, reason: reason)
+                }
+            } else if let uid, notifiedUIDs.insert(uid).inserted {
+                notifySpeechDiscarded(uid, reason: reason)
+            }
         }
         pendingActions.removeAll()
     }
@@ -1296,6 +1490,14 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
     public func pendingASRCommits() -> [PendingASRCommit] {
         pendingCommitSlots.map(\.commit)
+    }
+
+    internal func hasActiveContinuationStateForTesting() -> Bool {
+        !continuationChains.isEmpty
+    }
+
+    internal func isVADTentativeCommitActiveForTesting() -> Bool {
+        vad.isTentativeCommitActive
     }
 
     public func timedOutASRCommitCount() -> Int {
@@ -1506,6 +1708,63 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
     // MARK: - Audio Streaming & Commits
 
+    private func wakeFlushTurnWaiters() {
+        guard !flushTurnWaiters.isEmpty else { return }
+        let waiters = flushTurnWaiters
+        flushTurnWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    private func resetTurnOperationGateForNewGeneration() {
+        turnOperationGeneration &+= 1
+        inFlightOutboundVADSendCount = 0
+        wakeFlushTurnWaiters()
+    }
+
+    /// Marks an outbound VAD send (`sendAudioAppend` + `sendCommit`) as in-flight so manual
+    /// `flushTurnIfSpeaking()` / `commitAudioBuffer()` waits for it to finish before mutating VAD,
+    /// without blocking overlapping `appendAudioPCM16` actor reentrancy or inbound server events.
+    private func beginInFlightOutboundVADSend() -> UInt64 {
+        let gen = turnOperationGeneration
+        inFlightOutboundVADSendCount += 1
+        return gen
+    }
+
+    private func endInFlightOutboundVADSend(generation gen: UInt64) {
+        guard turnOperationGeneration == gen else { return }
+        inFlightOutboundVADSendCount = max(0, inFlightOutboundVADSendCount - 1)
+        if inFlightOutboundVADSendCount == 0 {
+            wakeFlushTurnWaiters()
+            isolateTaintedGenerationIntoDormancyIfSafe()
+        }
+    }
+
+    /// Waits for in-flight outbound VAD sends to drain while snapshotting
+    /// `(connectionGeneration, audioBufferClearEpoch, turnOperationGeneration)` before suspension.
+    /// Returns `false` if any epoch changed during suspension so stale flush/commit waiters abort cleanly.
+    private func waitForInFlightOutboundVADSends() async -> Bool {
+        let startConnectionGen = connectionGeneration
+        let startClearEpoch = audioBufferClearEpoch
+        let startTurnOpGen = turnOperationGeneration
+        while inFlightOutboundVADSendCount > 0 {
+            await withCheckedContinuation { continuation in
+                flushTurnWaiters.append(continuation)
+            }
+            if connectionGeneration != startConnectionGen
+                || audioBufferClearEpoch != startClearEpoch
+                || turnOperationGeneration != startTurnOpGen
+                || explicitlyDisconnected {
+                return false
+            }
+        }
+        return connectionGeneration == startConnectionGen
+            && audioBufferClearEpoch == startClearEpoch
+            && turnOperationGeneration == startTurnOpGen
+            && !explicitlyDisconnected
+    }
+
     /// Streams 24 kHz mono PCM16 audio chunks.
     /// - When `.ready`: runs local VAD / streams directly.
     /// - When `.dormant`: runs local VAD with rolling `preRollBuffer`; stays dormant on silence
@@ -1516,7 +1775,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         guard !pcmData.isEmpty, !explicitlyDisconnected else { return }
 
         if handshakeState == .ready && !isFlushingPending {
-            await processReadyAudioChunk(pcmData)
+            await processReadyAudioChunkUnlocked(pcmData)
             return
         }
 
@@ -1538,9 +1797,44 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     /// Used in `.manualCommit` mode or when forcing an early commit.
     public func commitAudioBuffer() async throws {
         guard !explicitlyDisconnected else { throw AzureTranscriptionError.notConnected }
+        if inFlightOutboundVADSendCount > 0 {
+            guard await waitForInFlightOutboundVADSends() else { return }
+        }
+        try await commitAudioBufferUnlocked()
+    }
+
+    private func commitAudioBufferUnlocked() async throws {
+        guard !explicitlyDisconnected else { throw AzureTranscriptionError.notConnected }
 
         if handshakeState == .ready && !isFlushingPending {
             let now = nowProvider()
+            if configuration.turnDetectionMode == .clientEnergyVAD,
+               vad.isSpeaking,
+               vad.isTentativeCommitActive,
+               let activeIdx = activeContinuationChainIndex() {
+                let measuredMs = vad.trailingSilenceMs
+                let metrics = vad.currentUtteranceMetrics
+                if let manualShadowTelemetry = vad.takeShadowTelemetry(didResume: false) {
+                    logSmartTurnShadowTelemetry(
+                        manualShadowTelemetry,
+                        outcome: "manual_commit",
+                        telemetryUtteranceID: continuationChains[activeIdx].telemetryUtteranceID
+                    )
+                }
+                vad.reset()
+                activeShadow.reset()
+                activeTelemetryUtteranceID = nil
+                promoteChain(
+                    at: activeIdx,
+                    endpointLatencyMs: measuredMs,
+                    fallbackMetrics: metrics,
+                    smartTurnProbe: nil,
+                    promotionReason: "manual_commit",
+                    now: now
+                )
+                resetIdleDormancyTimer()
+                return
+            }
             let stopInfo: (Double, SpeechUtteranceMetrics?)?
             var manualShadowTelemetry: HybridVoiceActivityDetector.SmartTurnShadowTelemetry? = nil
             if configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
@@ -1564,6 +1858,20 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     outcome: "manual_commit",
                     telemetryUtteranceID: committedTelemetryUID
                 )
+            }
+            if let activeIdx = activeContinuationChainIndex() {
+                try await commitFinalSegmentIntoActiveChain(
+                    at: activeIdx,
+                    metrics: stopInfo?.1,
+                    preCommitSnapshot: preCommitSnapshot,
+                    preferredItemID: shadowItemID,
+                    telemetryUtteranceID: committedTelemetryUID,
+                    commitReason: "manual",
+                    endpointLatencyMs: stopInfo?.0,
+                    smartTurnProbe: nil
+                )
+                resetIdleDormancyTimer()
+                return
             }
             let utteranceID = try await sendCommit(
                 metrics: stopInfo?.1,
@@ -1645,14 +1953,30 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         throw AzureTranscriptionError.notConnected
     }
 
-    /// Clears any uncommitted audio on the server (`{"type": "input_audio_buffer.clear"}`) and resets local VAD.
+    /// Clears only active in-progress capture (local VAD, unsubmitted audio buffer, and any active
+    /// unpromoted continuation chain) without wiping already-promoted finalized chains awaiting Finals.
     public func clearAudioBuffer() async throws {
+        try await clearAudioBufferUnlocked()
+    }
+
+    private func clearAudioBufferUnlocked() async throws {
+        audioBufferClearEpoch &+= 1
+        wakeFlushTurnWaiters()
         vad.reset()
         serverVADSpeechActive = false
-        discardActiveSpeech(reason: .cleared)
+        let cancelledActiveUIDs = cancelAllActiveContinuationChains(reason: .cleared)
+        if let activeUID = activeTelemetryUtteranceID, cancelledActiveUIDs.contains(activeUID) {
+            activeShadow.reset()
+            activeTelemetryUtteranceID = nil
+        } else {
+            discardActiveSpeech(reason: .cleared)
+        }
         if handshakeState == .ready && !isFlushingPending {
             try await sendJSON(["type": "input_audio_buffer.clear"])
-            resetIdleDormancyTimer()
+            isolateTaintedGenerationIntoDormancyIfSafe()
+            if handshakeState == .ready {
+                resetIdleDormancyTimer()
+            }
             return
         }
 
@@ -1667,6 +1991,13 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     /// Forces any active `.clientEnergyVAD` utterance to finish (committing if `minSpeechMs` and
     /// `minUtterancePeakRMS` were met, or reporting `.speechDiscarded` instead of `.speechStopped`).
     public func flushTurnIfSpeaking() async throws {
+        if inFlightOutboundVADSendCount > 0 {
+            guard await waitForInFlightOutboundVADSends() else { return }
+        }
+        try await flushTurnIfSpeakingUnlocked()
+    }
+
+    private func flushTurnIfSpeakingUnlocked() async throws {
         guard configuration.turnDetectionMode == .clientEnergyVAD else { return }
         let now = nowProvider()
         let trailingBeforeForce = vad.trailingSilenceMs
@@ -1675,7 +2006,6 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         let ready = handshakeState == .ready && !isFlushingPending
         if decision.shouldClearBuffer {
             let discardedTelemetryUID = activeTelemetryUtteranceID
-            discardActiveSpeech(reason: Self.localVADDiscardReason(for: decision))
             if let shadowTelemetry = decision.smartTurnShadowTelemetry {
                 logSmartTurnShadowTelemetry(
                     shadowTelemetry,
@@ -1684,6 +2014,18 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 )
             }
             logDiscardedUtterance(decision, reason: "flush_turn")
+            if let activeIdx = activeContinuationChainIndex() {
+                try await promoteActiveChainAfterNoiseClear(
+                    at: activeIdx,
+                    decision: decision,
+                    now: now,
+                    ready: ready,
+                    propagateClearError: true
+                )
+                if ready { resetIdleDormancyTimer() }
+                return
+            }
+            discardActiveSpeech(reason: Self.localVADDiscardReason(for: decision))
             if ready {
                 try await sendJSON(["type": "input_audio_buffer.clear"])
                 resetIdleDormancyTimer()
@@ -1694,13 +2036,16 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
         guard decision.shouldCommit else { return }
         guard ready || shouldBufferBeforeReady() else {
-            discardActiveSpeech(reason: .commitFailed)
+            let cancelledUIDs = cancelAllActiveContinuationChains(reason: .commitFailed)
+            if let activeUID = activeTelemetryUtteranceID, cancelledUIDs.contains(activeUID) {
+                activeShadow.reset()
+                activeTelemetryUtteranceID = nil
+            } else {
+                discardActiveSpeech(reason: .commitFailed)
+            }
             return
         }
 
-        activeShadow.checkPartialStability(now: now, trailingSilenceMs: trailingBeforeForce)
-        let shadowItemID = activeShadow.latestItemID
-        let preCommitSnapshot = activeShadow.makePreCommitSnapshotAndReset()
         let committedTelemetryUID = activeTelemetryUtteranceID
         activeTelemetryUtteranceID = nil
         if let shadowTelemetry = decision.smartTurnShadowTelemetry {
@@ -1710,9 +2055,41 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 telemetryUtteranceID: committedTelemetryUID
             )
         }
-        let utteranceID: String?
+        if decision.didPromoteTentativeCommit, let activeIdx = activeContinuationChainIndex() {
+            activeShadow.reset()
+            promoteChain(
+                at: activeIdx,
+                endpointLatencyMs: decision.endpointLatencyMs,
+                fallbackMetrics: decision.utteranceMetrics,
+                smartTurnProbe: decision.smartTurnProbe,
+                promotionReason: "flush",
+                now: now
+            )
+            if ready {
+                resetIdleDormancyTimer()
+            }
+            return
+        }
+
+        activeShadow.checkPartialStability(now: now, trailingSilenceMs: trailingBeforeForce)
+        let shadowItemID = activeShadow.latestItemID
+        let preCommitSnapshot = activeShadow.makePreCommitSnapshotAndReset()
         if ready {
-            utteranceID = try await sendCommit(
+            if let activeIdx = activeContinuationChainIndex() {
+                try await commitFinalSegmentIntoActiveChain(
+                    at: activeIdx,
+                    metrics: decision.utteranceMetrics,
+                    preCommitSnapshot: preCommitSnapshot,
+                    preferredItemID: shadowItemID,
+                    telemetryUtteranceID: committedTelemetryUID,
+                    commitReason: "flush",
+                    endpointLatencyMs: decision.endpointLatencyMs,
+                    smartTurnProbe: decision.smartTurnProbe
+                )
+                resetIdleDormancyTimer()
+                return
+            }
+            let utteranceID = try await sendCommit(
                 metrics: decision.utteranceMetrics,
                 preCommitSnapshot: preCommitSnapshot,
                 preferredItemID: shadowItemID,
@@ -1720,22 +2097,53 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 commitReason: "flush"
             )
             resetIdleDormancyTimer()
+            notifySpeechStopped(
+                endpointLatencyMs: decision.endpointLatencyMs,
+                metrics: decision.utteranceMetrics,
+                utteranceID: utteranceID,
+                stoppedPartial: preCommitSnapshot.stoppedLatestPartial,
+                telemetryUtteranceID: committedTelemetryUID
+            )
         } else {
-            utteranceID = nil
+            if let activeIdx = activeContinuationChainIndex() {
+                let token = UUID()
+                let utteranceID = allocateUtteranceID(preferredServerItemID: shadowItemID)
+                continuationChains[activeIdx].phase = .finalized(speechStoppedEmitted: true)
+                continuationChains[activeIdx].segments.append(.pending(slotToken: token, utteranceID: utteranceID, metrics: decision.utteranceMetrics))
+                continuationChains[activeIdx].stoppedUtteranceID = utteranceID
+                let chainSnapshot = continuationChains[activeIdx]
+                pendingActions.append(.commit(
+                    metrics: decision.utteranceMetrics,
+                    shadowSnapshot: preCommitSnapshot,
+                    telemetryUtteranceID: committedTelemetryUID,
+                    commitReason: "flush",
+                    preallocatedToken: token,
+                    preallocatedUtteranceID: utteranceID,
+                    isTentative: false
+                ))
+                notifySpeechStopped(
+                    endpointLatencyMs: decision.endpointLatencyMs,
+                    metrics: Self.mergeUtteranceMetrics(chainSnapshot.segments.compactMap(\.metrics)) ?? decision.utteranceMetrics,
+                    utteranceID: utteranceID,
+                    stoppedPartial: composeStoppedPartial(for: chainSnapshot, trailingPartial: preCommitSnapshot.stoppedLatestPartial),
+                    telemetryUtteranceID: committedTelemetryUID
+                )
+                return
+            }
             pendingActions.append(.commit(
                 metrics: decision.utteranceMetrics,
                 shadowSnapshot: preCommitSnapshot,
                 telemetryUtteranceID: committedTelemetryUID,
                 commitReason: "flush"
             ))
+            notifySpeechStopped(
+                endpointLatencyMs: decision.endpointLatencyMs,
+                metrics: decision.utteranceMetrics,
+                utteranceID: nil,
+                stoppedPartial: preCommitSnapshot.stoppedLatestPartial,
+                telemetryUtteranceID: committedTelemetryUID
+            )
         }
-        notifySpeechStopped(
-            endpointLatencyMs: decision.endpointLatencyMs,
-            metrics: decision.utteranceMetrics,
-            utteranceID: utteranceID,
-            stoppedPartial: preCommitSnapshot.stoppedLatestPartial,
-            telemetryUtteranceID: committedTelemetryUID
-        )
     }
 
     // MARK: - Server Event Handling (Deterministic Injection Point)
@@ -1942,6 +2350,15 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             let rawItemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let explicitItemID = (rawItemID?.isEmpty == false) ? rawItemID : nil
 
+            if let explicitItemID, suppressedItemIDs.contains(explicitItemID) {
+                removeCommittedItemID(explicitItemID)
+                recordFinishedItemID(explicitItemID)
+                if handshakeState == .ready && !vad.isSpeaking && !serverVADSpeechActive {
+                    resetIdleDormancyTimer()
+                }
+                return
+            }
+
             if dropStaleCompletedIfTimedOut(
                 explicitItemID: explicitItemID,
                 rawTranscript: rawTranscript,
@@ -1953,7 +2370,26 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 return
             }
 
-            let (itemID, turnContext) = consumeCompletedItem(from: json)
+            let suppressedSeq = oldestSuppressedSequenceForCurrentGeneration
+            let (itemID, removedSlot) = consumeCompletedItem(
+                from: json,
+                maxFallbackSequenceExclusive: suppressedSeq
+            )
+            if removedSlot == nil && suppressedSeq != nil {
+                // On a generation tainted by an unacknowledged muted/suppressed commit, any
+                // completed event failing exact bound-itemID correlation and not matching an
+                // older pre-suppression slot belongs to the suppressed commit — drop cleanly.
+                if !itemID.isEmpty {
+                    recordFinishedItemID(itemID)
+                    recordSuppressedItemID(itemID)
+                }
+                if handshakeState == .ready && !vad.isSpeaking && !serverVADSpeechActive {
+                    isolateTaintedGenerationIntoDormancyIfSafe()
+                    if handshakeState == .ready { resetIdleDormancyTimer() }
+                }
+                return
+            }
+            let turnContext = removedSlot?.context
             consecutiveCommitTimeouts = 0
             timedOutCommitRecords.removeAll { $0.boundItemID == nil }
             if !itemID.isEmpty {
@@ -1964,15 +2400,32 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             }
             let completedUID = turnContext?.telemetryUtteranceID
             let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                if let snapshot = turnContext?.shadowSnapshot {
-                    let shadowEval = PartialASRShadowEvaluator.evaluate(
-                        snapshot: snapshot,
-                        finalTranscript: trimmed,
-                        finalReceivedAt: completedAt
-                    )
-                    logPartialShadowEval(shadowEval, telemetryUtteranceID: completedUID)
+            if !trimmed.isEmpty, let snapshot = turnContext?.shadowSnapshot {
+                let shadowEval = PartialASRShadowEvaluator.evaluate(
+                    snapshot: snapshot,
+                    finalTranscript: trimmed,
+                    finalReceivedAt: completedAt
+                )
+                logPartialShadowEval(shadowEval, telemetryUtteranceID: completedUID)
+            }
+            if let slotToken = removedSlot?.token,
+               let slotUtteranceID = removedSlot?.commit.utteranceID,
+               resolveContinuationSegment(
+                   slotToken: slotToken,
+                   with: .ready(
+                       itemID: itemID,
+                       utteranceID: slotUtteranceID,
+                       transcript: trimmed,
+                       metrics: turnContext?.metrics
+                   )
+               ) {
+                if handshakeState == .ready && !vad.isSpeaking && !serverVADSpeechActive {
+                    isolateTaintedGenerationIntoDormancyIfSafe()
+                    if handshakeState == .ready { resetIdleDormancyTimer() }
                 }
+                return
+            }
+            if !trimmed.isEmpty {
                 emitEvent(
                     .completed(itemID: itemID, transcript: trimmed, metrics: turnContext?.metrics),
                     telemetryUtteranceID: completedUID
@@ -1986,14 +2439,19 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 )
             }
             if handshakeState == .ready && !vad.isSpeaking && !serverVADSpeechActive {
-                resetIdleDormancyTimer()
+                isolateTaintedGenerationIntoDormancyIfSafe()
+                if handshakeState == .ready { resetIdleDormancyTimer() }
             }
 
         case "conversation.item.input_audio_transcription.failed":
-            var consumedCommit = false
-            var failedContext: CommittedTurnContext? = nil
+            var consumedSlot: PendingCommitSlot? = nil
             let rawFailedItemID = (json["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let failedItemID = (rawFailedItemID?.isEmpty == false) ? rawFailedItemID : nil
+            if let failedItemID, suppressedItemIDs.contains(failedItemID) {
+                removeCommittedItemID(failedItemID)
+                recordFinishedItemID(failedItemID)
+                return
+            }
             if consumeTimedOutRecordIfMatching(explicitItemID: failedItemID) != nil {
                 if let failedItemID {
                     removeCommittedItemID(failedItemID)
@@ -2001,21 +2459,38 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 }
                 return
             }
+            let suppressedSeq = oldestSuppressedSequenceForCurrentGeneration
             if let itemID = failedItemID {
                 removeCommittedItemID(itemID)
                 recordFinishedItemID(itemID)
-                if let removed = removePendingCommitSlot(matchingItemID: itemID, fallbackUnboundOldest: true) {
-                    failedContext = removed.context
-                    consumedCommit = true
-                }
-            } else if let removed = removeOldestPendingCommitSlot(unboundOnly: false) {
-                failedContext = removed.context
-                consumedCommit = true
+                consumedSlot = removePendingCommitSlot(
+                    matchingItemID: itemID,
+                    fallbackUnboundOldest: true,
+                    maxFallbackSequenceExclusive: suppressedSeq
+                )
+            } else {
+                consumedSlot = removeOldestPendingCommitSlot(
+                    unboundOnly: false,
+                    maxSequenceExclusive: suppressedSeq
+                )
             }
-            if !consumedCommit && !vad.isSpeaking && !serverVADSpeechActive {
+            if consumedSlot == nil && suppressedSeq != nil {
+                if let failedItemID { recordSuppressedItemID(failedItemID) }
+                isolateTaintedGenerationIntoDormancyIfSafe()
+                return
+            }
+            let failedContext = consumedSlot?.context
+            if consumedSlot == nil && !vad.isSpeaking && !serverVADSpeechActive {
                 activeShadow.reset()
             }
             let (code, message) = extractErrorInfo(from: json, fallbackMessage: "Transcription failed")
+            if let slotToken = consumedSlot?.token,
+               resolveContinuationSegment(
+                   slotToken: slotToken,
+                   with: .failed(code: code, message: message, itemID: failedItemID)
+               ) {
+                return
+            }
             notifySpeechDiscarded(failedContext?.telemetryUtteranceID, reason: .serverError)
             emitEvent(
                 .error(code: code, message: message, itemID: failedItemID),
@@ -2033,6 +2508,16 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 timedOutCommitRecords.removeAll { $0.boundItemID == nil }
                 let failedSlot = removeOldestPendingCommitSlot(unboundOnly: true)
                     ?? removeOldestPendingCommitSlot(unboundOnly: false)
+                if let slotToken = failedSlot?.token,
+                   resolveContinuationSegment(
+                       slotToken: slotToken,
+                       with: .failed(code: code, message: message, itemID: failedSlot?.boundItemID)
+                   ) {
+                    if handshakeState != .ready {
+                        failAllReadyWaiters(error: AzureTranscriptionError.serverError(code: code, message: message))
+                    }
+                    return
+                }
                 failedUID = failedSlot?.context.telemetryUtteranceID
                 notifySpeechDiscarded(failedUID, reason: .serverError)
             }
@@ -2201,35 +2686,120 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 telemetryUtteranceID: startedTelemetryUID
             )
         }
-        guard decision.didStartSpeech || !decision.chunksToSend.isEmpty || decision.didEndSpeech else {
+        guard decision.didStartSpeech
+                || !decision.chunksToSend.isEmpty
+                || decision.didEndSpeech
+                || decision.shouldTentativeCommit
+                || decision.didContinueAfterTentativeCommit else {
             return false
         }
         if decision.didStartSpeech {
             emitEvent(.speechStarted, telemetryUtteranceID: startedTelemetryUID)
         }
+        if decision.didContinueAfterTentativeCommit {
+            markActiveChainContinued(pauseMs: decision.tentativeResumePauseMs, at: now)
+        }
         for chunk in decision.chunksToSend {
             enqueuePendingRawAudio(chunk)
         }
-        if decision.shouldCommit {
+        if decision.shouldTentativeCommit {
+            let shadowItemID = activeShadow.latestItemID
             let preCommitSnapshot = activeShadow.makePreCommitSnapshotAndReset()
-            activeTelemetryUtteranceID = nil
-            notifySpeechStopped(
-                endpointLatencyMs: decision.endpointLatencyMs,
+            let token = UUID()
+            let utteranceID = allocateUtteranceID(preferredServerItemID: shadowItemID)
+            recordTentativeSegmentInActiveChain(
+                slotToken: token,
+                utteranceID: utteranceID,
+                telemetryUtteranceID: startedTelemetryUID,
                 metrics: decision.utteranceMetrics,
-                smartTurnProbe: decision.smartTurnProbe,
-                stoppedPartial: preCommitSnapshot.stoppedLatestPartial,
-                telemetryUtteranceID: startedTelemetryUID
+                preCommitSnapshot: preCommitSnapshot,
+                committedAt: now,
+                decision: decision
             )
             pendingActions.append(.commit(
                 metrics: decision.utteranceMetrics,
                 shadowSnapshot: preCommitSnapshot,
                 telemetryUtteranceID: startedTelemetryUID,
-                commitReason: resolveCommitReason(for: decision)
+                commitReason: "tentative_\(vad.configuration.smartTurnTentativeCommitMs)ms",
+                preallocatedToken: token,
+                preallocatedUtteranceID: utteranceID,
+                isTentative: true
             ))
+        } else if decision.shouldCommit {
+            if decision.didPromoteTentativeCommit, let activeIdx = activeContinuationChainIndex() {
+                activeShadow.reset()
+                activeTelemetryUtteranceID = nil
+                promoteChain(
+                    at: activeIdx,
+                    endpointLatencyMs: decision.endpointLatencyMs,
+                    fallbackMetrics: decision.utteranceMetrics,
+                    smartTurnProbe: decision.smartTurnProbe,
+                    promotionReason: resolvePromotionReason(for: decision),
+                    now: now
+                )
+            } else if let activeIdx = activeContinuationChainIndex() {
+                let shadowItemID = activeShadow.latestItemID
+                let preCommitSnapshot = activeShadow.makePreCommitSnapshotAndReset()
+                activeTelemetryUtteranceID = nil
+                let token = UUID()
+                let utteranceID = allocateUtteranceID(preferredServerItemID: shadowItemID)
+                continuationChains[activeIdx].phase = .finalized(speechStoppedEmitted: true)
+                continuationChains[activeIdx].segments.append(.pending(slotToken: token, utteranceID: utteranceID, metrics: decision.utteranceMetrics))
+                continuationChains[activeIdx].stoppedUtteranceID = utteranceID
+                let chainSnapshot = continuationChains[activeIdx]
+                notifySpeechStopped(
+                    endpointLatencyMs: decision.endpointLatencyMs,
+                    metrics: Self.mergeUtteranceMetrics(chainSnapshot.segments.compactMap(\.metrics)) ?? decision.utteranceMetrics,
+                    smartTurnProbe: decision.smartTurnProbe,
+                    utteranceID: utteranceID,
+                    stoppedPartial: composeStoppedPartial(for: chainSnapshot, trailingPartial: preCommitSnapshot.stoppedLatestPartial),
+                    telemetryUtteranceID: startedTelemetryUID
+                )
+                pendingActions.append(.commit(
+                    metrics: decision.utteranceMetrics,
+                    shadowSnapshot: preCommitSnapshot,
+                    telemetryUtteranceID: startedTelemetryUID,
+                    commitReason: resolveCommitReason(for: decision),
+                    preallocatedToken: token,
+                    preallocatedUtteranceID: utteranceID,
+                    isTentative: false
+                ))
+            } else {
+                let preCommitSnapshot = activeShadow.makePreCommitSnapshotAndReset()
+                activeTelemetryUtteranceID = nil
+                notifySpeechStopped(
+                    endpointLatencyMs: decision.endpointLatencyMs,
+                    metrics: decision.utteranceMetrics,
+                    smartTurnProbe: decision.smartTurnProbe,
+                    stoppedPartial: preCommitSnapshot.stoppedLatestPartial,
+                    telemetryUtteranceID: startedTelemetryUID
+                )
+                pendingActions.append(.commit(
+                    metrics: decision.utteranceMetrics,
+                    shadowSnapshot: preCommitSnapshot,
+                    telemetryUtteranceID: startedTelemetryUID,
+                    commitReason: resolveCommitReason(for: decision)
+                ))
+            }
         } else if decision.shouldClearBuffer {
-            discardActiveSpeech(reason: Self.localVADDiscardReason(for: decision))
-            logDiscardedUtterance(decision, reason: "pending_handshake")
-            pendingActions.append(.clear)
+            if let activeIdx = activeContinuationChainIndex() {
+                activeShadow.reset()
+                activeTelemetryUtteranceID = nil
+                logDiscardedUtterance(decision, reason: "continuation_noise_cleared")
+                pendingActions.append(.clear)
+                promoteChain(
+                    at: activeIdx,
+                    endpointLatencyMs: decision.endpointLatencyMs,
+                    fallbackMetrics: nil,
+                    smartTurnProbe: nil,
+                    promotionReason: "continuation_noise_cleared",
+                    now: now
+                )
+            } else {
+                discardActiveSpeech(reason: Self.localVADDiscardReason(for: decision))
+                logDiscardedUtterance(decision, reason: "pending_handshake")
+                pendingActions.append(.clear)
+            }
         }
         return true
     }
@@ -2379,6 +2949,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
     private func closeWebSocketOnly() {
         activeConnectionGeneration = nil
+        resetTurnOperationGateForNewGeneration()
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
         task?.cancel(with: .goingAway, reason: nil)
@@ -2431,7 +3002,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     }
 
     private func flushPendingActions() async {
-        guard !isFlushingPending else { return }
+        guard !pendingActions.isEmpty, !isFlushingPending else { return }
+        let sendGen = beginInFlightOutboundVADSend()
+        defer { endInFlightOutboundVADSend(generation: sendGen) }
         isFlushingPending = true
         defer { isFlushingPending = false }
 
@@ -2439,10 +3012,18 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             let next = pendingActions.removeFirst()
             switch next {
             case .audio(let chunk):
-                await processReadyAudioChunk(chunk)
+                await processReadyAudioChunkUnlocked(chunk)
             case .rawAudio(let chunk):
                 await sendAudioAppend(chunk)
-            case .commit(let queuedMetrics, let queuedSnapshot, let queuedTelemetryUID, let queuedCommitReason):
+            case .commit(
+                let queuedMetrics,
+                let queuedSnapshot,
+                let queuedTelemetryUID,
+                let queuedCommitReason,
+                let preallocatedToken,
+                let preallocatedUtteranceID,
+                let isTentative
+            ):
                 let now = nowProvider()
                 let resolvedCommitUID = queuedTelemetryUID ?? activeTelemetryUtteranceID
                 if queuedTelemetryUID == nil {
@@ -2451,7 +3032,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 var metricsToSend = queuedMetrics
                 var snapshotToSend = queuedSnapshot
                 var stopLatencyToEmit: Double? = nil
-                if queuedMetrics == nil && configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
+                if queuedMetrics == nil && !isTentative && configuration.turnDetectionMode == .clientEnergyVAD && vad.isSpeaking {
                     stopLatencyToEmit = vad.trailingSilenceMs
                     metricsToSend = vad.currentUtteranceMetrics
                     activeShadow.checkPartialStability(now: now, trailingSilenceMs: vad.trailingSilenceMs)
@@ -2473,7 +3054,10 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                         metrics: metricsToSend,
                         preCommitSnapshot: snapshotToSend,
                         telemetryUtteranceID: resolvedCommitUID,
-                        commitReason: queuedCommitReason ?? "queued"
+                        commitReason: queuedCommitReason ?? "queued",
+                        preallocatedToken: preallocatedToken,
+                        preallocatedUtteranceID: preallocatedUtteranceID,
+                        storeStoppedItemID: !isTentative
                     )
                     if let measuredMs = stopLatencyToEmit {
                         notifySpeechStopped(
@@ -2484,7 +3068,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                         )
                     }
                 } catch {
-                    // Commit failed to transmit; rollback already cleared the FIFO slot.
+                    // Rollback & single terminal `.commitFailed` already handled inside `sendCommit`.
                 }
             case .clear:
                 try? await sendJSON(["type": "input_audio_buffer.clear"])
@@ -2492,15 +3076,20 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
     }
 
-    private func processReadyAudioChunk(_ pcmData: Data) async {
+    private func processReadyAudioChunkUnlocked(_ pcmData: Data) async {
         let now = nowProvider()
         switch configuration.turnDetectionMode {
         case .clientEnergyVAD:
+            let sendGen = beginInFlightOutboundVADSend()
+            defer { endInFlightOutboundVADSend(generation: sendGen) }
+            let startClearEpoch = audioBufferClearEpoch
+            let startConnectionGen = connectionGeneration
+
             let decision = vad.process(pcmData)
             updateShadowStateForClientVADDecision(decision, at: now, notifyStablePartial: true)
             let preCommitSnapshot: PartialASRShadowSnapshot?
             let shadowItemID: String?
-            if decision.shouldCommit {
+            if decision.shouldTentativeCommit || (decision.shouldCommit && !decision.didPromoteTentativeCommit) {
                 shadowItemID = activeShadow.latestItemID
                 preCommitSnapshot = activeShadow.makePreCommitSnapshotAndReset()
             } else {
@@ -2511,6 +3100,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 activeTelemetryUtteranceID = telemetry.allocateVoiceUtteranceID()
             }
             let currentTelemetryUID = activeTelemetryUtteranceID
+            let hasActiveChain = activeContinuationChainIndex() != nil
             // Freeze and release activeTelemetryUtteranceID BEFORE any `await` suspension point
             // so a reentrant next utterance starting mid-send never collides with or gets wiped by this turn.
             if decision.shouldCommit || decision.shouldClearBuffer || decision.didEndSpeech {
@@ -2534,41 +3124,146 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             if decision.didStartSpeech {
                 emitEvent(.speechStarted, telemetryUtteranceID: currentTelemetryUID)
             }
+            if decision.didContinueAfterTentativeCommit {
+                markActiveChainContinued(pauseMs: decision.tentativeResumePauseMs, at: now)
+            }
             // activeTelemetryUtteranceID was already cleared above before any `await` suspension.
-            if decision.shouldClearBuffer {
+            if decision.shouldClearBuffer && !hasActiveChain {
                 activeShadow.reset()
                 notifySpeechDiscarded(currentTelemetryUID, reason: Self.localVADDiscardReason(for: decision))
             }
+            // Synchronously pre-register a tentative segment BEFORE awaiting `sendAudioAppend` so the
+            // chain ledger owns its slot token across any actor suspension point. Guarantee via `defer`
+            // that any early exit before `sendCommit` resolves that token rather than leaving a stuck
+            // uncommitted `.pending` segment with no real commit slot or deadline.
+            var preallocatedTentative: (chainID: UUID, token: UUID, utteranceID: String)? = nil
+            var handedPreallocatedTentativeToCommit = false
+            defer {
+                if !handedPreallocatedTentativeToCommit, let tentative = preallocatedTentative {
+                    _ = resolveContinuationSegment(
+                        slotToken: tentative.token,
+                        with: .failed(
+                            code: "commit_aborted",
+                            message: "Tentative commit aborted before transmission",
+                            itemID: nil
+                        )
+                    )
+                }
+            }
+            if decision.shouldTentativeCommit {
+                let token = UUID()
+                let utteranceID = allocateUtteranceID(preferredServerItemID: shadowItemID)
+                let chainID = recordTentativeSegmentInActiveChain(
+                    slotToken: token,
+                    utteranceID: utteranceID,
+                    telemetryUtteranceID: currentTelemetryUID,
+                    metrics: decision.utteranceMetrics,
+                    preCommitSnapshot: preCommitSnapshot,
+                    committedAt: now,
+                    decision: decision
+                )
+                preallocatedTentative = (chainID, token, utteranceID)
+            }
             for chunk in decision.chunksToSend {
+                guard audioBufferClearEpoch == startClearEpoch, connectionGeneration == startConnectionGen else {
+                    return
+                }
                 await sendAudioAppend(chunk)
             }
-            if decision.shouldCommit {
+            guard audioBufferClearEpoch == startClearEpoch, connectionGeneration == startConnectionGen else {
+                return
+            }
+            if let tentative = preallocatedTentative {
+                guard handshakeState == .ready,
+                      continuationChains.contains(where: {
+                          $0.id == tentative.chainID && $0.contains(slotToken: tentative.token)
+                      }) else {
+                    return
+                }
+                handedPreallocatedTentativeToCommit = true
                 do {
-                    let utteranceID = try await sendCommit(
+                    _ = try await sendCommit(
                         metrics: decision.utteranceMetrics,
                         preCommitSnapshot: preCommitSnapshot,
                         preferredItemID: shadowItemID,
                         telemetryUtteranceID: currentTelemetryUID,
-                        commitReason: resolveCommitReason(for: decision)
-                    )
-                    notifySpeechStopped(
-                        endpointLatencyMs: decision.endpointLatencyMs,
-                        metrics: decision.utteranceMetrics,
-                        smartTurnProbe: decision.smartTurnProbe,
-                        utteranceID: utteranceID,
-                        stoppedPartial: preCommitSnapshot?.stoppedLatestPartial,
-                        telemetryUtteranceID: currentTelemetryUID
+                        commitReason: "tentative_\(vad.configuration.smartTurnTentativeCommitMs)ms",
+                        preallocatedToken: tentative.token,
+                        preallocatedUtteranceID: tentative.utteranceID,
+                        storeStoppedItemID: false
                     )
                 } catch {
-                    // Commit failed to transmit; FIFO slot rolled back and no orphan `.speechStopped` emitted.
+                    // Rollback & single terminal `.commitFailed` already handled inside `sendCommit`.
+                    resetIdleDormancyTimer()
                 }
-                resetIdleDormancyTimer()
+            } else if decision.shouldCommit {
+                if decision.didPromoteTentativeCommit, let activeIdx = activeContinuationChainIndex() {
+                    activeShadow.reset()
+                    promoteChain(
+                        at: activeIdx,
+                        endpointLatencyMs: decision.endpointLatencyMs,
+                        fallbackMetrics: decision.utteranceMetrics,
+                        smartTurnProbe: decision.smartTurnProbe,
+                        promotionReason: resolvePromotionReason(for: decision),
+                        now: now
+                    )
+                    resetIdleDormancyTimer()
+                } else if let activeIdx = activeContinuationChainIndex() {
+                    do {
+                        try await commitFinalSegmentIntoActiveChain(
+                            at: activeIdx,
+                            metrics: decision.utteranceMetrics,
+                            preCommitSnapshot: preCommitSnapshot,
+                            preferredItemID: shadowItemID,
+                            telemetryUtteranceID: currentTelemetryUID,
+                            commitReason: resolveCommitReason(for: decision),
+                            endpointLatencyMs: decision.endpointLatencyMs,
+                            smartTurnProbe: decision.smartTurnProbe
+                        )
+                    } catch {
+                        // Rollback already handled inside `sendCommit`.
+                    }
+                    resetIdleDormancyTimer()
+                } else {
+                    do {
+                        let utteranceID = try await sendCommit(
+                            metrics: decision.utteranceMetrics,
+                            preCommitSnapshot: preCommitSnapshot,
+                            preferredItemID: shadowItemID,
+                            telemetryUtteranceID: currentTelemetryUID,
+                            commitReason: resolveCommitReason(for: decision)
+                        )
+                        notifySpeechStopped(
+                            endpointLatencyMs: decision.endpointLatencyMs,
+                            metrics: decision.utteranceMetrics,
+                            smartTurnProbe: decision.smartTurnProbe,
+                            utteranceID: utteranceID,
+                            stoppedPartial: preCommitSnapshot?.stoppedLatestPartial,
+                            telemetryUtteranceID: currentTelemetryUID
+                        )
+                    } catch {
+                        // Commit failed to transmit; FIFO slot rolled back and no orphan `.speechStopped` emitted.
+                    }
+                    resetIdleDormancyTimer()
+                }
             } else if decision.shouldClearBuffer {
-                // Short noise (< minSpeechMs) or far-field speech (< minUtterancePeakRMS):
-                // clear server buffer and emit `.speechDiscarded` (already sent above) without `.speechStopped`.
-                logDiscardedUtterance(decision, reason: "ready")
-                try? await sendJSON(["type": "input_audio_buffer.clear"])
-                resetIdleDormancyTimer()
+                if let activeIdx = activeContinuationChainIndex() {
+                    logDiscardedUtterance(decision, reason: "continuation_noise_cleared")
+                    try? await promoteActiveChainAfterNoiseClear(
+                        at: activeIdx,
+                        decision: decision,
+                        now: now,
+                        ready: true,
+                        propagateClearError: false
+                    )
+                    resetIdleDormancyTimer()
+                } else {
+                    // Short noise (< minSpeechMs) or far-field speech (< minUtterancePeakRMS):
+                    // clear server buffer and emit `.speechDiscarded` (already sent above) without `.speechStopped`.
+                    logDiscardedUtterance(decision, reason: "ready")
+                    try? await sendJSON(["type": "input_audio_buffer.clear"])
+                    resetIdleDormancyTimer()
+                }
             } else if !vad.isSpeaking && idleDormancyTask == nil {
                 scheduleIdleDormancyTimerIfNeeded()
             }
@@ -2654,7 +3349,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         at now: TimeInterval,
         notifyStablePartial: Bool = false
     ) {
-        if decision.didStartSpeech {
+        if decision.didStartSpeech || decision.didContinueAfterTentativeCommit {
             activeShadow.reset()
             activeShadow.recordVoicedFrame(at: now)
         } else if decision.isSpeechFrame && vad.isSpeaking {
@@ -2666,6 +3361,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             if let stableText = activeShadow.checkPartialStability(now: now, trailingSilenceMs: trailingSilenceMs),
                notifyStablePartial,
                vad.isSpeaking,
+               !decision.shouldTentativeCommit,
                !decision.shouldCommit,
                !decision.shouldClearBuffer {
                 emitStablePartialIfQualified(stableText, itemID: activeShadow.latestItemID)
@@ -2717,9 +3413,12 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 await self?.handlePendingCommitDeadlineExpired(token: token, connectionGeneration: commitGen)
             }
         }
+        nextCommitSequence &+= 1
+        let commitSequence = nextCommitSequence
         pendingCommitSlots.append(
             PendingCommitSlot(
                 token: token,
+                commitSequence: commitSequence,
                 commit: commit,
                 context: context,
                 deadlineTask: deadlineTask
@@ -2734,8 +3433,11 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
     }
 
-    private func removePendingCommitSlot(token: UUID) -> PendingCommitSlot? {
-        guard let idx = pendingCommitSlots.firstIndex(where: { $0.token == token }) else {
+    private func removePendingCommitSlot(token: UUID, expectedGeneration: UInt64? = nil) -> PendingCommitSlot? {
+        guard let idx = pendingCommitSlots.firstIndex(where: { slot in
+            slot.token == token
+                && (expectedGeneration == nil || slot.commit.connectionGeneration == expectedGeneration)
+        }) else {
             return nil
         }
         let slot = pendingCommitSlots.remove(at: idx)
@@ -2743,7 +3445,11 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         return slot
     }
 
-    private func removePendingCommitSlot(matchingItemID itemID: String, fallbackUnboundOldest: Bool) -> PendingCommitSlot? {
+    private func removePendingCommitSlot(
+        matchingItemID itemID: String,
+        fallbackUnboundOldest: Bool,
+        maxFallbackSequenceExclusive: UInt64? = nil
+    ) -> PendingCommitSlot? {
         if let exactIdx = pendingCommitSlots.firstIndex(where: {
             $0.boundItemID == itemID || $0.commit.utteranceID == itemID
         }) {
@@ -2752,12 +3458,18 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             return slot
         }
         if fallbackUnboundOldest {
-            return removeOldestPendingCommitSlot(unboundOnly: true)
+            return removeOldestPendingCommitSlot(
+                unboundOnly: true,
+                maxSequenceExclusive: maxFallbackSequenceExclusive
+            )
         }
         return nil
     }
 
-    private func removeOldestPendingCommitSlot(unboundOnly: Bool) -> PendingCommitSlot? {
+    private func removeOldestPendingCommitSlot(
+        unboundOnly: Bool,
+        maxSequenceExclusive: UInt64? = nil
+    ) -> PendingCommitSlot? {
         let idx: Int?
         if unboundOnly {
             idx = pendingCommitSlots.firstIndex(where: { $0.boundItemID == nil })
@@ -2765,6 +3477,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             idx = pendingCommitSlots.isEmpty ? nil : 0
         }
         guard let idx else { return nil }
+        if let cap = maxSequenceExclusive, pendingCommitSlots[idx].commitSequence >= cap {
+            return nil
+        }
         let slot = pendingCommitSlots.remove(at: idx)
         slot.deadlineTask?.cancel()
         return slot
@@ -2863,7 +3578,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         let isLiveGeneration = (activeConnectionGeneration == commitGeneration)
             || (activeConnectionGeneration == nil && commitGeneration == 0 && connectionGeneration == 0)
         guard !explicitlyDisconnected, isLiveGeneration else { return }
-        guard let slot = removePendingCommitSlot(token: token) else { return }
+        guard let slot = removePendingCommitSlot(token: token, expectedGeneration: commitGeneration) else { return }
 
         let now = nowProvider()
         if let boundItemID = slot.boundItemID, !boundItemID.isEmpty {
@@ -2901,15 +3616,26 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
         telemetry.logEvent("voice.asr_final_timeout", fields: fields)
 
-        emitEvent(
-            .commitTimedOut(
+        let handledByChain = resolveContinuationSegment(
+            slotToken: slot.token,
+            with: .timedOut(
                 utteranceID: slot.commit.utteranceID,
                 itemID: slot.boundItemID,
                 connectionGeneration: slot.commit.connectionGeneration,
                 elapsedMs: elapsedMs
-            ),
-            telemetryUtteranceID: slot.commit.telemetryUtteranceID
+            )
         )
+        if !handledByChain {
+            emitEvent(
+                .commitTimedOut(
+                    utteranceID: slot.commit.utteranceID,
+                    itemID: slot.boundItemID,
+                    connectionGeneration: slot.commit.connectionGeneration,
+                    elapsedMs: elapsedMs
+                ),
+                telemetryUtteranceID: slot.commit.telemetryUtteranceID
+            )
+        }
 
         let wasUnacknowledged = (slot.boundItemID == nil)
         if wasUnacknowledged {
@@ -3029,6 +3755,46 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     }
 
     private func cancelAndClearActivePendingCommits(forGeneration generation: UInt64, at now: TimeInterval) {
+        var handledChainTokens = Set<UUID>()
+        var remainingChains: [ContinuationUtteranceChain] = []
+        for chain in continuationChains {
+            if chain.connectionGeneration == generation {
+                if chain.isActiveCapture,
+                   self.connectionGeneration == generation,
+                   activeTelemetryUtteranceID == chain.telemetryUtteranceID {
+                    vad.reset()
+                    activeShadow.reset()
+                    activeTelemetryUtteranceID = nil
+                }
+                for token in chain.pendingSlotTokens {
+                    handledChainTokens.insert(token)
+                }
+                let stopID = chain.stoppedUtteranceID ?? chain.latestTentativeUtteranceID
+                if !chain.speechStoppedEmitted {
+                    notifySpeechStopped(
+                        endpointLatencyMs: nil,
+                        metrics: chain.latestTentativeMetrics,
+                        utteranceID: stopID,
+                        stoppedPartial: "",
+                        telemetryUtteranceID: chain.telemetryUtteranceID
+                    )
+                }
+                let elapsedMs = chain.latestTentativeCommittedAt.map { max(0.0, (now - $0) * 1000.0) } ?? 0.0
+                emitEvent(
+                    .commitTimedOut(
+                        utteranceID: stopID ?? "",
+                        itemID: nil,
+                        connectionGeneration: generation,
+                        elapsedMs: elapsedMs
+                    ),
+                    telemetryUtteranceID: chain.telemetryUtteranceID
+                )
+            } else {
+                remainingChains.append(chain)
+            }
+        }
+        continuationChains = remainingChains
+
         var remaining: [PendingCommitSlot] = []
         for slot in pendingCommitSlots {
             if slot.commit.connectionGeneration == generation {
@@ -3037,6 +3803,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     removeCommittedItemID(itemID)
                     recordFinishedItemID(itemID)
                     recordTimedOutItemID(itemID)
+                }
+                if handledChainTokens.contains(slot.token) {
+                    continue
                 }
                 let elapsedMs = max(0.0, (now - slot.commit.commitMonotonicTime) * 1000.0)
                 emitEvent(
@@ -3060,20 +3829,25 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     }
 
     /// Sends `input_audio_buffer.commit` and records a per-utterance `PendingASRCommit` slot
-    /// atomically with rollback if transmission throws, keeping FIFO alignment 1:1 with server commits.
+    /// atomically with generation-and-token-scoped rollback if transmission throws.
     @discardableResult
     private func sendCommit(
         metrics: SpeechUtteranceMetrics?,
         preCommitSnapshot: PartialASRShadowSnapshot? = nil,
         preferredItemID: String? = nil,
         telemetryUtteranceID: String? = nil,
-        commitReason: String? = nil
+        commitReason: String? = nil,
+        preallocatedToken: UUID? = nil,
+        preallocatedUtteranceID: String? = nil,
+        storeStoppedItemID: Bool = true,
+        onRegistered: ((UUID, String, TimeInterval) -> Void)? = nil
     ) async throws -> String {
-        let token = UUID()
+        let token = preallocatedToken ?? UUID()
         let commitAt = nowProvider()
+        let commitGen = connectionGeneration
         let baseSnapshot = preCommitSnapshot ?? PartialASRShadowSnapshot()
         let snapshot = baseSnapshot.withCommitTimestamp(commitAt)
-        let utteranceID = allocateUtteranceID(preferredServerItemID: preferredItemID)
+        let utteranceID = preallocatedUtteranceID ?? allocateUtteranceID(preferredServerItemID: preferredItemID)
         registerPendingCommitSlot(
             token: token,
             context: CommittedTurnContext(
@@ -3086,16 +3860,573 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             commitAt: commitAt,
             commitReason: commitReason
         )
+        if let preallocatedToken,
+           let idx = continuationChains.firstIndex(where: { $0.contains(slotToken: preallocatedToken) }) {
+            continuationChains[idx].connectionGeneration = commitGen
+        }
+        onRegistered?(token, utteranceID, commitAt)
         do {
             try await sendJSON(["type": "input_audio_buffer.commit"])
-            lastSpeechStoppedItemIDBox.store(utteranceID)
+            if storeStoppedItemID && connectionGeneration == commitGen {
+                lastSpeechStoppedItemIDBox.store(utteranceID)
+            }
             return utteranceID
         } catch {
-            if let failed = removePendingCommitSlot(token: token) {
-                notifySpeechDiscarded(failed.context.telemetryUtteranceID, reason: .commitFailed)
-            }
+            let failed = removePendingCommitSlot(token: token, expectedGeneration: commitGen)
+            handleCommitSendFailure(
+                slotToken: token,
+                connectionGeneration: commitGen,
+                removedSlot: failed
+            )
             throw error
         }
+    }
+
+    // MARK: - Tentative Commit & Continuation Guard Helpers
+
+    private func activeContinuationChainIndex() -> Int? {
+        continuationChains.firstIndex(where: \.isActiveCapture)
+    }
+
+    private func resolvePromotionReason(for decision: HybridVoiceActivityDetector.Decision) -> String {
+        switch decision.smartTurnProbe?.decision {
+        case "commit":
+            return "smart_turn_flip"
+        case "max_silence_commit":
+            return "max_silence"
+        case "fallback_commit":
+            return "fallback_silence"
+        default:
+            return "max_turn"
+        }
+    }
+
+    @discardableResult
+    private func recordTentativeSegmentInActiveChain(
+        slotToken: UUID,
+        utteranceID: String,
+        telemetryUtteranceID: String?,
+        metrics: SpeechUtteranceMetrics?,
+        preCommitSnapshot: PartialASRShadowSnapshot?,
+        committedAt: TimeInterval,
+        decision: HybridVoiceActivityDetector.Decision
+    ) -> UUID {
+        let newSegment = ContinuationUtteranceChain.SegmentResolution.pending(
+            slotToken: slotToken,
+            utteranceID: utteranceID,
+            metrics: metrics
+        )
+        let segmentIndex: Int
+        let chainID: UUID
+        if let activeIdx = activeContinuationChainIndex() {
+            continuationChains[activeIdx].phase = .tentativeGuarded
+            continuationChains[activeIdx].segments.append(newSegment)
+            continuationChains[activeIdx].latestTentativeCommittedAt = committedAt
+            continuationChains[activeIdx].latestTentativePreCommitSnapshot = preCommitSnapshot
+            continuationChains[activeIdx].latestTentativeUtteranceID = utteranceID
+            continuationChains[activeIdx].latestTentativeMetrics = metrics
+            segmentIndex = continuationChains[activeIdx].segments.count
+            chainID = continuationChains[activeIdx].id
+        } else {
+            let newID = UUID()
+            continuationChains.append(
+                ContinuationUtteranceChain(
+                    id: newID,
+                    telemetryUtteranceID: telemetryUtteranceID,
+                    connectionGeneration: connectionGeneration,
+                    phase: .tentativeGuarded,
+                    segments: [newSegment],
+                    latestTentativeCommittedAt: committedAt,
+                    latestTentativePreCommitSnapshot: preCommitSnapshot,
+                    latestTentativeUtteranceID: utteranceID,
+                    latestTentativeMetrics: metrics
+                )
+            )
+            while continuationChains.count > Self.maxTrackedCommittedItemIDs {
+                continuationChains.removeFirst()
+            }
+            segmentIndex = 1
+            chainID = newID
+        }
+        var fields: [String: Any] = [
+            "utterance_id": telemetryUtteranceID ?? utteranceID,
+            "commit_utterance_id": utteranceID,
+            "trailing_silence_ms": ((decision.smartTurnProbe?.trailingSilenceMs ?? decision.endpointLatencyMs ?? 0.0) * 10.0).rounded() / 10.0,
+            "tentative_commit_ms": vad.configuration.smartTurnTentativeCommitMs,
+            "max_silence_ms": vad.configuration.smartTurnMaxSilenceMs,
+            "segment_index": segmentIndex
+        ]
+        if let prob = decision.smartTurnProbe?.probability {
+            fields["smart_turn_prob"] = (prob * 10000.0).rounded() / 10000.0
+        }
+        if let peakRMS = metrics?.peakRMS {
+            fields["peak_rms"] = (peakRMS * 10000.0).rounded() / 10000.0
+        }
+        telemetry.logEvent("smart_turn.tentative_commit", fields: fields)
+        return chainID
+    }
+
+    private func markActiveChainContinued(pauseMs: Double?, at _: TimeInterval) {
+        guard let activeIdx = activeContinuationChainIndex() else { return }
+        continuationChains[activeIdx].phase = .speakingNextSegment
+        let chain = continuationChains[activeIdx]
+
+        let latestReady: Bool
+        if let last = chain.segments.last, case .ready = last {
+            latestReady = true
+        } else {
+            latestReady = false
+        }
+        var fields: [String: Any] = [
+            "utterance_id": chain.telemetryUtteranceID ?? chain.latestTentativeUtteranceID ?? "",
+            "segment_index": chain.segments.count,
+            "final_already_ready": latestReady
+        ]
+        if let commitID = chain.latestTentativeUtteranceID, !commitID.isEmpty {
+            fields["commit_utterance_id"] = commitID
+        }
+        if let pauseMs {
+            fields["pause_ms"] = (pauseMs * 10.0).rounded() / 10.0
+        }
+        telemetry.logEvent("smart_turn.tentative_continued", fields: fields)
+    }
+
+    /// Strict ownership rollback when a commit transmission throws after suspension:
+    /// requires positive match on BOTH `connectionGeneration` and `slotToken`, touching ONLY
+    /// the owning chain and never resetting a younger utterance's VAD/UID or pending slots.
+    private func handleCommitSendFailure(
+        slotToken: UUID,
+        connectionGeneration commitGen: UInt64,
+        removedSlot: PendingCommitSlot?
+    ) {
+        if let idx = continuationChains.firstIndex(where: {
+            $0.connectionGeneration == commitGen && $0.contains(slotToken: slotToken)
+        }) {
+            var chain = continuationChains.remove(at: idx)
+            for otherToken in chain.pendingSlotTokens where otherToken != slotToken {
+                quarantinePendingCommitSlot(token: otherToken)
+            }
+            if chain.isActiveCapture,
+               self.connectionGeneration == commitGen,
+               activeTelemetryUtteranceID == chain.telemetryUtteranceID {
+                vad.reset()
+                activeShadow.reset()
+                activeTelemetryUtteranceID = nil
+            }
+            if !chain.terminalEmitted {
+                chain.terminalEmitted = true
+                notifySpeechDiscarded(chain.telemetryUtteranceID, reason: .commitFailed)
+            }
+            return
+        }
+        if let removedSlot {
+            notifySpeechDiscarded(removedSlot.context.telemetryUtteranceID, reason: .commitFailed)
+        }
+    }
+
+    private func promoteActiveChainAfterNoiseClear(
+        at activeIdx: Int,
+        decision: HybridVoiceActivityDetector.Decision,
+        now: TimeInterval,
+        ready: Bool,
+        propagateClearError: Bool
+    ) async throws {
+        let chainID = continuationChains[activeIdx].id
+        let expectedGen = continuationChains[activeIdx].connectionGeneration
+        let uid = continuationChains[activeIdx].telemetryUtteranceID
+        // Atomically transition BEFORE awaiting `sendJSON(clear)` so any segment-1 Final arriving
+        // mid-suspension stays owned by this chain and never escapes before `.speechStopped`.
+        continuationChains[activeIdx].phase = .promotingAfterNoiseClear
+        activeShadow.reset()
+        if activeTelemetryUtteranceID == uid {
+            activeTelemetryUtteranceID = nil
+        }
+        if ready {
+            do {
+                try await sendJSON(["type": "input_audio_buffer.clear"])
+            } catch {
+                if propagateClearError {
+                    if let idx = continuationChains.firstIndex(where: { $0.id == chainID && $0.connectionGeneration == expectedGen }) {
+                        var cancelled = continuationChains.remove(at: idx)
+                        for token in cancelled.pendingSlotTokens {
+                            quarantinePendingCommitSlot(token: token)
+                        }
+                        if !cancelled.terminalEmitted {
+                            cancelled.terminalEmitted = true
+                            notifySpeechDiscarded(cancelled.telemetryUtteranceID, reason: .commitFailed)
+                        }
+                    }
+                    throw error
+                }
+            }
+        } else if shouldBufferBeforeReady() {
+            pendingActions.append(.clear)
+        }
+        guard connectionGeneration == expectedGen,
+              let idx = continuationChains.firstIndex(where: { $0.id == chainID && $0.connectionGeneration == expectedGen }) else {
+            return
+        }
+        promoteChain(
+            at: idx,
+            endpointLatencyMs: decision.endpointLatencyMs,
+            fallbackMetrics: nil,
+            smartTurnProbe: nil,
+            promotionReason: "continuation_noise_cleared",
+            now: now
+        )
+    }
+
+    private func promoteChain(
+        at idx: Int,
+        endpointLatencyMs: Double?,
+        fallbackMetrics: SpeechUtteranceMetrics?,
+        smartTurnProbe: HybridVoiceActivityDetector.SmartTurnProbeResult?,
+        promotionReason: String,
+        now: TimeInterval
+    ) {
+        let resolvedStopUtteranceID = continuationChains[idx].latestTentativeUtteranceID
+            ?? continuationChains[idx].segments.last?.utteranceID
+        continuationChains[idx].stoppedUtteranceID = resolvedStopUtteranceID
+        continuationChains[idx].phase = .finalized(speechStoppedEmitted: true)
+
+        let chain = continuationChains[idx]
+        let mergedMetrics = Self.mergeUtteranceMetrics(chain.segments.compactMap(\.metrics))
+            ?? chain.latestTentativeMetrics
+            ?? fallbackMetrics
+        let allResolved = chain.allSegmentsResolved
+        let savedWaitMs = chain.latestTentativeCommittedAt.map { max(0.0, (now - $0) * 1000.0) } ?? 0.0
+
+        var promoFields: [String: Any] = [
+            "utterance_id": chain.telemetryUtteranceID ?? resolvedStopUtteranceID ?? "",
+            "promotion_reason": promotionReason,
+            "segment_count": chain.segments.count,
+            "final_already_ready": chain.allSegmentsReady,
+            "saved_wait_ms": (savedWaitMs * 10.0).rounded() / 10.0
+        ]
+        if let commitID = resolvedStopUtteranceID, !commitID.isEmpty {
+            promoFields["commit_utterance_id"] = commitID
+        }
+        if let endpointLatencyMs {
+            promoFields["endpoint_latency_ms"] = (endpointLatencyMs * 10.0).rounded() / 10.0
+        }
+        if let trailingMs = smartTurnProbe?.trailingSilenceMs ?? endpointLatencyMs {
+            promoFields["trailing_silence_ms"] = (trailingMs * 10.0).rounded() / 10.0
+        }
+        if let prob = smartTurnProbe?.probability {
+            promoFields["smart_turn_prob"] = (prob * 10000.0).rounded() / 10000.0
+        }
+        telemetry.logEvent("smart_turn.tentative_promoted", fields: promoFields)
+
+        // When all Finals are already in hand, pass empty `stoppedPartial` so DesktopSession skips
+        // speculative LLM launch and dispatches the authoritative Final immediately on the next event.
+        let stoppedPartial: String? = allResolved
+            ? ""
+            : composeStoppedPartial(for: chain, trailingPartial: chain.latestTentativePreCommitSnapshot?.stoppedLatestPartial)
+
+        notifySpeechStopped(
+            endpointLatencyMs: endpointLatencyMs,
+            metrics: mergedMetrics,
+            smartTurnProbe: smartTurnProbe,
+            utteranceID: resolvedStopUtteranceID,
+            stoppedPartial: stoppedPartial,
+            telemetryUtteranceID: chain.telemetryUtteranceID
+        )
+
+        if allResolved {
+            let finished = continuationChains.remove(at: idx)
+            emitTerminalOutcome(for: finished)
+        }
+    }
+
+    private func commitFinalSegmentIntoActiveChain(
+        at activeIdx: Int,
+        metrics: SpeechUtteranceMetrics?,
+        preCommitSnapshot: PartialASRShadowSnapshot?,
+        preferredItemID: String?,
+        telemetryUtteranceID: String?,
+        commitReason: String,
+        endpointLatencyMs: Double?,
+        smartTurnProbe: HybridVoiceActivityDetector.SmartTurnProbeResult?
+    ) async throws {
+        let chainID = continuationChains[activeIdx].id
+        let expectedGen = connectionGeneration
+        var finalizedSegmentUID: String?
+        let utteranceID = try await sendCommit(
+            metrics: metrics,
+            preCommitSnapshot: preCommitSnapshot,
+            preferredItemID: preferredItemID,
+            telemetryUtteranceID: telemetryUtteranceID,
+            commitReason: commitReason,
+            onRegistered: { token, uid, _ in
+                guard let idx = self.continuationChains.firstIndex(where: { $0.id == chainID }) else { return }
+                self.continuationChains[idx].connectionGeneration = expectedGen
+                self.continuationChains[idx].phase = .finalized(speechStoppedEmitted: false)
+                self.continuationChains[idx].segments.append(.pending(slotToken: token, utteranceID: uid, metrics: metrics))
+                self.continuationChains[idx].stoppedUtteranceID = uid
+                finalizedSegmentUID = uid
+            }
+        )
+        let resolvedUID = finalizedSegmentUID ?? utteranceID
+        guard connectionGeneration == expectedGen,
+              let idx = continuationChains.firstIndex(where: { $0.id == chainID && $0.connectionGeneration == expectedGen }) else {
+            return
+        }
+        let latestChain = continuationChains[idx]
+        let mergedMetrics = Self.mergeUtteranceMetrics(latestChain.segments.compactMap(\.metrics)) ?? metrics
+        let stoppedPartial = latestChain.allSegmentsResolved
+            ? ""
+            : composeStoppedPartial(
+                for: latestChain,
+                trailingPartial: preCommitSnapshot?.stoppedLatestPartial
+            )
+        continuationChains[idx].phase = .finalized(speechStoppedEmitted: true)
+        notifySpeechStopped(
+            endpointLatencyMs: endpointLatencyMs,
+            metrics: mergedMetrics,
+            smartTurnProbe: smartTurnProbe,
+            utteranceID: resolvedUID,
+            stoppedPartial: stoppedPartial,
+            telemetryUtteranceID: telemetryUtteranceID
+        )
+        if let updatedIdx = continuationChains.firstIndex(where: { $0.id == chainID && $0.allSegmentsResolved }) {
+            let completed = continuationChains.remove(at: updatedIdx)
+            emitTerminalOutcome(for: completed)
+        }
+    }
+
+    private func composeStoppedPartial(
+        for chain: ContinuationUtteranceChain,
+        trailingPartial: String?
+    ) -> String? {
+        let trimmedTrailing = trailingPartial?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if chain.segments.count <= 1 {
+            return trimmedTrailing.isEmpty ? nil : trimmedTrailing
+        }
+        var prefixTexts: [String] = []
+        for segment in chain.segments.dropLast() {
+            switch segment {
+            case .ready(_, _, let text, _):
+                if !text.isEmpty { prefixTexts.append(text) }
+            case .pending, .timedOut, .failed:
+                // Never speculate on a truncated tail while an earlier segment's Final is still missing.
+                return ""
+            }
+        }
+        guard !trimmedTrailing.isEmpty else { return "" }
+        return Self.joinContinuationSegments(prefixTexts + [trimmedTrailing])
+    }
+
+    /// Single segment-resolution path enforcing Invariant 1 (each `slotToken` belongs to at most
+    /// one chain) and Invariant 2 (each chain emits at most one terminal outcome).
+    private func resolveContinuationSegment(
+        slotToken: UUID,
+        with resolution: ContinuationUtteranceChain.SegmentResolution
+    ) -> Bool {
+        guard let idx = continuationChains.firstIndex(where: { $0.contains(slotToken: slotToken) }) else {
+            return false
+        }
+        _ = continuationChains[idx].resolve(slotToken: slotToken, with: resolution)
+        let chain = continuationChains[idx]
+
+        // Immediate fail-closed abort when the sole tentative segment fails/times out during the guard window.
+        if chain.phase == .tentativeGuarded && chain.segments.count == 1 {
+            switch resolution {
+            case .failed, .timedOut:
+                let removed = continuationChains.remove(at: idx)
+                if connectionGeneration == removed.connectionGeneration,
+                   activeTelemetryUtteranceID == removed.telemetryUtteranceID {
+                    vad.reset()
+                    activeShadow.reset()
+                    activeTelemetryUtteranceID = nil
+                }
+                if case .timedOut(let uttID, _, _, _) = resolution {
+                    notifySpeechStopped(
+                        endpointLatencyMs: nil,
+                        metrics: removed.latestTentativeMetrics,
+                        utteranceID: uttID,
+                        stoppedPartial: "",
+                        telemetryUtteranceID: removed.telemetryUtteranceID
+                    )
+                }
+                emitTerminalOutcome(for: removed)
+                if handshakeState == .ready && !vad.isSpeaking && !serverVADSpeechActive {
+                    resetIdleDormancyTimer()
+                }
+                return true
+            case .ready, .pending:
+                return true
+            }
+        }
+
+        if chain.speechStoppedEmitted && chain.allSegmentsResolved {
+            let completed = continuationChains.remove(at: idx)
+            emitTerminalOutcome(for: completed)
+        }
+        return true
+    }
+
+    private func emitTerminalOutcome(for incomingChain: ContinuationUtteranceChain) {
+        var chain = incomingChain
+        guard !chain.terminalEmitted else { return }
+        chain.terminalEmitted = true
+
+        var readyTexts: [String] = []
+        var readyMetrics: [SpeechUtteranceMetrics] = []
+        var sawAnyReadySegment = false
+        var finalItemID = ""
+        var finalUtteranceID = chain.stoppedUtteranceID ?? chain.latestTentativeUtteranceID ?? ""
+        var firstTimeout: (utteranceID: String, itemID: String?, connectionGeneration: UInt64, elapsedMs: Double)? = nil
+        var firstFailure: (code: String?, message: String, itemID: String?)? = nil
+
+        for segment in chain.segments {
+            switch segment {
+            case .pending:
+                return
+            case .ready(let itemID, let utteranceID, let transcript, let metrics):
+                sawAnyReadySegment = true
+                if !transcript.isEmpty {
+                    readyTexts.append(transcript)
+                }
+                if let metrics {
+                    readyMetrics.append(metrics)
+                }
+                if !itemID.isEmpty {
+                    finalItemID = itemID
+                }
+                if finalUtteranceID.isEmpty && !utteranceID.isEmpty {
+                    finalUtteranceID = utteranceID
+                }
+            case .timedOut(let utteranceID, let itemID, let gen, let elapsedMs):
+                if firstTimeout == nil {
+                    firstTimeout = (utteranceID, itemID, gen, elapsedMs)
+                }
+            case .failed(let code, let message, let itemID):
+                if firstFailure == nil {
+                    firstFailure = (code, message, itemID)
+                }
+            }
+        }
+
+        if let timeout = firstTimeout {
+            emitEvent(
+                .commitTimedOut(
+                    utteranceID: timeout.utteranceID,
+                    itemID: timeout.itemID,
+                    connectionGeneration: timeout.connectionGeneration,
+                    elapsedMs: timeout.elapsedMs
+                ),
+                telemetryUtteranceID: chain.telemetryUtteranceID
+            )
+        } else if let failure = firstFailure {
+            notifySpeechDiscarded(chain.telemetryUtteranceID, reason: .serverError)
+            emitEvent(
+                .error(code: failure.code, message: failure.message, itemID: failure.itemID),
+                telemetryUtteranceID: chain.telemetryUtteranceID
+            )
+        } else if !readyTexts.isEmpty {
+            let mergedText = Self.joinContinuationSegments(readyTexts)
+            let mergedMetrics = Self.mergeUtteranceMetrics(readyMetrics) ?? chain.latestTentativeMetrics
+            if !finalItemID.isEmpty && !finalUtteranceID.isEmpty {
+                utteranceAliasMap.store(serverItemID: finalItemID, utteranceID: finalUtteranceID)
+            }
+            emitEvent(
+                .completed(itemID: finalItemID, transcript: mergedText, metrics: mergedMetrics),
+                telemetryUtteranceID: chain.telemetryUtteranceID
+            )
+        } else if sawAnyReadySegment {
+            let mergedMetrics = Self.mergeUtteranceMetrics(readyMetrics) ?? chain.latestTentativeMetrics
+            if !finalItemID.isEmpty && !finalUtteranceID.isEmpty {
+                utteranceAliasMap.store(serverItemID: finalItemID, utteranceID: finalUtteranceID)
+            }
+            emitEvent(
+                .completed(itemID: finalItemID, transcript: "", metrics: mergedMetrics),
+                telemetryUtteranceID: chain.telemetryUtteranceID
+            )
+        }
+    }
+
+    private func recordSuppressedItemID(_ itemID: String) {
+        guard !itemID.isEmpty else { return }
+        if suppressedItemIDs.insert(itemID).inserted {
+            suppressedItemIDOrder.append(itemID)
+            while suppressedItemIDOrder.count > Self.maxTrackedCommittedItemIDs {
+                let evicted = suppressedItemIDOrder.removeFirst()
+                suppressedItemIDs.remove(evicted)
+            }
+        }
+    }
+
+    private var oldestSuppressedSequenceForCurrentGeneration: UInt64? {
+        guard let suppressed = oldestUnacknowledgedSuppressedCommit,
+              suppressed.generation == connectionGeneration else {
+            return nil
+        }
+        return suppressed.sequence
+    }
+
+    /// Removes a cancelled/muted slot from the live `pendingCommitSlots` FIFO immediately so an
+    /// un-echoed muted commit can NEVER poison unbound correlation for a subsequent live utterance.
+    /// Any already-bound server `itemID` is moved to `suppressedItemIDs` (explicit-ID match only);
+    /// if the suppressed slot was still unbound (`boundItemID == nil`), records its `(generation,
+    /// commitSequence)` watermark so older pre-suppression unbound slots remain eligible for FIFO
+    /// fallback while younger post-suppression unbound slots require exact `boundItemID` match.
+    private func quarantinePendingCommitSlot(token: UUID) {
+        guard let slot = removePendingCommitSlot(token: token) else { return }
+        if let itemID = slot.boundItemID, !itemID.isEmpty {
+            removeCommittedItemID(itemID)
+            recordFinishedItemID(itemID)
+            recordSuppressedItemID(itemID)
+        } else {
+            let gen = slot.commit.connectionGeneration
+            if let existing = oldestUnacknowledgedSuppressedCommit, existing.generation == gen {
+                if slot.commitSequence < existing.sequence {
+                    oldestUnacknowledgedSuppressedCommit = (gen, slot.commitSequence)
+                }
+            } else {
+                oldestUnacknowledgedSuppressedCommit = (gen, slot.commitSequence)
+            }
+        }
+    }
+
+    private func isolateTaintedGenerationIntoDormancyIfSafe() {
+        guard outboundSenderOverride == nil,
+              !explicitlyDisconnected,
+              handshakeState == .ready,
+              oldestSuppressedSequenceForCurrentGeneration != nil,
+              inFlightOutboundVADSendCount == 0,
+              pendingCommitSlots.isEmpty,
+              continuationChains.isEmpty,
+              !vad.isSpeaking,
+              !serverVADSpeechActive else {
+            return
+        }
+        enterDormantState(reason: "unacknowledged_muted_commit_isolation")
+    }
+
+    /// Cancels ALL active in-progress capture chains (`.tentativeGuarded` / `.speakingNextSegment`),
+    /// preserving already-promoted `.finalized` and `.promotingAfterNoiseClear` chains.
+    @discardableResult
+    private func cancelAllActiveContinuationChains(reason: SpeechDiscardReason) -> Set<String> {
+        var cancelledUIDs = Set<String>()
+        var remaining: [ContinuationUtteranceChain] = []
+        for var chain in continuationChains {
+            if chain.isActiveCapture {
+                for token in chain.pendingSlotTokens {
+                    quarantinePendingCommitSlot(token: token)
+                }
+                if !chain.terminalEmitted {
+                    chain.terminalEmitted = true
+                    notifySpeechDiscarded(chain.telemetryUtteranceID, reason: reason)
+                }
+                if let uid = chain.telemetryUtteranceID {
+                    cancelledUIDs.insert(uid)
+                }
+            } else {
+                remaining.append(chain)
+            }
+        }
+        continuationChains = remaining
+        return cancelledUIDs
     }
 
     private func notifySpeechStopped(
@@ -3126,16 +4457,35 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     }
 
     private func clearCommitTrackingState(reason: SpeechDiscardReason) {
+        audioBufferClearEpoch &+= 1
+        var notifiedUIDs = Set<String>()
         for slot in pendingCommitSlots {
             slot.deadlineTask?.cancel()
-            notifySpeechDiscarded(slot.context.telemetryUtteranceID, reason: reason)
+            if let uid = slot.context.telemetryUtteranceID,
+               notifiedUIDs.insert(uid).inserted {
+                notifySpeechDiscarded(uid, reason: reason)
+            }
         }
         pendingCommitSlots.removeAll()
+        for chain in continuationChains {
+            if let uid = chain.telemetryUtteranceID, notifiedUIDs.insert(uid).inserted {
+                notifySpeechDiscarded(uid, reason: reason)
+            }
+        }
+        continuationChains.removeAll()
         // Preserve idle pre-roll, but never carry an abandoned utterance into a reconnect.
         if vad.isSpeaking { vad.reset() }
-        discardActiveSpeech(reason: reason)
+        if let activeUID = activeTelemetryUtteranceID, notifiedUIDs.contains(activeUID) {
+            activeShadow.reset()
+            activeTelemetryUtteranceID = nil
+        } else {
+            discardActiveSpeech(reason: reason)
+        }
         committedItemIDs.removeAll()
         recentlyFinishedItemIDs.removeAll()
+        suppressedItemIDs.removeAll()
+        suppressedItemIDOrder.removeAll()
+        oldestUnacknowledgedSuppressedCommit = nil
         timedOutCommitRecords.removeAll()
         timedOutItemIDs.removeAll()
         timedOutItemIDOrder.removeAll()
@@ -3151,6 +4501,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         return pendingCommitSlots.contains(where: { $0.boundItemID == itemID })
             || committedItemIDs.contains(itemID)
             || recentlyFinishedItemIDs.contains(itemID)
+            || suppressedItemIDs.contains(itemID)
             || timedOutItemIDs.contains(itemID)
     }
 
@@ -3451,7 +4802,10 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
     }
 
-    private func consumeCompletedItem(from json: [String: Any]) -> (itemID: String, context: CommittedTurnContext?) {
+    private func consumeCompletedItem(
+        from json: [String: Any],
+        maxFallbackSequenceExclusive: UInt64? = nil
+    ) -> (itemID: String, slot: PendingCommitSlot?) {
         let itemID: String
         if let explicitID = json["item_id"] as? String, !explicitID.isEmpty {
             removeCommittedItemID(explicitID)
@@ -3463,13 +4817,20 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
 
         if !itemID.isEmpty,
-           let slot = removePendingCommitSlot(matchingItemID: itemID, fallbackUnboundOldest: true) {
+           let slot = removePendingCommitSlot(
+               matchingItemID: itemID,
+               fallbackUnboundOldest: true,
+               maxFallbackSequenceExclusive: maxFallbackSequenceExclusive
+           ) {
             utteranceAliasMap.store(serverItemID: itemID, utteranceID: slot.context.utteranceID)
-            return (itemID, slot.context)
+            return (itemID, slot)
         }
         if itemID.isEmpty,
-           let slot = removeOldestPendingCommitSlot(unboundOnly: false) {
-            return (itemID, slot.context)
+           let slot = removeOldestPendingCommitSlot(
+               unboundOnly: false,
+               maxSequenceExclusive: maxFallbackSequenceExclusive
+           ) {
+            return (itemID, slot)
         }
         return (itemID, nil)
     }

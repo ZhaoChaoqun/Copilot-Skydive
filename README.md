@@ -56,6 +56,7 @@ Key runtime environment variables (see `.env.example` for the full list):
 - HTTP 429 or SSE `rate_limit_exceeded` pauses speculation, KV warmup and memory consolidation for 35–120 seconds (clamped from `Retry-After` when requested by the service). A foreground request may retry once before any output, with jitter; server delays above 10 seconds are not retried interactively. Failed inputs are rolled back without invalidating a healthy committed prefix.
 - `SKYDIVE_CAPTURE_MAX_WIDTH` / `SKYDIVE_IMAGE_DETAIL`: consistent per-session capture width (`640..1600`, default `1056`) and vision detail (`auto|low|high`, default `auto`).
 - `SKYDIVE_TRANSCRIPTION_MODEL` / `SKYDIVE_STT_LANG` / `SKYDIVE_TRANSCRIPTION_VAD`: streaming STT model, optional language override (unset = auto-detect), and endpointing mode (`client_energy|server_vad|azure_semantic_vad|manual`).
+- `SKYDIVE_SMART_TURN_TENTATIVE_COMMIT_MS`: trailing silence threshold (default `800` ms; `0` / `off` / `false` / `disabled` disables) at which a tentative cloud ASR commit starts while keeping a parallel continuation guard active up to `smartTurnMaxSilenceMs` (`1200` ms).
 - `SKYDIVE_POINTER_MARKER`: annotates post-click/drag screenshots with a red crosshair for optional A/B coordinate calibration (defaults to `0`, disabled by default; set `1` to enable).
 - `SKYDIVE_VOICE_HOTKEY=ctrl+opt+space`: global summon hotkey (`⌃⌥Space`).
 
