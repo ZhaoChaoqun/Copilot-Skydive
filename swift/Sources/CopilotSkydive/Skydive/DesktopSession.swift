@@ -942,11 +942,19 @@ public final class DesktopSession {
 
     private struct EarlyPlannerTurnState {
         let speechChainID: String
-        let dispatchedPartialText: String
+        /// Full cumulative chain transcript prefix dispatched through the latest early stage.
+        var dispatchedPartialText: String
         let decisionElapsedMs: Double
-        let turnEpoch: UInt64
-        let utteranceIDs: [String]
-        let committedDeferredEntries: [SpeechChainTracker.DeferredFragment]
+        var turnEpoch: UInt64
+        var evaluationSequence: UInt64
+        var stageCount: Int
+        var utteranceIDs: [String]
+        var committedDeferredEntries: [SpeechChainTracker.DeferredFragment]
+        var dispatchedPrefixes: [String]
+        /// Cumulative chain transcript prefix settled with >= 1 executed external OS action.
+        var cumulativeExecutedPrefix: String?
+        var completedActionStageCount: Int = 0
+        var lastStageExecutedExternalActions: Bool = false
         var isRunning: Bool
         var completedAtMonotonic: TimeInterval?
         var lastCloudCancelScore: Double?
@@ -977,7 +985,19 @@ public final class DesktopSession {
     }
 
     public nonisolated static let livePartialTier2Header =
-        "[Live partial — user is still speaking: start ONLY the clearly stated leading step(s); do NOT guess unfinished details or submit/send until the user finishes.]"
+        "[Live partial — user is still speaking: start ONLY the clearly stated leading step(s); do NOT guess unfinished details or submit/send/delete/pay/confirm until the user finishes.]"
+
+    public nonisolated static func earlyRelayStageTier2Header(
+        earlierExecutedPrefix: String,
+        stageIndex: Int
+    ) -> String {
+        let sanitized = earlierExecutedPrefix
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\"", with: "'")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let bounded = String(sanitized.prefix(200))
+        return "[Live partial stage \(stageIndex) — user is still speaking; earlier prefix \"\(bounded)\" already executed: continue ONLY with this incremental step from the fresh screenshot, do NOT repeat earlier steps, and do NOT guess unfinished details or submit/send/delete/pay/confirm until the user finishes.]"
+    }
 
     public nonisolated static func earlyTurnCompletedContinuationHeader(earlierPartial: String) -> String {
         let sanitized = earlierPartial
@@ -1001,7 +1021,9 @@ public final class DesktopSession {
     private var earlyHandoffVerifyGeneration: UInt64 = 0
     private var pendingEarlyPartialHeaderNotice: String? = nil
     private var cloudDecisionEvalTask: Task<Void, Never>? = nil
+    private var pendingSidecarReleaseTask: Task<Void, Never>? = nil
     private var cloudDecisionCancelGeneration: UInt64 = 0
+    private var cloudDecisionEvalDispatchToken: UInt64 = 0
     private nonisolated let pendingCloudDecisionQueueLock = OSAllocatedUnfairLock(initialState: PendingCloudDecisionQueueState())
     private var pendingVoiceAdmissionContext: PendingVoiceAdmissionContext? = nil
     public var isPushToTalkActive: Bool = false
@@ -1017,6 +1039,17 @@ public final class DesktopSession {
     internal var isEarlyPlannerTurnRunningForTesting: Bool { activeEarlyPlannerTurn?.isRunning == true }
     internal var isEarlyHandoffVerificationBlockingForTesting: Bool {
         executionPermit.hasBlocker(.earlyHandoffVerification)
+    }
+    internal var earlyPlannerStageCountForTesting: Int { activeEarlyPlannerTurn?.stageCount ?? 0 }
+    internal var earlyPlannerExecutedPrefixForTesting: String? { activeEarlyPlannerTurn?.cumulativeExecutedPrefix }
+    private func isUnfinalizedEarlyPlannerTurn(epoch: UInt64) -> Bool {
+        guard let early = activeEarlyPlannerTurn,
+              early.turnEpoch == epoch,
+              early.isRunning,
+              pendingAdditiveContinuation == nil else {
+            return false
+        }
+        return true
     }
     internal func awaitCloudDecisionEvaluationForTesting() async {
         await cloudDecisionEvalTask?.value
@@ -3500,7 +3533,8 @@ public final class DesktopSession {
         utteranceID: String? = nil,
         earlyDecision: CloudDecisionResult? = nil,
         supersedingEarlyTurn: Bool = false,
-        earlyHandoffUtteranceIDs: [String]? = nil
+        earlyHandoffUtteranceIDs: [String]? = nil,
+        displayTranscriptOverride: String? = nil
     ) {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -3630,21 +3664,49 @@ public final class DesktopSession {
             pendingVoiceAdmissionContext = nil
         }
         if let earlyDecision {
-            let committedDeferred = (speechChainTracker.activeChain?.chainID == earlyDecision.speechChainID)
-                ? (speechChainTracker.activeChain?.deferredEntries ?? [])
-                : []
+            let priorSameChain = (activeEarlyPlannerTurn?.speechChainID == earlyDecision.speechChainID)
+                ? activeEarlyPlannerTurn
+                : nil
+            var mergedUIDs = priorSameChain?.utteranceIDs ?? []
+            for uid in turnUtteranceIDs where !uid.isEmpty && !mergedUIDs.contains(uid) {
+                mergedUIDs.append(uid)
+            }
+            var mergedDeferred = priorSameChain?.committedDeferredEntries ?? []
+            if speechChainTracker.activeChain?.chainID == earlyDecision.speechChainID {
+                for entry in speechChainTracker.activeChain?.deferredEntries ?? [] where !mergedDeferred.contains(entry) {
+                    mergedDeferred.append(entry)
+                }
+            }
+            var prefixes = priorSameChain?.dispatchedPrefixes ?? []
+            if !earlyDecision.evaluatedText.isEmpty, !prefixes.contains(earlyDecision.evaluatedText) {
+                prefixes.append(earlyDecision.evaluatedText)
+            }
             activeEarlyPlannerTurn = EarlyPlannerTurnState(
                 speechChainID: earlyDecision.speechChainID,
-                dispatchedPartialText: trimmed,
+                dispatchedPartialText: earlyDecision.evaluatedText,
                 decisionElapsedMs: earlyDecision.elapsedMs,
                 turnEpoch: epoch,
-                utteranceIDs: turnUtteranceIDs,
-                committedDeferredEntries: committedDeferred,
+                evaluationSequence: earlyDecision.evaluationSequence,
+                stageCount: max(earlyDecision.stageIndex, (priorSameChain?.stageCount ?? 0) + 1),
+                utteranceIDs: mergedUIDs,
+                committedDeferredEntries: mergedDeferred,
+                dispatchedPrefixes: prefixes,
+                cumulativeExecutedPrefix: priorSameChain?.cumulativeExecutedPrefix,
+                completedActionStageCount: priorSameChain?.completedActionStageCount ?? 0,
+                lastStageExecutedExternalActions: false,
                 isRunning: true,
                 completedAtMonotonic: nil,
-                lastCloudCancelScore: nil
+                lastCloudCancelScore: priorSameChain?.lastCloudCancelScore,
+                localCorrection: priorSameChain?.localCorrection ?? false
             )
-            pendingEarlyPartialHeaderNotice = Self.livePartialTier2Header
+            if let settledPrefix = earlyDecision.settledPrefix, !settledPrefix.isEmpty {
+                pendingEarlyPartialHeaderNotice = Self.earlyRelayStageTier2Header(
+                    earlierExecutedPrefix: settledPrefix,
+                    stageIndex: earlyDecision.stageIndex
+                )
+            } else {
+                pendingEarlyPartialHeaderNotice = Self.livePartialTier2Header
+            }
         }
         activeTurnRound = 0
         activeTurnCallID = nil
@@ -3666,8 +3728,9 @@ public final class DesktopSession {
         }
         continuationSpeechHoldTimedOutEarlyChainID = nil
         preActionSleepBaselineLock.withLock { $0 = PreActionSleepBaseline() }
-        state.liveTranscript = trimmed
-        state.transcriptFeedback.showAcknowledged(trimmed, source: source)
+        let hudTranscript = displayTranscriptOverride ?? earlyDecision?.evaluatedText ?? trimmed
+        state.liveTranscript = hudTranscript
+        state.transcriptFeedback.showAcknowledged(hudTranscript, source: source)
         state.blossomStatus.clearTaskTitle()
         state.phase = .thinking
         state.statusText = "正在观察屏幕…"
@@ -5961,7 +6024,9 @@ public final class DesktopSession {
     private func evaluateUnifiedVoiceChainSidecar(
         partialText text: String,
         utteranceID: String?,
-        at now: TimeInterval
+        at now: TimeInterval,
+        allowEmptyLivePartialWithDeferredPrefix: Bool = false,
+        isDeferredFinalEvaluation: Bool = false
     ) {
         if isScreenLockedNow() {
             quarantineVoiceUtteranceWhileLocked(uid: utteranceID)
@@ -5979,8 +6044,11 @@ public final class DesktopSession {
             return
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        guard mayExtendUnactedBufferOnPartial(trimmed, utteranceID: utteranceID) else { return }
+        if trimmed.isEmpty {
+            guard allowEmptyLivePartialWithDeferredPrefix else { return }
+        } else {
+            guard mayExtendUnactedBufferOnPartial(trimmed, utteranceID: utteranceID) else { return }
+        }
 
         // P1 #3: Require an explicit non-empty UID; never let an anonymous (`nil`) or untracked UID hijack a chain.
         guard let uid = utteranceID, !uid.isEmpty else {
@@ -5989,13 +6057,26 @@ public final class DesktopSession {
         // A late ASR revision can invalidate an in-flight verdict, but must not
         // create a chain or start another Decision after stop.
         if awaitingVoiceUtteranceFinal {
-            if uid == activeVoiceTelemetryUtteranceID, uid == speechChainTracker.activeChain?.utteranceIDs.last {
+            if !trimmed.isEmpty,
+               uid == activeVoiceTelemetryUtteranceID,
+               uid == speechChainTracker.activeChain?.utteranceIDs.last {
                 _ = speechChainTracker.updateLivePartial(trimmed, utteranceID: uid, at: now)
             }
             return
         }
-        guard let chain = speechChainTracker.updateLivePartial(trimmed, utteranceID: uid, at: now) else {
-            return
+        let chain: SpeechChainTracker.ActiveChain
+        if trimmed.isEmpty {
+            guard let existing = speechChainTracker.activeChain,
+                  existing.containsUtterance(uid),
+                  !existing.combinedChainText.isEmpty else {
+                return
+            }
+            chain = existing
+        } else {
+            guard let updated = speechChainTracker.updateLivePartial(trimmed, utteranceID: uid, at: now) else {
+                return
+            }
+            chain = updated
         }
         let combinedText = chain.combinedChainText
         guard !combinedText.isEmpty else { return }
@@ -6007,9 +6088,9 @@ public final class DesktopSession {
             return
         }
 
-        // P1 #5: Strict mutual exclusion — once an early planner turn has already been dispatched for
-        // this chain (even if it finished before Final), NEVER run Decision again on later partials.
-        if chain.earlyPlannerDispatched || activeEarlyPlannerTurn?.speechChainID == chain.chainID {
+        // Red Line 1: Never re-evaluate or dispatch another early turn while an early stage is in-flight!
+        if chain.earlyPlannerInFlight
+            || (activeEarlyPlannerTurn?.speechChainID == chain.chainID && activeEarlyPlannerTurn?.isRunning == true) {
             return
         }
 
@@ -6026,12 +6107,24 @@ public final class DesktopSession {
             chainStartedAtMonotonic: chain.startedAtMonotonic,
             timestampMonotonic: now,
             frontmostApp: currentFrontmostIdentity().name,
-            activeTurnStatus: hasActiveTurn ? "active" : "idle"
+            activeTurnStatus: hasActiveTurn ? "active" : "idle",
+            isDeferredFinalEvaluation: isDeferredFinalEvaluation
         )
         let cancelGen = cloudDecisionCancelGeneration
+        cloudDecisionEvalDispatchToken &+= 1
+        let dispatchToken = cloudDecisionEvalDispatchToken
         let sidecar = cloudDecisionSidecar
+        let priorRelease = pendingSidecarReleaseTask
         cloudDecisionEvalTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+            if let priorRelease {
+                await priorRelease.value
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.cloudDecisionCancelGeneration == cancelGen,
+                  self.cloudDecisionEvalDispatchToken == dispatchToken else {
+                return
+            }
             _ = await sidecar.evaluate(
                 snapshot: snapshot,
                 onResult: { [weak self] verdict in
@@ -6101,18 +6194,41 @@ public final class DesktopSession {
         }
 
         guard result.outcome == .dispatchEarly else { return }
+        // Invariant: NEVER leave a chain locked inside `CloudDecisionSidecarClient` if DesktopSession
+        // drops/rejects a `dispatch_early` verdict without starting an early turn!
+        var acceptedDispatch = false
+        var releaseHandledByRetryTask = false
+        defer {
+            if !acceptedDispatch && !releaseHandledByRetryTask {
+                let sidecar = cloudDecisionSidecar
+                let chainID = result.speechChainID
+                let evalSeq = result.evaluationSequence
+                let prior = pendingSidecarReleaseTask
+                pendingSidecarReleaseTask = Task {
+                    await prior?.value
+                    await sidecar.releaseUnacceptedDispatch(
+                        chainID,
+                        evaluationSequence: evalSeq
+                    )
+                }
+            }
+        }
+
         if isScreenLockedNow() {
             quarantineVoiceUtteranceWhileLocked(uid: activeVoiceTelemetryUtteranceID)
             invalidateCachedFramesForScreenLock()
             return
         }
         pruneUnactedVoiceBuffer()
+        let stageEligible = activeEarlyPlannerTurn == nil
+            || (activeEarlyPlannerTurn?.speechChainID == result.speechChainID
+                && activeEarlyPlannerTurn?.isRunning == false)
         guard turnEpoch == expectedEpoch,
               let activeChain = speechChainTracker.activeChain,
               activeChain.chainID == result.speechChainID,
               !activeChain.braked,
-              !activeChain.earlyPlannerDispatched,
-              activeEarlyPlannerTurn == nil,
+              !activeChain.earlyPlannerInFlight,
+              stageEligible,
               !hasActiveTurn,
               pendingSpeculativeTurn == nil,
               speculativeSemanticVerifyTask == nil,
@@ -6136,8 +6252,9 @@ public final class DesktopSession {
         }
 
         // P1 #1: Verify `evaluatedText` is still a consistent prefix of the live `combinedChainText`.
-        // If the speaker revised earlier words (`"Search Alice"` -> `"Search Bob"`) during the actor hop,
-        // discard the stale verdict, reopen the chain in the sidecar, and evaluate the revised partial!
+        // Strict prefix extension (including streaming ASR punctuation/whitespace churn such as
+        // `"打开 teams 。"` -> `"打开 teams，切到张三"`) is ACCEPTED without discarding the valid verdict;
+        // genuine earlier-word revisions (`"Search Alice"` -> `"Search Bob"`) discard, reopen, and re-score.
         let currentCombined = activeChain.combinedChainText
         guard CloudDecisionSidecarClient.isConsistentPrefix(
             evaluatedText: result.evaluatedText,
@@ -6145,10 +6262,14 @@ public final class DesktopSession {
         ) else {
             telemetry.logEvent("voice.early_turn_stale_verdict_discarded", fields: [
                 "chain_id": result.speechChainID,
+                "stage_index": result.stageIndex,
             ])
-            guard voiceUtteranceActive else { return }
+            guard voiceUtteranceActive, !currentCombined.isEmpty else { return }
+            releaseHandledByRetryTask = true
             let sidecar = cloudDecisionSidecar
             let cancelGen = cloudDecisionCancelGeneration
+            cloudDecisionEvalDispatchToken &+= 1
+            let dispatchToken = cloudDecisionEvalDispatchToken
             let revisedSnapshot = CloudDecisionSnapshot(
                 speechChainID: activeChain.chainID,
                 combinedText: currentCombined,
@@ -6158,8 +6279,14 @@ public final class DesktopSession {
                 activeTurnStatus: hasActiveTurn ? "active" : "idle"
             )
             cloudDecisionEvalTask = Task { @MainActor [weak self] in
-                await sidecar.reopenChainAfterStaleVerdict(activeChain.chainID)
-                guard let self, !Task.isCancelled, self.cloudDecisionCancelGeneration == cancelGen else { return }
+                await sidecar.reopenChainAfterStaleVerdict(
+                    activeChain.chainID,
+                    evaluationSequence: result.evaluationSequence
+                )
+                guard let self,
+                      !Task.isCancelled,
+                      self.cloudDecisionCancelGeneration == cancelGen,
+                      self.cloudDecisionEvalDispatchToken == dispatchToken else { return }
                 _ = await sidecar.evaluate(
                     snapshot: revisedSnapshot,
                     onResult: { [weak self] verdict in
@@ -6175,31 +6302,68 @@ public final class DesktopSession {
             return
         }
 
+        // If the speaker appended a brake/negation after the evaluated prefix during the actor hop, do not dispatch.
+        if let extendedTail = CloudDecisionSidecarClient.extractIncrementalDelta(
+            fullText: currentCombined,
+            afterPrefix: result.evaluatedText
+        ), !extendedTail.isEmpty,
+           VoiceBrakeClassifier.containsNegationOrCancel(extendedTail) {
+            return
+        }
+
+        // Red Line 3 defense in depth: never early-dispatch irreversible high-risk clauses.
+        let dispatchPrompt = result.dispatchPromptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !dispatchPrompt.isEmpty,
+              !CloudDecisionSidecarClient.containsIrreversibleAction(dispatchPrompt) else {
+            telemetry.logEvent("voice.early_turn_blocked", fields: [
+                "chain_id": result.speechChainID,
+                "stage_index": result.stageIndex,
+                "reason": "irreversible_high_risk",
+            ])
+            return
+        }
+
         if let blockingReason = earlyPlannerBlockingReason(expectedEpoch: expectedEpoch) {
             telemetry.logEvent("voice.early_turn_blocked", fields: [
                 "chain_id": result.speechChainID,
+                "stage_index": result.stageIndex,
                 "reason": blockingReason,
             ])
             return
         }
 
+        acceptedDispatch = true
+        let sidecar = cloudDecisionSidecar
+        let acceptedChainID = result.speechChainID
+        let acceptedEvalSeq = result.evaluationSequence
+        Task {
+            await sidecar.confirmEarlyDispatchAccepted(
+                acceptedChainID,
+                evaluationSequence: acceptedEvalSeq
+            )
+        }
         speechChainTracker.markEarlyPlannerDispatched(
             chainID: result.speechChainID,
-            partialText: result.evaluatedText
+            partialText: result.evaluatedText,
+            stageIndex: result.stageIndex
         )
         var dispatchFields: [String: Any] = [
             "backend": result.backend.rawValue,
             "chain_id": result.speechChainID,
+            "stage_index": result.stageIndex,
             "elapsed_ms": (result.elapsedMs * 10.0).rounded() / 10.0,
             "latency_ms": (result.latencyMs * 10.0).rounded() / 10.0,
-            "partial_chars": result.evaluatedText.count,
+            "partial_chars": dispatchPrompt.count,
         ]
+        if result.settledPrefix != nil {
+            dispatchFields["is_delta_relay"] = true
+        }
         if let score = result.canStartNow {
             dispatchFields["can_start_now"] = (score * 10000.0).rounded() / 10000.0
         }
         telemetry.logEvent("voice.early_turn_dispatched", fields: dispatchFields)
         submitPrompt(
-            result.evaluatedText,
+            dispatchPrompt,
             source: "voice",
             speechOnset: speechOnsetSnapshot,
             utteranceID: activeVoiceTelemetryUtteranceID,
@@ -6246,6 +6410,9 @@ public final class DesktopSession {
             deferredTexts: effectiveDeferredEntries.map(\.text)
         )
         speechChainTracker.endChain(chainID)
+        cloudDecisionCancelGeneration &+= 1
+        cloudDecisionEvalTask?.cancel()
+        cloudDecisionEvalTask = nil
         let sidecar = cloudDecisionSidecar
         finalizePartialClauseTimeline(
             finalText: fullChainFinal,
@@ -6377,18 +6544,63 @@ public final class DesktopSession {
 
         switch classification {
         case .identical:
-            activeEarlyPlannerTurn = nil
-            pendingEarlyPartialHeaderNotice = nil
-            pendingVoiceAdmissionContext = nil
-            removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs: supersededUIDs)
-            var handoffFields: [String: Any] = [
-                "chain_id": chainID,
-                "branch": "identical_noop",
-                "early_running": earlyIsRunning,
-            ]
-            if !chainUtteranceIDs.isEmpty { handoffFields["utterance_ids"] = chainUtteranceIDs }
-            attachSemanticTelemetry(to: &handoffFields)
-            telemetry.logEvent("voice.early_turn_final_handoff", fields: handoffFields)
+            // Only skip Final when the matching stage is still actively running OR actually executed
+            // real external OS actions; a completed 0-action misfire MUST NOT suppress Final!
+            if earlyIsRunning || early.lastStageExecutedExternalActions {
+                activeEarlyPlannerTurn = nil
+                pendingEarlyPartialHeaderNotice = nil
+                pendingVoiceAdmissionContext = nil
+                executionPermit.removeBlocker(.earlyHandoffVerification)
+                removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs: supersededUIDs)
+                var handoffFields: [String: Any] = [
+                    "chain_id": chainID,
+                    "branch": "identical_noop",
+                    "early_running": earlyIsRunning,
+                    "stages": early.stageCount,
+                ]
+                if !chainUtteranceIDs.isEmpty { handoffFields["utterance_ids"] = chainUtteranceIDs }
+                attachSemanticTelemetry(to: &handoffFields)
+                telemetry.logEvent("voice.early_turn_final_handoff", fields: handoffFields)
+            } else {
+                // Completed 0-action misfire matching Final: execute the unexecuted tail after any
+                // previously executed prefix, or run the full Final cleanly when no stage acted.
+                activeEarlyPlannerTurn = nil
+                executionPermit.removeBlocker(.earlyHandoffVerification)
+                removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs: supersededUIDs)
+                let executedPrefix = early.cumulativeExecutedPrefix
+                let unexecutedTail = executedPrefix.flatMap {
+                    CloudDecisionSidecarClient.extractIncrementalDelta(
+                        fullText: fullChainFinal,
+                        afterPrefix: $0
+                    )
+                }
+                let useTailOnly = (executedPrefix != nil && unexecutedTail?.isEmpty == false)
+                let finalSubmitPrompt = useTailOnly ? unexecutedTail! : fullChainFinal
+                pendingEarlyPartialHeaderNotice = executedPrefix.map {
+                    Self.earlyTurnCompletedContinuationHeader(earlierPartial: $0)
+                }
+                var handoffFields: [String: Any] = [
+                    "chain_id": chainID,
+                    "branch": "branch1_misfire_final_fallback",
+                    "early_running": false,
+                    "stages": early.stageCount,
+                    "misfire_recovery": true,
+                ]
+                if useTailOnly { handoffFields["remaining_tail_only"] = true }
+                if !chainUtteranceIDs.isEmpty { handoffFields["utterance_ids"] = chainUtteranceIDs }
+                attachSemanticTelemetry(to: &handoffFields)
+                telemetry.logEvent("voice.early_turn_final_handoff", fields: handoffFields)
+                pendingVoiceAdmissionContext = capturedAdmissionContext
+                submitPrompt(
+                    finalSubmitPrompt,
+                    source: "voice",
+                    speechOnset: nil,
+                    utteranceID: utteranceID,
+                    supersedingEarlyTurn: true,
+                    earlyHandoffUtteranceIDs: chainUtteranceIDs,
+                    displayTranscriptOverride: fullChainFinal
+                )
+            }
 
         case .contradictionOrCancel(let reason, let isPureCancel):
             activeEarlyPlannerTurn = nil
@@ -6405,6 +6617,7 @@ public final class DesktopSession {
                 "reason": reason,
                 "pure_cancel": isPureCancel,
                 "early_running": earlyIsRunning,
+                "stages": early.stageCount,
             ]
             if !chainUtteranceIDs.isEmpty { handoffFields["utterance_ids"] = chainUtteranceIDs }
             attachSemanticTelemetry(to: &handoffFields)
@@ -6440,48 +6653,96 @@ public final class DesktopSession {
 
         case .additiveContinuation:
             removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs: supersededUIDs)
+            // Only compute tail-only / allow empty-tail skip relative to a running stage or a prefix
+            // that actually executed external OS actions — never relative to a 0-action misfire!
+            let useRemainingTailOnly = (early.cumulativeExecutedPrefix != nil)
+                || (earlyIsRunning && early.stageCount > 1)
+            let continuationAnchor = earlyIsRunning
+                ? early.dispatchedPartialText
+                : (early.cumulativeExecutedPrefix ?? early.dispatchedPartialText)
+            let remainingTail = useRemainingTailOnly
+                ? CloudDecisionSidecarClient.extractIncrementalDelta(
+                    fullText: fullChainFinal,
+                    afterPrefix: continuationAnchor
+                )
+                : nil
+            // If a running or action-executing early prefix already covered every actionable word
+            // (e.g. Final only added trailing punctuation/connector), skip redundant continuation.
+            if useRemainingTailOnly,
+               (earlyIsRunning || early.lastStageExecutedExternalActions),
+               let tail = remainingTail, tail.isEmpty {
+                activeEarlyPlannerTurn = nil
+                pendingEarlyPartialHeaderNotice = nil
+                pendingVoiceAdmissionContext = nil
+                executionPermit.removeBlocker(.earlyHandoffVerification)
+                var handoffFields: [String: Any] = [
+                    "chain_id": chainID,
+                    "branch": "identical_noop",
+                    "early_running": earlyIsRunning,
+                    "stages": early.stageCount,
+                ]
+                if !chainUtteranceIDs.isEmpty { handoffFields["utterance_ids"] = chainUtteranceIDs }
+                attachSemanticTelemetry(to: &handoffFields)
+                telemetry.logEvent("voice.early_turn_final_handoff", fields: handoffFields)
+                return
+            }
+            let continuationPrompt = (useRemainingTailOnly && remainingTail?.isEmpty == false)
+                ? remainingTail!
+                : fullChainFinal
             if !earlyIsRunning || !hasActiveTurn {
                 // Branch 1: Early turn already completed cleanly -> continue directly on its committed
-                // `previous_response_id` with full Final + fresh screenshot + Tier-2 continuation notice.
+                // `previous_response_id` with remaining tail (or full Final) + fresh screenshot + Tier-2 notice.
                 activeEarlyPlannerTurn = nil
                 executionPermit.removeBlocker(.earlyHandoffVerification)
                 pendingEarlyPartialHeaderNotice = Self.earlyTurnCompletedContinuationHeader(
-                    earlierPartial: early.dispatchedPartialText
+                    earlierPartial: continuationAnchor
                 )
                 var handoffFields: [String: Any] = [
                     "chain_id": chainID,
                     "branch": "branch1_completed_continue",
                     "early_running": false,
+                    "stages": early.stageCount,
                 ]
+                if useRemainingTailOnly && remainingTail?.isEmpty == false {
+                    handoffFields["remaining_tail_only"] = true
+                }
                 if !chainUtteranceIDs.isEmpty { handoffFields["utterance_ids"] = chainUtteranceIDs }
                 attachSemanticTelemetry(to: &handoffFields)
                 telemetry.logEvent("voice.early_turn_final_handoff", fields: handoffFields)
                 pendingVoiceAdmissionContext = capturedAdmissionContext
                 submitPrompt(
-                    fullChainFinal,
+                    continuationPrompt,
                     source: "voice",
                     speechOnset: nil,
                     utteranceID: utteranceID,
                     supersedingEarlyTurn: true,
-                    earlyHandoffUtteranceIDs: chainUtteranceIDs
+                    earlyHandoffUtteranceIDs: chainUtteranceIDs,
+                    displayTranscriptOverride: fullChainFinal
                 )
             } else {
                 // Branch 2: Early turn still running / awaiting TTFT and Final is additive ->
-                // NEVER cancel the good in-progress first step; queue continuation BEFORE releasing
+                // NEVER cancel the good in-progress step; queue continuation BEFORE releasing
                 // `.earlyHandoffVerification` so a parked runner immediately sees the queued tail.
                 activeEarlyPlannerTurn = nil
                 pendingVoiceAdmissionContext = nil
                 pendingAdditiveContinuation = AdditiveContinuation(
                     turnEpoch: early.turnEpoch,
-                    dispatchedPartial: early.dispatchedPartialText, finalText: fullChainFinal,
-                    utteranceID: utteranceID, utteranceIDs: chainUtteranceIDs, prompt: fullChainFinal
+                    dispatchedPartial: continuationAnchor,
+                    finalText: fullChainFinal,
+                    utteranceID: utteranceID,
+                    utteranceIDs: chainUtteranceIDs,
+                    prompt: continuationPrompt
                 )
                 executionPermit.removeBlocker(.earlyHandoffVerification)
                 var handoffFields: [String: Any] = [
                     "chain_id": chainID,
                     "branch": "branch2_queued_continuation",
                     "early_running": true,
+                    "stages": early.stageCount,
                 ]
+                if useRemainingTailOnly && remainingTail?.isEmpty == false {
+                    handoffFields["remaining_tail_only"] = true
+                }
                 if !chainUtteranceIDs.isEmpty { handoffFields["utterance_ids"] = chainUtteranceIDs }
                 attachSemanticTelemetry(to: &handoffFields)
                 telemetry.logEvent("voice.early_turn_final_handoff", fields: handoffFields)
@@ -9005,6 +9266,8 @@ public final class DesktopSession {
             let hasUnactedPriorForChain = preemptedAwaitingFinal
                 || hasDeferredPreemptedVoiceFragments
                 || !unactedVoiceBuffer.isEmpty
+                || (activeEarlyPlannerTurn != nil
+                    && speechChainTracker.activeChain?.chainID == activeEarlyPlannerTurn?.speechChainID)
             let (_, inheritedChain) = speechChainTracker.onSpeechStarted(
                 utteranceID: startedTelemetryUID,
                 at: startNow,
@@ -9412,6 +9675,15 @@ public final class DesktopSession {
                     if isPreemptedOlderUtterance {
                         let poppedPreemptedUID = popPreemptedTelemetryUtteranceID(normalizedItemID: normalizedItemID)
                         let preemptedUID = incomingUID ?? poppedPreemptedUID
+                        if !matchedPreempted, let uid = preemptedUID, !uid.isEmpty {
+                            let staleItemIDs = preemptedTelemetryUtteranceIDByItemID
+                                .filter { $0.value == uid }
+                                .map(\.key)
+                            for staleID in staleItemIDs {
+                                preemptedTelemetryUtteranceIDByItemID.removeValue(forKey: staleID)
+                                preemptedUtteranceIDs.remove(staleID)
+                            }
+                        }
                         if ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(finalPrompt) {
                             let discardedBuffered = unactedVoiceBuffer.clearAndCount()
                             hasDeferredPreemptedVoiceFragments = false
@@ -9472,16 +9744,19 @@ public final class DesktopSession {
                                 deferFields["chain_id"] = cid
                             }
                             telemetry.logEvent("voice.fragment_deferred_while_speaking", fields: deferFields)
-                            // If the continuing utterance (`u025`) already emitted live partial text before
-                            // `u024`'s Final landed, re-evaluate the unified Layer-0/Layer-1 router immediately!
+                            // Immediately evaluate the unified Layer-0/Layer-1 router on the buffered
+                            // finalized prior clause (`u001`) + any live partial (`u002`) so complete
+                            // deferred leading steps dispatch Stage #1 early while the user keeps speaking!
                             if let updatedChain,
-                               !updatedChain.livePartialText.isEmpty,
+                               !updatedChain.combinedChainText.isEmpty,
                                !hasActiveTurn,
                                !isPromotingSpeculative {
                                 evaluateUnifiedVoiceChainSidecar(
                                     partialText: updatedChain.livePartialText,
                                     utteranceID: activeVoiceTelemetryUtteranceID,
-                                    at: now
+                                    at: now,
+                                    allowEmptyLivePartialWithDeferredPrefix: true,
+                                    isDeferredFinalEvaluation: true
                                 )
                             }
                         }
@@ -10379,16 +10654,55 @@ public final class DesktopSession {
                     return
                 }
 
+                // Red Line 3: During an unfinalized early planner stage (Stage #1 or Stage #2+ relay),
+                // deterministically block high-confidence irreversible commits before `Final` arrives.
+                var verifiedGuardrailContext: ApprovedGuardrailDispatchContext? = nil
+                var guardrailBlockMessage: String? = nil
+                if isUnfinalizedEarlyPlannerTurn(epoch: epoch) {
+                    let frontNow = currentFrontmostIdentity()
+                    let axFocus: KeyboardAXFocusContext? = {
+                        guard ActionSafetyPolicy.isBareReturnOrEmbeddedReturnCommand(
+                            cmd,
+                            activeModifierFlags: commandExecutor.state.activeModifierFlags
+                        ) else {
+                            return nil
+                        }
+                        if let probes = keyboardTargetGuardProbes {
+                            return probes.observeTarget().axContext
+                        }
+                        return usesLiveKeyboardProbes ? .probeLive() : nil
+                    }()
+                    let earlyCtx = ActionSafetyEvaluationContext(
+                        command: cmd,
+                        activeModifierFlags: commandExecutor.state.activeModifierFlags,
+                        frontmostBundleID: frontNow.bundleID,
+                        frontmostAppName: frontNow.name,
+                        frontmostPID: frontNow.pid,
+                        isSpotlightActive: isSpotlightVisibleForRecheck(),
+                        focusedAXRole: axFocus?.role,
+                        focusedAXSubrole: axFocus?.subrole,
+                        focusedAXIsEditable: axFocus?.confirmsEditableInput,
+                        focusedAXIdentifierOrLabel: axFocus?.identifierOrLabel
+                    )
+                    if let req = ActionSafetyPolicy.evaluateEarlyPartialIrreversibleCommit(context: earlyCtx) {
+                        telemetry.logEvent("voice.early_turn_commit_blocked", fields: [
+                            "chain_id": activeEarlyPlannerTurn?.speechChainID ?? "",
+                            "stage_index": activeEarlyPlannerTurn?.stageCount ?? 1,
+                            "rule_id": req.ruleID,
+                            "command": cmd.kind.rawValue,
+                        ])
+                        guardrailBlockMessage = "Deferred until user finishes speaking: \(req.actionSummary) (live partial)"
+                    }
+                }
+
                 // Opt-in Enterprise Guardrail (default OFF): upgrade verified high-confidence irreversible
                 // commands into a local fail-closed `.hardApproval` gate before dispatch.
-                var verifiedGuardrailContext: ApprovedGuardrailDispatchContext? = nil
-                if actionSafetyPolicy.isEnterpriseGuardrailEnabled {
+                if guardrailBlockMessage == nil, actionSafetyPolicy.isEnterpriseGuardrailEnabled {
                     let guardrailOutcome = await enforceEnterpriseGuardrailIfNeeded(
                         for: cmd,
                         epoch: epoch,
                         activeModFlags: commandExecutor.state.activeModifierFlags
                     )
-                    var guardrailBlockMessage: String? = nil
                     switch guardrailOutcome {
                     case .allow:
                         break
@@ -10427,57 +10741,57 @@ public final class DesktopSession {
                     case .blocked(let reasonMessage):
                         guardrailBlockMessage = reasonMessage
                     }
+                }
 
-                    if let reasonMessage = guardrailBlockMessage {
-                        guard !Task.isCancelled, epoch == turnEpoch else { return }
-                        stepCount += 1
-                        replyState.batchExecutedCount += 1
-                        turnCommandIndex += 1
-                        let currentIndex = turnCommandIndex
-                        replyState.executedCommands.append(cmd.kind)
-                        replyState.executedCommandEntries.append(cmd)
-                        recordCancelledCommands([cmd] + pendingCommands.map(\.command))
-                        pendingCommands.removeAll()
-                        replyState.abortedBatchOnError = true
-                        replyState.activeStreamingInkText = nil
-                        replyState.dismissedStreamingText1 = false
-                        cancelAllStreamingInkTexts()
-                        replyState.errorDiagnostics.append("\(cmd.kind.rawValue): \(reasonMessage)")
-                        let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
-                        let frontAfter = currentFrontmostIdentity()
-                        let record = ToolExecutionRecord(
-                            index: currentIndex,
-                            name: cmd.kind.rawValue,
-                            argumentsJSON: argsJSON,
-                            ok: false,
-                            durationMs: durationMs,
-                            screenChanged: nil,
-                            noEffect: false,
-                            appSwitchedUnexpectedly: false,
-                            frontmostApp: frontAfter.name,
-                            error: reasonMessage
-                        )
-                        onToolExecuted?(record)
-                        telemetry.logToolCall(
-                            step: stepCount,
-                            tool: cmd.kind.rawValue,
-                            ok: false,
-                            durationMs: durationMs,
-                            frontmostApp: frontAfter.name,
-                            screenChanged: nil,
-                            screenshot: nil,
-                            error: reasonMessage,
-                            rawLine: rawLine,
-                            argsJSON: argsJSON,
-                            screenPoint: lastPointerScreenPoint,
-                            generation: epochCoordinator.currentEpoch,
-                            composerHoldsKeyFocus: state.isTextComposing || (state.isComposerHoldingKeyboardFocus?() ?? false),
-                            bundleID: frontAfter.bundleID,
-                            round: activeTurnRound > 0 ? activeTurnRound : nil,
-                            callID: activeTurnCallID
-                        )
-                        return
-                    }
+                if let reasonMessage = guardrailBlockMessage {
+                    guard !Task.isCancelled, epoch == turnEpoch else { return }
+                    stepCount += 1
+                    replyState.batchExecutedCount += 1
+                    turnCommandIndex += 1
+                    let currentIndex = turnCommandIndex
+                    replyState.executedCommands.append(cmd.kind)
+                    replyState.executedCommandEntries.append(cmd)
+                    recordCancelledCommands([cmd] + pendingCommands.map(\.command))
+                    pendingCommands.removeAll()
+                    replyState.abortedBatchOnError = true
+                    replyState.activeStreamingInkText = nil
+                    replyState.dismissedStreamingText1 = false
+                    cancelAllStreamingInkTexts()
+                    replyState.errorDiagnostics.append("\(cmd.kind.rawValue): \(reasonMessage)")
+                    let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+                    let frontAfter = currentFrontmostIdentity()
+                    let record = ToolExecutionRecord(
+                        index: currentIndex,
+                        name: cmd.kind.rawValue,
+                        argumentsJSON: argsJSON,
+                        ok: false,
+                        durationMs: durationMs,
+                        screenChanged: nil,
+                        noEffect: false,
+                        appSwitchedUnexpectedly: false,
+                        frontmostApp: frontAfter.name,
+                        error: reasonMessage
+                    )
+                    onToolExecuted?(record)
+                    telemetry.logToolCall(
+                        step: stepCount,
+                        tool: cmd.kind.rawValue,
+                        ok: false,
+                        durationMs: durationMs,
+                        frontmostApp: frontAfter.name,
+                        screenChanged: nil,
+                        screenshot: nil,
+                        error: reasonMessage,
+                        rawLine: rawLine,
+                        argsJSON: argsJSON,
+                        screenPoint: lastPointerScreenPoint,
+                        generation: epochCoordinator.currentEpoch,
+                        composerHoldsKeyFocus: state.isTextComposing || (state.isComposerHoldingKeyboardFocus?() ?? false),
+                        bundleID: frontAfter.bundleID,
+                        round: activeTurnRound > 0 ? activeTurnRound : nil,
+                        callID: activeTurnCallID
+                    )
+                    return
                 }
 
                 // Guarded speculative micro-batch watchdog for rapid consecutive unmodified `press` bursts (>= 3 steps).
@@ -12035,11 +12349,30 @@ public final class DesktopSession {
             await sendContinuationTurn(epoch: epoch, recheck: nil)
             return
         }
-        // No Final yet: the subsequent reconciliation can take Branch 1.
+        // No Final yet: settle this early stage (unlocking Red Line 1 for conditional Case A/B
+        // re-evaluation while the user keeps speaking, or ready for Branch 1 when Final arrives).
+        var settledEarlyStage: (chainID: String, evalSeq: UInt64, executedExternal: Bool, settledPrefix: String)? = nil
         if var early = activeEarlyPlannerTurn, early.turnEpoch == epoch {
+            let executedExternal = effectLedger.hasExternalSideEffect
             early.isRunning = false
             early.completedAtMonotonic = monotonicNowProvider()
+            early.lastStageExecutedExternalActions = executedExternal
+            if executedExternal {
+                early.cumulativeExecutedPrefix = early.dispatchedPartialText
+                early.completedActionStageCount += 1
+            }
             activeEarlyPlannerTurn = early
+            speechChainTracker.markEarlyPlannerStageSettled(
+                chainID: early.speechChainID,
+                settledPrefix: early.dispatchedPartialText,
+                executedExternalActions: executedExternal
+            )
+            settledEarlyStage = (
+                chainID: early.speechChainID,
+                evalSeq: early.evaluationSequence,
+                executedExternal: executedExternal,
+                settledPrefix: early.dispatchedPartialText
+            )
         }
         // Preserve any admitted user Final currently waiting inside the bounded steering coalescer:
         // natural turn completion must hand it off as the next turn rather than silently dropping it.
@@ -12135,6 +12468,34 @@ public final class DesktopSession {
                 "source": "turn_completed",
             ])
             submitPrompt(handoff.text, source: "voice", speechOnset: nil, utteranceID: handoff.utteranceID)
+        } else if let settled = settledEarlyStage {
+            await cloudDecisionSidecar.onEarlyTurnSettled(
+                settled.chainID,
+                evaluationSequence: settled.evalSeq,
+                executedActions: settled.executedExternal,
+                settledFullPrefix: settled.settledPrefix
+            )
+            // If the user already spoke additional words while this early stage was running,
+            // immediately re-evaluate the live partial (Case A misfire unlock or Case B delta relay).
+            if !Task.isCancelled,
+               !hasActiveTurn,
+               !isPromotingSpeculative,
+               voiceUtteranceActive,
+               !awaitingVoiceUtteranceFinal,
+               state.isVoiceActive,
+               !state.isMuted,
+               let activeChain = speechChainTracker.activeChain,
+               activeChain.chainID == settled.chainID,
+               !activeChain.braked,
+               !activeChain.combinedChainText.isEmpty,
+               activeChain.combinedChainText != settled.settledPrefix {
+                evaluateUnifiedVoiceChainSidecar(
+                    partialText: activeChain.livePartialText,
+                    utteranceID: activeVoiceTelemetryUtteranceID,
+                    at: monotonicNowProvider(),
+                    allowEmptyLivePartialWithDeferredPrefix: activeChain.hasDeferredBoundary
+                )
+            }
         }
     }
 

@@ -25,6 +25,10 @@ public struct ActionSafetyEvaluationContext: Sendable {
     public let frontmostPID: pid_t?
     public let screenPoint: CGPoint?
     public let isSpotlightActive: Bool
+    public let focusedAXRole: String?
+    public let focusedAXSubrole: String?
+    public let focusedAXIsEditable: Bool?
+    public let focusedAXIdentifierOrLabel: String?
 
     public init(
         command: SkydiveAppEvent.Command,
@@ -33,7 +37,11 @@ public struct ActionSafetyEvaluationContext: Sendable {
         frontmostAppName: String? = nil,
         frontmostPID: pid_t? = nil,
         screenPoint: CGPoint? = nil,
-        isSpotlightActive: Bool = false
+        isSpotlightActive: Bool = false,
+        focusedAXRole: String? = nil,
+        focusedAXSubrole: String? = nil,
+        focusedAXIsEditable: Bool? = nil,
+        focusedAXIdentifierOrLabel: String? = nil
     ) {
         self.command = command
         self.activeModifierFlags = activeModifierFlags
@@ -42,6 +50,10 @@ public struct ActionSafetyEvaluationContext: Sendable {
         self.frontmostPID = frontmostPID
         self.screenPoint = screenPoint
         self.isSpotlightActive = isSpotlightActive
+        self.focusedAXRole = focusedAXRole
+        self.focusedAXSubrole = focusedAXSubrole
+        self.focusedAXIsEditable = focusedAXIsEditable
+        self.focusedAXIdentifierOrLabel = focusedAXIdentifierOrLabel
     }
 }
 
@@ -104,6 +116,61 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
         "com.microsoft.teams",
         "com.microsoft.teams2",
         "com.tinyspeck.slackmacgap"
+    ]
+
+    /// Dedicated chat, messaging, and email apps where bare Return/Enter during an unfinalized
+    /// early partial turn could send a message or submit an email before `Final` arrives.
+    public static let earlyPartialBareEnterCommsBundleIDs: Set<String> = [
+        "com.microsoft.teams",
+        "com.microsoft.teams2",
+        "com.tinyspeck.slackmacgap",
+        "com.apple.mobilesms",
+        "com.tencent.xinwechat",
+        "com.hnc.discord",
+        "ru.keepcoder.telegram",
+        "org.telegram.desktop",
+        "net.whatsapp.whatsapp",
+        "com.alibaba.dingtalkmac",
+        "com.electron.lark",
+        "com.bytedance.feishu",
+        "us.zoom.xos",
+        "com.apple.mail",
+        "com.microsoft.outlook",
+        "com.readdle.smartemail-macos",
+        "org.mozilla.thunderbird"
+    ]
+
+    /// Web browsers whose URL/address bar allows bare Return for navigation while in-page
+    /// chat/webmail/form inputs remain guarded during an unfinalized early partial turn.
+    public static let browserBundleIDs: Set<String> = [
+        "com.apple.safari",
+        "com.google.chrome",
+        "com.google.chrome.canary",
+        "com.google.chrome.beta",
+        "com.microsoft.edgemac",
+        "com.microsoft.edgemac.beta",
+        "com.microsoft.edgemac.dev",
+        "org.mozilla.firefox",
+        "org.mozilla.firefoxdeveloperedition",
+        "company.thebrowser.browser",
+        "com.brave.browser",
+        "com.operasoftware.opera",
+        "com.vivaldi.vivaldi"
+    ]
+
+    private static let browserAddressOrSearchHints: [String] = [
+        "address", "url", "omnibox", "location", "urlbar", "search",
+        "地址", "网址", "搜索"
+    ]
+
+    private static let interactiveFormOrChatHints: [String] = [
+        "message", "chat", "reply", "comment", "compose", "mail", "email",
+        "form", "submit", "send", "pay", "checkout",
+        "消息", "聊天", "回复", "评论", "邮件", "表单", "发送", "提交", "支付"
+    ]
+
+    private static let webFormEditableRoles: Set<String> = [
+        "AXTextArea", "AXTextField", "AXWebArea", "AXGroup"
     ]
 
     /// Only interactive clickable button roles qualify for AX high-risk verb matching;
@@ -210,6 +277,201 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
         return candidate?.isEmpty == false ? candidate : nil
     }
 
+    /// Returns `true` for unmodified `press return/enter` or `text` containing an embedded CR/LF.
+    public static func isBareReturnOrEmbeddedReturnCommand(
+        _ command: SkydiveAppEvent.Command,
+        activeModifierFlags: CGEventFlags = []
+    ) -> Bool {
+        switch command.kind {
+        case .press:
+            guard let rawToken = command.keyToken,
+                  !rawToken.isEmpty,
+                  let chord = try? DesktopText.Layout.parseChord(rawToken),
+                  let key = chord.key else {
+                return false
+            }
+            let keyCode = Int(key.keyCode)
+            guard keyCode == kVK_Return || keyCode == kVK_ANSI_KeypadEnter else {
+                return false
+            }
+            let flags = chord.modifierFlags
+                .union(activeModifierFlags)
+                .intersection(relevantModifiers)
+            return flags.isEmpty
+        case .text:
+            return DesktopText.tokenizeTypeText(command.text ?? "").contains(.returnKey)
+        default:
+            return false
+        }
+    }
+
+    private static func isExplicitSearchField(_ context: ActionSafetyEvaluationContext) -> Bool {
+        context.focusedAXRole == "AXSearchField" || context.focusedAXSubrole == "AXSearchField"
+    }
+
+    private static func isBrowserURLOrSearchBar(_ context: ActionSafetyEvaluationContext) -> Bool {
+        if isExplicitSearchField(context) || context.focusedAXRole == "AXComboBox" {
+            return true
+        }
+        guard context.focusedAXRole == "AXTextField",
+              let label = context.focusedAXIdentifierOrLabel?.lowercased(),
+              !label.isEmpty else {
+            return false
+        }
+        return browserAddressOrSearchHints.contains(where: { label.contains($0) })
+    }
+
+    /// Deterministic check for high-confidence irreversible commit commands during an unfinalized
+    /// early partial turn (Red Line 3): blocks send/delete hotkeys, `confirm`, and bare Return/Enter
+    /// (including embedded newline in `text`) on interactive chat/messaging/email/form surfaces before
+    /// `Final` arrives, while preserving Spotlight launch and browser URL/search bar Return.
+    public static func evaluateEarlyPartialIrreversibleCommit(
+        context: ActionSafetyEvaluationContext
+    ) -> HardApprovalRequirement? {
+        if context.command.kind == .confirm {
+            return HardApprovalRequirement(
+                ruleID: "early_partial_confirm_deferred",
+                actionSummary: "确认提交（等待说完）"
+            )
+        }
+        if let hotkeyReq = matchDeterministicIrreversibleHotkey(context: context) {
+            return hotkeyReq
+        }
+        guard isBareReturnOrEmbeddedReturnCommand(
+            context.command,
+            activeModifierFlags: context.activeModifierFlags
+        ) else {
+            return nil
+        }
+
+        let normalizedBundle = context.frontmostBundleID?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        if context.isSpotlightActive || spotlightBundleIDs.contains(normalizedBundle) {
+            return nil
+        }
+
+        let appDisplay = (context.frontmostAppName?.isEmpty == false)
+            ? context.frontmostAppName!
+            : normalizedBundle
+
+        // 1. Dedicated chat / messaging / email apps: block bare Return/Enter unless focused on an explicit AXSearchField.
+        if earlyPartialBareEnterCommsBundleIDs.contains(normalizedBundle) {
+            if isExplicitSearchField(context) { return nil }
+            return HardApprovalRequirement(
+                ruleID: "early_partial_comms_bare_enter",
+                actionSummary: "发送/提交 (\(appDisplay) ↩)"
+            )
+        }
+
+        // 2. Web browsers: allow URL/address/search bar Return, but guard in-page web chat/webmail/form inputs.
+        if browserBundleIDs.contains(normalizedBundle) {
+            if isBrowserURLOrSearchBar(context) { return nil }
+            let isInPageEditableSurface = context.focusedAXIsEditable == true
+                || context.focusedAXRole.map { webFormEditableRoles.contains($0) } == true
+            if isInPageEditableSurface {
+                return HardApprovalRequirement(
+                    ruleID: "early_partial_web_form_bare_enter",
+                    actionSummary: "提交网页表单/消息 (\(appDisplay) ↩)"
+                )
+            }
+            return nil
+        }
+
+        // 3. Other apps: block bare Return/Enter when AX focus identifies a chat/message/email/form/payment field.
+        if !isExplicitSearchField(context),
+           (context.focusedAXIsEditable == true
+                || context.focusedAXRole.map { webFormEditableRoles.contains($0) } == true),
+           let label = context.focusedAXIdentifierOrLabel?.lowercased(),
+           interactiveFormOrChatHints.contains(where: { label.contains($0) }) {
+            return HardApprovalRequirement(
+                ruleID: "early_partial_form_bare_enter",
+                actionSummary: "提交输入 (\(appDisplay) ↩)"
+            )
+        }
+
+        return nil
+    }
+
+    private static func matchDeterministicIrreversibleHotkey(
+        context: ActionSafetyEvaluationContext
+    ) -> HardApprovalRequirement? {
+        let cmd = context.command
+        guard cmd.kind == .press else { return nil }
+        let normalizedBundle = context.frontmostBundleID?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        if context.isSpotlightActive || spotlightBundleIDs.contains(normalizedBundle) {
+            return nil
+        }
+        guard let rawToken = cmd.keyToken,
+              !rawToken.isEmpty,
+              let chord = try? DesktopText.Layout.parseChord(rawToken),
+              let key = chord.key else {
+            return nil
+        }
+        let flags = chord.modifierFlags
+            .union(context.activeModifierFlags)
+            .intersection(relevantModifiers)
+
+        // Unmodified keys (e.g. arrow keys, letters, Space, plain Return) are 100% exempt.
+        guard !flags.isEmpty else { return nil }
+
+        let keyCode = Int(key.keyCode)
+        let appDisplay = (context.frontmostAppName?.isEmpty == false)
+            ? context.frontmostAppName!
+            : normalizedBundle
+
+        // 1. Mail send: Cmd+Shift+D
+        if normalizedBundle == mailBundleID
+            && keyCode == kVK_ANSI_D
+            && flags == [.maskCommand, .maskShift] {
+            return HardApprovalRequirement(
+                ruleID: "mail_send_hotkey",
+                actionSummary: "发送邮件 (⌘⇧D)"
+            )
+        }
+
+        // 2. Outlook send: Option+S
+        if normalizedBundle == outlookBundleID
+            && keyCode == kVK_ANSI_S
+            && flags == .maskAlternate {
+            return HardApprovalRequirement(
+                ruleID: "outlook_send_hotkey",
+                actionSummary: "发送邮件 (⌥S)"
+            )
+        }
+
+        // 3. Mail / Outlook / Teams / Slack send: Cmd+Return / Cmd+KeypadEnter
+        if cmdReturnSendBundleIDs.contains(normalizedBundle)
+            && (keyCode == kVK_Return || keyCode == kVK_ANSI_KeypadEnter)
+            && flags == .maskCommand {
+            return HardApprovalRequirement(
+                ruleID: "comms_cmd_return_send",
+                actionSummary: "发送消息 (\(appDisplay) ⌘↩)"
+            )
+        }
+
+        // 4. Finder destructive delete: Cmd+Delete / Cmd+Shift+Delete
+        if normalizedBundle == finderBundleID
+            && (keyCode == kVK_Delete || keyCode == kVK_ForwardDelete) {
+            if flags == [.maskCommand, .maskShift] {
+                return HardApprovalRequirement(
+                    ruleID: "finder_empty_trash_hotkey",
+                    actionSummary: "清空废纸篓 (⌘⇧⌫)"
+                )
+            }
+            if flags == .maskCommand {
+                return HardApprovalRequirement(
+                    ruleID: "finder_delete_hotkey",
+                    actionSummary: "移到废纸篓 (⌘⌫)"
+                )
+            }
+        }
+
+        return nil
+    }
+
     /// Pure deterministic evaluation for keyboard shortcuts & explicit exemptions.
     /// Returns `.allow` for exempt actions, `.requireHardApproval` for verified hotkey rules,
     /// or `nil` when a left-click should proceed to the optional <=15ms AX button check.
@@ -236,71 +498,9 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
             return .allow
 
         case .press:
-            guard let rawToken = cmd.keyToken,
-                  !rawToken.isEmpty,
-                  let chord = try? DesktopText.Layout.parseChord(rawToken),
-                  let key = chord.key else {
-                return .allow
+            if let requirement = Self.matchDeterministicIrreversibleHotkey(context: context) {
+                return .requireHardApproval(requirement)
             }
-            let flags = chord.modifierFlags
-                .union(context.activeModifierFlags)
-                .intersection(Self.relevantModifiers)
-
-            // Unmodified keys (e.g. arrow keys, letters, Space, plain Return) are 100% exempt.
-            guard !flags.isEmpty else { return .allow }
-
-            let keyCode = Int(key.keyCode)
-            let appDisplay = (context.frontmostAppName?.isEmpty == false)
-                ? context.frontmostAppName!
-                : normalizedBundle
-
-            // 1. Mail send: Cmd+Shift+D
-            if normalizedBundle == Self.mailBundleID
-                && keyCode == kVK_ANSI_D
-                && flags == [.maskCommand, .maskShift] {
-                return .requireHardApproval(HardApprovalRequirement(
-                    ruleID: "mail_send_hotkey",
-                    actionSummary: "发送邮件 (⌘⇧D)"
-                ))
-            }
-
-            // 2. Outlook send: Option+S
-            if normalizedBundle == Self.outlookBundleID
-                && keyCode == kVK_ANSI_S
-                && flags == .maskAlternate {
-                return .requireHardApproval(HardApprovalRequirement(
-                    ruleID: "outlook_send_hotkey",
-                    actionSummary: "发送邮件 (⌥S)"
-                ))
-            }
-
-            // 3. Mail / Outlook / Teams / Slack send: Cmd+Return / Cmd+KeypadEnter
-            if Self.cmdReturnSendBundleIDs.contains(normalizedBundle)
-                && (keyCode == kVK_Return || keyCode == kVK_ANSI_KeypadEnter)
-                && flags == .maskCommand {
-                return .requireHardApproval(HardApprovalRequirement(
-                    ruleID: "comms_cmd_return_send",
-                    actionSummary: "发送消息 (\(appDisplay) ⌘↩)"
-                ))
-            }
-
-            // 4. Finder destructive delete: Cmd+Delete / Cmd+Shift+Delete
-            if normalizedBundle == Self.finderBundleID
-                && (keyCode == kVK_Delete || keyCode == kVK_ForwardDelete) {
-                if flags == [.maskCommand, .maskShift] {
-                    return .requireHardApproval(HardApprovalRequirement(
-                        ruleID: "finder_empty_trash_hotkey",
-                        actionSummary: "清空废纸篓 (⌘⇧⌫)"
-                    ))
-                }
-                if flags == .maskCommand {
-                    return .requireHardApproval(HardApprovalRequirement(
-                        ruleID: "finder_delete_hotkey",
-                        actionSummary: "移到废纸篓 (⌘⌫)"
-                    ))
-                }
-            }
-
             return .allow
 
         case .click:

@@ -784,10 +784,12 @@ public struct EnvConfig: Sendable {
     // MARK: - Cloud Microsoft-Decision-1.1 Pre-Dispatch Sidecar (RT8 v2.0)
 
     public static let defaultDecisionDeployment: String = "ms-decision-1-1"
-    public static let defaultDecisionMinElapsedMs: Double = 1200.0
-    public static let defaultDecisionCadenceMs: Double = 400.0
+    public static let defaultDecisionMinElapsedMs: Double = 450.0
+    public static let defaultLocalDecisionMinElapsedMs: Double = 0.0
+    public static let defaultDecisionCadenceMs: Double = 200.0
+    public static let defaultLocalDecisionCadenceMs: Double = 0.0
     public static let defaultDecisionThreshold: Double = 0.85
-    public static let defaultGemmaDecisionThreshold: Double = 0.78
+    public static let defaultGemmaDecisionThreshold: Double = 0.85
     public static let defaultDecisionTimeoutMs: Double = 850.0
 
     public enum DecisionBackend: String, Sendable {
@@ -847,26 +849,34 @@ public struct EnvConfig: Sendable {
         return (raw?.isEmpty == false) ? raw : nil
     }
 
-    /// Minimum voice chain elapsed duration (ms) before polling cloud Decision (`SKYDIVE_DECISION_MIN_ELAPSED_MS`, default `1200`).
+    /// Minimum voice chain elapsed duration (ms) before polling Decision (`SKYDIVE_DECISION_MIN_ELAPSED_MS`,
+    /// default `450` for `cloud` and `0` for `local` Gemma).
     public var decisionMinElapsedMs: Double {
+        let fallback = (decisionBackend == .local)
+            ? Self.defaultLocalDecisionMinElapsedMs
+            : Self.defaultDecisionMinElapsedMs
         guard let raw = self["SKYDIVE_DECISION_MIN_ELAPSED_MS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,
               let parsed = Double(raw),
               parsed.isFinite,
               parsed >= 0.0 else {
-            return Self.defaultDecisionMinElapsedMs
+            return fallback
         }
         return parsed
     }
 
-    /// Minimum interval (ms) between cloud Decision requests (`SKYDIVE_DECISION_CADENCE_MS`, default `400`).
+    /// Minimum interval (ms) between Decision requests (`SKYDIVE_DECISION_CADENCE_MS`,
+    /// default `200` for `cloud` and `0` for `local` Gemma).
     public var decisionCadenceMs: Double {
+        let fallback = (decisionBackend == .local)
+            ? Self.defaultLocalDecisionCadenceMs
+            : Self.defaultDecisionCadenceMs
         guard let raw = self["SKYDIVE_DECISION_CADENCE_MS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,
               let parsed = Double(raw),
               parsed.isFinite,
-              parsed >= 50.0 else {
-            return Self.defaultDecisionCadenceMs
+              parsed >= 0.0 else {
+            return fallback
         }
         return parsed
     }
@@ -883,7 +893,7 @@ public struct EnvConfig: Sendable {
     }
 
     /// Calibrated Gemma `can_start_now` probability threshold in `(0, 1)` (`SKYDIVE_GEMMA_DECISION_THRESHOLD`,
-    /// default `0.78`). Unset, blank, non-finite, or out-of-range values fall back to `0.78`.
+    /// default `0.85`). Unset, blank, non-finite, or out-of-range values fall back to `0.85`.
     public var gemmaDecisionThreshold: Double {
         guard let raw = self["SKYDIVE_GEMMA_DECISION_THRESHOLD"]?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,

@@ -145,6 +145,8 @@ public struct KeyboardAXFocusContext: Equatable, Sendable {
     public let role: String?
     public let subrole: String?
     public let isEditable: Bool?
+    /// Local-only AX identifier/description/title used by safety classifiers (never logged to telemetry or Tier-2 headers).
+    public let identifierOrLabel: String?
 
     public init(
         axAvailable: Bool,
@@ -153,7 +155,8 @@ public struct KeyboardAXFocusContext: Equatable, Sendable {
         focusedElementAppName: String? = nil,
         role: String? = nil,
         subrole: String? = nil,
-        isEditable: Bool? = nil
+        isEditable: Bool? = nil,
+        identifierOrLabel: String? = nil
     ) {
         self.axAvailable = axAvailable
         self.focusedElementPID = focusedElementPID
@@ -162,6 +165,7 @@ public struct KeyboardAXFocusContext: Equatable, Sendable {
         self.role = role
         self.subrole = subrole
         self.isEditable = isEditable
+        self.identifierOrLabel = identifierOrLabel
     }
 
     public var confirmsEditableInput: Bool {
@@ -188,6 +192,10 @@ public struct KeyboardAXFocusContext: Equatable, Sendable {
             let live = LiveAXUIElement(axElement, maxChildren: 0)
             let role = live.role
             let subrole = live.subrole
+            let combinedLabel = [live.identifier, live.descriptionText, live.title]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
             var settable = DarwinBoolean(false)
             let editable: Bool?
             if AXUIElementIsAttributeSettable(axElement, kAXValueAttribute as CFString, &settable) == .success {
@@ -203,7 +211,8 @@ public struct KeyboardAXFocusContext: Equatable, Sendable {
                 focusedElementAppName: runningApp?.localizedName,
                 role: role,
                 subrole: subrole,
-                isEditable: editable
+                isEditable: editable,
+                identifierOrLabel: combinedLabel.isEmpty ? nil : combinedLabel
             )
         }
     }
