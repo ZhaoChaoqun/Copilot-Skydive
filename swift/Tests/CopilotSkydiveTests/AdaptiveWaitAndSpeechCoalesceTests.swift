@@ -118,6 +118,25 @@ final class AdaptiveWaitAndSpeechCoalesceTests: XCTestCase {
         XCTAssertFalse(preSeeded.observe(elapsedMs: 176, currentPID: 100, currentThumb: chatMessageThumb, sequence: 21))
         XCTAssertTrue(preSeeded.observe(elapsedMs: 264, currentPID: 100, currentThumb: chatMessageThumb, sequence: 21))
         XCTAssertEqual(preSeeded.lastExitTrigger, "local_jump")
+
+        // Case F (Negative control): Slow +2/frame local fade-in crosses `localJumpThreshold` (+6) at 264ms
+        // without pre-accumulating quiet frames before the latch, so it MUST NOT exit at 264ms and must wait
+        // for >= 2 quiet frames strictly AFTER crossing the threshold.
+        var slowFade = DesktopSession.EarlyExitWaitDetector(baselinePID: 100, baselineThumb: baseThumb)
+        let fade42 = makeLumaThumbnail(base: 40, changedTiles: [(5, 3, 42), (6, 3, 42)])
+        let fade44 = makeLumaThumbnail(base: 40, changedTiles: [(5, 3, 44), (6, 3, 44)])
+        let fade46 = makeLumaThumbnail(base: 40, changedTiles: [(5, 3, 46), (6, 3, 46)])
+        XCTAssertFalse(slowFade.observe(elapsedMs: 88, currentPID: 100, currentThumb: fade42))
+        XCTAssertFalse(slowFade.observe(elapsedMs: 176, currentPID: 100, currentThumb: fade44))
+        XCTAssertFalse(
+            slowFade.observe(elapsedMs: 264, currentPID: 100, currentThumb: fade46),
+            "Slow +2/frame fade-in must not exit on the poll that first crosses localJumpThreshold"
+        )
+        // First quiet frame strictly after threshold latch -> still waiting.
+        XCTAssertFalse(slowFade.observe(elapsedMs: 352, currentPID: 100, currentThumb: fade46))
+        // Second quiet frame strictly after threshold latch -> now settled and exits cleanly.
+        XCTAssertTrue(slowFade.observe(elapsedMs: 440, currentPID: 100, currentThumb: fade46))
+        XCTAssertEqual(slowFade.lastExitTrigger, "local_jump")
     }
 
     func testPerformAdaptiveSleepLocalizedSameWindowEarlyExitsWellUnder500msWhileHardAndSpinnerSleepFull() async {
@@ -278,6 +297,16 @@ final class AdaptiveWaitAndSpeechCoalesceTests: XCTestCase {
             completedModelTurns: 1,
             executedCommands: [upCmd, leftCmd, upCmd],
             foregroundAppSwitched: false,
+            abortedBatchOnError: false,
+            hasErrorDiagnostics: false
+        ))
+
+        // Active held mouse/key state (e.g. mid-drag `hold left`) is NEVER held across rounds.
+        XCTAssertFalse(DesktopSession.isEligibleForSpeechCoalesceContinuationHold(
+            completedModelTurns: 1,
+            executedCommands: [moveCmd, clickCmd, sleepCmd],
+            hasHeldInputs: true,
+            foregroundAppSwitched: true,
             abortedBatchOnError: false,
             hasErrorDiagnostics: false
         ))
@@ -688,6 +717,45 @@ final class AdaptiveWaitAndSpeechCoalesceTests: XCTestCase {
             XCTAssertEqual(requests.count, 2)
             XCTAssertTrue(requests[1].text.contains("send a message to"), requests[1].text)
             XCTAssertTrue(requests[1].text.contains("myself, leave early."), requests[1].text)
+        }
+
+        // --- Subcase D (Negative control): Active `hold left` (drag in progress) skips continuation speech hold ---
+        do {
+            let transport = SharedMockRealtimeTransport()
+            let state = AppState()
+            state.isVoiceActive = true
+            let session = DesktopSession(
+                state: state,
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: transport,
+                telemetry: TelemetryLogger(enabledOverride: false),
+                environment: DesktopEnvironment(
+                    captureFrame: { _ in frame },
+                    frontmostAppProvider: { AppIdentity(name: "Canvas", bundleID: "com.test.canvas", pid: 800) },
+                    moveAction: { _ in },
+                    postActionSleep: { _ in }
+                )
+            )
+            defer { session.interrupt(playCue: false) }
+            session.commandExecutor.settings.postEvents = false
+            session.frontmostWindowIDProviderForTesting = { _ in 8000 }
+            session.activeDisplayIDProviderForTesting = { frame.geometry.displayID }
+            session.continuationSpeechHoldTimeoutMsForTesting = 1_800
+
+            session.dispatchEventForTesting(.userTranscript("Drag slider", isFinal: true), telemetryUtteranceID: "u_hold1")
+            let h1Sent = await waitUntil { await transport.userTexts.count == 1 }
+            XCTAssertTrue(h1Sent)
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_hold_followup")
+            session.dispatchEventForTesting(.assistantTextDelta("move 200,300\nhold left\nmove 320,300\n"))
+            session.dispatchEventForTesting(.responseDone)
+
+            let start = CFAbsoluteTimeGetCurrent()
+            let h2Sent = await waitUntil { await transport.userTexts.count == 2 }
+            XCTAssertTrue(h2Sent, "Active hold left must bypass speech-coalesce hold so drag never stalls")
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            XCTAssertLessThan(elapsedMs, 400.0, "Active held input must not wait on 1.8s continuation speech hold")
+            XCTAssertTrue(session.commandExecutor.state.hasHeldButtons, "Test precondition: left mouse button remains held across continuation")
         }
     }
 

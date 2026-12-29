@@ -218,12 +218,14 @@ extension DesktopSession {
                 if isDuplicateSequence {
                     // Damage-driven SCStream delivers `.idle` heartbeats without incrementing `sequence`
                     // once the screen becomes static. Only count a quiet interval after a full 5-vsync
-                    // frame period (`85ms` > `83.3ms`) has elapsed without new damage.
+                    // frame period (`84ms` > `83.3ms`) has elapsed without new damage.
                     if (elapsedMs - lastVisualSampleElapsedMs) >= Self.sameSequenceQuietIntervalMs {
                         lastVisualSampleElapsedMs = elapsedMs
                         interFrameMAD = 0.0
                         consecutiveQuietFrames += 1
-                        consecutiveLocalQuietFrames += 1
+                        if localJumpElapsedMs != nil {
+                            consecutiveLocalQuietFrames += 1
+                        }
                         consecutiveSteadyFrames += 1
                     }
                 } else {
@@ -231,6 +233,7 @@ extension DesktopSession {
                         lastSequence = seq
                     }
                     lastVisualSampleElapsedMs = elapsedMs
+                    var latchedLocalJumpThisPoll = false
                     if let base = baselineThumb {
                         if macroJumpElapsedMs == nil {
                             let baseMAD = ScreenCaptureManager.thumbnailMAD(cur, base)
@@ -242,6 +245,8 @@ extension DesktopSession {
                             let baseBlockMAD = ScreenCaptureManager.thumbnailMaxBlockMAD(cur, base)
                             if baseBlockMAD >= Self.localJumpThreshold {
                                 localJumpElapsedMs = elapsedMs
+                                latchedLocalJumpThisPoll = true
+                                consecutiveLocalQuietFrames = 0
                             }
                         }
                     }
@@ -254,7 +259,12 @@ extension DesktopSession {
                         } else {
                             consecutiveQuietFrames = 0
                         }
-                        if delta <= Self.settleThreshold && blockDelta <= Self.localSettleThreshold {
+                        if latchedLocalJumpThisPoll || localJumpElapsedMs == nil {
+                            // Never pre-accumulate quiet frames before `localJumpElapsedMs` latches
+                            // or on the poll that crosses `localJumpThreshold` (prevents slow fade-ins
+                            // from prematurely exiting mid-animation).
+                            consecutiveLocalQuietFrames = 0
+                        } else if delta <= Self.settleThreshold && blockDelta <= Self.localSettleThreshold {
                             consecutiveLocalQuietFrames += 1
                         } else {
                             consecutiveLocalQuietFrames = 0

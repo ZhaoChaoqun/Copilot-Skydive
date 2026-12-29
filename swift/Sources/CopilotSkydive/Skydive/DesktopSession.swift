@@ -4876,16 +4876,18 @@ public final class DesktopSession {
     /// Pure eligibility gate deciding whether a continuation boundary should briefly hold for
     /// active in-progress follow-up voice speech before dispatching the next cloud round.
     /// Returns `true` ONLY after a foreground app switch, Spotlight launch, or short opening-round
-    /// single-intent prep step (excluding error recovery and rapid unmodified keyboard bursts).
+    /// single-intent prep step (excluding active held inputs/drags, error recovery, and rapid
+    /// unmodified keyboard bursts).
     public nonisolated static func isEligibleForSpeechCoalesceContinuationHold(
         completedModelTurns: Int,
         executedCommands: [SkydiveAppEvent.Command],
         activeModifierFlags: CGEventFlags = [],
+        hasHeldInputs: Bool = false,
         foregroundAppSwitched: Bool,
         abortedBatchOnError: Bool,
         hasErrorDiagnostics: Bool
     ) -> Bool {
-        guard !abortedBatchOnError, !hasErrorDiagnostics else { return false }
+        guard !hasHeldInputs, !abortedBatchOnError, !hasErrorDiagnostics else { return false }
         guard !executedCommands.isEmpty else { return false }
         if isRapidKeyboardContinuation(
             executedCommands: executedCommands,
@@ -4958,10 +4960,12 @@ public final class DesktopSession {
         }
 
         let foregroundAppSwitched = didCurrentBatchSwitchForegroundApp()
+        let inputState = commandExecutor.state
         guard Self.isEligibleForSpeechCoalesceContinuationHold(
             completedModelTurns: completedModelTurns,
             executedCommands: replyState.executedCommandEntries,
-            activeModifierFlags: commandExecutor.state.activeModifierFlags,
+            activeModifierFlags: inputState.activeModifierFlags,
+            hasHeldInputs: inputState.hasAnyHeldInput,
             foregroundAppSwitched: foregroundAppSwitched,
             abortedBatchOnError: replyState.abortedBatchOnError,
             hasErrorDiagnostics: !replyState.errorDiagnostics.isEmpty
