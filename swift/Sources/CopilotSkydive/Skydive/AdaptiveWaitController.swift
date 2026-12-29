@@ -220,6 +220,8 @@ extension DesktopSession {
     @discardableResult
     internal func bumpTurnEpoch() -> UInt64 {
         let next = epochCoordinator.advance()
+        keyboardFocusLoss = nil
+        expectedKeyboardModalSheet = nil
         syncPhysicalYieldDispatchState()
         return next
     }

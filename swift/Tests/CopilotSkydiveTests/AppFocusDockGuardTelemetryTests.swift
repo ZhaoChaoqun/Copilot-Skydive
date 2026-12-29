@@ -169,14 +169,36 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         XCTAssertTrue(ActionGate.isPointInSystemDock(CGPoint(x: 2500, y: 1120), screens: screens))
         XCTAssertFalse(ActionGate.isPointInSystemDock(CGPoint(x: 2500, y: 600), screens: screens))
 
-        // 5. System-chrome allow-through predicate
+        // 5. System chrome keywords are descriptive only; they do not authorize clicks.
         XCTAssertFalse(ActionGate.targetsSystemChrome("Calendar / 日历"))
         XCTAssertTrue(ActionGate.targetsSystemChrome("macOS Dock 中的日历图标"))
         XCTAssertTrue(ActionGate.targetsSystemChrome("程序坞上的 Safari"))
     }
 
+    func testDockGuardRequiresVisibleApplicationIconIncludingRevealedAutoHiddenDock() {
+        let point = CGPoint(x: 629, y: 1110)
+        let frame = CGRect(x: 600, y: 1080, width: 60, height: 60)
+        let app = MockUIElement(role: "AXDockItem", subrole: "AXApplicationDockItem", frame: frame)
+        func blocked(_ hit: MockUIElement?, strip: Bool = true, owner: String? = "com.apple.dock") -> Bool {
+            ActionGate.shouldBlockDockClick(point, inDockStrip: strip, ownerBundleID: owner, hit: hit)
+        }
+        for strip in [true, false] {
+            XCTAssertFalse(blocked(app, strip: strip))
+            for subrole in ["AXTrashDockItem", "AXFolderDockItem", "AXSeparatorDockItem", "AXSpacerDockItem",
+                            "AXMinimizedWindowDockItem", "AXDocumentDockItem"] {
+                XCTAssertTrue(blocked(MockUIElement(role: "AXDockItem", subrole: subrole, frame: frame), strip: strip), subrole)
+            }
+            XCTAssertTrue(blocked(MockUIElement(role: "AXList", frame: frame), strip: strip))
+            XCTAssertTrue(blocked(MockUIElement(role: "AXDockItem", subrole: app.subrole, frame: .zero), strip: strip))
+            XCTAssertTrue(blocked(MockUIElement(role: "AXDockItem", subrole: app.subrole, frame: frame.offsetBy(dx: 80, dy: 0)), strip: strip))
+        }
+        XCTAssertTrue(blocked(app, owner: "com.example.other"))
+        XCTAssertTrue(blocked(nil, owner: nil))
+        XCTAssertFalse(blocked(nil, strip: false, owner: nil))
+    }
+
     @MainActor
-    func testDesktopSessionHardBlocksDockClickWithoutPostingMouseEventsAndAllowsNormalClick() async throws {
+    func testDesktopSessionBlocksTrashBeforeDispatchAndAllowsVisibleDockAppAndNormalClick() async throws {
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-dockguard-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
@@ -189,13 +211,21 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         let transport = MockSessionTransport()
         let clickRecorder = ClickRecorder()
         let frame = makeSharedSyntheticFrame()
+        let trash = MockUIElement(role: "AXDockItem", subrole: "AXTrashDockItem",
+                                  frame: CGRect(x: 600, y: 1080, width: 60, height: 60))
+        let app = MockUIElement(role: "AXDockItem", subrole: "AXApplicationDockItem",
+                                frame: CGRect(x: 770, y: 1080, width: 60, height: 60))
 
         let session = DesktopSession(
             state: AppState(),
             realtime: transport,
             telemetry: telemetry,
             captureFrameHook: { _ in frame },
-            dockCheckHook: { pt in pt.y >= 1070 },
+            dockCheckHook: { pt in
+                let hit = [trash, app].first { $0.frame?.contains(pt) == true }
+                return ActionGate.shouldBlockDockClick(pt, inDockStrip: pt.y >= 1070,
+                                                       ownerBundleID: hit == nil ? nil : "com.apple.dock", hit: hit)
+            },
             clickActionHook: { pt, button, count, _ in
                 await clickRecorder.record(point: pt, button: button, count: count)
             },
@@ -204,7 +234,7 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
             activeWindowHook: { _ in nil }
         )
 
-        // 1. Moving into Dock and issuing `click` MUST be hard-blocked before posting any mouse event
+        // 1. The Trash icon must be blocked before posting any mouse click.
         // On 2048x1152 screen with 1280x720 image, image (393, 694) -> screen (629, 1110)
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("move 393,694\nclick\n"))
@@ -225,9 +255,9 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
         XCTAssertTrue(outputs1[0].hasJPEG, "Blocked dock click must still attach current screenshot frame")
         XCTAssertTrue(outputs1[0].text.contains("Dock"), "Expected Dock block reason in: \(outputs1[0].text)")
 
-        // 2. Moving outside Dock strip and clicking MUST succeed cleanly
+        // 2. Both a normal click and a visible application icon in the same strip must work.
         session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("move 393,300\nclick\n"))
+        session.dispatchEventForTesting(.assistantTextDelta("move 393,300\nclick\nmove 500,694\nclick\n"))
         session.dispatchEventForTesting(.responseDone)
 
         let deadline2 = Date().addingTimeInterval(3.0)
@@ -237,8 +267,10 @@ final class AppFocusDockGuardTelemetryTests: XCTestCase {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
 
-        let clicksAfterAllowed = await clickRecorder.total()
-        XCTAssertEqual(clicksAfterAllowed, 1, "Non-Dock pointer click must be allowed")
+        let clicksAfterAllowed = await clickRecorder.clicks
+        XCTAssertEqual(clicksAfterAllowed.count, 2)
+        let appClick = try XCTUnwrap(clicksAfterAllowed.last?.point)
+        XCTAssertTrue(try XCTUnwrap(app.frame).contains(appClick))
         let outputs2 = await transport.userTexts
         XCTAssertEqual(outputs2.count, 2)
         XCTAssertFalse(outputs2[1].text.contains("Dock"))

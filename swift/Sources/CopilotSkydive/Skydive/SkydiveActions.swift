@@ -1,8 +1,9 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Foundation
 
-/// Pure-geometry macOS Dock guard (~0.01ms) + emergency-stop bridge + security policy checks
+/// macOS Dock guard + emergency-stop bridge + security policy checks
 /// aligned with original Skydive (`SkydiveActions`), retaining `ActionGate` compatibility.
 public enum SkydiveActions {
 
@@ -21,6 +22,7 @@ public enum SkydiveActions {
         for command: SkydiveAppEvent.Command,
         screenPoint: CGPoint? = nil,
         blockDockClicks: Bool = false,
+        dockCheck: ((CGPoint) -> Bool)? = nil,
         frontmostApp: AppIdentity? = nil,
         qaSandboxPolicy: QASandboxPolicy = .shared
     ) -> String? {
@@ -56,16 +58,15 @@ public enum SkydiveActions {
                 return "Shortcut '\(key)' is blocked by safety policy."
             }
         }
-        if blockDockClicks, command.kind == .click, let pt = screenPoint {
-            if ActionGate.isPointInLiveSystemDock(pt) {
-                return "Target coordinate falls inside the macOS system Dock."
-            }
+        if blockDockClicks, command.kind == .click, let pt = screenPoint,
+           dockCheck?(pt) ?? ActionGate.shouldBlockLiveDockClick(pt) {
+            return "Target coordinate falls inside the macOS system Dock."
         }
         return nil
     }
 }
 
-/// Pure-geometry macOS Dock guard (~0.01ms, zero AX/CGWindowList ceremony) + double-Esc detector.
+/// macOS Dock guard and double-Esc detector.
 public final class ActionGate: @unchecked Sendable {
     public static let shared = ActionGate()
 
@@ -146,5 +147,49 @@ public final class ActionGate: @unchecked Sendable {
             NSScreen.screens.map { ScreenMetrics(frame: $0.frame, visibleFrame: $0.visibleFrame) }
         }
         return isPointInSystemDock(screenPoint, screens: metrics)
+    }
+
+    /// A revealed auto-hidden Dock may have no reserved strip. Conversely, the strip alone
+    /// cannot distinguish application icons from Trash, stacks, spacers or empty space.
+    static func shouldBlockDockClick(
+        _ point: CGPoint,
+        inDockStrip: Bool,
+        ownerBundleID: String?,
+        hit: (any UIElementProtocol)?
+    ) -> Bool {
+        guard ownerBundleID == "com.apple.dock" else { return inDockStrip }
+        guard let hit, hit.role == kAXDockItemRole, hit.subrole == kAXApplicationDockItemSubrole,
+              let frame = hit.frame, frame.contains(point) else { return true }
+        return false
+    }
+
+    static func shouldBlockLiveDockClick(_ point: CGPoint) -> Bool {
+        let inDockStrip = isPointInLiveSystemDock(point)
+        func missingHit() -> Bool {
+            // AX can time out while an auto-hidden Dock is animating. Window ownership
+            // may still prove this is Dock space, but cannot authorize an icon click.
+            guard !inDockStrip, let pid = ActionSafetyPolicy.topmostWindowOwnerPID(at: point) else { return inDockStrip }
+            return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.dock"
+        }
+        guard AXIsProcessTrusted() else { return missingHit() }
+        // Hit-test the topmost element at the actual click, never a cached list of Dock icons.
+        let timeout: Float = 0.025
+        let element = SecureInputFocus.withSystemWideAXElement(timeout: timeout) { root -> AXUIElement? in
+            var hit: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success else {
+                return nil
+            }
+            return hit
+        }
+        var pid: pid_t = 0
+        guard let element, AXUIElementGetPid(element, &pid) == .success, pid > 0,
+              let owner = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else { return missingHit() }
+        AXUIElementSetMessagingTimeout(element, timeout)
+        return shouldBlockDockClick(
+            point,
+            inDockStrip: inDockStrip,
+            ownerBundleID: owner,
+            hit: LiveAXUIElement(element)
+        )
     }
 }

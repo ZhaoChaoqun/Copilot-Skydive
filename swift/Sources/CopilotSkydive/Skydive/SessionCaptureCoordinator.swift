@@ -50,6 +50,9 @@ extension DesktopSession {
         public var resultDigest: String?
         public var visualDigest: String?
         public var queryRevision: UInt64?
+        /// Only populated for a single overlay whose owner matches a known Spotlight/Campo PID.
+        /// The display-name fallback used for visibility never grants dismissal authority.
+        internal var systemOwnerPID: pid_t?
 
         public var isVisible: Bool {
             !legacySpotlightWindowIDs.isEmpty || !campoOverlayWindowIDs.isEmpty
@@ -238,6 +241,7 @@ extension DesktopSession {
         let resolvedFrames = screenFrames ?? Self.currentDisplayFramesForSpotlight()
         var legacyIDs: Set<Int> = []
         var campoIDs: Set<Int> = []
+        var systemOwnerPID: pid_t?
         var focusedQueryWindowID: Int?
         var focusedQueryText: String?
         var focusedResultDigest: String?
@@ -256,9 +260,11 @@ extension DesktopSession {
             case .campoSearchBar:
                 campoIDs.insert(match.windowID)
             }
-            if identifyFocusedQuery, match.windowID > 0,
-               let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-               spotlightPIDs.contains(pid) || campoPIDs.contains(pid),
+            guard match.windowID > 0,
+                  let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  spotlightPIDs.contains(pid) || campoPIDs.contains(pid) else { continue }
+            systemOwnerPID = pid
+            if identifyFocusedQuery,
                let rawBounds = entry[kCGWindowBounds as String] as? [String: Any],
                let bounds = CGRect(dictionaryRepresentation: rawBounds as CFDictionary),
                let queryProbe = probeFocusedSpotlightQuery(
@@ -275,6 +281,7 @@ extension DesktopSession {
             legacySpotlightWindowIDs: legacyIDs,
             campoOverlayWindowIDs: campoIDs
         )
+        if legacyIDs.count + campoIDs.count == 1 { snapshot.systemOwnerPID = systemOwnerPID }
         snapshot.queryFocus = focusedQueryWindowID.map(SpotlightWindowSnapshot.QueryFocus.window)
         snapshot.queryText = focusedQueryText
         snapshot.resultDigest = focusedResultDigest
@@ -455,17 +462,20 @@ extension DesktopSession {
         let observedState: SpotlightOverlayState
         let verifiedFocus: SpotlightWindowSnapshot.QueryFocus?
         let visibleWindowIDs: Set<Int>
+        let dismissalTarget: SpotlightDismissalTarget?
 
         init(
             verified: Bool,
             observedState: SpotlightOverlayState,
             verifiedFocus: SpotlightWindowSnapshot.QueryFocus? = nil,
-            visibleWindowIDs: Set<Int> = []
+            visibleWindowIDs: Set<Int> = [],
+            dismissalTarget: SpotlightDismissalTarget? = nil
         ) {
             self.verified = verified
             self.observedState = observedState
             self.verifiedFocus = verifiedFocus
             self.visibleWindowIDs = visibleWindowIDs
+            self.dismissalTarget = dismissalTarget
         }
     }
 
@@ -533,14 +543,24 @@ extension DesktopSession {
         }
         var remainingPreCampoIDs = preHotkeySnapshot?.campoOverlayWindowIDs ?? []
         var lastObservedState: SpotlightOverlayState = .closed
+        // Require a recent cold launch in this response. Once an observed window vanishes,
+        // changes identity, or becomes ambiguous, never adopt a replacement on a later poll.
+        var mayBind = preHotkeySnapshot?.isVisible == false
+            && replyState.coldSpotlightLaunchAt.map { (0...1).contains(monotonicNowProvider() - $0) } == true
+        var target: SpotlightDismissalTarget?
         for attempt in 0...maxIntervals {
             guard !Task.isCancelled, epoch == turnEpoch else {
                 return SpotlightVerificationOutcome(verified: false, observedState: lastObservedState)
             }
             if let current = snapshotCheck() {
                 lastObservedState = SpotlightInputPolicy.classify(current)
+                if mayBind, current.isVisible || target != nil {
+                    let observed = SpotlightDismissalTarget(snapshot: current, epoch: epoch)
+                    mayBind = observed != nil && (target == nil || target == observed)
+                    target = mayBind ? observed : nil
+                }
                 if !useSimulatedClock && monotonicNowProvider() > deadlineMonotonic {
-                    return SpotlightVerificationOutcome(verified: false, observedState: lastObservedState)
+                    break
                 }
                 // Only intersect when WindowServer returned a valid window list; a transient `nil`
                 // query failure must never wipe `remainingPreCampoIDs` and misclassify a pre-existing Siri window.
@@ -560,11 +580,14 @@ extension DesktopSession {
                         verified: true,
                         observedState: .queryReady,
                         verifiedFocus: current.queryFocus,
-                        visibleWindowIDs: current.allVisibleWindowIDs
+                        visibleWindowIDs: current.allVisibleWindowIDs,
+                        dismissalTarget: target
                     )
                 }
-            } else if !useSimulatedClock && monotonicNowProvider() > deadlineMonotonic {
-                return SpotlightVerificationOutcome(verified: false, observedState: lastObservedState)
+            } else {
+                target = nil
+                mayBind = false
+                if !useSimulatedClock && monotonicNowProvider() > deadlineMonotonic { break }
             }
             if attempt < maxIntervals {
                 if useSimulatedClock, let customSleep = env.postActionSleep {
@@ -584,7 +607,11 @@ extension DesktopSession {
                 }
             }
         }
-        return SpotlightVerificationOutcome(verified: false, observedState: lastObservedState)
+        return SpotlightVerificationOutcome(
+            verified: false,
+            observedState: lastObservedState,
+            dismissalTarget: lastObservedState == .actionOnly ? target : nil
+        )
     }
 
     internal enum SpotlightHotReuseWaitOutcome: Equatable, Sendable {
@@ -714,9 +741,6 @@ extension DesktopSession {
                 let deliveryState: KeyboardDeliveryState = replyState.activeKeyboardTransaction?.deliveryState ?? .notStarted
                 let gateName = (cmd.kind == .press && replyState.activeKeyboardTransaction != nil) ? "commit" : "preflight"
                 replyState.abortedBatchOnError = true
-                replyState.activeKeyboardTransaction = nil
-                replyState.spotlightHotReuseState = nil
-                spotlightOpenedByCurrentTurn = nil
                 replyState.errorDiagnostics.append(
                     "\(Self.spotlightVerificationFailureDiagnostic) (spotlight_state=\(outcome.observedState.rawValue), delivery_state=\(deliveryState.rawValue))"
                 )
@@ -742,6 +766,7 @@ extension DesktopSession {
                     )
                 )
                 pendingCommands.removeAll()
+                await revokeKeyboardFocus(.spotlightNotQueryReady, delivery: deliveryState, epoch: epoch, verification: outcome)
                 return false
             }
             replyState.lastVerifiedSpotlightQueryFocus = outcome.verifiedFocus
@@ -752,8 +777,12 @@ extension DesktopSession {
                 spotlightOpenedByCurrentTurn = TurnOpenedSpotlightState(
                     turnEpoch: epoch,
                     verifiedFocus: verifiedFocus,
-                    underlyingAppPID: underlyingPID
+                    underlyingAppPID: underlyingPID,
+                    dismissalTarget: outcome.dismissalTarget
                 )
+                if isUnderlyingAppUnchangedForSpotlight(underlyingPID) {
+                    keyboardFocusLoss = nil
+                }
             }
             if !replyState.awaitingSpotlightVerification {
                 replyState.spotlightLaunchUnderlyingAppPID = nil
@@ -916,6 +945,7 @@ extension DesktopSession {
     }
 
     internal func establishExpectedKeyboardTarget(intent: ExpectedKeyboardTarget.Intent) {
+        guard keyboardFocusLoss == nil || intent == .click || intent == .spotlightHotkey else { return }
         if intent == .spotlightHotkey {
             expectedKeyboardTarget = .spotlight(intent: .spotlightHotkey)
             return
@@ -938,6 +968,32 @@ extension DesktopSession {
         )
         let winID = currentFrontmostWindowID(forPID: front.pid)
         expectedKeyboardTarget = .app(process: process, windowID: winID, intent: intent)
+        if let probe = keyboardTargetGuardProbes?.hasModalSheet ?? liveModalSheetProbeForTesting {
+            expectedKeyboardModalSheet = probe(front.pid)
+        } else {
+            expectedKeyboardModalSheet = usesLiveKeyboardProbes ? SecureInputFocus.hasFocusedModalSheet(forPID: front.pid) : nil
+        }
+        if keyboardFocusLoss != nil, intent == .click {
+            let check = makeKeyboardTargetGuard().preflight(expected: expectedKeyboardTarget)
+            // Electron controls may have a non-standard role, but a different AX owner
+            // or an unavailable live focus probe cannot prove recovery after a loss.
+            let ax = check.observed.axContext
+            let ownsInput = ax == nil && !usesLiveKeyboardProbes || ax?.focusedElementPID == front.pid
+            if check.validation.isAllowed, ownsInput, check.observed.focusDisposition == .interactiveOrSensitive {
+                keyboardFocusLoss = nil
+            } else {
+                expectedKeyboardTarget = nil
+            }
+        }
+    }
+
+    var usesLiveKeyboardProbes: Bool {
+        commandExecutor.settings.postEvents
+            && env.frontmostAppProvider == nil
+            && env.frontmostApp == nil
+            && env.textAction == nil
+            && env.pressKeysAction == nil
+            && focusObservationProvider == nil
     }
 
     internal func makeKeyboardTargetGuard(
@@ -949,12 +1005,7 @@ extension DesktopSession {
             return KeyboardTargetGuard(probes: customProbes)
         }
         let expected = self.expectedKeyboardTarget
-        let isLiveOSMode = commandExecutor.settings.postEvents
-            && env.frontmostAppProvider == nil
-            && env.frontmostApp == nil
-            && env.textAction == nil
-            && env.pressKeysAction == nil
-            && focusObservationProvider == nil
+        let isLiveOSMode = usesLiveKeyboardProbes
         let isComposerFocusedSnapshot = state.isTextComposing || (state.isComposerHoldingKeyboardFocus?() ?? false)
         let isSecureInputSnapshot: Bool = {
             if let checker = commandExecutor.delegates.checkSecureInput {
@@ -1173,6 +1224,17 @@ extension DesktopSession {
         replyState.lastVerifiedSpotlightQueryFocus = nil
         replyState.lastVerifiedSpotlightWindowIDs = nil
 
+        let modifiers = commandExecutor.state.activeModifierFlags
+        let requiresFocus = Self.requiresKeyboardFocus(cmd, modifiers: modifiers)
+        let isCommit = SpotlightInputPolicy.isCoupledCommitKey(cmd, activeModifierFlags: modifiers)
+            && replyState.activeKeyboardTransaction != nil
+        let verifyingNewSpotlight = expectedKeyboardTarget?.isSpotlight == true
+            && replyState.awaitingSpotlightVerification && !shouldVerifySpotlightFocus() && keyboardTargetGuardProbes != nil
+        if let loss = keyboardFocusLoss, requiresFocus, !verifyingNewSpotlight {
+            blockUnfocusedInput(cmd, loss: loss)
+            return KeyboardPreflightResult(allowed: false, guardInstance: nil, baselineGeneration: 0, expected: nil)
+        }
+
         // Multi-round Spotlight continuation: if a previous round in this SAME turn opened Spotlight
         // via `hotkey spotlight` and that exact Spotlight window is still visibly open over the same
         // underlying app, preserve `.spotlightHotkey` intent for follow-up `press` / `text` commands
@@ -1189,8 +1251,9 @@ extension DesktopSession {
             expectedKeyboardTarget = .spotlight(intent: .spotlightHotkey)
         }
 
-        // Gate 1 (Preflight) for `text`
-        if cmd.kind == .text {
+        // Paste and standalone Return need the same ownership check as text. Coupled
+        // Return has a stronger check against the original transaction in Gate 3 below.
+        if requiresFocus && !isCommit {
             // Release Composer focus first if a release hook exists, then verify Composer actually released!
             if state.isTextComposing || (state.isComposerHoldingKeyboardFocus?() ?? false) {
                 state.onReleaseFocus?()
@@ -1254,6 +1317,7 @@ extension DesktopSession {
                                 )
                             )
                             pendingCommands.removeAll()
+                            await revokeKeyboardFocus(blockReason, delivery: deliveryState, epoch: epoch)
                             return KeyboardPreflightResult(allowed: false, guardInstance: nil, baselineGeneration: 0, expected: expectedKeyboardTarget)
                         }
                     }
@@ -1266,6 +1330,10 @@ extension DesktopSession {
                 preverifiedSpotlightWindowIDs: preverifiedSpotlightWindowIDs
             )
             var (validation, observed) = guardInstance.preflight(expected: expectedKeyboardTarget)
+            if case .app = expectedKeyboardTarget, validation.isAllowed,
+               let baseline = expectedKeyboardModalSheet, baseline != observed.hasFocusedModalSheet {
+                validation = .mismatch(.windowChanged)
+            }
             if expectedKeyboardTarget?.isSpotlight == true, validation.isAllowed {
                 if replyState.awaitingSpotlightVerification && !shouldVerifySpotlightFocus() {
                     // Immediate post-`hotkey spotlight` verification via injected `keyboardTargetGuardProbes`:
@@ -1285,12 +1353,10 @@ extension DesktopSession {
                     }
                 } else if let opened = spotlightOpenedByCurrentTurn {
                     if opened.turnEpoch != epoch || !isUnderlyingAppUnchangedForSpotlight(opened.underlyingAppPID) {
-                        spotlightOpenedByCurrentTurn = nil
                         validation = .mismatch(.spotlightNotQueryReady)
                     } else if case .window(let openedWID) = opened.verifiedFocus,
                               let obsFocus = observed.spotlightFocus,
                               obsFocus != .window(openedWID) {
-                        spotlightOpenedByCurrentTurn = nil
                         validation = .mismatch(.spotlightNotQueryReady)
                     }
                 } else if shouldVerifySpotlightFocus() || keyboardTargetGuardProbes != nil {
@@ -1299,9 +1365,6 @@ extension DesktopSession {
                 }
             }
             if case .mismatch(let reason) = validation {
-                if expectedKeyboardTarget?.isSpotlight == true {
-                    spotlightOpenedByCurrentTurn = nil
-                }
                 let deliveryState: KeyboardDeliveryState = .notStarted
                 let skippedCount = pendingCommands.count + 1
                 replyState.abortedBatchOnError = true
@@ -1337,7 +1400,15 @@ extension DesktopSession {
                     )
                 }
                 pendingCommands.removeAll()
+                await revokeKeyboardFocus(reason, delivery: deliveryState, epoch: epoch)
                 return KeyboardPreflightResult(allowed: false, guardInstance: nil, baselineGeneration: observed.focusGeneration, expected: expectedKeyboardTarget)
+            }
+            if verifyingNewSpotlight, spotlightOpenedByCurrentTurn?.turnEpoch == epoch {
+                keyboardFocusLoss = nil
+            }
+            if cmd.kind != .text {
+                replyState.activeKeyboardTransaction = nil
+                return KeyboardPreflightResult(allowed: true, guardInstance: guardInstance, baselineGeneration: observed.focusGeneration, expected: expectedKeyboardTarget)
             }
 
             // Round-2+ continuation inside our still-open Spotlight window: capture the fresh
@@ -1345,7 +1416,6 @@ extension DesktopSession {
             // (never prematurely at Round-1 end!) so delayed Round-1 results arriving between rounds
             // cannot falsely satisfy Round-2 Gate 3 freshness verification.
             if expectedKeyboardTarget?.isSpotlight == true,
-               replyState.spotlightHotReuseState == nil,
                let opened = spotlightOpenedByCurrentTurn,
                opened.requiresHotReuseRefreshOnNextText {
                 let preSnap: SpotlightWindowSnapshot? = shouldVerifySpotlightFocus()
@@ -1390,8 +1460,7 @@ extension DesktopSession {
         }
 
         // Gate 3 (Commit) for coupled `text` + `press enter`
-        if let tx = replyState.activeKeyboardTransaction,
-           SpotlightInputPolicy.isCoupledCommitKey(cmd, activeModifierFlags: commandExecutor.state.activeModifierFlags) {
+        if isCommit, let tx = replyState.activeKeyboardTransaction {
             if state.isTextComposing || (state.isComposerHoldingKeyboardFocus?() ?? false) {
                 state.onReleaseFocus?()
             }
@@ -1412,8 +1481,8 @@ extension DesktopSession {
                     let deliveryState: KeyboardDeliveryState = tx.deliveryState
                     let skippedCount = pendingCommands.count + 1
                     replyState.abortedBatchOnError = true
-                    replyState.activeKeyboardTransaction = nil
-                    replyState.spotlightHotReuseState = nil
+                    // A stale result must keep its transaction for any later bare Return.
+                    // Actual focus loss revokes and clears it below.
                     let diagnostic = DesktopControlError.keyboardTargetBlocked(
                         deliveryState: deliveryState,
                         reason: reason,
@@ -1448,6 +1517,7 @@ extension DesktopSession {
                         ]
                     )
                     pendingCommands.removeAll()
+                    await revokeKeyboardFocus(reason, delivery: deliveryState, epoch: epoch)
                     return KeyboardPreflightResult(allowed: false, guardInstance: nil, baselineGeneration: tx.baselineFocusGeneration, expected: tx.expectedTarget)
                 }
             }
@@ -1496,6 +1566,7 @@ extension DesktopSession {
                     )
                 )
                 pendingCommands.removeAll()
+                await revokeKeyboardFocus(reason, delivery: deliveryState, epoch: epoch)
                 return KeyboardPreflightResult(allowed: false, guardInstance: nil, baselineGeneration: tx.baselineFocusGeneration, expected: tx.expectedTarget)
             }
             return KeyboardPreflightResult(
@@ -2442,7 +2513,7 @@ extension DesktopSession {
         epoch: UInt64,
         pointerScreenPoint: CGPoint?
     ) async -> (screenChanged: Bool?, screenshotName: String?)? {
-        guard batchScreenshotLimit > 1 else {
+        guard batchScreenshotLimit > 1, !replyState.requiresFreshObservation else {
             return (nil, nil)
         }
         let nextPendingCommand = pendingCommands.first?.command
