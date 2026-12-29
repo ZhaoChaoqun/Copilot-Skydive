@@ -4,9 +4,6 @@ import Foundation
 import os
 import XCTest
 @testable import CopilotSkydive
-#if canImport(FoundationModels) && arch(arm64)
-import FoundationModels
-#endif
 
 private struct FakeLocalDecision: LocalDecisionPredicting {
     var prewarm: @Sendable () -> Void = {}
@@ -480,7 +477,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
     }
 
     private func gemmaClient(_ extra: [String: String] = [:]) -> CloudDecisionSidecarClient {
-        let values = ["SKYDIVE_DECISION_BACKEND": "gemma_shadow", "SKYDIVE_CLOUD_DECISION_MODE": "active"]
+        let values = ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_CLOUD_DECISION_MODE": "active"]
             .merging(extra) { _, new in new }
         return CloudDecisionSidecarClient(
             config: EnvConfig(values: values), protocolClasses: [MockDecisionHTTPProtocol.self],
@@ -488,8 +485,8 @@ final class CloudDecisionSidecarTests: XCTestCase {
         )
     }
 
-    func testGemmaShadowSlotsCalibrationAndTemplateReuse() async throws {
-        XCTAssertEqual(EnvConfig(values: ["SKYDIVE_DECISION_BACKEND": "gemma_shadow"]).cloudDecisionMode, .shadow)
+    func testLocalGemmaActiveSlotsCalibrationAndTemplateReuse() async throws {
+        XCTAssertEqual(EnvConfig(values: ["SKYDIVE_DECISION_BACKEND": "local"]).cloudDecisionMode, .active)
         MockDecisionHTTPProtocol.reset { request in
             let text = String(decoding: request.bodyData, as: UTF8.self)
             return Self.gemmaReply(request, start: text.contains("unclear") ? 0.9 : 0.9999,
@@ -504,11 +501,11 @@ final class CloudDecisionSidecarTests: XCTestCase {
         await client.warmUp()
         let prediction = await client.evaluate(snapshot: partial("private phrase"))
         let result = try XCTUnwrap(prediction)
-        XCTAssertEqual(result.mode, .shadow)
-        XCTAssertEqual(result.outcome, .shadowWouldDispatch)
+        XCTAssertEqual(result.mode, .active)
+        XCTAssertEqual(result.outcome, .dispatchEarly)
         XCTAssertEqual(try XCTUnwrap(result.canStartNow), 0.9093383831396887, accuracy: 1e-12)
         XCTAssertEqual(try XCTUnwrap(result.isCancelOrCorrection), 0.02084936377056318, accuracy: 1e-12)
-        XCTAssertEqual(result.telemetryFields["backend"] as? String, "gemma_shadow")
+        XCTAssertEqual(result.telemetryFields["backend"] as? String, "local")
         XCTAssertEqual(result.telemetryFields["can_start_now"] as? Double, result.canStartNow)
         XCTAssertEqual(result.telemetryFields["is_cancel_or_correction"] as? Double, result.isCancelOrCorrection)
         XCTAssertFalse(String(describing: result.telemetryFields).contains("private phrase"))
@@ -560,6 +557,10 @@ final class CloudDecisionSidecarTests: XCTestCase {
     func testGemmaRejectsNonLoopbackRedirectsAndMalformedResponses() async {
         let ipv6 = EnvConfig(values: ["SKYDIVE_DECISION_LOCAL_URL": "http://[::1]:8088"])
         XCTAssertEqual(ipv6.decisionLocalURL?.absoluteString, "http://[::1]:8088")
+        for blank in ["", "   "] {
+            let blankURL = EnvConfig(values: ["SKYDIVE_DECISION_LOCAL_URL": blank])
+            XCTAssertEqual(blankURL.decisionLocalURL?.absoluteString, "http://127.0.0.1:8088")
+        }
         MockDecisionHTTPProtocol.reset()
         for url in ["https://example.com", "http://10.0.0.1:8088", "https://localhost",
                     "http://127.0.0.1@example.com", "http://localhost.evil.example", "http://localhost/path"] {
@@ -616,7 +617,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertEqual(MockDecisionHTTPProtocol.requests.map(\.url.path), ["/health"])
 
         let retry = await model.classify(snapshot)
-        guard case .gemmaScores = retry else { return XCTFail("Expected scores after retry; got \(retry)") }
+        guard case .scores = retry else { return XCTFail("Expected scores after retry; got \(retry)") }
         XCTAssertEqual(MockDecisionHTTPProtocol.getRequests.count, 2)
     }
 
@@ -680,7 +681,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
 
         // Live classify() still enforces the tighter hardRequestTimeoutSeconds (not loosened to warm-up timeout).
         let verdict = await client.evaluate(snapshot: partial("open Safari"))
-        XCTAssertEqual(verdict?.outcome, .shadowWouldDispatch)
+        XCTAssertEqual(verdict?.outcome, .dispatchEarly)
         let liveCompletions = MockDecisionHTTPProtocol.requests.filter { $0.url.path == "/completion" }.dropFirst(2)
         XCTAssertEqual(liveCompletions.count, 2)
         for req in liveCompletions {
@@ -716,7 +717,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let classifyStart = CFAbsoluteTimeGetCurrent()
         let liveResult = await model.classify(partial("open Safari"))
         let classifyElapsedMs = (CFAbsoluteTimeGetCurrent() - classifyStart) * 1000.0
-        guard case .gemmaScores = liveResult else {
+        guard case .scores = liveResult else {
             return XCTFail("Expected live classify to preempt slow warm-up and succeed; got \(liveResult)")
         }
         XCTAssertLessThan(classifyElapsedMs, 250.0, "Live classify must preempt warm-up instead of queuing behind it")
@@ -752,7 +753,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let clientEvalStart = CFAbsoluteTimeGetCurrent()
         let rawClientVerdict = await client.evaluate(snapshot: partial("open Safari", chain: "preempt"))
         let clientVerdict = try XCTUnwrap(rawClientVerdict)
-        XCTAssertEqual(clientVerdict.outcome, .shadowWouldDispatch)
+        XCTAssertEqual(clientVerdict.outcome, .dispatchEarly)
         await clientWarm.value
         XCTAssertLessThan((CFAbsoluteTimeGetCurrent() - clientEvalStart) * 1000.0, 250.0)
         let clientWarmCancelled = await waitUntil { MockDecisionHTTPProtocol.cancelledTasks == 2 }
@@ -866,21 +867,21 @@ final class CloudDecisionSidecarTests: XCTestCase {
     func testGemmaDefaultThreshold078EvaluatesU006AndHoldBoundary() async throws {
         // Direct calibrated score verification at 0.7876 (real utterance u006), 0.78 boundary, and 0.77.
         let scoresToExpect: [(start: Double, cancel: Double, expectedWouldDispatch: Bool, expectedOutcome: CloudDecisionOutcome)] = [
-            (0.7876, 0.01, true, .shadowWouldDispatch),
-            (0.78, 0.01, true, .shadowWouldDispatch),
+            (0.7876, 0.01, true, .dispatchEarly),
+            (0.78, 0.01, true, .dispatchEarly),
             (0.77, 0.01, false, .hold),
             // Cancel threshold remains unchanged at 0.32847715446080833 and overrides a high start score.
             (0.95, 0.32847715446080833, false, .cancelOrCorrection),
-            (0.95, 0.32, true, .shadowWouldDispatch),
+            (0.95, 0.32, true, .dispatchEarly),
         ]
         for (idx, tc) in scoresToExpect.enumerated() {
             let config = EnvConfig(values: [
-                "SKYDIVE_DECISION_BACKEND": "gemma_shadow",
+                "SKYDIVE_DECISION_BACKEND": "local",
                 "SKYDIVE_CLOUD_DECISION_MODE": "active",
             ])
             XCTAssertEqual(config.gemmaDecisionThreshold, 0.78, accuracy: 1e-12)
-            XCTAssertEqual(config.cloudDecisionMode, .shadow)
-            let fake = FakeLocalDecision { _ in .gemmaScores(start: tc.start, cancel: tc.cancel) }
+            XCTAssertEqual(config.cloudDecisionMode, .active)
+            let fake = FakeLocalDecision { _ in .scores(start: tc.start, cancel: tc.cancel) }
             let client = CloudDecisionSidecarClient(
                 config: config,
                 localModel: fake,
@@ -891,7 +892,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
             XCTAssertEqual(clientThreshold, 0.78, accuracy: 1e-12)
             let rawResult = await client.evaluate(snapshot: partial("utterance \(idx)", chain: "c\(idx)"))
             let result = try XCTUnwrap(rawResult)
-            XCTAssertEqual(result.mode, .shadow)
+            XCTAssertEqual(result.mode, .active)
             XCTAssertEqual(result.wouldDispatch, tc.expectedWouldDispatch, "start=\(tc.start), cancel=\(tc.cancel)")
             XCTAssertEqual(result.outcome, tc.expectedOutcome, "start=\(tc.start), cancel=\(tc.cancel)")
         }
@@ -907,7 +908,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let u006Result = try XCTUnwrap(rawU006)
         XCTAssertEqual(try XCTUnwrap(u006Result.canStartNow), 0.7876, accuracy: 1e-6)
         XCTAssertTrue(u006Result.wouldDispatch)
-        XCTAssertEqual(u006Result.outcome, .shadowWouldDispatch)
+        XCTAssertEqual(u006Result.outcome, .dispatchEarly)
 
         let rawHold = await e2eClient.evaluate(snapshot: partial("below knee utterance", chain: "e2e-hold"))
         let holdResult = try XCTUnwrap(rawHold)
@@ -917,21 +918,21 @@ final class CloudDecisionSidecarTests: XCTestCase {
     }
 
     func testGemmaDecisionThresholdEnvOverrideAndCloudIsolation() async throws {
-        // 1. Valid SKYDIVE_GEMMA_DECISION_THRESHOLD overrides Gemma start threshold without touching cloud threshold.
+        // 1. Valid SKYDIVE_GEMMA_DECISION_THRESHOLD overrides local Gemma start threshold without touching cloud threshold.
         let lowerConfig = EnvConfig(values: [
-            "SKYDIVE_DECISION_BACKEND": "gemma_shadow",
+            "SKYDIVE_DECISION_BACKEND": "local",
             "SKYDIVE_CLOUD_DECISION_MODE": "active",
             "SKYDIVE_GEMMA_DECISION_THRESHOLD": "0.72",
         ])
         XCTAssertEqual(lowerConfig.gemmaDecisionThreshold, 0.72, accuracy: 1e-12)
         XCTAssertEqual(lowerConfig.decisionThreshold, EnvConfig.defaultDecisionThreshold, accuracy: 1e-12)
-        XCTAssertEqual(lowerConfig.cloudDecisionMode, .shadow)
+        XCTAssertEqual(lowerConfig.cloudDecisionMode, .active)
 
         let lowerClient = CloudDecisionSidecarClient(
             config: lowerConfig,
             localModel: FakeLocalDecision { snapshot in
                 let score = snapshot.combinedText.contains("above") ? 0.75 : 0.71
-                return .gemmaScores(start: score, cancel: 0.01)
+                return .scores(start: score, cancel: 0.01)
             },
             protocolClasses: [MockDecisionHTTPProtocol.self],
             headersProviderOverride: { XCTFail("Unexpected cloud auth"); return [:] }
@@ -941,18 +942,18 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let rawBelowLower = await lowerClient.evaluate(snapshot: partial("below 0.72", chain: "low-2"))
         let belowLower = try XCTUnwrap(rawBelowLower)
         XCTAssertTrue(aboveLower.wouldDispatch)
-        XCTAssertEqual(aboveLower.outcome, .shadowWouldDispatch)
+        XCTAssertEqual(aboveLower.outcome, .dispatchEarly)
         XCTAssertFalse(belowLower.wouldDispatch)
         XCTAssertEqual(belowLower.outcome, .hold)
 
         let stricterConfig = EnvConfig(values: [
-            "SKYDIVE_DECISION_BACKEND": "gemma_shadow",
+            "SKYDIVE_DECISION_BACKEND": "local",
             "SKYDIVE_GEMMA_DECISION_THRESHOLD": " 0.85 ",
         ])
         XCTAssertEqual(stricterConfig.gemmaDecisionThreshold, 0.85, accuracy: 1e-12)
         let stricterClient = CloudDecisionSidecarClient(
             config: stricterConfig,
-            localModel: FakeLocalDecision { _ in .gemmaScores(start: 0.7876, cancel: 0.01) },
+            localModel: FakeLocalDecision { _ in .scores(start: 0.7876, cancel: 0.01) },
             protocolClasses: [MockDecisionHTTPProtocol.self],
             headersProviderOverride: { XCTFail("Unexpected cloud auth"); return [:] }
         )
@@ -964,13 +965,13 @@ final class CloudDecisionSidecarTests: XCTestCase {
         // 2. Invalid / blank / non-finite / out-of-range values safely default to 0.78.
         for bad in ["", "   ", "abc", "nan", "NaN", "inf", "-inf", "-0.1", "0", "0.0", "1", "1.0", "1.5"] {
             let cfg = EnvConfig(values: [
-                "SKYDIVE_DECISION_BACKEND": "gemma_shadow",
+                "SKYDIVE_DECISION_BACKEND": "local",
                 "SKYDIVE_GEMMA_DECISION_THRESHOLD": bad,
             ])
             XCTAssertEqual(cfg.gemmaDecisionThreshold, 0.78, accuracy: 1e-12, "Expected default 0.78 for '\(bad)'")
         }
 
-        // 3. Cloud SKYDIVE_DECISION_THRESHOLD and Gemma SKYDIVE_GEMMA_DECISION_THRESHOLD stay strictly isolated.
+        // 3. Cloud SKYDIVE_DECISION_THRESHOLD and local Gemma SKYDIVE_GEMMA_DECISION_THRESHOLD stay strictly isolated.
         MockDecisionHTTPProtocol.reset { _ in
             .json(
                 statusCode: 200,
@@ -979,7 +980,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         }
         let cloudWithGemmaEnv = EnvConfig(values: [
             "SKYDIVE_DECISION_BACKEND": "cloud",
-            "SKYDIVE_CLOUD_DECISION_MODE": "shadow",
+            "SKYDIVE_CLOUD_DECISION_MODE": "active",
             "SKYDIVE_DECISION_DEPLOYMENT": "test-decision",
             "SKYDIVE_DECISION_ENDPOINT": "https://unit.test",
             "SKYDIVE_GEMMA_DECISION_THRESHOLD": "0.50",
@@ -996,36 +997,47 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertEqual(cloudResult.outcome, .hold)
 
         let gemmaWithCloudEnv = EnvConfig(values: [
-            "SKYDIVE_DECISION_BACKEND": "gemma_shadow",
+            "SKYDIVE_DECISION_BACKEND": "local",
             "SKYDIVE_DECISION_THRESHOLD": "0.95",
         ])
         XCTAssertEqual(gemmaWithCloudEnv.decisionThreshold, 0.95, accuracy: 1e-12)
         XCTAssertEqual(gemmaWithCloudEnv.gemmaDecisionThreshold, 0.78, accuracy: 1e-12)
         let gemmaIsoClient = CloudDecisionSidecarClient(
             config: gemmaWithCloudEnv,
-            localModel: FakeLocalDecision { _ in .gemmaScores(start: 0.7876, cancel: 0.01) },
+            localModel: FakeLocalDecision { _ in .scores(start: 0.7876, cancel: 0.01) },
             protocolClasses: [MockDecisionHTTPProtocol.self],
             headersProviderOverride: { XCTFail("Unexpected cloud auth"); return [:] }
         )
         let rawGemmaIsoResult = await gemmaIsoClient.evaluate(snapshot: partial("gemma isolation check", chain: "gemma-iso"))
         let gemmaIsoResult = try XCTUnwrap(rawGemmaIsoResult)
         XCTAssertTrue(gemmaIsoResult.wouldDispatch, "SKYDIVE_DECISION_THRESHOLD must not alter Gemma's 0.78 threshold")
-        XCTAssertEqual(gemmaIsoResult.outcome, .shadowWouldDispatch)
+        XCTAssertEqual(gemmaIsoResult.outcome, .dispatchEarly)
     }
 
     func testLocalModesAndInvalidBackendNeverUseCloud() async {
         MockDecisionHTTPProtocol.reset()
+        let startScores = LocalDecision.scores(start: 0.92, cancel: 0.01)
+        let holdScores = LocalDecision.scores(start: 0.42, cancel: 0.01)
+        let cancelScores = LocalDecision.scores(start: 0.92, cancel: 0.45)
         let cases: [(String, String?, LocalDecision, CloudDecisionOutcome?)] = [
-            ("local", "off", .start, nil),
-            ("local", nil, .start, .shadowWouldDispatch),
-            ("local", "active", .start, .dispatchEarly),
-            ("local", "active", .correction, .cancelOrCorrection),
-            ("local", "active", .abstain("device_not_eligible"), .abstain),
-            ("typo", "active", .start, .abstain),
-            ("typo", nil, .start, nil),
+            ("local", "off", startScores, nil),
+            ("local", "shadow", startScores, nil),
+            ("local", nil, startScores, .dispatchEarly),
+            ("local", "active", startScores, .dispatchEarly),
+            ("local", "active", holdScores, .hold),
+            ("local", "active", cancelScores, .cancelOrCorrection),
+            ("local", "active", .abstain("local_server_unreachable"), .abstain),
+            ("gemma_shadow", nil, startScores, nil),
+            ("gemma_shadow", "active", startScores, .abstain),
+            ("typo", "active", startScores, .abstain),
+            ("typo", nil, startScores, nil),
         ]
         for (backend, mode, prediction, outcome) in cases {
-            var values = ["SKYDIVE_DECISION_BACKEND": backend, "SKYDIVE_DECISION_ENDPOINT": "https://unit.test"]
+            var values = [
+                "SKYDIVE_DECISION_BACKEND": backend,
+                "SKYDIVE_DECISION_DEPLOYMENT": "ms-decision-1-1",
+                "SKYDIVE_DECISION_ENDPOINT": "https://unit.test",
+            ]
             values["SKYDIVE_CLOUD_DECISION_MODE"] = mode
             let calls = OSAllocatedUnfairLock(initialState: [String]())
             let model = FakeLocalDecision(prewarm: { calls.withLock { $0.append("warm") } }) { _ in
@@ -1039,15 +1051,19 @@ final class CloudDecisionSidecarTests: XCTestCase {
             )
             await client.warmUp()
             let result = await client.evaluate(snapshot: partial("Search private phrase"))
-            XCTAssertEqual(result?.outcome, outcome)
-            XCTAssertEqual(calls.withLock { $0 }, backend == "local" && mode != "off" ? ["warm", "predict"] : [])
+            XCTAssertEqual(result?.outcome, outcome, "backend=\(backend), mode=\(String(describing: mode))")
+            let expectLocalCalls = backend == "local" && outcome != nil
+            XCTAssertEqual(calls.withLock { $0 }, expectLocalCalls ? ["warm", "predict"] : [])
             guard let result else { continue }
             XCTAssertEqual(result.telemetryFields["backend"] as? String, backend == "local" ? "local" : "invalid")
             XCTAssertFalse(String(describing: result.telemetryFields).contains("private phrase"))
-            XCTAssertNil(result.canStartNow)
-            XCTAssertNil(result.isCancelOrCorrection)
             if outcome == .abstain {
-                XCTAssertEqual(result.abstainReason, backend == "local" ? "device_not_eligible" : "invalid_backend")
+                XCTAssertNil(result.canStartNow)
+                XCTAssertNil(result.isCancelOrCorrection)
+                XCTAssertEqual(result.abstainReason, backend == "local" ? "local_server_unreachable" : "invalid_backend")
+            } else {
+                XCTAssertNotNil(result.canStartNow)
+                XCTAssertNotNil(result.isCancelOrCorrection)
             }
         }
         XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, 0)
@@ -1064,43 +1080,16 @@ final class CloudDecisionSidecarTests: XCTestCase {
                 "SKYDIVE_DECISION_DEPLOYMENT": "test-decision",
                 "SKYDIVE_DECISION_ENDPOINT": "https://unit.test",
             ])
+            XCTAssertEqual(config.cloudDecisionMode, .active)
             let client = CloudDecisionSidecarClient(
                 config: config, protocolClasses: [MockDecisionHTTPProtocol.self],
                 headersProviderOverride: { ["api-key": "test"] }
             )
             let verdict = await client.evaluate(snapshot: partial("Search Bob"))
             XCTAssertEqual(verdict?.backend, .cloud)
-            XCTAssertEqual(verdict?.outcome, .shadowWouldDispatch)
+            XCTAssertEqual(verdict?.outcome, .dispatchEarly)
         }
         XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 2)
-    }
-
-    func testRealLocalDecisionHonorsSystemAvailability() async throws {
-        let model = makeLocalDecisionSidecar()
-        await model.warmUp()
-        #if canImport(FoundationModels) && arch(arm64)
-        if #available(macOS 26, *) {
-            let availability = SystemLanguageModel.default.availability
-            let result = await model.classify(partial("Search for the Downloads folder"))
-            guard availability == SystemLanguageModel.default.availability else {
-                throw XCTSkip("System model availability changed during the test")
-            }
-            switch availability {
-            case .available:
-                XCTAssertNotEqual(result, .abstain("unsupported_platform"))
-            case .unavailable(let reason):
-                switch reason {
-                case .deviceNotEligible: XCTAssertEqual(result, .abstain("device_not_eligible"))
-                case .appleIntelligenceNotEnabled: XCTAssertEqual(result, .abstain("apple_intelligence_disabled"))
-                case .modelNotReady: XCTAssertEqual(result, .abstain("model_not_ready"))
-                @unknown default: XCTAssertEqual(result, .abstain("model_unavailable"))
-                }
-            }
-            return
-        }
-        #endif
-        let verdict = await model.classify(partial("Search Bob"))
-        XCTAssertEqual(verdict, .abstain("unsupported_platform"))
     }
 
     @MainActor
@@ -1110,7 +1099,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
             "SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_DECISION_CADENCE_MS": "100",
         ]), localModel: FakeLocalDecision { snapshot in
             seen.withLock { $0.append(snapshot.combinedText) }
-            return .hold
+            return .scores(start: 0.40, cancel: 0.01)
         })
         let followUps = OSAllocatedUnfairLock(initialState: [String]())
         _ = await client.evaluate(snapshot: partial("Search"))
@@ -1136,7 +1125,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
                 "SKYDIVE_DECISION_TIMEOUT_MS": cancel ? "850" : "60",
             ]), localModel: FakeLocalDecision { _ in
                 for await _ in gate.stream { break }
-                return .start
+                return .scores(start: 0.95, cancel: 0.01)
             })
             let task = Task { await client.evaluate(snapshot: partial("Search Bob")) }
             let started = await waitUntil { await client.isPhysicalInFlightForTesting }
@@ -1153,12 +1142,12 @@ final class CloudDecisionSidecarTests: XCTestCase {
 
     @MainActor
     func testUncooperativeLocalTimeoutPreservesPhysicalSingleFlight() async {
-        for (backend, hitHardDeadline) in [("local", false), ("local", true), ("gemma_shadow", true)] {
+        for hitHardDeadline in [false, true] {
             let clock = DecisionFakeClock(start: 300)
             let release = OSAllocatedUnfairLock<CheckedContinuation<Void, Never>?>(initialState: nil)
             let concurrency = OSAllocatedUnfairLock(initialState: (count: 0, peak: 0, started: [String]()))
             let client = CloudDecisionSidecarClient(config: EnvConfig(values: [
-                "SKYDIVE_DECISION_BACKEND": backend, "SKYDIVE_CLOUD_DECISION_MODE": "active",
+                "SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_CLOUD_DECISION_MODE": "active",
                 "SKYDIVE_DECISION_TIMEOUT_MS": "60",
             ]), localModel: FakeLocalDecision { snapshot in
                 concurrency.withLock {
@@ -1170,7 +1159,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
                     await withCheckedContinuation { continuation in release.withLock { $0 = continuation } }
                 }
                 concurrency.withLock { $0.count -= 1 }
-                return backend == "local" ? .start : .gemmaScores(start: 1, cancel: 0)
+                return .scores(start: 0.95, cancel: 0.01)
             }, localHardTimeoutSeconds: hitHardDeadline ? 0.3 : 3, monotonicNowProvider: { clock.now })
             let first = Task { await client.evaluate(snapshot: partial("Search Alice")) }
             let entered = await waitUntil { release.withLock { $0 != nil } }
@@ -1203,23 +1192,24 @@ final class CloudDecisionSidecarTests: XCTestCase {
             let delivered = await waitUntil { followUps.withLock { !$0.isEmpty } }
             XCTAssertTrue(delivered)
             XCTAssertEqual(followUps.withLock { $0.map(\.evaluatedText) }, ["Search Bob"])
-            XCTAssertEqual(followUps.withLock { $0.map(\.outcome) }, [backend == "local" ? .dispatchEarly : .shadowWouldDispatch])
+            XCTAssertEqual(followUps.withLock { $0.map(\.outcome) }, [.dispatchEarly])
             XCTAssertEqual(concurrency.withLock { $0.started }, ["Search Alice", "Search Bob"])
             XCTAssertEqual(concurrency.withLock { $0.peak }, 1)
         }
     }
 
     @MainActor
-    func testLocalEarlyDispatchHasNoSyntheticScoreAndCorrectionOverridesIdenticalFinal() async throws {
-        MockDecisionHTTPProtocol.reset()
+    func testLocalGemmaEarlyDispatchLogsCalibratedScoreAndCancelThresholdOverridesIdenticalFinal() async throws {
+        MockDecisionHTTPProtocol.reset { Self.gemmaReply($0, start: 0.9999, cancel: 1e-8) }
         let clock = DecisionFakeClock(start: 300)
         let recorder = DecisionResponsesRecorder()
         let url = makeTelemetryFile()
         defer { try? FileManager.default.removeItem(at: url) }
         let (session, state, cleanup) = try makeSessionFixture(
             envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_JEV_PREP_ENABLED": "0"],
-            localModel: FakeLocalDecision { _ in .start }, clock: clock,
-            telemetryURL: url, responsesRecorder: recorder
+            clock: clock,
+            telemetryURL: url,
+            responsesRecorder: recorder
         )
         defer { cleanup() }
         await session.wireRealtimeEventsForTesting()
@@ -1230,23 +1220,28 @@ final class CloudDecisionSidecarTests: XCTestCase {
         session.dispatchEventForTesting(.userTranscript("Search Bob", isFinal: false), telemetryUtteranceID: "u_local")
         let dispatched = await waitUntil { await recorder.requestCount() == 1 }
         XCTAssertTrue(dispatched)
-        XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, 0)
+        XCTAssertTrue(MockDecisionHTTPProtocol.requests.allSatisfy { $0.url.host == "127.0.0.1" })
+        let earlyText = try await recorder.userMessageText(at: 0)
+        XCTAssertTrue(earlyText.contains(DesktopSession.livePartialTier2Header))
+        XCTAssertTrue(earlyText.contains("Search Bob"))
         session.telemetry.flush()
         let event = try XCTUnwrap(readTelemetryRecords(at: url).first {
             $0["name"] as? String == "voice.early_turn_dispatched"
         })
         XCTAssertEqual(event["backend"] as? String, "local")
-        XCTAssertNil(event["can_start_now"])
+        XCTAssertEqual(try XCTUnwrap(event["can_start_now"] as? Double), 0.9093, accuracy: 1e-4)
         let chainID = try XCTUnwrap(event["chain_id"] as? String)
+        // Verify a mid-range Gemma cancel score (0.45 >= 0.328477 and < cloud's 0.85) triggers Branch 3 replan!
         let correctionSidecar = CloudDecisionSidecarClient(
             config: EnvConfig(values: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_CLOUD_DECISION_MODE": "active"]),
-            localModel: FakeLocalDecision { _ in .correction }
+            localModel: FakeLocalDecision { _ in .scores(start: 0.92, cancel: 0.45) }
         )
         // A dispatched chain no longer starts inference; inject a newer verdict at the callback boundary.
         let verdict = await correctionSidecar.evaluate(snapshot: .init(
             speechChainID: chainID, combinedText: "Search Bob", chainStartedAtMonotonic: 0,
             timestampMonotonic: 1.75, frontmostApp: "Finder"
         ))
+        XCTAssertEqual(verdict?.outcome, .cancelOrCorrection)
         session.deliverCloudDecisionForTesting(try XCTUnwrap(verdict))
         clock.advance(ms: 450)
         session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_local")
@@ -1259,7 +1254,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertEqual(handoff["reason"] as? String, "local_cancel_or_correction")
         let replanned = await waitUntil { await recorder.requestCount() == 2 }
         XCTAssertTrue(replanned)
-        XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, 0)
+        XCTAssertTrue(MockDecisionHTTPProtocol.requests.allSatisfy { $0.url.host == "127.0.0.1" })
         await recorder.handle(at: 1)?.yieldSSE(sseCompletedPayload(responseID: "resp_local_correction", deltas: ["stop\n"]))
         await recorder.handle(at: 1)?.finish()
     }
@@ -1296,9 +1291,9 @@ final class CloudDecisionSidecarTests: XCTestCase {
                 if snapshot.combinedText == "Search Alice" {
                     entered.withLock { $0 = true }
                     for await _ in release.stream { break }
-                    return .correction
+                    return .scores(start: 0.90, cancel: 0.50)
                 }
-                return .start
+                return .scores(start: 0.95, cancel: 0.01)
             }, clock: clock, telemetryURL: url, responsesRecorder: recorder
         )
         defer { cleanup() }
@@ -1344,8 +1339,8 @@ final class CloudDecisionSidecarTests: XCTestCase {
                 evaluatedText: "Search Alice",
                 mode: .active,
                 outcome: .cancelOrCorrection,
-                canStartNow: backend == .cloud ? 0.9965 : nil,
-                isCancelOrCorrection: backend == .cloud ? 0.99 : nil,
+                canStartNow: 0.90,
+                isCancelOrCorrection: backend == .cloud ? 0.99 : 0.50,
                 wouldDispatch: false,
                 elapsedMs: 1300,
                 deltaChars: 12,
@@ -1371,21 +1366,21 @@ final class CloudDecisionSidecarTests: XCTestCase {
     }
 
     @MainActor
-    func testIneligibleLocalDecisionFallsBackToExactlyOneFinalPlannerRequest() async throws {
-        MockDecisionHTTPProtocol.reset()
-        try await assertFinalOnly(backend: "local", reason: "device_not_eligible")
-        XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, 0)
-    }
-
-    @MainActor
-    func testGemmaActiveOverrideAndUnavailableServerNeverAffectFinal() async throws {
-        for outcome in ["shadow_would_dispatch", "cancel_or_correction", "abstain"] {
+    func testLocalHoldCancelAndUnavailableServerNeverFalseDispatchAndFallBackToFinal() async throws {
+        for (outcome, start, cancel, unreachable) in [
+            ("hold", 0.85, 1e-8, false),
+            ("cancel_or_correction", 0.9999, 1.0, false),
+            ("abstain", 0.9999, 1e-8, true),
+        ] {
             MockDecisionHTTPProtocol.reset { request in
-                if outcome == "abstain" { return .unreachable }
-                return Self.gemmaReply(request, cancel: outcome == "cancel_or_correction" ? 1 : 0)
+                if unreachable { return .unreachable }
+                return Self.gemmaReply(request, start: start, cancel: cancel)
             }
-            try await assertFinalOnly(backend: "gemma_shadow", outcome: outcome,
-                                      reason: outcome == "abstain" ? "local_server_unreachable" : nil)
+            try await assertFinalOnly(
+                backend: "local",
+                outcome: outcome,
+                reason: unreachable ? "local_server_unreachable" : nil
+            )
             XCTAssertTrue(MockDecisionHTTPProtocol.requests.allSatisfy { $0.url.host == "127.0.0.1" })
         }
     }
@@ -1398,7 +1393,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: url) }
         let (session, state, cleanup) = try makeSessionFixture(
             envExtra: ["SKYDIVE_DECISION_BACKEND": backend, "SKYDIVE_JEV_PREP_ENABLED": "0"],
-            localModel: backend == "local" ? FakeLocalDecision { _ in .abstain("device_not_eligible") } : nil,
             clock: clock, telemetryURL: url, responsesRecorder: recorder
         )
         defer { cleanup() }
@@ -1451,7 +1445,21 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertTrue(empty.jevPrepEnabled)
 
         let withDeployment = EnvConfig(values: ["SKYDIVE_DECISION_DEPLOYMENT": "ms-decision-1-1"])
-        XCTAssertEqual(withDeployment.cloudDecisionMode, .shadow, "Configured deployment without explicit mode defaults to shadow")
+        XCTAssertEqual(withDeployment.cloudDecisionMode, .active, "Configured deployment without explicit mode defaults to active")
+
+        let localDefault = EnvConfig(values: ["SKYDIVE_DECISION_BACKEND": "local"])
+        XCTAssertEqual(localDefault.decisionBackend, .local)
+        XCTAssertEqual(localDefault.cloudDecisionMode, .active, "Local backend without explicit mode defaults to active")
+
+        let removedShadow = EnvConfig(values: [
+            "SKYDIVE_DECISION_DEPLOYMENT": "ms-decision-1-1",
+            "SKYDIVE_CLOUD_DECISION_MODE": "shadow",
+        ])
+        XCTAssertEqual(removedShadow.cloudDecisionMode, .off, "Removed shadow mode must fail closed to off")
+
+        let removedGemmaShadow = EnvConfig(values: ["SKYDIVE_DECISION_BACKEND": "gemma_shadow"])
+        XCTAssertEqual(removedGemmaShadow.decisionBackend, .invalid, "Removed gemma_shadow backend must parse as invalid")
+        XCTAssertEqual(removedGemmaShadow.cloudDecisionMode, .off)
 
         let active = EnvConfig(values: ["SKYDIVE_CLOUD_DECISION_MODE": "active"])
         XCTAssertEqual(active.cloudDecisionMode, .active)
@@ -3167,7 +3175,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let (session, state, cleanup) = try makeSessionFixture(
             envExtra: [
                 "SKYDIVE_JEV_MODE": "off",
-                "SKYDIVE_CLOUD_DECISION_MODE": "shadow",
+                "SKYDIVE_CLOUD_DECISION_MODE": "active",
             ],
             clock: clock,
             responsesRecorder: responsesRecorder
@@ -3472,7 +3480,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let client = CloudDecisionSidecarClient(
             config: EnvConfig(values: [
                 "SKYDIVE_DECISION_ENDPOINT": "https://chaoqun-skydive-jpe.services.ai.azure.com",
-                "SKYDIVE_CLOUD_DECISION_MODE": "shadow",
+                "SKYDIVE_CLOUD_DECISION_MODE": "active",
                 "SKYDIVE_DECISION_CADENCE_MS": "400",
                 "SKYDIVE_DECISION_API_KEY": "test-key",
             ]),
@@ -3549,7 +3557,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let timeoutClient = CloudDecisionSidecarClient(
             config: EnvConfig(values: [
                 "SKYDIVE_DECISION_ENDPOINT": "https://chaoqun-skydive-jpe.services.ai.azure.com",
-                "SKYDIVE_CLOUD_DECISION_MODE": "shadow",
+                "SKYDIVE_CLOUD_DECISION_MODE": "active",
                 "SKYDIVE_DECISION_TIMEOUT_MS": "40",
                 "SKYDIVE_DECISION_CADENCE_MS": "400",
                 "SKYDIVE_DECISION_API_KEY": "test-key",
@@ -3588,7 +3596,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertTrue(timeoutDrained)
         let timeoutSeq = timeoutDelivered.withLock { $0 }
         XCTAssertEqual(timeoutSeq[0].abstainReason, "timeout")
-        XCTAssertEqual(timeoutSeq[1].outcome, .shadowWouldDispatch)
+        XCTAssertEqual(timeoutSeq[1].outcome, .dispatchEarly)
         XCTAssertLessThan(timeoutSeq[0].evaluationSequence, timeoutSeq[1].evaluationSequence)
         XCTAssertLessThan(timeoutSeq[0].elapsedMs, timeoutSeq[1].elapsedMs)
 
@@ -3609,7 +3617,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let (session, state, cleanup) = try makeSessionFixture(
             envExtra: [
                 "SKYDIVE_JEV_MODE": "off",
-                "SKYDIVE_CLOUD_DECISION_MODE": "shadow",
+                "SKYDIVE_CLOUD_DECISION_MODE": "active",
                 "SKYDIVE_DECISION_CADENCE_MS": "400",
             ],
             clock: sessionClock,
@@ -3650,7 +3658,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
             let recs = (try? self.readTelemetryRecords(at: telemetryURL)) ?? []
             return recs.filter { ($0["name"] as? String) == "voice.cloud_decision_tick" }.count == 4
         }
-        XCTAssertTrue(allTicksLogged, "Expected all 4 shadow decision ticks to be logged in events.jsonl")
+        XCTAssertTrue(allTicksLogged, "Expected all 4 decision ticks to be logged in events.jsonl")
 
         session.telemetry.flush()
         let records = try readTelemetryRecords(at: telemetryURL)
@@ -3673,7 +3681,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
                 "voice.cloud_decision_tick elapsed_ms must never invert within a chain: \(elapsedValues)"
             )
         }
-        XCTAssertEqual(ticks.last?["outcome"] as? String, "shadow_would_dispatch")
+        XCTAssertEqual(ticks.last?["outcome"] as? String, "dispatch_early")
     }
 
     @MainActor
@@ -3796,7 +3804,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let client = CloudDecisionSidecarClient(
             config: EnvConfig(values: [
                 "SKYDIVE_DECISION_ENDPOINT": "https://chaoqun-skydive-jpe.services.ai.azure.com",
-                "SKYDIVE_CLOUD_DECISION_MODE": "shadow",
+                "SKYDIVE_CLOUD_DECISION_MODE": "active",
                 "SKYDIVE_DECISION_CADENCE_MS": "400",
                 "SKYDIVE_DECISION_API_KEY": "test-key",
             ]),
@@ -3898,7 +3906,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let (session, state, cleanup) = try makeSessionFixture(
             envExtra: [
                 "SKYDIVE_JEV_MODE": "off",
-                "SKYDIVE_CLOUD_DECISION_MODE": "shadow",
+                "SKYDIVE_CLOUD_DECISION_MODE": "active",
             ],
             clock: monoClock,
             responsesRecorder: responsesRecorder

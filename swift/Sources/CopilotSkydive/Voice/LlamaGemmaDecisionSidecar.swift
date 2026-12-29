@@ -1,5 +1,15 @@
 import Foundation
 
+public enum LocalDecision: Sendable, Equatable {
+    case scores(start: Double, cancel: Double)
+    case abstain(String)
+}
+
+public protocol LocalDecisionPredicting: Sendable {
+    func warmUp() async
+    func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision
+}
+
 private final class NoLocalRedirects: NSObject, URLSessionTaskDelegate {
     func urlSession(
         _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -365,7 +375,7 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
             )
             async let start = score(slot: 0, setup: setup, state: state)
             async let cancel = score(slot: 1, setup: setup, state: state)
-            return try await .gemmaScores(start: start, cancel: cancel)
+            return try await .scores(start: start, cancel: cancel)
         } catch let failure as Failure {
             return .abstain(failure.rawValue)
         } catch {
