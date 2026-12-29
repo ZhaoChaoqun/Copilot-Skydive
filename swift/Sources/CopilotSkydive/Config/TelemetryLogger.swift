@@ -297,10 +297,18 @@ public final class TelemetryLogger: @unchecked Sendable {
         logEvent("protocol.ab_timing", fields: fields, turnOverride: turnOverride)
     }
 
-    public func logUserInput(source: String, text: String, isFinal: Bool = true, speechMs: Double? = nil) {
+    public func logUserInput(
+        source: String,
+        text: String,
+        isFinal: Bool = true,
+        inputStage: String? = nil,
+        speechMs: Double? = nil
+    ) {
+        let resolvedStage = inputStage ?? (isFinal ? "final" : "early_partial")
         var fields: [String: Any] = [
             "source": source,
             "is_final": isFinal,
+            "input_stage": resolvedStage,
             "text": keepText ? String(text.prefix(500)) : "<redacted:\(text.count)>"
         ]
         if let speechMs { fields["speech_ms"] = round(speechMs * 10.0) / 10.0 }
