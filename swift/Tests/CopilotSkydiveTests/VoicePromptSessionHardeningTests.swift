@@ -326,15 +326,12 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
             )
             XCTAssertTrue(
                 prompt.contains("If the target app, window, tab, list item, button, or input field is already active or clearly visible on screen, interact with it directly in the fewest steps"),
-                "Expected universal shortest-visible-path guidance aligned with Dock guard in \(format.rawValue) prompt"
+                "Expected universal shortest-visible-path guidance in \(format.rawValue) prompt"
             )
-            XCTAssertTrue(
-                prompt.contains("(and do not click the Dock unless the user asks)"),
-                "Prompt must stay aligned with runtime Dock guard in \(format.rawValue) prompt"
-            )
-            XCTAssertFalse(
-                prompt.contains("Dock icon"),
-                "Prompt must not contradict runtime Dock guard by suggesting proactive Dock icon clicks"
+            // The generated hotkey list still includes `toggle_dock_autohide`.
+            XCTAssertNil(
+                prompt.range(of: #"\bDock\b"#, options: [.caseInsensitive, .regularExpression]),
+                "Visible-target guidance must stay independent of Dock policy in \(format.rawValue) prompt"
             )
             XCTAssertFalse(
                 prompt.contains("open_app"),

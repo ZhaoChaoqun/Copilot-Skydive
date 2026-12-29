@@ -150,9 +150,267 @@ private func assertEventually(
     XCTAssertTrue(ok, message, file: file, line: line)
 }
 
+// MARK: - Spotlight fail-clean
+
+extension FocusGuardAndSpotlightTests {
+    @MainActor
+    func testSpotlightColdLaunchDismissesOnlyItsLostWindowAndConfirmsExitBeforeContinuation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let logger = TelemetryLogger(directory: directory, enabledOverride: true, keepTextOverride: true)
+        let transport = FocusGuardMockTransport()
+        let frame = makeFocusGuardFrame()
+        let visible = FocusGuardLockedBox(false)
+        let pollsAfterDismiss = FocusGuardLockedBox<Int?>(nil)
+        let session = DesktopSession(
+            state: AppState(), config: EnvConfig(values: [:]), realtime: transport, telemetry: logger,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 401) },
+                textAction: { _ in XCTFail("Lost Spotlight must not type"); return (false, nil) },
+                pressKeysAction: { _, _ in XCTFail("No global Escape or Enter"); return false },
+                postActionSleep: { _ in },
+                symbolicShortcut: { _ in visible.value = true; return (true, "Opened Spotlight") }
+            ),
+            physicalMonitor: PhysicalInputMonitor()
+        )
+        session.spotlightWindowSnapshotProvider = {
+            if let polls = pollsAfterDismiss.value {
+                pollsAfterDismiss.value = polls + 1
+                if polls == 0 { return nil } // WindowServer failure does not prove disappearance.
+                if polls >= 2 { visible.value = false }
+            }
+            guard visible.value else { return .init() }
+            var overlay = DesktopSession.SpotlightWindowSnapshot(campoOverlayWindowIDs: [7042])
+            overlay.systemOwnerPID = 608
+            return overlay
+        }
+        session.dismissSpotlightWindowForTesting = { target in
+            XCTAssertNil(pollsAfterDismiss.value, "One targeted action only")
+            XCTAssertEqual(target.windowID, 7042)
+            XCTAssertEqual(target.ownerPID, 608)
+            pollsAfterDismiss.value = 0
+            return true
+        }
+        session.submitTextPrompt("Launch Chrome")
+        await assertEventually { await transport.sentTurns.count == 1 }
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\nsleep 250\ntext Chrome\npress enter\n"))
+        session.dispatchEventForTesting(.responseDone)
+        await assertEventually { await transport.sentTurns.count == 2 }
+        let event = try readJSONLEvents(from: logger).first { $0["name"] as? String == "spotlight.fail_clean" }
+        XCTAssertEqual(event?["outcome"] as? String, "exit_confirmed")
+        XCTAssertFalse(visible.value)
+        XCTAssertNotNil(session.keyboardFocusLoss, "Dismissing an overlay cannot authorize input into Notes")
+    }
+
+    @MainActor
+    func testSpotlightDismissalRejectsUnownedReusedReplacedAndRefocusedWindows() async {
+        typealias Snapshot = DesktopSession.SpotlightWindowSnapshot
+        var lost = Snapshot(campoOverlayWindowIDs: [7042])
+        lost.systemOwnerPID = 608
+        var focused = lost
+        focused.queryFocus = .window(7042)
+        let reading = FocusGuardLockedBox<Snapshot?>(lost)
+        let session = DesktopSession(
+            state: AppState(), config: EnvConfig(values: [:]), realtime: FocusGuardMockTransport(),
+            environment: DesktopEnvironment(postActionSleep: { _ in }), physicalMonitor: PhysicalInputMonitor()
+        )
+        session.spotlightWindowSnapshotProvider = { reading.value }
+        session.dismissSpotlightWindowForTesting = { _ in XCTFail("No proven target"); return false }
+        let epoch = session.turnEpoch
+        session.replyState.coldSpotlightLaunchAt = session.monotonicNowProvider()
+        for baseline: Snapshot? in [nil, lost, focused] {
+            let outcome = await session.verifySpotlightOverlayVisible(epoch: epoch, preHotkeySnapshot: baseline)
+            XCTAssertNil(outcome.dismissalTarget)
+            let cleaned = await session.failCleanSpotlight(epoch: epoch, verification: outcome)
+            XCTAssertFalse(cleaned)
+        }
+
+        let outcome = await session.verifySpotlightOverlayVisible(epoch: epoch, preHotkeySnapshot: Snapshot())
+        XCTAssertNotNil(outcome.dismissalTarget)
+        var swapped = Snapshot(campoOverlayWindowIDs: [7043])
+        swapped.systemOwnerPID = 608
+        var differentPID = lost
+        differentPID.systemOwnerPID = 609
+        for current: Snapshot? in [nil, Snapshot(), swapped, differentPID, focused] {
+            reading.value = current
+            let cleaned = await session.failCleanSpotlight(epoch: epoch, verification: outcome)
+            XCTAssertFalse(cleaned)
+        }
+
+        // An accepted dismissal with no reliable post-action observation is not a confirmed exit.
+        reading.value = lost
+        session.dismissSpotlightWindowForTesting = { _ in reading.value = nil; return true }
+        let cleaned = await session.failCleanSpotlight(epoch: epoch, verification: outcome)
+        XCTAssertFalse(cleaned)
+        XCTAssertNil(reading.value)
+    }
+}
+
 // MARK: - Comprehensive Negative-Control Tests for Issues #74 & #98
 
 final class FocusGuardAndSpotlightTests: XCTestCase {
+
+    @MainActor
+    func testIncidentALostSpotlightCannotRetargetEditorAcrossResponses() async throws {
+        let transport = FocusGuardMockTransport()
+        let editor = AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 4411)
+        let currentApp = FocusGuardLockedBox(editor)
+        let effects = FocusGuardLockedBox<[String]>([])
+        let captures = FocusGuardLockedBox<[Bool]>([])
+        let launches = FocusGuardLockedBox(0)
+        let queryReady = FocusGuardLockedBox(false)
+        let session = DesktopSession(
+            state: AppState(), config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport, telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { fresh in
+                    let tag = captures.mutate { $0.append(fresh); return UInt8($0.count) }
+                    return makeFocusGuardFrame(tagByte: tag)
+                },
+                frontmostAppProvider: { currentApp.value },
+                clickAction: { _, _, _, _ in effects.mutate { $0.append("click") } },
+                textAction: { text in effects.mutate { $0.append(text) }; return (true, nil) },
+                pressKeysAction: { key, _ in effects.mutate { $0.append(key) }; return true },
+                postActionSleep: { _ in },
+                symbolicShortcut: { _ in
+                    queryReady.value = launches.mutate { $0 += 1; return $0 == 4 }
+                    return (true, "Spotlight")
+                }
+            ),
+            maxBatchScreenshots: 5
+        )
+        session.spotlightWindowSnapshotProvider = {
+            guard launches.value > 0 else { return .init() }
+            return .init(campoOverlayWindowIDs: [queryReady.value ? 42 : 41], queryFocus: queryReady.value ? .window(42) : nil)
+        }
+        session.keyboardTargetGuardProbes = .init(
+            observeTarget: {
+                KeyboardTargetSnapshot(
+                    process: .from(appIdentity: editor),
+                    axContext: .init(axAvailable: true, focusedElementPID: editor.pid,
+                                     focusedElementBundleID: editor.bundleID, role: "AXTextArea", isEditable: true),
+                    spotlightState: queryReady.value ? .queryReady : .actionOnly,
+                    spotlightFocus: queryReady.value ? .window(42) : nil,
+                    focusGeneration: 1
+                )
+            },
+            focusGeneration: { 1 }, isProcessAlive: { $0.pid == editor.pid }, isSecureInputActive: { false }
+        )
+        session.submitTextPrompt("Open Chrome")
+        await assertEventually { await transport.sentTurns.count == 1 }
+        session.appSession.recordInspection(.init(
+            timestampMonotonic: 0, summary: "old",
+            snapshot: .init(appName: "StaleApp", bundleID: "", pid: 72, windowTitle: "private title")
+        ))
+        func respond(_ commands: String) async {
+            let count = await transport.sentTurns.count
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta(commands + "\n"))
+            session.dispatchEventForTesting(.responseDone)
+            await assertEventually(commands) { await transport.sentTurns.count == count + 1 }
+        }
+        await respond("hotkey spotlight\ntext Chrome\npress enter")
+        let retry = await transport.sentTurns[1]
+        XCTAssertGreaterThanOrEqual(captures.value.count, 3, "Must recapture after the pre-failure hotkey screenshot")
+        XCTAssertEqual(captures.value.last, true)
+        XCTAssertEqual(retry.attachedImages.map(\.jpegData), [makeFocusGuardFrame(tagByte: UInt8(captures.value.count)).jpegData])
+        XCTAssertTrue(retry.text.contains("com.apple.Notes | AXTextArea"))
+        XCTAssertFalse(retry.text.contains("StaleApp") || retry.text.contains("private title"))
+        await respond("text Chrome\npress enter")
+        XCTAssertEqual(effects.value, [], "Incident A: zero characters and zero submissions in the underlying editor")
+        for unsafe in [#"{"command":"text","text":"Chrome\r\n"}"#, "press enter", "press return", "press cmd+v"] {
+            await respond(unsafe)
+            XCTAssertEqual(effects.value, [], unsafe)
+        }
+        await respond("press cmd+l\ntext Chrome")
+        await respond("hotkey spotlight\ntext Chrome\npress enter") // Reopened but still unfocused.
+        await respond("press enter")
+        XCTAssertEqual(effects.value, ["cmd+l"])
+        currentApp.value = AppIdentity(name: "Unknown", bundleID: "", pid: 0)
+        await respond("click\ntext leaked\npress enter")
+        currentApp.value = editor
+        await respond("press return")
+        XCTAssertEqual(effects.value, ["cmd+l", "click"], "An unverified click cannot release the guard")
+        await respond("click\ntext intended\npress enter")
+        XCTAssertEqual(effects.value, ["cmd+l", "click", "click", "intended", "enter"])
+        await respond("hotkey spotlight\ntext Chrome\npress enter")
+        XCTAssertNotNil(session.keyboardFocusLoss)
+        await respond("hotkey spotlight\ntext Chrome\npress enter")
+        XCTAssertEqual(effects.value.suffix(2), ["Chrome", "enter"])
+    }
+
+    @MainActor
+    func testSplitCommitCannotFollowAnUnsubmittedQueryOrDraftIntoAnotherWindow() async {
+        for spotlight in [true, false] {
+            let transport = FocusGuardMockTransport()
+            let overlay = FocusGuardLockedBox(false)
+            let window = FocusGuardLockedBox<CGWindowID>(123)
+            let typed = FocusGuardLockedBox<[String]>([])
+            let session = DesktopSession(
+                state: AppState(), config: EnvConfig(values: [:]), realtime: transport,
+                telemetry: TelemetryLogger(enabledOverride: false),
+                environment: DesktopEnvironment(
+                    captureFrame: { _ in makeFocusGuardFrame() },
+                    frontmostAppProvider: { AppIdentity(name: "Editor", bundleID: "app.editor", pid: 8432) },
+                    textAction: { text in
+                        typed.mutate { $0.append(text) }
+                        overlay.value = false
+                        window.value = 456
+                        return (true, nil)
+                    },
+                    pressKeysAction: { _, _ in XCTFail("Must not submit into the replacement window"); return false },
+                    postActionSleep: { _ in },
+                    symbolicShortcut: { _ in overlay.value = true; return (true, "Spotlight") }
+                )
+            )
+            session.liveWindowIDProbeForTesting = { _ in window.value }
+            session.spotlightWindowSnapshotProvider = {
+                overlay.value ? .init(campoOverlayWindowIDs: [22], queryFocus: .window(22)) : .init()
+            }
+            session.submitTextPrompt("Type and submit")
+            await assertEventually { await transport.sentTurns.count == 1 }
+            let first = spotlight ? "hotkey spotlight\ntext query\n" : "text draft\n"
+            for (i, batch) in [first, "press enter\n", "text retry\n"].enumerated() {
+                session.dispatchEventForTesting(.responseCreated)
+                session.dispatchEventForTesting(.assistantTextDelta(batch))
+                session.dispatchEventForTesting(.responseDone)
+                await assertEventually { await transport.sentTurns.count == i + 2 }
+            }
+            XCTAssertEqual(typed.value, [spotlight ? "query" : "draft"])
+            XCTAssertEqual(session.keyboardFocusLoss?.delivery, .fullyDelivered)
+        }
+    }
+
+    @MainActor
+    func testQuitSealsBatchAgainstQueuedAndLateStreamCommandsUntilNewPicture() async {
+        let transport = FocusGuardMockTransport()
+        let effects = FocusGuardLockedBox<[String]>([])
+        let session = DesktopSession(
+            state: AppState(), config: EnvConfig(values: [:]), realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in makeFocusGuardFrame(tagByte: effects.value.isEmpty ? 1 : 2) },
+                frontmostAppProvider: { AppIdentity(name: "Editor", bundleID: "app.editor", pid: 8432) },
+                textAction: { text in effects.mutate { $0.append(text) }; return (true, nil) },
+                pressKeysAction: { key, _ in effects.mutate { $0.append(key) }; return true },
+                postActionSleep: { _ in },
+                symbolicShortcut: { _ in XCTFail("Unexpected Spotlight toggle"); return (false, "Unexpected hotkey") }
+            ), maxBatchScreenshots: 5
+        )
+        session.submitTextPrompt("Quit and then check the screen")
+        await assertEventually { await transport.sentTurns.count == 1 }
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("press cmd+q\nhotkey spotlight\ntext leaked\n"))
+        await assertEventually { !effects.value.isEmpty }
+        session.dispatchEventForTesting(.assistantTextDelta("press enter\nstop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        await assertEventually { await transport.sentTurns.count == 2 }
+        XCTAssertEqual(effects.value, ["cmd+q"])
+        let next = await transport.sentTurns.last
+        XCTAssertEqual(next?.attachedImages.map(\.jpegData), [makeFocusGuardFrame(tagByte: 2).jpegData])
+    }
 
     // MARK: - Part 1 (Issue #74): 3-State FocusDisposition & ExternalAppTracker
 
@@ -1650,6 +1908,13 @@ final class FocusGuardAndSpotlightTests: XCTestCase {
         })
         XCTAssertEqual(commitBlock?["reason"] as? String, KeyboardTargetBlockReason.spotlightQueryStale.rawValue)
         XCTAssertEqual(commitBlock?["delivery_state"] as? String, KeyboardDeliveryState.fullyDelivered.rawValue)
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("press enter\n"))
+        session.dispatchEventForTesting(.responseDone)
+        await assertEventually { await transport.sentTurns.count == 3 }
+        XCTAssertEqual(actions.value, ["press:cmd+a", "press:backspace", "text:Chrome"],
+                       "A bare Return in the next round must still wait for new Spotlight results")
     }
 
     func testEditableNotificationCenterReplyFieldIsNeverExemptedAsPassiveOverlay() {
@@ -2878,6 +3143,102 @@ final class FocusGuardAndSpotlightTests: XCTestCase {
             activeApp.value = safari
             XCTAssertFalse(session.refreshAgentOpenedSpotlightIfStillActive(epoch: session.turnEpoch))
             XCTAssertNil(session.spotlightOpenedByCurrentTurn)
+        }
+    }
+}
+
+extension FocusGuardAndSpotlightTests {
+    @MainActor
+    func testIncidentBChromeOmniboxDropdownVersusRealWindowOrModalChange() async throws {
+        enum Change: CaseIterable { case omnibox, otherWindow, modal, modalDuringShortcut }
+        let frame = makeFocusGuardFrame()
+        let chrome = AppIdentity(name: "Google Chrome", bundleID: "com.google.Chrome", pid: 6201)
+        let url = "https://example.test/omnibox-a-long-address-that-spans-several-chunks"
+        let chunks = DesktopText.chunkUTF16(url)
+        XCTAssertGreaterThan(chunks.count, 1)
+
+        for change in Change.allCases {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let telemetry = TelemetryLogger(directory: dir, enabledOverride: true, keepTextOverride: true)
+            let transport = FocusGuardMockTransport()
+            let keys = FocusGuardLockedBox<[String]>([])
+            let posted = FocusGuardLockedBox<[[UInt16]]>([])
+            let shifted = FocusGuardLockedBox(false)
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: transport,
+                telemetry: telemetry,
+                actionGate: ActionGate(),
+                environment: DesktopEnvironment(
+                    captureFrame: { _ in frame },
+                    frontmostAppProvider: { chrome },
+                    pressKeysAction: { key, _ in
+                        if key == "cmd+l", change == .modalDuringShortcut { shifted.value = true }
+                        keys.mutate { $0.append(key) }
+                        return true
+                    },
+                    postActionSleep: { _ in }
+                )
+            )
+            var settings = session.commandExecutor.settings
+            settings.postEvents = false
+            session.commandExecutor.updateSettings(settings)
+            session.liveWindowIDProbeForTesting = { _ in
+                // The main window stays put. When focus moves to B it must beat A even if CG
+                // still reports A. The dropdown, by contrast, changes CG z-order alone.
+                SecureInputFocus.keyboardWindowID(
+                    axID: { attribute in
+                        switch attribute {
+                        case "AXFocusedWindow":
+                            guard shifted.value else { return 9001 }
+                            return change == .otherWindow ? 9002 : nil
+                        case "AXMainWindow": return 9001
+                        default: return nil
+                        }
+                    },
+                    cgFallback: { shifted.value && change == .omnibox ? 9900 : 9001 }
+                )
+            }
+            session.liveModalSheetProbeForTesting = { _ in
+                shifted.value && (change == .modal || change == .modalDuringShortcut)
+            }
+            session.commandExecutor.delegates.onUnicodeChunkPosted = { chunk in
+                posted.mutate { $0.append(chunk) }
+                shifted.value = true
+            }
+
+            session.submitTextPrompt("Open this address in Chrome")
+            await assertEventually { await transport.sentTurns.count == 1 }
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("press cmd+l\ntext \(url)\npress enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+            await assertEventually { await transport.sentTurns.count == 2 }
+
+            if change == .omnibox {
+                XCTAssertEqual(posted.value, chunks)
+                XCTAssertEqual(keys.value, ["cmd+l", "enter"])
+                continue
+            }
+            let expectedChunks = change == .modalDuringShortcut ? [] : [chunks[0]]
+            XCTAssertEqual(posted.value, expectedChunks, "\(change)")
+            XCTAssertEqual(keys.value, ["cmd+l"], "\(change)")
+            let event = try readJSONLEvents(from: telemetry).first {
+                $0["name"] as? String == "keyboard.target_guard_blocked"
+            }
+            XCTAssertEqual(event?["reason"] as? String, "window_changed")
+            XCTAssertEqual(event?["gate"] as? String, change == .modalDuringShortcut ? "preflight" : "in_flight")
+            XCTAssertEqual(event?["delivery_state"] as? String, change == .modalDuringShortcut ? "not_started" : "partially_delivered")
+
+            // Even restoring the original window cannot make a partially typed URL safe to submit.
+            shifted.value = false
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("press enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+            await assertEventually { await transport.sentTurns.count == 3 }
+            XCTAssertEqual(keys.value, ["cmd+l"], "\(change) must block continuation Enter")
+            XCTAssertEqual(posted.value, expectedChunks)
         }
     }
 }

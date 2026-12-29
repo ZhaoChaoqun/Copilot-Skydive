@@ -787,10 +787,53 @@ public enum SecureInputFocus {
         return listVisibleWindows().first(where: { $0.pid == pid })?.frame
     }
 
-    /// Returns the frontmost on-screen layer-0 `CGWindowID` owned by `pid` (if any),
-    /// allowing same-app window switch detection without requiring Accessibility permissions.
+    private typealias AXGetWindow = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+
+    // This SPI is not guaranteed to exist on every macOS version. Resolve it once, at runtime.
+    private static let getAXWindow: AXGetWindow? = {
+        guard let handle = dlopen(nil, RTLD_LAZY),
+              let symbol = dlsym(handle, "_AXUIElementGetWindow") else { return nil }
+        return unsafeBitCast(symbol, to: AXGetWindow.self)
+    }()
+
+    internal static func axWindowID(_ element: AXUIElement) -> CGWindowID? {
+        var id = kCGNullWindowID
+        guard let getAXWindow, getAXWindow(element, &id) == .success, id != kCGNullWindowID else { return nil }
+        return id
+    }
+
+    private static func ownedWindow(_ attribute: String, in app: AXUIElement, pid: pid_t) -> AXUIElement? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, attribute as CFString, &ref) == .success,
+              let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+        let window = ref as! AXUIElement
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(window, &owner) == .success, owner == pid else { return nil }
+        AXUIElementSetMessagingTimeout(window, 0.05)
+        return window
+    }
+
+    /// Layer-0 z-order includes non-key windows (e.g. the Chrome Omnibox dropdown).
+    /// A real focused window must still beat the previous main window, including for dialogs.
+    internal static func keyboardWindowID(
+        axID: (String) -> CGWindowID?,
+        cgFallback: () -> CGWindowID?
+    ) -> CGWindowID? {
+        axID(kAXFocusedWindowAttribute) ?? axID(kAXMainWindowAttribute) ?? cgFallback()
+    }
+
     public static func frontmostWindowID(forPID pid: pid_t) -> CGWindowID? {
         guard pid > 0, !ExternalAppTracker.shared.isSelfApp(pid: pid) else { return nil }
+        guard AXIsProcessTrusted(), getAXWindow != nil else { return firstLayerZeroWindowID(forPID: pid) }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.05)
+        return keyboardWindowID(
+            axID: { attribute in ownedWindow(attribute, in: app, pid: pid).flatMap(axWindowID) },
+            cgFallback: { firstLayerZeroWindowID(forPID: pid) }
+        )
+    }
+
+    private static func firstLayerZeroWindowID(forPID pid: pid_t) -> CGWindowID? {
         guard let infoList = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
@@ -824,17 +867,17 @@ public enum SecureInputFocus {
         }
         let appAX = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appAX, 0.05)
-        var winRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appAX, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
-              let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() else {
-            return false
-        }
-        let winAX = winRef as! AXUIElement
-        AXUIElementSetMessagingTimeout(winAX, 0.05)
+        guard let winAX = ownedWindow(kAXFocusedWindowAttribute, in: appAX, pid: pid)
+            ?? ownedWindow(kAXMainWindowAttribute, in: appAX, pid: pid) else { return false }
         let liveWin = LiveAXUIElement(winAX, maxChildren: 0)
         let role = liveWin.role ?? ""
         let subrole = liveWin.subrole ?? ""
         if role == "AXSheet" || subrole == "AXSheet" || subrole == "AXDialog" || subrole == "AXSystemDialog" {
+            return true
+        }
+        var modal: CFTypeRef?
+        if AXUIElementCopyAttributeValue(winAX, kAXModalAttribute as CFString, &modal) == .success,
+           modal as? Bool == true {
             return true
         }
         var sheetsRef: CFTypeRef?
