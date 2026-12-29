@@ -852,16 +852,142 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
     }
 
     @MainActor
+    func testAdditivePromotionStreamsOrStopsBeforeFinalAndKeepsCommittedChainOnInterrupt() async throws {
+        try await checkAdditiveHandoff(precompleted: false, maxTurns: 0)
+        try await checkAdditiveHandoff(precompleted: true, maxTurns: 2)
+    }
+
+    @MainActor
+    func testPrecompletedAdditiveStopRespectsContinuationLimit() async throws {
+        try await checkAdditiveHandoff(precompleted: true, maxTurns: 1)
+    }
+
+    @MainActor
+    private func checkAdditiveHandoff(precompleted: Bool, maxTurns: Int) async throws {
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+        let cfg = makeTestEnvConfig()
+        let log = TelemetryLogger(enabledOverride: false)
+        let recorder = TTFT4StreamRecorder()
+        let frame = try makeSolidFrame(displayID: 401)
+        let clicks = TTFT4LockedBox(0)
+        let prefixRead = TTFT4LockedBox(false)
+        let prefixData = Data(sseCompletedPayload(responseID: "resp_prefix", deltas: ["click\nstop\n"]).utf8)
+        let client = ResponsesClient(
+            config: cfg, model: "gpt-4.1", sessionID: "additive-handoff", telemetry: log,
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { request in
+                let handle = TTFT4ControlledStreamHandle()
+                if precompleted, await recorder.requestCount() == 0 {
+                    // The parser requests EOF only after processing the prior chunk, including
+                    // response.completed. Signalling here proves pre-completion without a sleep.
+                    let sent = TTFT4LockedBox(false)
+                    let stream = AsyncThrowingStream<Data, Error>(unfolding: {
+                        if sent.value {
+                            prefixRead.value = true
+                            return nil
+                        }
+                        sent.value = true
+                        return prefixData
+                    })
+                    await recorder.record(request: request, handle: handle)
+                    return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+                }
+                let (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream()
+                continuation.onTermination = { _ in Task { await handle.markTerminated() } }
+                await handle.attach(continuation)
+                await recorder.record(request: request, handle: handle)
+                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+        let session = DesktopSession(
+            state: state, config: cfg, realtime: client, telemetry: log,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "App", bundleID: "com.example.app", pid: 401) },
+                clickAction: { _, _, _, _ in clicks.value += 1 }, postActionSleep: { _ in }
+            ), maxContinuationTurns: maxTurns
+        )
+        defer { session.interrupt(playCue: false) }
+        session.activeDisplayIDProviderForTesting = { 401 }
+        session.frontmostWindowIDProviderForTesting = { _ in 101 }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+        let uid = "prefix"
+        let partial = "打开日历"
+        let final = "打开日历，然后查看明天的会议"
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: uid)
+        session.dispatchEventForTesting(.userTranscript(partial, isFinal: false), telemetryUtteranceID: uid)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: uid)
+        let started = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(started)
+        let first = await recorder.handle(at: 0)
+        let prefix = try XCTUnwrap(first)
+        if precompleted {
+            let consumed = await waitUntil { prefixRead.value }
+            XCTAssertTrue(consumed)
+        } else {
+            await prefix.yieldSSE(
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_prefix\"}}\n\n" +
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"click\\n\"}\n\n"
+            )
+        }
+        XCTAssertEqual(clicks.value, 0)
+        session.dispatchEventForTesting(.userTranscript(final, isFinal: true), telemetryUtteranceID: uid)
+        let replayed = await waitUntil { clicks.value == 1 }
+        XCTAssertTrue(replayed)
+        if !precompleted {
+            let count = await recorder.requestCount()
+            XCTAssertEqual(count, 1, "Do not start a continuation until the streaming prefix settles")
+            await prefix.yieldSSE("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_prefix\",\"status\":\"completed\"}}\n\n")
+            await prefix.finish()
+        }
+        if maxTurns == 1 {
+            let stopped = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+            XCTAssertTrue(stopped)
+            XCTAssertTrue(state.statusText.contains("已连续执行 1 轮"))
+        } else {
+            let continued = await waitUntil { await recorder.requestCount() == 2 }
+            XCTAssertTrue(continued)
+            let bodies = try await recorder.decodedBodies()
+            let body = try XCTUnwrap(bodies.last)
+            XCTAssertEqual(body["previous_response_id"] as? String, "resp_prefix")
+            let input = try XCTUnwrap(body["input"] as? [[String: Any]])
+            let text = input.flatMap { $0["content"] as? [[String: Any]] ?? [] }
+                .compactMap { $0["text"] as? String }.joined(separator: "\n")
+            XCTAssertEqual(text.components(separatedBy: final).count, 2)
+            XCTAssertFalse(text.contains("stop: Stopped."))
+            let second = await recorder.handle(at: 1)
+            let tail = try XCTUnwrap(second)
+            await tail.yieldSSE("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_uncommitted\"}}\n\n")
+            session.interrupt(playCue: false)
+            let cancelled = await tail.waitForTermination()
+            XCTAssertTrue(cancelled)
+        }
+        let committed = await client.currentServerResponseID()
+        let requests = await recorder.requestCount()
+        XCTAssertEqual(committed, "resp_prefix")
+        XCTAssertEqual(requests, maxTurns == 1 ? 1 : 2)
+        XCTAssertEqual(clicks.value, 1, "Do not replay the prefix action after cancellation")
+    }
+
+    @MainActor
     func testSpeculativeAppendRequiresLiteralBoundaryAndNoCorrection() {
         for (partial, final) in [
             ("打开 Teams", "打开 Teams 然后给 Yulin 发消息"), ("Open Teams", "Open Teams and message Yulin"),
-            ("打开日历", "打开日历，再切到明天"), ("Type 1", "Type 1 and press Tab")
+            ("打开日历", "打开日历，再切到明天"), ("Type 1", "Type 1 and press Tab"),
+            ("打开微信找", "打开微信找别人聊聊"), ("看看", "看看别的选项"),
+            ("Type -", "Type - then press Tab")
         ] {
             XCTAssertTrue(DesktopSession.isSafeSpeculativeAppend(partial: partial, final: final), final)
         }
         for (partial, final) in [
             ("Search Ann", "Search Anna"), ("Type 1", "Type 10"), ("1.5", "1/5"), ("ABC", "abc"),
             ("Type 1", "Type 1.5"), ("Type 1", "Type 1,000"), ("Type 1", "Type 1%"),
+            ("Type -", "Type -5"), ("open /tmp/", "open /tmp/a"), ("Type .", "Type .5"),
+            ("cost $", "cost $10"), ("find #", "find #42"), ("mention @", "mention @张三"),
+            ("open ~", "open ~/Notes"), ("Type +", "Type +7"), ("打开 Safari", "打开 Safari，先别操作"),
             ("Open a", "Open a.com"), ("Open A", "open A then B"), ("打开 日历", "打开日历再搜索"),
             ("打开 Safari", "打开 Safari 算了"), ("打开 Safari", "打开 Safari，别发"),
             ("打开 Safari", "打开 Safari，改成 Chrome"), ("Open Teams", "Open Teams, no, open Mail"),

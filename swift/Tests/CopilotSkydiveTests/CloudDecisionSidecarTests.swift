@@ -858,6 +858,14 @@ final class CloudDecisionSidecarTests: XCTestCase {
             session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "first")
             session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "last")
             session.dispatchEventForTesting(.userTranscript("打开日历", isFinal: true), telemetryUtteranceID: "first")
+            // The fixture's launcher records calls only. The receipt belongs to the older UID, not the chain ID.
+            let target = LocalPrepAppTarget(
+                canonicalName: "CalendarFixture", bundleID: "test.calendar",
+                appURL: URL(fileURLWithPath: "CalendarFixture.app"), matchedAlias: "日历"
+            )
+            await session.localAppPrepExecutor.executePrep(
+                target: target, utteranceID: "first", clauseText: "打开日历", safety: PrepSafetyContext()
+            )
             let partial = "切到明天"
             let final = additive ? "切到明天，然后查看下午的安排" : partial
             session.dispatchEventForTesting(.userTranscript(partial, isFinal: false), telemetryUtteranceID: "last")
@@ -869,11 +877,19 @@ final class CloudDecisionSidecarTests: XCTestCase {
             XCTAssertEqual(session.unactedVoiceBuffer, original)
             let prefix = try await recorder.userMessageText(at: 0)
             XCTAssertTrue(prefix.contains("[Earlier unexecuted voice]: 打开日历\n[Latest voice]: \(partial)"))
+            XCTAssertEqual(prefix.components(separatedBy: "[Prep executed: Opened CalendarFixture").count, 2)
+            XCTAssertEqual(session.localAppPrepExecutor.peekCompletedPreps(forUtteranceID: "first").count, 1)
+            // A late admitted Partial refreshes the inactivity anchor, not the speculative prompt.
+            clock.advance(ms: 250)
+            session.dispatchEventForTesting(.stablePartialTranscript(partial), telemetryUtteranceID: "last")
+            XCTAssertNotEqual(session.unactedVoiceBuffer.lastActivityAt, original.lastActivityAt)
+            XCTAssertEqual(session.unactedVoiceBuffer.entries, original.entries)
             let raw = await recorder.handle(at: 0)
             let first = try XCTUnwrap(raw)
             session.dispatchEventForTesting(.userTranscript(final, isFinal: true), telemetryUtteranceID: "last")
             let adopted = await waitUntil { session.unactedVoiceBuffer.isEmpty && !session.hasPendingSpeculativeTurnForTesting }
             XCTAssertTrue(adopted)
+            XCTAssertTrue(session.localAppPrepExecutor.peekCompletedPreps(forUtteranceID: "first").isEmpty)
             let countBeforeDone = await recorder.requestCount()
             XCTAssertEqual(countBeforeDone, 1)
             await first.yieldSSE(sseCompletedPayload(responseID: "resp_prefix", deltas: ["stop\n"]))
@@ -953,12 +969,22 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertEqual(total, 2, "Stopping the new turn must not flush an old additive continuation")
     }
 
+    // Hold only the POST (never warmup) until the test has delivered speechStopped.
+    private func gatePositiveDecision() -> DispatchSemaphore {
+        let gate = DispatchSemaphore(value: 0)
+        MockDecisionHTTPProtocol.reset { request in
+            if request.method == "POST", gate.wait(timeout: .now() + 2) == .timedOut {
+                return .json(statusCode: 503, body: "{}")
+            }
+            return .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
+        }
+        return gate
+    }
+
     @MainActor
     func testInFlightDecisionAfterStopWinsOnlyWithoutSpeculation() async throws {
         for speculate in [false, true] {
-            MockDecisionHTTPProtocol.reset { _ in
-                .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON, delayMs: 120)
-            }
+            let gate = gatePositiveDecision()
             let clock = DecisionFakeClock(start: 100)
             let recorder = DecisionResponsesRecorder()
             let url = makeTelemetryFile()
@@ -983,6 +1009,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
             XCTAssertFalse(session.hasActiveEarlyPlannerTurnForTesting)
             session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "late")
             XCTAssertEqual(session.hasPendingSpeculativeTurnForTesting, speculate)
+            gate.signal()
             let verdictReturned = await waitUntil {
                 session.telemetry.flush()
                 return (try? self.readTelemetryRecords(at: url))?.contains {
@@ -996,7 +1023,9 @@ final class CloudDecisionSidecarTests: XCTestCase {
             XCTAssertEqual(session.hasActiveEarlyPlannerTurnForTesting, !speculate)
             let request = try await recorder.userMessageText(at: 0)
             XCTAssertEqual(request.contains(DesktopSession.livePartialTier2Header), !speculate)
+            XCTAssertTrue(session.isSpeechStoppedWatchdogArmedForTesting)
             session.dispatchEventForTesting(.userTranscript(partial, isFinal: true), telemetryUtteranceID: "late")
+            XCTAssertFalse(session.isSpeechStoppedWatchdogArmedForTesting)
             let first = await recorder.handle(at: 0)
             let handle = try XCTUnwrap(first)
             await handle.yieldSSE(sseCompletedPayload(responseID: "resp_late", deltas: ["stop\n"]))
@@ -1009,10 +1038,93 @@ final class CloudDecisionSidecarTests: XCTestCase {
     }
 
     @MainActor
-    func testStoppedRevisionInvalidatesLateDecisionWithoutAnotherCloudCall() async throws {
-        MockDecisionHTTPProtocol.reset { _ in
-            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON, delayMs: 120)
+    func testPostStopSalvageRetiresMissingFinalWithoutCancellingPlanner() async throws {
+        enum Deadline { case watchdog, watchdogAfterStop, asr }
+        for deadline in [Deadline.watchdog, .watchdogAfterStop, .asr] {
+            let gate = gatePositiveDecision()
+            let clock = DecisionFakeClock(start: 100)
+            let recorder = DecisionResponsesRecorder()
+            let url = makeTelemetryFile()
+            let (session, state, cleanup) = try makeSessionFixture(
+                envExtra: ["SKYDIVE_JEV_MODE": "off"], clock: clock, telemetryURL: url, responsesRecorder: recorder
+            )
+            defer {
+                session.interrupt(playCue: false)
+                cleanup()
+                try? FileManager.default.removeItem(at: url)
+            }
+            await session.wireRealtimeEventsForTesting()
+            state.isVoiceActive = true
+            state.phase = .listening
+            session.speechStoppedFinalTimeoutSeconds = deadline == .asr ? 5 : 0.75
+            let uid = "missing_final"
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: uid)
+            clock.advance(ms: 1300)
+            session.dispatchEventForTesting(.userTranscript("Search weather", isFinal: false, itemID: "item"), telemetryUtteranceID: uid)
+            let posted = await waitUntil { !MockDecisionHTTPProtocol.postRequests.isEmpty }
+            XCTAssertTrue(posted)
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: uid)
+            gate.signal()
+            let sent = await waitUntil { await recorder.requestCount() == 1 }
+            XCTAssertTrue(sent)
+            let first = await recorder.handle(at: 0)
+            let handle = try XCTUnwrap(first)
+            XCTAssertTrue(session.isEarlyPlannerTurnRunningForTesting)
+            XCTAssertTrue(session.isSpeechStoppedWatchdogArmedForTesting)
+            XCTAssertTrue(session.isAwaitingVoiceFinalForTesting)
+            XCTAssertEqual(session.activeUtteranceIDForTesting, "item")
+            let completion = sseCompletedPayload(responseID: "resp_survived", deltas: ["stop\n"])
+            if deadline == .watchdogAfterStop {
+                await handle.yieldSSE(completion)
+                await handle.finish()
+                let waiting = await waitUntil { state.phase == .listening && !session.isEarlyPlannerTurnRunningForTesting }
+                XCTAssertTrue(waiting)
+                XCTAssertTrue(session.hasActiveEarlyPlannerTurnForTesting)
+                XCTAssertTrue(session.isSpeechStoppedWatchdogArmedForTesting)
+            }
+            let phase = state.phase
+            let status = state.statusText
+            let generation = session.activeResponseGenerationForTesting
+            if deadline == .asr {
+                session.dispatchEventForTesting(
+                    .asrCommitTimedOut(utteranceID: uid, itemID: "item", connectionGeneration: 1),
+                    telemetryUtteranceID: uid
+                )
+            }
+            let retired = await waitUntil { !session.isSpeechStoppedWatchdogArmedForTesting }
+            XCTAssertTrue(retired)
+            XCTAssertFalse(session.isAwaitingVoiceFinalForTesting)
+            XCTAssertFalse(session.hasActiveEarlyPlannerTurnForTesting)
+            XCTAssertNil(session.activeUtteranceIDForTesting)
+            XCTAssertNil(session.activeVoiceTelemetryUtteranceIDForTesting)
+            XCTAssertNil(session.speechChainTracker.activeChain)
+            XCTAssertEqual(session.activeResponseGenerationForTesting, generation)
+            XCTAssertEqual(state.phase, phase)
+            if deadline != .watchdogAfterStop {
+                XCTAssertEqual(state.statusText, status)
+                let cancelled = await handle.isTerminated
+                XCTAssertFalse(cancelled)
+            }
+            session.telemetry.flush()
+            let timeouts = try readTelemetryRecords(at: url).filter { $0["name"] as? String == "voice.speech_stopped_timeout" }
+            XCTAssertEqual(timeouts.count, deadline == .asr ? 0 : 1)
+            if deadline != .asr { XCTAssertEqual(timeouts.first?["utterance_id"] as? String, uid) }
+            // A tardy Final cannot redirect or resurrect this retired UID.
+            session.dispatchEventForTesting(.userTranscript("Search weather and open Notes", isFinal: true, itemID: "item"), telemetryUtteranceID: uid)
+            if deadline != .watchdogAfterStop {
+                await handle.yieldSSE(completion)
+                await handle.finish()
+            }
+            let done = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+            XCTAssertTrue(done)
+            let total = await recorder.requestCount()
+            XCTAssertEqual(total, 1)
         }
+    }
+
+    @MainActor
+    func testStoppedRevisionInvalidatesLateDecisionWithoutAnotherCloudCall() async throws {
+        let gate = gatePositiveDecision()
         let clock = DecisionFakeClock(start: 100)
         let recorder = DecisionResponsesRecorder()
         let url = makeTelemetryFile()
@@ -1033,6 +1145,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertTrue(posted)
         session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "revised")
         session.dispatchEventForTesting(.userTranscript("Search Bob", isFinal: false), telemetryUtteranceID: "revised")
+        gate.signal()
         let rejected = await waitUntil {
             session.telemetry.flush()
             return (try? self.readTelemetryRecords(at: url))?.contains {
