@@ -68,6 +68,13 @@ actor LocalDecisionSidecar: LocalDecisionPredicting {
             }
         } catch is CancellationError {
             return .abstain("chain_cancelled")
+        } catch let error as LanguageModelSession.GenerationError {
+            switch error {
+            case .guardrailViolation: return .abstain("guardrail_violation")
+            case .unsupportedLanguageOrLocale: return .abstain("unsupported_locale")
+            case .exceededContextWindowSize: return .abstain("context_exceeded")
+            default: return .abstain("local_generation_failed")
+            }
         } catch {
             return .abstain("local_generation_failed")
         }

@@ -806,6 +806,9 @@ public final class DesktopSession {
     internal func awaitCloudDecisionEvaluationForTesting() async {
         await cloudDecisionEvalTask?.value
     }
+    internal func deliverCloudDecisionForTesting(_ result: CloudDecisionResult) {
+        handleCloudDecisionResult(result, expectedEpoch: turnEpoch)
+    }
 
     private var pendingSpeculativeTurn: PendingSpeculativeTurn?
     private var voiceUtteranceLedger = VoiceUtteranceLedger()
@@ -5524,12 +5527,11 @@ public final class DesktopSession {
 
         guard config.cloudDecisionMode == .active else { return }
         if var early = activeEarlyPlannerTurn,
-           early.speechChainID == result.speechChainID {
+           early.speechChainID == result.speechChainID,
+           result.elapsedMs > early.decisionElapsedMs {
             if let score = result.isCancelOrCorrection {
                 early.lastCloudCancelScore = max(early.lastCloudCancelScore ?? score, score)
-            } else if result.backend == .local,
-                      result.outcome == .cancelOrCorrection,
-                      result.elapsedMs > early.decisionElapsedMs {
+            } else if result.backend == .local && result.outcome == .cancelOrCorrection {
                 early.localCorrection = true
             }
             activeEarlyPlannerTurn = early

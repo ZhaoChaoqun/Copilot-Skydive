@@ -816,8 +816,9 @@ public struct EnvConfig: Sendable {
     }
 
     public var decisionBackend: DecisionBackend {
-        guard let raw = values["SKYDIVE_DECISION_BACKEND"] else { return .cloud }
-        return DecisionBackend(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .invalid
+        guard let raw = self["SKYDIVE_DECISION_BACKEND"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return .cloud }
+        return DecisionBackend(rawValue: raw.lowercased()) ?? .invalid
     }
 
     /// Both backends use the original mode switch. Explicit local selection opts into shadow by default.
@@ -827,7 +828,7 @@ public struct EnvConfig: Sendable {
             .isEmpty == false)
         return CloudDecisionMode.parse(
             self["SKYDIVE_CLOUD_DECISION_MODE"],
-            deploymentConfigured: decisionBackend != .cloud || deploymentConfigured
+            deploymentConfigured: decisionBackend == .local || deploymentConfigured
         )
     }
 
