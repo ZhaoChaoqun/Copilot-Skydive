@@ -330,9 +330,9 @@ public final class DesktopSession {
     internal var spotlightOpenedByCurrentTurn: TurnOpenedSpotlightState?
     /// Client-side monotonic Spotlight hot-reuse query revision counter.
     internal var spotlightQueryRevisionCounter: UInt64 = 0
-    /// Clock provider for deterministic testing of voice-fragment coalescing expiry windows.
+    /// Wall-clock provider (kept strictly separate from monotonic fragment/chain TTL clocks).
     internal var nowProvider: () -> CFAbsoluteTime = { CFAbsoluteTimeGetCurrent() }
-    /// Monotonic uptime clock (seconds) for latency milestones and speculative cooldowns.
+    /// Monotonic uptime clock (seconds) shared by voice fragment/chain TTL, latency milestones, and speculative cooldowns.
     internal var monotonicNowProvider: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     /// Default timeout (ms) for Enterprise Guardrail Hard Approval gates (overridable in unit tests).
     internal var hardApprovalDurationMs: Double = 15_000.0
@@ -649,6 +649,7 @@ public final class DesktopSession {
     private var pendingAnonymousCancelledFinalCount = 0
     private var pendingAnonymousPreemptedFinalCount = 0
     private var hasDeferredPreemptedVoiceFragments = false
+    internal var hasDeferredPreemptedVoiceFragmentsForTesting: Bool { hasDeferredPreemptedVoiceFragments }
     private var activeVoiceTelemetryUtteranceID: String? = nil
     private var preemptedTelemetryUtteranceIDByItemID: [String: String] = [:]
     private var pendingAnonymousPreemptedTelemetryUtteranceIDs: [String] = []
@@ -1650,8 +1651,8 @@ public final class DesktopSession {
     }
 
     @discardableResult
-    private func pruneUnactedVoiceBuffer(now: CFAbsoluteTime? = nil) -> UnactedVoiceEvictionReport? {
-        let effectiveNow = now ?? nowProvider()
+    private func pruneUnactedVoiceBuffer(now: TimeInterval? = nil) -> UnactedVoiceEvictionReport? {
+        let effectiveNow = now ?? monotonicNowProvider()
         let report = unactedVoiceBuffer.pruneExpired(now: effectiveNow)
         if let report, report.evictedCount > 0 {
             logUnactedFragmentEvicted(report)
@@ -1659,7 +1660,7 @@ public final class DesktopSession {
         if unactedVoiceBuffer.isEmpty {
             hasDeferredPreemptedVoiceFragments = false
         }
-        speechChainTracker.pruneExpiredDeferredFragments(at: monotonicNowProvider())
+        speechChainTracker.pruneExpiredDeferredFragments(at: effectiveNow)
         if activeEarlyPlannerTurn == nil,
            speechChainTracker.activeChain?.earlyPlannerDispatched != true {
             speechChainTracker.reconcileDeferredFragments(
@@ -1668,6 +1669,26 @@ public final class DesktopSession {
             )
         }
         return report
+    }
+
+    /// Extends both `unactedVoiceBuffer` and `speechChainTracker` inactivity anchors using the same
+    /// monotonic timestamp. When an active speech chain tracks explicit utterance IDs, anonymous
+    /// (`utteranceID == nil`) or untracked partials never extend `unactedVoiceBuffer` past the tracker.
+    private func recordAdmittedPartialSpeechActivity(
+        _ text: String,
+        utteranceID: String?,
+        at now: TimeInterval
+    ) {
+        guard mayExtendUnactedBufferOnPartial(text, utteranceID: utteranceID) else { return }
+        if let activeChain = speechChainTracker.activeChain,
+           !activeChain.utteranceIDs.isEmpty,
+           !activeChain.containsUtterance(utteranceID) {
+            pruneUnactedVoiceBuffer(now: now)
+            return
+        }
+        unactedVoiceBuffer.noteSpeechActivity(at: now)
+        speechChainTracker.noteSpeechActivity(utteranceID: utteranceID, at: now)
+        pruneUnactedVoiceBuffer(now: now)
     }
 
     private func wireMemoryAppStateCallbacks() {
@@ -2601,6 +2622,12 @@ public final class DesktopSession {
         }
     }
 
+    private func removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs utteranceIDs: Set<String>) {
+        clearPreemptedUtteranceTracking()
+        _ = unactedVoiceBuffer.removeFragments(matchingUtteranceIDs: utteranceIDs)
+        hasDeferredPreemptedVoiceFragments = !unactedVoiceBuffer.isEmpty
+    }
+
     /// Returns `true` when an arriving `.userTranscript(isFinal: true)` belongs to an older committed
     /// utterance A that was superseded by a newer utterance B (`voiceUtteranceActive || awaitingVoiceUtteranceFinal`).
     /// - Identified utterances (`itemID != nil`) match deterministically by ID across both active speech and
@@ -2643,7 +2670,7 @@ public final class DesktopSession {
               !state.isMuted else {
             return false
         }
-        let now = nowProvider()
+        let now = monotonicNowProvider()
         pruneUnactedVoiceBuffer(now: now)
         let totalBuffered = unactedVoiceBuffer.count
         let flushedUtteranceIDs = unactedVoiceBuffer.retainedUtteranceIDs
@@ -2742,8 +2769,10 @@ public final class DesktopSession {
             let sidecar = cloudDecisionSidecar
             Task { await sidecar.endChain(early.speechChainID) }
             resetEarlyPlanner()
-            // The early request already included these clauses; never submit them twice.
-            clearDeferredPreemptedVoiceState(clearBuffer: true)
+            // The early request already included these clauses; remove only its chain's fragments.
+            var earlyUIDs = Set(early.utteranceIDs)
+            for entry in early.committedDeferredEntries { earlyUIDs.insert(entry.utteranceID) }
+            removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs: earlyUIDs)
         }
         awaitingVoiceUtteranceFinal = false
         activeUtteranceID = nil
@@ -3266,7 +3295,7 @@ public final class DesktopSession {
         discardPendingSpeculative(reason: "cancelled")
         cancelSpeculativePromotionInFlight()
 
-        let now = nowProvider()
+        let now = monotonicNowProvider()
         let previousWasUnactedVoiceTurn = isUnactedVoiceTurn
         let previousRawVoicePrompt = activeTurnRawVoicePrompt
         let previousTurnStartedAt = activeTurnStartedAt
@@ -3281,7 +3310,7 @@ public final class DesktopSession {
         let epoch = bumpTurnEpoch()
 
         let hadDeferredFragments = hasDeferredPreemptedVoiceFragments
-        if !isEarlyPlannerDispatch {
+        if !isEarlyPlannerDispatch && !supersedingEarlyTurn {
             clearDeferredPreemptedVoiceState(clearBuffer: false)
         }
 
@@ -3302,10 +3331,9 @@ public final class DesktopSession {
         } else if source == "voice" && supersedingEarlyTurn {
             // Early-planner Final handoff (Branch 1 continuation or Branch 3 replan):
             // `trimmed` is already the authoritative composed chain Final (`fullChainFinal`), and
-            // `earlyHandoffUtteranceIDs` preserves full ordered chain UID lineage. Never re-buffer
-            // the superseded early partial into `unactedVoiceBuffer` or `[Earlier unexecuted voice]`.
-            unactedVoiceBuffer.clear()
-            effectivePrompt = trimmed
+            // `earlyHandoffUtteranceIDs` preserves full ordered chain UID lineage. Remove ONLY the
+            // superseded chain's fragments (preserving any unrelated earlier unacted fragments) and
+            // never re-buffer the superseded early partial into `unactedVoiceBuffer`.
             var ids: [String] = []
             for uid in earlyHandoffUtteranceIDs ?? [] where !uid.isEmpty && !ids.contains(uid) {
                 ids.append(uid)
@@ -3313,6 +3341,14 @@ public final class DesktopSession {
             if let uid = utteranceID, !uid.isEmpty, !ids.contains(uid) {
                 ids.append(uid)
             }
+            var supersededUIDs = Set(ids)
+            if let prevUID = previousRawVoiceUtteranceID, !prevUID.isEmpty {
+                supersededUIDs.insert(prevUID)
+            }
+            removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs: supersededUIDs)
+            pruneUnactedVoiceBuffer(now: now)
+            hasDeferredPreemptedVoiceFragments = !unactedVoiceBuffer.isEmpty
+            effectivePrompt = trimmed
             turnUtteranceIDs = ids
             activeTurnRawVoicePrompt = trimmed
             activeTurnRawVoiceUtteranceID = (utteranceID?.isEmpty == false) ? utteranceID : nil
@@ -3453,7 +3489,9 @@ public final class DesktopSession {
         establishExpectedKeyboardTarget(intent: .turnContext)
         activeTurnUserPrompt = effectivePrompt
         // Include coalesced clauses without carrying their old unexecuted-voice framing.
-        let request = (unactedVoiceBuffer.entries.map(\.text) + [trimmed]).joined(separator: " | ")
+        let request = (isEarlyPlannerDispatch || supersedingEarlyTurn)
+            ? trimmed
+            : (unactedVoiceBuffer.entries.map(\.text) + [trimmed]).joined(separator: " | ")
         activeTurnVisualProgress = VisualProgress(request: request)
         activeTurnFrontmostApps = targetApp.name.isEmpty ? [] : [targetApp.name]
         activeTurnExecutedMemoryCommands.removeAll()
@@ -5791,11 +5829,16 @@ public final class DesktopSession {
             localCorrection: early.localCorrection
         )
 
+        var supersededUIDs = Set(chainUtteranceIDs)
+        for entry in effectiveDeferredEntries {
+            supersededUIDs.insert(entry.utteranceID)
+        }
+
         switch classification {
         case .identical:
             activeEarlyPlannerTurn = nil
             pendingEarlyPartialHeaderNotice = nil
-            clearDeferredPreemptedVoiceState(clearBuffer: true)
+            removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs: supersededUIDs)
             var handoffFields: [String: Any] = [
                 "chain_id": chainID,
                 "branch": "identical_noop",
@@ -5807,7 +5850,11 @@ public final class DesktopSession {
         case .contradictionOrCancel(let reason, let isPureCancel):
             activeEarlyPlannerTurn = nil
             pendingEarlyPartialHeaderNotice = nil
-            clearDeferredPreemptedVoiceState(clearBuffer: true)
+            if isPureCancel {
+                clearDeferredPreemptedVoiceState(clearBuffer: true)
+            } else {
+                removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs: supersededUIDs)
+            }
             localAppPrepExecutor.cancelUtterance(chainID)
             localAppPrepExecutor.cancelUtterance(utteranceID)
             var handoffFields: [String: Any] = [
@@ -5845,7 +5892,7 @@ public final class DesktopSession {
             }
 
         case .additiveContinuation:
-            clearDeferredPreemptedVoiceState(clearBuffer: true)
+            removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs: supersededUIDs)
             if !early.isRunning || !hasActiveTurn {
                 // Branch 1: Early turn already completed cleanly -> continue directly on its committed
                 // `previous_response_id` with full Final + fresh screenshot + Tier-2 continuation notice.
@@ -6863,10 +6910,10 @@ public final class DesktopSession {
 
     // Value semantics: never consume or extend the live buffer on a speculative path.
     // Use the live activity anchor for expiry, but a refresh alone doesn't change the prompt.
-    private func speculativeFragmentSnapshot(at now: CFAbsoluteTime? = nil) -> UnactedVoiceFragmentBuffer {
+    private func speculativeFragmentSnapshot(at now: TimeInterval? = nil) -> UnactedVoiceFragmentBuffer {
         guard hasDeferredPreemptedVoiceFragments else { return .init() }
         var snapshot = unactedVoiceBuffer
-        snapshot.pruneExpired(now: now ?? nowProvider())
+        snapshot.pruneExpired(now: now ?? monotonicNowProvider())
         return snapshot
     }
 
@@ -7173,7 +7220,7 @@ public final class DesktopSession {
                 _ = blockVoiceTurnIfScreenLocked(stage: "speculative_promote_post_await", utteranceID: resolvedUID)
                 return
             }
-            let adoptionTime = nowProvider()
+            let adoptionTime = monotonicNowProvider()
             if let postAwaitContextMiss = verifySpeculativeContextInvariants(resolved, at: adoptionTime) {
                 isReplayingPromotedSpeculative = false
                 deferredPostPromoteEvents.removeAll()
@@ -7704,7 +7751,7 @@ public final class DesktopSession {
                 }
                 return
             }
-            pruneUnactedVoiceBuffer(now: nowProvider())
+            pruneUnactedVoiceBuffer(now: startNow)
             let hasUnactedPriorForChain = preemptedAwaitingFinal
                 || hasDeferredPreemptedVoiceFragments
                 || !unactedVoiceBuffer.isEmpty
@@ -7883,12 +7930,7 @@ public final class DesktopSession {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
             let stablePartialNow = monotonicNowProvider()
-            if mayExtendUnactedBufferOnPartial(trimmed, utteranceID: incomingUID) {
-                let now = nowProvider()
-                unactedVoiceBuffer.noteSpeechActivity(at: now)
-                speechChainTracker.noteSpeechActivity(utteranceID: incomingUID, at: stablePartialNow)
-                pruneUnactedVoiceBuffer(now: now)
-            }
+            recordAdmittedPartialSpeechActivity(trimmed, utteranceID: incomingUID, at: stablePartialNow)
             recordPartialForClauseTimeline(
                 trimmed,
                 utteranceID: incomingUID,
@@ -7974,7 +8016,7 @@ public final class DesktopSession {
                                 && activeVoiceTelemetryUtteranceID != nil
                                 && incomingUID != activeVoiceTelemetryUtteranceID
                             if newerSpeechActive {
-                                let now = nowProvider()
+                                let now = monotonicNowProvider()
                                 pruneUnactedVoiceBuffer(now: now)
                                 if let eviction = unactedVoiceBuffer.record(
                                     fragment: trimmed,
@@ -8141,7 +8183,7 @@ public final class DesktopSession {
                                 localAppPrepExecutor.cancelUtterance(preemptedUID)
                                 return
                             }
-                            let now = nowProvider()
+                            let now = monotonicNowProvider()
                             pruneUnactedVoiceBuffer(now: now)
                             if let eviction = unactedVoiceBuffer.record(
                                 fragment: finalPrompt,
@@ -8153,11 +8195,10 @@ public final class DesktopSession {
                             }
                             hasDeferredPreemptedVoiceFragments = !unactedVoiceBuffer.isEmpty
                             discardPendingSpeculative(reason: "cancelled")
-                            let monoNow = monotonicNowProvider()
                             let recordedChain = speechChainTracker.recordDeferredFinal(
                                 finalPrompt,
                                 utteranceID: preemptedUID,
-                                at: monoNow
+                                at: now
                             )
                             if activeEarlyPlannerTurn == nil,
                                speechChainTracker.activeChain?.earlyPlannerDispatched != true {
@@ -8188,7 +8229,7 @@ public final class DesktopSession {
                                 evaluateUnifiedVoiceChainSidecar(
                                     partialText: updatedChain.livePartialText,
                                     utteranceID: activeVoiceTelemetryUtteranceID,
-                                    at: monoNow
+                                    at: now
                                 )
                             }
                         }
@@ -8414,10 +8455,7 @@ public final class DesktopSession {
                     let partialAllowed = mayExtendUnactedBufferOnPartial(trimmed, utteranceID: incomingUID)
                     let partialNow = monotonicNowProvider()
                     if partialAllowed {
-                        let now = nowProvider()
-                        unactedVoiceBuffer.noteSpeechActivity(at: now)
-                        speechChainTracker.noteSpeechActivity(utteranceID: incomingUID, at: partialNow)
-                        pruneUnactedVoiceBuffer(now: now)
+                        recordAdmittedPartialSpeechActivity(trimmed, utteranceID: incomingUID, at: partialNow)
                     }
                     recordPartialForClauseTimeline(
                         trimmed,
@@ -10705,7 +10743,14 @@ public final class DesktopSession {
         activeTurnRawVoiceUtteranceID = nil
         telemetry.clearActiveLLMRound()
         activeResponseGeneration = realtime.reserveResponseGeneration()
-        unactedVoiceBuffer.clear()
+        if let early = activeEarlyPlannerTurn, early.turnEpoch == epoch {
+            var earlyUIDs = Set(early.utteranceIDs)
+            for entry in early.committedDeferredEntries { earlyUIDs.insert(entry.utteranceID) }
+            removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs: earlyUIDs)
+        } else {
+            unactedVoiceBuffer.clear()
+            hasDeferredPreemptedVoiceFragments = false
+        }
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
         activeTurnAppliedAnyVFSPatch = false

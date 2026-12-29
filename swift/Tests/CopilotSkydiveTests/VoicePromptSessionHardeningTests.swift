@@ -547,7 +547,7 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
             )
         )
         defer { session.interrupt(playCue: false) }
-        session.nowProvider = { clock.now }
+        session.monotonicNowProvider = { clock.now }
         session.frontmostWindowIDProviderForTesting = { _ in 8001 }
         session.activeDisplayIDProviderForTesting = { frame.geometry.displayID }
 
@@ -1478,7 +1478,7 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
             )
         )
         defer { session.interrupt(playCue: false) }
-        session.nowProvider = { clock.now }
+        session.monotonicNowProvider = { clock.now }
         // Simulate Fast User Switching: CGSSessionScreenIsLocked is absent (`false`), yet console session resigned active.
         session.liveScreenLockProbeForTesting = { false }
 

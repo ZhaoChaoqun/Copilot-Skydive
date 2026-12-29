@@ -1158,7 +1158,7 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
             actionGate: ActionGate(),
             environment: env
         )
-        session.nowProvider = { clock.now() }
+        session.monotonicNowProvider = { clock.now() }
 
         let nearField = SpeechUtteranceMetrics(peakRMS: 0.065, meanRMS: 0.050, speechDurationMs: 180, frameCount: 4)
 
@@ -1387,7 +1387,7 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
             actionGate: ActionGate(),
             environment: env
         )
-        session.nowProvider = { clock.now() }
+        session.monotonicNowProvider = { clock.now() }
 
         let nearField = SpeechUtteranceMetrics(peakRMS: 0.08, meanRMS: 0.055, speechDurationMs: 420, frameCount: 11)
 
@@ -1513,7 +1513,7 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
             actionGate: ActionGate(),
             environment: env
         )
-        session.nowProvider = { clock.now() }
+        session.monotonicNowProvider = { clock.now() }
         session.speechStoppedFinalTimeoutSeconds = 0.05
 
         let nearField = SpeechUtteranceMetrics(peakRMS: 0.07, meanRMS: 0.05, speechDurationMs: 360, frameCount: 9)
@@ -1617,7 +1617,7 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
             actionGate: ActionGate(),
             environment: env
         )
-        session.nowProvider = { clock.now() }
+        session.monotonicNowProvider = { clock.now() }
 
         let nearField = SpeechUtteranceMetrics(peakRMS: 0.07, meanRMS: 0.05, speechDurationMs: 320, frameCount: 8)
 

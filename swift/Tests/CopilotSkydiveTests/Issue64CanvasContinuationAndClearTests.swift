@@ -1231,7 +1231,7 @@ final class Issue64CanvasContinuationAndClearTests: XCTestCase {
         for (line, success) in [("sleep 800", true), ("ink pen up", false)] {
             let (_, session, transport, cleanup) = makeSession()
             defer { cleanup() }
-            session.nowProvider = { 1_000 }
+            session.monotonicNowProvider = { 1_000 }
             _ = try await sendVoice("Draw a flower", to: session, via: transport)
             var result: ToolExecutionRecord?
             session.onToolExecuted = { result = $0 }

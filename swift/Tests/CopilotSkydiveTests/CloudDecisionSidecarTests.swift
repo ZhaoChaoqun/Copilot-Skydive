@@ -3368,4 +3368,342 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertEqual(turnStarts[3]["prompt"] as? String, "Open Mail Search Bob")
         XCTAssertEqual(turnStarts[3]["utterance_ids"] as? [String], ["u158_m1", "u158_m2"])
     }
+
+    @MainActor
+    func testIssue153FollowUpAtomicallyBindsSnapshotAndHandlerAcrossConcurrentCaller() async throws {
+        let clock = DecisionFakeClock(start: 10_000.0)
+        MockDecisionHTTPProtocol.reset { req in
+            let raw = String(decoding: req.bodyData, as: UTF8.self)
+            if raw.contains("阶段一") && !raw.contains("阶段二") {
+                return .json(statusCode: 200, body: Self.holdResponseJSON, delayMs: 40)
+            }
+            if raw.contains("阶段二") && !raw.contains("阶段三") {
+                return .json(statusCode: 200, body: Self.holdResponseJSON, delayMs: 120)
+            }
+            return .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON, delayMs: 15)
+        }
+        let client = CloudDecisionSidecarClient(
+            config: EnvConfig(values: [
+                "SKYDIVE_DECISION_ENDPOINT": "https://chaoqun-skydive-jpe.services.ai.azure.com",
+                "SKYDIVE_CLOUD_DECISION_MODE": "shadow",
+                "SKYDIVE_DECISION_CADENCE_MS": "400",
+                "SKYDIVE_DECISION_API_KEY": "test-key",
+            ]),
+            protocolClasses: [MockDecisionHTTPProtocol.self],
+            monotonicNowProvider: { clock.now }
+        )
+
+        let chainStart = clock.now
+        let deliveredA = OSAllocatedUnfairLock(initialState: [CloudDecisionResult]())
+        let deliveredB = OSAllocatedUnfairLock(initialState: [CloudDecisionResult]())
+        let deliveredC = OSAllocatedUnfairLock(initialState: [CloudDecisionResult]())
+        let deliveredRejectedD = OSAllocatedUnfairLock(initialState: [CloudDecisionResult]())
+
+        // Caller A starts primary tick #1 (40ms delay).
+        clock.advance(ms: 1200)
+        async let evalA = client.evaluate(
+            snapshot: .init(
+                speechChainID: "c_atomic_handler",
+                combinedText: "阶段一查询",
+                chainStartedAtMonotonic: chainStart,
+                timestampMonotonic: clock.now,
+                frontmostApp: "Finder"
+            ),
+            onResult: { res in deliveredA.withLock { $0.append(res) } }
+        )
+
+        // While A is in flight, Caller B queues follow-up B with its own `onResult` closure.
+        let post1Started = await waitUntil(timeoutSeconds: 1.5) { MockDecisionHTTPProtocol.postRequests.count == 1 }
+        XCTAssertTrue(post1Started)
+        clock.advance(ms: 450)
+        let queuedB = await client.evaluate(
+            snapshot: .init(
+                speechChainID: "c_atomic_handler",
+                combinedText: "阶段一查询然后阶段二",
+                chainStartedAtMonotonic: chainStart,
+                timestampMonotonic: clock.now,
+                frontmostApp: "Finder"
+            ),
+            onResult: { res in deliveredB.withLock { $0.append(res) } }
+        )
+        XCTAssertNil(queuedB)
+
+        // Wait until follow-up B is actively awaiting HTTP (120ms delay).
+        let post2Started = await waitUntil(timeoutSeconds: 1.5) { MockDecisionHTTPProtocol.postRequests.count == 2 }
+        XCTAssertTrue(post2Started)
+
+        // A Gate-1-rejected caller D must NEVER overwrite any handler.
+        let rejectedD = await client.evaluate(
+            snapshot: .init(
+                speechChainID: "c_atomic_handler",
+                combinedText: "短句",
+                chainStartedAtMonotonic: clock.now,
+                timestampMonotonic: clock.now + 0.1,
+                frontmostApp: "Finder"
+            ),
+            onResult: { res in deliveredRejectedD.withLock { $0.append(res) } }
+        )
+        XCTAssertNil(rejectedD)
+
+        // While follow-up B is still awaiting network I/O, Caller C arrives with a DIFFERENT `onResult` closure.
+        clock.advance(ms: 450)
+        let queuedC = await client.evaluate(
+            snapshot: .init(
+                speechChainID: "c_atomic_handler",
+                combinedText: "阶段一查询然后阶段二再加阶段三",
+                chainStartedAtMonotonic: chainStart,
+                timestampMonotonic: clock.now,
+                frontmostApp: "Finder"
+            ),
+            onResult: { res in deliveredC.withLock { $0.append(res) } }
+        )
+        XCTAssertNil(queuedC)
+
+        let returnedA = await evalA
+        XCTAssertEqual(returnedA?.evaluatedText, "阶段一查询")
+
+        let aList = deliveredA.withLock { $0 }
+        let bList = deliveredB.withLock { $0 }
+        let cList = deliveredC.withLock { $0 }
+        let dList = deliveredRejectedD.withLock { $0 }
+        XCTAssertEqual(aList.map(\.evaluatedText), ["阶段一查询"])
+        XCTAssertEqual(bList.map(\.evaluatedText), ["阶段一查询然后阶段二"], "In-flight follow-up B must invoke B's own bound handler even after C arrives")
+        XCTAssertEqual(cList.map(\.evaluatedText), ["阶段一查询然后阶段二再加阶段三"], "Queued follow-up C must subsequently run and invoke C's own bound handler")
+        XCTAssertTrue(dList.isEmpty, "Gate-rejected caller D must never receive verdicts")
+        XCTAssertEqual(
+            [aList.first?.evaluationSequence, bList.first?.evaluationSequence, cList.first?.evaluationSequence],
+            [1, 2, 3]
+        )
+    }
+
+    @MainActor
+    func testIssue153UnifiedMonotonicClockResistsWallClockJumpAndAnonymousPartialTTLDrift() async throws {
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.holdResponseJSON)
+        }
+        let monoClock = DecisionFakeClock(start: 500.0)
+        let wallClock = DecisionFakeClock(start: 1_700_000_000.0)
+        let responsesRecorder = DecisionResponsesRecorder()
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: [
+                "SKYDIVE_JEV_MODE": "off",
+                "SKYDIVE_CLOUD_DECISION_MODE": "shadow",
+            ],
+            clock: monoClock,
+            responsesRecorder: responsesRecorder
+        )
+        defer {
+            session.interrupt(playCue: false)
+            cleanup()
+        }
+        // Decouple wall clock (`nowProvider`) from monotonic clock (`monotonicNowProvider`).
+        session.nowProvider = { wallClock.now }
+        session.monotonicNowProvider = { monoClock.now }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // Defer u_mono_1 at mono=500.5 while u_mono_2 continues the same chain.
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_mono_1")
+        monoClock.advance(ms: 200)
+        wallClock.advance(ms: 200)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_mono_1")
+        monoClock.advance(ms: 200)
+        wallClock.advance(ms: 200)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_mono_2")
+        monoClock.advance(ms: 100) // mono=500.5
+        wallClock.advance(ms: 100)
+        session.dispatchEventForTesting(.userTranscript("保留碎片一", isFinal: true), telemetryUtteranceID: "u_mono_1")
+
+        XCTAssertEqual(session.unactedVoiceBuffer.retainedUtteranceIDs, ["u_mono_1"])
+        XCTAssertEqual(session.speechChainTracker.activeChain?.deferredFragments, ["保留碎片一"])
+        XCTAssertEqual(session.unactedVoiceBuffer.lastActivityAt ?? -1, 500.5, accuracy: 1e-6)
+        XCTAssertEqual(session.speechChainTracker.activeChain?.lastDeferredActivityAtMonotonic ?? -1, 500.5, accuracy: 1e-6)
+
+        // Simulate a +1 hour NTP/DST forward wall-clock jump while monotonic time advances only +5s (<= 15s TTL).
+        wallClock.advance(ms: 3_600_000)
+        monoClock.advance(ms: 5_000) // mono=505.5
+        session.dispatchEventForTesting(.userTranscript("继续说第二段", isFinal: false), telemetryUtteranceID: "u_mono_2")
+
+        XCTAssertEqual(session.unactedVoiceBuffer.retainedUtteranceIDs, ["u_mono_1"], "Forward wall-clock jump must NOT evict buffer fragment within monotonic TTL")
+        XCTAssertEqual(session.speechChainTracker.activeChain?.deferredFragments, ["保留碎片一"])
+        XCTAssertEqual(session.unactedVoiceBuffer.lastActivityAt ?? -1, 505.5, accuracy: 1e-6)
+        XCTAssertEqual(session.speechChainTracker.activeChain?.lastDeferredActivityAtMonotonic ?? -1, 505.5, accuracy: 1e-6)
+
+        // Simulate a -2 hour backward wall-clock jump while monotonic time advances +5s (mono=510.5).
+        wallClock.advance(ms: -7_200_000)
+        monoClock.advance(ms: 5_000) // mono=510.5
+        session.dispatchEventForTesting(.stablePartialTranscript("继续说第二段详情"), telemetryUtteranceID: "u_mono_2")
+
+        XCTAssertEqual(session.unactedVoiceBuffer.retainedUtteranceIDs, ["u_mono_1"])
+        XCTAssertEqual(session.speechChainTracker.activeChain?.deferredFragments, ["保留碎片一"])
+        XCTAssertEqual(session.unactedVoiceBuffer.lastActivityAt ?? -1, 510.5, accuracy: 1e-6)
+        XCTAssertEqual(session.speechChainTracker.activeChain?.lastDeferredActivityAtMonotonic ?? -1, 510.5, accuracy: 1e-6)
+
+        // Anonymous (`utteranceID == nil`) partials arriving while a tracked chain is active MUST NOT extend
+        // `unactedVoiceBuffer` past `speechChainTracker`.
+        monoClock.advance(ms: 10_000) // mono=520.5 (10s since 510.5)
+        session.dispatchEventForTesting(.userTranscript("匿名噪音片段", isFinal: false), telemetryUtteranceID: nil)
+        session.dispatchEventForTesting(.stablePartialTranscript("匿名稳定片段"), telemetryUtteranceID: nil)
+        XCTAssertEqual(session.unactedVoiceBuffer.lastActivityAt ?? -1, 510.5, accuracy: 1e-6, "Anonymous partial must not extend buffer TTL independently of active chain")
+        XCTAssertEqual(session.speechChainTracker.activeChain?.lastDeferredActivityAtMonotonic ?? -1, 510.5, accuracy: 1e-6)
+
+        // Advance +6s (mono=526.5 -> 16s > 15s inactivity since 510.5): BOTH expire together in exact lockstep!
+        monoClock.advance(ms: 6_000) // mono=526.5
+        session.dispatchEventForTesting(.userTranscript("最新指令", isFinal: false), telemetryUtteranceID: "u_mono_2")
+        XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
+        XCTAssertFalse(session.hasDeferredPreemptedVoiceFragmentsForTesting)
+        XCTAssertEqual(session.speechChainTracker.activeChain?.deferredFragments, [])
+        XCTAssertEqual(session.speechChainTracker.activeChain?.utteranceIDs, ["u_mono_2"])
+    }
+
+    @MainActor
+    func testIssue158SupersedingEarlyTurnPreservesUnrelatedPriorFragmentsAndSyncsDeferredFlag() async throws {
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
+        }
+        let clock = DecisionFakeClock(start: 11_000.0)
+        let responsesRecorder = DecisionResponsesRecorder()
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "0"],
+            clock: clock,
+            responsesRecorder: responsesRecorder
+        )
+        defer {
+            session.interrupt(playCue: false)
+            cleanup()
+        }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // --- Part A: Branch 3 (`branch3_cancel_replan`) preserves unrelated prior unacted fragment ---
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_prior_b3")
+        clock.advance(ms: 300)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_prior_b3")
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_prior_gap")
+        clock.advance(ms: 100)
+        session.dispatchEventForTesting(.userTranscript("Prior unfinished draft", isFinal: true), telemetryUtteranceID: "u_prior_b3")
+        XCTAssertEqual(session.unactedVoiceBuffer.retainedUtteranceIDs, ["u_prior_b3"])
+        XCTAssertTrue(session.hasDeferredPreemptedVoiceFragmentsForTesting)
+
+        // Start a brand-new chain after >1.2s pause (within 15s TTL so `u_prior_b3` remains in buffer).
+        clock.advance(ms: 4_000)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_early_b3")
+        clock.advance(ms: 1_300)
+        session.dispatchEventForTesting(.userTranscript("Search Alice", isFinal: false), telemetryUtteranceID: "u_early_b3")
+        let req1Sent = await waitUntil { await responsesRecorder.requestCount() == 1 }
+        XCTAssertTrue(req1Sent)
+
+        // Supersede early turn with `"Search Bob"` -> Branch 3 replan.
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_early_b3")
+        session.dispatchEventForTesting(.userTranscript("Search Bob", isFinal: true), telemetryUtteranceID: "u_early_b3")
+        let req2Sent = await waitUntil { await responsesRecorder.requestCount() == 2 }
+        XCTAssertTrue(req2Sent)
+
+        let req2Text = try await responsesRecorder.userMessageText(at: 1)
+        XCTAssertTrue(req2Text.contains("Search Bob"))
+        XCTAssertFalse(req2Text.contains("Search Alice"), "Superseded early partial must NOT appear in replan prompt")
+        XCTAssertFalse(req2Text.contains("[Earlier unexecuted voice]"))
+        XCTAssertEqual(
+            session.unactedVoiceBuffer.entries.map(\.text),
+            ["Prior unfinished draft"],
+            "Branch 3 superseding early turn must preserve unrelated prior unacted fragment and never re-enqueue Search Alice"
+        )
+        XCTAssertEqual(session.unactedVoiceBuffer.retainedUtteranceIDs, ["u_prior_b3"])
+        XCTAssertTrue(
+            session.hasDeferredPreemptedVoiceFragmentsForTesting,
+            "hasDeferredPreemptedVoiceFragments must remain true when unrelated prior fragment survives"
+        )
+
+        let rawH2 = await responsesRecorder.handle(at: 1)
+        let h2 = try XCTUnwrap(rawH2)
+        await h2.yieldSSE(sseCompletedPayload(responseID: "resp_158_b3_keep", deltas: ["stop\n"]))
+        await h2.finish()
+        let b3Done = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+        XCTAssertTrue(b3Done)
+
+        // --- Part B: Branch 1 (`branch1_completed_continue`) preserves unrelated prior unacted fragment & syncs flag ---
+        clock.advance(ms: 2_000)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_prior_b1")
+        clock.advance(ms: 300)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_prior_b1")
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_prior_b1_gap")
+        clock.advance(ms: 100)
+        session.dispatchEventForTesting(.userTranscript("Prior calendar note", isFinal: true), telemetryUtteranceID: "u_prior_b1")
+        XCTAssertEqual(session.unactedVoiceBuffer.retainedUtteranceIDs, ["u_prior_b1"])
+        XCTAssertTrue(session.hasDeferredPreemptedVoiceFragmentsForTesting)
+
+        clock.advance(ms: 4_000)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_early_b1")
+        clock.advance(ms: 1_300)
+        session.dispatchEventForTesting(.userTranscript("Open Notes then", isFinal: false), telemetryUtteranceID: "u_early_b1")
+        let req3Sent = await waitUntil { await responsesRecorder.requestCount() == 3 }
+        XCTAssertTrue(req3Sent)
+
+        // Complete early turn BEFORE Final arrives -> Branch 1 path.
+        let rawH3 = await responsesRecorder.handle(at: 2)
+        let h3 = try XCTUnwrap(rawH3)
+        await h3.yieldSSE(sseCompletedPayload(responseID: "resp_158_b1_early", deltas: ["stop\n"]))
+        await h3.finish()
+        let earlyCompleted = await waitUntil { !session.isEarlyPlannerTurnRunningForTesting && session.hasActiveEarlyPlannerTurnForTesting }
+        XCTAssertTrue(earlyCompleted)
+        XCTAssertEqual(session.unactedVoiceBuffer.retainedUtteranceIDs, ["u_prior_b1"])
+        XCTAssertTrue(session.hasDeferredPreemptedVoiceFragmentsForTesting)
+
+        // Deliver additive Final -> Branch 1 continuation.
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_early_b1")
+        session.dispatchEventForTesting(.userTranscript("Open Notes then write summary", isFinal: true), telemetryUtteranceID: "u_early_b1")
+        let req4Sent = await waitUntil { await responsesRecorder.requestCount() == 4 }
+        XCTAssertTrue(req4Sent)
+
+        let req4Obj = try await responsesRecorder.decodedBody(at: 3)
+        let req4Text = try await responsesRecorder.userMessageText(at: 3)
+        XCTAssertEqual(req4Obj["previous_response_id"] as? String, "resp_158_b1_early")
+        XCTAssertTrue(req4Text.contains("Open Notes then write summary"))
+        XCTAssertEqual(
+            session.unactedVoiceBuffer.entries.map(\.text),
+            ["Prior calendar note"],
+            "Branch 1 superseding early turn must preserve unrelated prior unacted fragment"
+        )
+        XCTAssertEqual(session.unactedVoiceBuffer.retainedUtteranceIDs, ["u_prior_b1"])
+        XCTAssertTrue(
+            session.hasDeferredPreemptedVoiceFragmentsForTesting,
+            "Branch 1 must keep hasDeferredPreemptedVoiceFragments synced to !unactedVoiceBuffer.isEmpty"
+        )
+
+        let rawH4 = await responsesRecorder.handle(at: 3)
+        let h4 = try XCTUnwrap(rawH4)
+        await h4.yieldSSE(sseCompletedPayload(responseID: "resp_158_b1_cont", deltas: ["stop\n"]))
+        await h4.finish()
+        let b1Done = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+        XCTAssertTrue(b1Done)
+
+        // --- Part C: Negative control — chain with ONLY its own deferred fragment clears buffer & flag to false ---
+        clock.advance(ms: 2_000)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_own_1")
+        clock.advance(ms: 400)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_own_1")
+        clock.advance(ms: 300)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_own_2")
+        clock.advance(ms: 100)
+        session.dispatchEventForTesting(.userTranscript("Open Mail", isFinal: true), telemetryUtteranceID: "u_own_1")
+        clock.advance(ms: 500)
+        session.dispatchEventForTesting(.userTranscript("Search Alice", isFinal: false), telemetryUtteranceID: "u_own_2")
+        let req5Sent = await waitUntil { await responsesRecorder.requestCount() == 5 }
+        XCTAssertTrue(req5Sent)
+
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_own_2")
+        session.dispatchEventForTesting(.userTranscript("Search Bob", isFinal: true), telemetryUtteranceID: "u_own_2")
+        let req6Sent = await waitUntil { await responsesRecorder.requestCount() == 6 }
+        XCTAssertTrue(req6Sent)
+
+        XCTAssertTrue(session.unactedVoiceBuffer.isEmpty, "Superseded chain's own deferred fragments must be removed")
+        XCTAssertFalse(session.hasDeferredPreemptedVoiceFragmentsForTesting, "hasDeferredPreemptedVoiceFragments must be false when buffer is empty")
+    }
 }

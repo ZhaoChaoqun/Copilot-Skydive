@@ -812,6 +812,11 @@ public actor CloudDecisionSidecarClient {
     private let sessionDelegate: CloudDecisionSessionDelegate
     private let ownsSession: Bool
 
+    private struct PendingFollowUp: Sendable {
+        let snapshot: CloudDecisionSnapshot
+        let onResult: (@Sendable (CloudDecisionResult) -> Void)?
+    }
+
     private var lastWarmOrUsedAt: TimeInterval = -.infinity
     private var physicalInFlight: Bool = false
     private var physicalFlightToken: UUID?
@@ -820,8 +825,8 @@ public actor CloudDecisionSidecarClient {
     private var awaitingResultDeliveryToken: UUID?
     private var nextEvaluationSequence: UInt64 = 0
     private var globalResetGeneration: UInt64 = 0
-    private var pendingSnapshot: CloudDecisionSnapshot?
-    private var pendingFollowUpHandler: (@Sendable (CloudDecisionResult) -> Void)?
+    private var pendingFollowUp: PendingFollowUp?
+    private var activeFlightFallback: (chainID: String, onResult: @Sendable (CloudDecisionResult) -> Void)?
     private var pendingCadenceRetryTask: Task<Void, Never>?
     private var lastRequestStartedAtByChain: [String: TimeInterval] = [:]
     private var lastScoredTextByChain: [String: String] = [:]
@@ -1025,8 +1030,8 @@ public actor CloudDecisionSidecarClient {
         if localFlight?.chainID == speechChainID { localFlight?.task.cancel() }
         chainGenerationByChain[speechChainID, default: 0] &+= 1
         trackChainOrder(speechChainID)
-        if pendingSnapshot?.speechChainID == speechChainID {
-            pendingSnapshot = nil
+        if pendingFollowUp?.snapshot.speechChainID == speechChainID {
+            pendingFollowUp = nil
             pendingCadenceRetryTask?.cancel()
             pendingCadenceRetryTask = nil
         }
@@ -1059,8 +1064,8 @@ public actor CloudDecisionSidecarClient {
         localFlight?.task.cancel()
         pendingCadenceRetryTask?.cancel()
         pendingCadenceRetryTask = nil
-        pendingSnapshot = nil
-        pendingFollowUpHandler = nil
+        pendingFollowUp = nil
+        activeFlightFallback = nil
         lastRequestStartedAtByChain.removeAll()
         lastScoredTextByChain.removeAll()
         latestSubmittedTextByChain.removeAll()
@@ -1121,12 +1126,12 @@ public actor CloudDecisionSidecarClient {
 
     /// Submits a streaming partial snapshot through all 5 gates.
     /// - Enforces true physical single-flight: if an HTTP request is still physically running
-    ///   (including after an 850ms logical timeout until the shielded task finishes), overwrites
-    ///   `pendingSnapshot` and returns `nil` without starting an overlapping request.
+    ///   (including after an 850ms logical timeout until the shielded task finishes), atomically
+    ///   overwrites `pendingFollowUp` (`snapshot` + its bound `onResult` closure) and returns `nil`
+    ///   without starting an overlapping request or mutating an in-flight follow-up's handler.
     /// - Measures minimum cadence (`>= 400ms`) from actual wall-clock request start time (`monotonicNowProvider()`).
     /// - When `onResult` is provided, delivers the primary `firstResult` strictly BEFORE draining any
-    ///   queued follow-up snapshot (and routes follow-ups to `onFollowUpResult ?? onResult`) so
-    ///   callers observe verdicts in strict monotonic evaluation sequence order.
+    ///   queued follow-up snapshot so callers observe verdicts in strict monotonic evaluation sequence order.
     /// - Never throws; network errors, redirects, malformed JSON, and logical timeouts yield `.abstain`.
     public func evaluate(
         snapshot: CloudDecisionSnapshot,
@@ -1146,9 +1151,6 @@ public actor CloudDecisionSidecarClient {
         // mid-flight revisions (`"Search Alice"` -> `"Search Bob"`).
         latestSubmittedTextByChain[chainID] = snapshot.combinedText
         trackChainOrder(chainID)
-        if let followUpHandler = onFollowUpResult ?? onResult {
-            pendingFollowUpHandler = followUpHandler
-        }
 
         // Gate 1: short-turn protection (`chainElapsedMs >= minElapsedMs`, default 1200ms).
         let elapsedMs = max(0.0, (snapshot.timestampMonotonic - snapshot.chainStartedAtMonotonic) * 1000.0)
@@ -1156,20 +1158,33 @@ public actor CloudDecisionSidecarClient {
             return nil
         }
 
-        // Gate 2: keep only the latest partial until the previous worker exits.
+        // Gate 2: keep only the latest partial until the previous worker exits, atomically binding
+        // `(snapshot, onResult)` in `pendingFollowUp` without mutating any in-flight follow-up's handler.
+        let sameChainPendingHandler = (pendingFollowUp?.snapshot.speechChainID == chainID)
+            ? pendingFollowUp?.onResult
+            : nil
+        let sameChainActiveFallback = (activeFlightFallback?.chainID == chainID)
+            ? activeFlightFallback?.onResult
+            : nil
+        let boundHandler = onFollowUpResult ?? onResult ?? sameChainPendingHandler ?? sameChainActiveFallback
         if !canStartFlight {
-            pendingSnapshot = snapshot
+            pendingFollowUp = PendingFollowUp(snapshot: snapshot, onResult: boundHandler)
             return nil
         }
 
         // Even a reversion to already-scored text supersedes an older queued revision.
         pendingCadenceRetryTask?.cancel()
         pendingCadenceRetryTask = nil
-        pendingSnapshot = nil
-        guard let deltaChars = checkCadenceAndDeltaGates(for: snapshot, now: monotonicNowProvider()) else {
+        pendingFollowUp = nil
+        guard let deltaChars = checkCadenceAndDeltaGates(
+            for: snapshot,
+            onResult: boundHandler,
+            now: monotonicNowProvider()
+        ) else {
             return nil
         }
 
+        activeFlightFallback = (onFollowUpResult ?? onResult).map { (chainID: chainID, onResult: $0) }
         let (firstResult, flightToken) = await executeSingleFlightTick(
             snapshot: snapshot,
             elapsedMs: elapsedMs,
@@ -1187,30 +1202,46 @@ public actor CloudDecisionSidecarClient {
     }
 
     private func drainPendingSnapshots() async {
-        while canStartFlight, let next = pendingSnapshot {
+        while canStartFlight, let item = pendingFollowUp {
+            let next = item.snapshot
+            let boundHandler = item.onResult
             guard !dispatchedChains.contains(next.speechChainID),
                   !endedChains.contains(next.speechChainID) else {
-                pendingSnapshot = nil
+                pendingFollowUp = nil
                 continue
             }
             let nextElapsed = max(0.0, (next.timestampMonotonic - next.chainStartedAtMonotonic) * 1000.0)
-            pendingSnapshot = nil
+            guard nextElapsed + 1e-6 >= minElapsedMs else {
+                pendingFollowUp = nil
+                continue
+            }
+            // Extract both `snapshot` and `onResult` synchronously before `await`, so a newer caller
+            // arriving during this network/local call queues cleanly into `pendingFollowUp` without
+            // overwriting `boundHandler`.
+            pendingFollowUp = nil
             pendingCadenceRetryTask?.cancel()
             pendingCadenceRetryTask = nil
-            guard let deltaChars = checkCadenceAndDeltaGates(for: next, now: monotonicNowProvider()) else {
+            guard let deltaChars = checkCadenceAndDeltaGates(
+                for: next,
+                onResult: boundHandler,
+                now: monotonicNowProvider()
+            ) else {
+                if canStartFlight { activeFlightFallback = nil }
                 return
             }
-            let onFollowUpResult = pendingFollowUpHandler
+            activeFlightFallback = boundHandler.map { (chainID: next.speechChainID, onResult: $0) }
             let (followUp, followUpToken) = await executeSingleFlightTick(
                 snapshot: next,
                 elapsedMs: nextElapsed,
                 deltaChars: deltaChars
             )
-            let deliveryHandler = pendingFollowUpHandler ?? onFollowUpResult
-            deliveryHandler?(followUp)
+            boundHandler?(followUp)
             if awaitingResultDeliveryToken == followUpToken {
                 awaitingResultDeliveryToken = nil
             }
+        }
+        if canStartFlight {
+            activeFlightFallback = nil
         }
     }
 
@@ -1261,7 +1292,11 @@ public actor CloudDecisionSidecarClient {
         await drainPendingSnapshots()
     }
 
-    private func checkCadenceAndDeltaGates(for snapshot: CloudDecisionSnapshot, now: TimeInterval) -> Int? {
+    private func checkCadenceAndDeltaGates(
+        for snapshot: CloudDecisionSnapshot,
+        onResult: (@Sendable (CloudDecisionResult) -> Void)?,
+        now: TimeInterval
+    ) -> Int? {
         let chainID = snapshot.speechChainID
         let delta = Self.hasMeaningfulDelta(
             previous: lastScoredTextByChain[chainID],
@@ -1272,8 +1307,8 @@ public actor CloudDecisionSidecarClient {
         if let lastStart = lastRequestStartedAtByChain[chainID] {
             let sinceLastMs = max(0.0, (now - lastStart) * 1000.0)
             if sinceLastMs + 1e-6 < cadenceMs {
-                // Keep the latest meaningful partial even if the previous inference already finished.
-                pendingSnapshot = snapshot
+                // Keep the latest meaningful partial and its bound handler even if the previous inference already finished.
+                pendingFollowUp = PendingFollowUp(snapshot: snapshot, onResult: onResult)
                 schedulePendingCadenceRetry(chainID: chainID, delayMs: cadenceMs - sinceLastMs)
                 return nil
             }
@@ -1515,7 +1550,7 @@ public actor CloudDecisionSidecarClient {
                 if mode == .active {
                     outcome = .dispatchEarly
                     dispatchedChains.insert(chainID)
-                    if pendingSnapshot?.speechChainID == chainID { pendingSnapshot = nil }
+                    if pendingFollowUp?.snapshot.speechChainID == chainID { pendingFollowUp = nil }
                 } else {
                     outcome = .shadowWouldDispatch
                 }
