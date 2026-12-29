@@ -125,7 +125,7 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         lock.lock()
         isMuted = muted
         if muted {
-            pendingPCM.removeAll(keepingCapacity: true)
+            pendingPCM = Data()
             smoothedLevel = 0
         }
         lock.unlock()
@@ -218,7 +218,7 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         engineEpoch &+= 1
         let epoch = engineEpoch
         if externalFixtureMode {
-            pendingPCM.removeAll(keepingCapacity: false)
+            pendingPCM = Data()
             isRunning = true
             let callback = onExternalCaptureStateChanged
             lock.unlock()
@@ -233,7 +233,7 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         let captureConverter = try Self.makeCaptureConverter(from: inputFormat)
 
         lock.lock()
-        pendingPCM.removeAll(keepingCapacity: false)
+        pendingPCM = Data()
         lock.unlock()
 
         let tapFrames = AVAudioFrameCount(max(512, Int(inputFormat.sampleRate * 0.020)))
@@ -301,7 +301,7 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         let wasExternalRunning = externalFixtureMode && isRunning
         let externalCallback = onExternalCaptureStateChanged
         isRunning = false
-        pendingPCM.removeAll(keepingCapacity: false)
+        pendingPCM = Data()
         lock.unlock()
 
         if wasExternalRunning {
@@ -582,9 +582,21 @@ public final class AudioCaptureEngine: @unchecked Sendable {
         var readyChunks: [Data] = []
         lock.lock()
         pendingPCM.append(frameData)
-        while pendingPCM.count >= Self.chunkBytes {
-            readyChunks.append(pendingPCM.prefix(Self.chunkBytes))
-            pendingPCM.removeFirst(Self.chunkBytes)
+        let totalCount = pendingPCM.count
+        if totalCount >= Self.chunkBytes {
+            var offset = pendingPCM.startIndex
+            let endIndex = pendingPCM.endIndex
+            readyChunks.reserveCapacity(totalCount / Self.chunkBytes)
+            while (endIndex - offset) >= Self.chunkBytes {
+                let nextOffset = offset + Self.chunkBytes
+                readyChunks.append(pendingPCM.subdata(in: offset..<nextOffset))
+                offset = nextOffset
+            }
+            if offset == endIndex {
+                pendingPCM = Data()
+            } else {
+                pendingPCM = pendingPCM.subdata(in: offset..<endIndex)
+            }
         }
         lock.unlock()
 

@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -1399,5 +1400,101 @@ final class SkydiveWireAndAudioMuteTests: XCTestCase {
         let cont2 = await transport.userTexts[2]
         XCTAssertTrue(cont2.attachedImages.isEmpty, "Multi-frame lightweight SleepScreenSnapshot must still deduplicate sleep")
         XCTAssertTrue(cont2.text.contains("[Screen unchanged after sleep]"))
+    }
+
+    // MARK: - 9. AudioCaptureEngine Mute After Shifted Chunk Slicing
+
+    func testAudioEngineSetMutedAfterChunkSlicingWithLeftoverTailBytesProducesZeroBasedChunksWithoutCrash() throws {
+        let engine = AudioCaptureEngine()
+        defer { engine.stop() }
+
+        let emittedChunks = SharedLockedBox<[Data]>([])
+        engine.onPCMChunk = { chunk in
+            emittedChunks.mutate { $0.append(chunk) }
+        }
+
+        // 1. Live `processInputBuffer` path: 2,400 samples @ 24 kHz = 4,800 PCM16 bytes
+        //    -> emits 2 * 1,920-byte chunks and leaves a 960-byte tail in `pendingPCM`,
+        //    then immediately calls `setMuted(true)` while previously emitted chunks remain retained.
+        let monoFmt = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)
+        )
+        let converter = try AudioCaptureEngine.makeCaptureConverter(from: monoFmt)
+        let frames: AVAudioFrameCount = 2_400
+        let buf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: monoFmt, frameCapacity: frames))
+        buf.frameLength = frames
+        let ptr = try XCTUnwrap(buf.floatChannelData?[0])
+        for i in 0..<Int(frames) {
+            ptr[i] = 0.25 * sinf(2.0 * Float.pi * 440.0 * Float(i) / 24_000.0)
+        }
+
+        for _ in 0..<60 {
+            engine.processInputBuffer(buf, captureConverter: converter)
+            engine.setMuted(true)
+            engine.setMuted(false)
+        }
+
+        let liveChunks = emittedChunks.value
+        XCTAssertEqual(liveChunks.count, 120, "60 cycles * 2 chunks/cycle must emit 120 chunks without crashing")
+        for chunk in liveChunks {
+            XCTAssertEqual(chunk.count, AudioCaptureEngine.chunkBytes)
+            XCTAssertEqual(chunk.startIndex, 0, "Every emitted PCM chunk must be a zero-based Data copy")
+        }
+
+        // 2. External PCM16 ingestion path: verify leftover tail bytes are discarded cleanly on `setMuted(true)`
+        //    and multi-chunk + cross-callback tail compaction preserves exact byte boundaries.
+        emittedChunks.mutate { $0.removeAll() }
+        engine.enableExternalFixtureInput { _ in }
+        try engine.start()
+
+        var chunkPlusTail = Data(repeating: 0x11, count: AudioCaptureEngine.chunkBytes)
+        chunkPlusTail.append(Data(repeating: 0x22, count: 960))
+        XCTAssertTrue(engine.ingestExternalPCM16Chunk(chunkPlusTail))
+        XCTAssertEqual(emittedChunks.value.count, 1)
+        XCTAssertEqual(emittedChunks.value[0].startIndex, 0)
+        XCTAssertEqual(emittedChunks.value[0], Data(repeating: 0x11, count: AudioCaptureEngine.chunkBytes))
+
+        // Mute immediately while 960 bytes of 0x22 remain in `pendingPCM` and the emitted 0x11 chunk is still retained.
+        engine.setMuted(true)
+        XCTAssertTrue(engine.ingestExternalPCM16Chunk(Data(repeating: 0x99, count: AudioCaptureEngine.chunkBytes)))
+        XCTAssertEqual(emittedChunks.value.count, 1, "Frames ingested while muted must not emit chunks")
+
+        // Unmute and feed a clean chunk of 0x33 -> must NOT contain stale pre-mute 0x22 tail bytes.
+        engine.setMuted(false)
+        XCTAssertTrue(engine.ingestExternalPCM16Chunk(Data(repeating: 0x33, count: AudioCaptureEngine.chunkBytes)))
+        XCTAssertEqual(emittedChunks.value.count, 2)
+        XCTAssertEqual(emittedChunks.value[1].startIndex, 0)
+        XCTAssertEqual(emittedChunks.value[1], Data(repeating: 0x33, count: AudioCaptureEngine.chunkBytes))
+
+        // Multi-chunk single callback (3 full chunks + 480-byte tail), followed by completing 1,440 bytes.
+        var multi = Data()
+        multi.append(Data(repeating: 0x41, count: AudioCaptureEngine.chunkBytes))
+        multi.append(Data(repeating: 0x42, count: AudioCaptureEngine.chunkBytes))
+        multi.append(Data(repeating: 0x43, count: AudioCaptureEngine.chunkBytes))
+        multi.append(Data(repeating: 0x44, count: 480))
+        XCTAssertTrue(engine.ingestExternalPCM16Chunk(multi))
+        XCTAssertEqual(emittedChunks.value.count, 5)
+        XCTAssertEqual(emittedChunks.value[2], Data(repeating: 0x41, count: AudioCaptureEngine.chunkBytes))
+        XCTAssertEqual(emittedChunks.value[3], Data(repeating: 0x42, count: AudioCaptureEngine.chunkBytes))
+        XCTAssertEqual(emittedChunks.value[4], Data(repeating: 0x43, count: AudioCaptureEngine.chunkBytes))
+
+        XCTAssertTrue(engine.ingestExternalPCM16Chunk(Data(repeating: 0x45, count: AudioCaptureEngine.chunkBytes - 480)))
+        XCTAssertEqual(emittedChunks.value.count, 6)
+        var expectedCombined = Data(repeating: 0x44, count: 480)
+        expectedCombined.append(Data(repeating: 0x45, count: AudioCaptureEngine.chunkBytes - 480))
+        XCTAssertEqual(emittedChunks.value[5], expectedCombined)
+        XCTAssertTrue(emittedChunks.value.allSatisfy { $0.startIndex == 0 && $0.count == AudioCaptureEngine.chunkBytes })
+
+        // 50 rapid slice-with-tail + mute/unmute stress cycles retaining all emitted chunks.
+        for cycle in 0..<50 {
+            let b = UInt8(0x50 + (cycle % 32))
+            var packet = Data(repeating: b, count: AudioCaptureEngine.chunkBytes)
+            packet.append(Data(repeating: 0xEE, count: 640))
+            XCTAssertTrue(engine.ingestExternalPCM16Chunk(packet))
+            engine.setMuted(true)
+            engine.setMuted(false)
+        }
+        XCTAssertEqual(emittedChunks.value.count, 56)
+        XCTAssertTrue(emittedChunks.value.allSatisfy { $0.startIndex == 0 && $0.count == AudioCaptureEngine.chunkBytes })
     }
 }
