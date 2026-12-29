@@ -319,7 +319,8 @@ internal struct FloatingLabelBadgeView: View {
 
     internal static func pillPadding(
         backing: LabelBackingStyle,
-        fontSize: CGFloat
+        fontSize: CGFloat,
+        isMultiline: Bool = false
     ) -> (horizontal: CGFloat, vertical: CGFloat) {
         switch backing {
         case .off:
@@ -332,9 +333,40 @@ internal struct FloatingLabelBadgeView: View {
         case .dark:
             return (
                 horizontal: fontSize >= 48 ? 28 : (fontSize >= 28 ? 22 : 16),
-                vertical: fontSize >= 48 ? 14 : (fontSize >= 28 ? 11 : 7)
+                vertical: isMultiline
+                    ? (fontSize >= 48 ? 18 : (fontSize >= 28 ? 14 : 11))
+                    : (fontSize >= 48 ? 14 : (fontSize >= 28 ? 11 : 7))
             )
         }
+    }
+
+    internal static func isMultilineRenderedText(
+        _ text: String,
+        fontSize: CGFloat,
+        fontName: String?,
+        weight: NSFont.Weight,
+        maxTextWidth: CGFloat
+    ) -> Bool {
+        if text.contains("\n") { return true }
+        guard !text.isEmpty else { return false }
+        let nsFont: NSFont = {
+            if let fontName, !fontName.isEmpty, let custom = NSFont(name: fontName, size: fontSize) {
+                return custom
+            }
+            return NSFont.systemFont(ofSize: fontSize, weight: weight)
+        }()
+        let attrs: [NSAttributedString.Key: Any] = [.font: nsFont]
+        let singleLineH = ceil(("Ag汉" as NSString).boundingRect(
+            with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: attrs
+        ).height)
+        let wrappedH = ceil((text as NSString).boundingRect(
+            with: CGSize(width: max(24, maxTextWidth), height: CGFloat.greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: attrs
+        ).height)
+        return wrappedH > singleLineH * 1.3
     }
 
     internal static func resolvedSafeLocalRect(
@@ -392,7 +424,6 @@ internal struct FloatingLabelBadgeView: View {
         for label: FloatingLabel,
         maxTextWidth: CGFloat
     ) -> CGSize {
-        let pad = pillPadding(backing: label.backing, fontSize: label.fontSize)
         let safeTextWidth = max(24.0, maxTextWidth)
         let logicalLines = label.text.split(separator: "\n", omittingEmptySubsequences: false)
         var totalWrappedLines = 0
@@ -407,6 +438,8 @@ internal struct FloatingLabelBadgeView: View {
             longestLineWidth = max(longestLineWidth, min(lineWidth, safeTextWidth))
         }
         totalWrappedLines = max(1, totalWrappedLines)
+        let isMultiline = logicalLines.count > 1 || totalWrappedLines > 1
+        let pad = pillPadding(backing: label.backing, fontSize: label.fontSize, isMultiline: isMultiline)
         let lineHeight = label.fontSize * 1.35
         let minWidth = min(safeTextWidth + pad.horizontal * 2.0, max(48.0, label.fontSize * 1.5 + pad.horizontal * 2.0))
         let estWidth = min(safeTextWidth + pad.horizontal * 2.0, max(minWidth, longestLineWidth + pad.horizontal * 2.0))
@@ -573,9 +606,17 @@ internal struct FloatingLabelBadgeView: View {
         )
         let clampedX = layout.anchor.x
         let clampedY = layout.anchor.y
-        let pad = Self.pillPadding(backing: label.backing, fontSize: label.fontSize)
-        let pillPadH = pad.horizontal
         let maxTextWidth = layout.maxTextWidth
+        let isMultiline = (label.backing == .dark) && Self.isMultilineRenderedText(
+            label.text,
+            fontSize: label.fontSize,
+            fontName: label.fontName,
+            weight: resolvedNSFontWeight,
+            maxTextWidth: maxTextWidth
+        )
+        let singleLinePad = Self.pillPadding(backing: label.backing, fontSize: label.fontSize, isMultiline: false)
+        let pad = Self.pillPadding(backing: label.backing, fontSize: label.fontSize, isMultiline: isMultiline)
+        let pillPadH = pad.horizontal
 
         let resolvedFont: Font = {
             if let customName = label.fontName, !customName.isEmpty {
@@ -650,6 +691,7 @@ internal struct FloatingLabelBadgeView: View {
                         maxTextWidth: maxTextWidth,
                         horizontalPadding: pillPadH,
                         verticalPadding: pad.vertical,
+                        singleLineVerticalPadding: singleLinePad.vertical,
                         multilineAlignment: label.anchorTopLeft ? .leading : .center,
                         isStreaming: label.isStreaming,
                         wipeExitStartTime: wipeExitStartTime,

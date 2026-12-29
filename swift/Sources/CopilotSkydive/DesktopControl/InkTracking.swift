@@ -64,12 +64,53 @@ public struct InkBackground: Equatable, Sendable {
 }
 
 /// Lifetime policy for `ink text1` pills:
-/// - `.turnReply`: unnamed pills auto-cleared on the next user turn (`clearDesktopInkTexts()`), preserving Issue #16.
-/// - `.persistent`: explicitly named pills (`ink text1 ... id <NAME>:TEXT`) that survive across turns until
-///   `clear id <NAME>`, hover-X close, idle Double-Escape, explicit user Clear All, or session end.
+/// - `.turnReply`: unnamed pills auto-dismissed after a content-scaled reading dwell or on the next user turn
+///   (`clearDesktopInkTexts()`), preserving Issue #16.
+/// - `.persistent`: explicitly named pills (`ink text1 ... id <NAME>:TEXT`) that survive across turns and never
+///   auto-dismiss on dwell expiry until `clear id <NAME>`, hover-X close, idle Double-Escape, explicit user Clear All,
+///   or session end.
 public enum InkTextPersistence: String, Codable, Equatable, Hashable, Sendable {
     case turnReply
     case persistent
+}
+
+/// Content-scaled dwell duration policy for unnamed desktop ephemeral `ink text1` replies,
+/// matching original ChatGPT Skydive's adaptive reading lifetimes (`~6s` short 1-line,
+/// `~12–15s` 4–5 line list, capped at `24s` for long paragraphs).
+public struct InkTextAutoDismissPolicy: Equatable, Sendable {
+    public var baseDwellSeconds: Double
+    public var perCharacterSeconds: Double
+    public var perExtraLineSeconds: Double
+    public var minDwellSeconds: Double
+    public var maxDwellSeconds: Double
+
+    public static let `default` = InkTextAutoDismissPolicy()
+
+    public init(
+        baseDwellSeconds: Double = 5.5,
+        perCharacterSeconds: Double = 0.05,
+        perExtraLineSeconds: Double = 1.0,
+        minDwellSeconds: Double = 6.0,
+        maxDwellSeconds: Double = 24.0
+    ) {
+        self.baseDwellSeconds = max(0.0, baseDwellSeconds)
+        self.perCharacterSeconds = max(0.0, perCharacterSeconds)
+        self.perExtraLineSeconds = max(0.0, perExtraLineSeconds)
+        self.minDwellSeconds = max(0.01, minDwellSeconds)
+        self.maxDwellSeconds = max(self.minDwellSeconds, maxDwellSeconds)
+    }
+
+    public func dwellDuration(for text: String) -> Double {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return minDwellSeconds }
+        let charCount = trimmed.count
+        let lineCount = max(1, trimmed.split(separator: "\n", omittingEmptySubsequences: false).count)
+        let extraLines = Double(max(0, lineCount - 1))
+        let raw = baseDwellSeconds
+            + Double(charCount) * perCharacterSeconds
+            + extraLines * perExtraLineSeconds
+        return min(maxDwellSeconds, max(minDwellSeconds, raw))
+    }
 }
 
 public struct InkText: Equatable, Identifiable, Sendable {

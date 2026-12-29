@@ -486,7 +486,20 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
             }
             for transition in ["press enter", "click", "text SearchTerm"] {
                 XCTAssertTrue(
-                    examples.contains { $0.hasSuffix("\n\(transition)\nsleep 800") },
+                    examples.contains { example in
+                        guard !example.contains("\nstop") else { return false }
+                        let commandLines = example.split(separator: "\n").dropFirst().compactMap { rawLine -> String? in
+                            let line = String(rawLine)
+                            guard let parsed = try? DesktopCommandSyntax.parseReplyLine(line, pictureBounds: defaultBounds),
+                                  case .command = parsed else {
+                                return nil
+                            }
+                            return line
+                        }
+                        return commandLines.count >= 2
+                            && commandLines[commandLines.count - 2] == transition
+                            && commandLines[commandLines.count - 1] == "sleep 800"
+                    },
                     "Missing open-ended \(transition) example for \(format.rawValue)"
                 )
             }

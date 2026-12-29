@@ -433,6 +433,20 @@ public final class DesktopSession {
     internal var latestBackdropImage: CGImage?
     internal var resolvedInkTextContrastByID: [UUID: (color: String?, backgroundColor: String?)] = [:]
     internal var inkTextAttachedPIDByID: [UUID: pid_t] = [:]
+    internal struct EphemeralInkTextDismissTimer {
+        let token: UInt64
+        let dwellSeconds: Double
+        let task: Task<Void, Never>
+    }
+    internal var ephemeralInkTextDismissTimersByID: [UUID: EphemeralInkTextDismissTimer] = [:]
+    internal var ephemeralInkTextDismissTokenCounter: UInt64 = 0
+    internal var inkTextAutoDismissPolicy: InkTextAutoDismissPolicy = .default
+    internal var activeEphemeralInkTextDismissCountForTesting: Int {
+        ephemeralInkTextDismissTimersByID.count
+    }
+    internal func scheduledEphemeralInkTextDwellForTesting(id: UUID) -> Double? {
+        ephemeralInkTextDismissTimersByID[id]?.dwellSeconds
+    }
     internal private(set) var prewarmedFrame: CapturedFrame?
     internal private(set) var lastExternalActionAt: CFAbsoluteTime = 0
     // A visual edit survives a response rollback but does not invalidate the external app snapshot.
@@ -1833,6 +1847,7 @@ public final class DesktopSession {
         for entry in inkResult.removedTexts {
             resolvedInkTextContrastByID.removeValue(forKey: entry.id)
             inkTextAttachedPIDByID.removeValue(forKey: entry.id)
+            cancelEphemeralInkTextDismissTimer(for: entry.id)
             if replyState.activeStreamingInkText?.id == entry.id {
                 replyState.activeStreamingInkText = nil
                 replyState.dismissedStreamingText1 = true
@@ -3593,6 +3608,7 @@ public final class DesktopSession {
         latestBackdropImage = nil
         resolvedInkTextContrastByID.removeAll()
         inkTextAttachedPIDByID.removeAll()
+        cancelAllEphemeralInkTextDismissTimers()
         prewarmedFrame = nil
         lastExternalActionAt = 0
         effectLedger = EffectLedger()
