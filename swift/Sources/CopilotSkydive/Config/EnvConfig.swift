@@ -770,6 +770,25 @@ public struct EnvConfig: Sendable {
         bool("SKYDIVE_KV_WARMUP", default: true)
     }
 
+    /// Enables speech-start (`voice.speech_started`) static-desktop visual KV Prompt Cache warmup
+    /// (`SKYDIVE_VISUAL_KV_WARMUP`, default `true`; `"0"` / `"false"` / `"off"` / `"no"` / `"disabled"` disables).
+    public var visualKVWarmupEnabled: Bool {
+        guard let raw = self["SKYDIVE_VISUAL_KV_WARMUP"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+              !raw.isEmpty else {
+            return true
+        }
+        switch raw {
+        case "0", "false", "off", "no", "disabled":
+            return false
+        case "1", "true", "yes", "on", "enabled":
+            return true
+        default:
+            return true
+        }
+    }
+
     /// Enables isolated Partial ASR speculative inference with a Final verification gate
     /// (`SKYDIVE_SPECULATIVE_PARTIAL_ASR`, default `true`; `"0"` / `"false"` / `"off"` disables cleanly).
     public var speculativePartialASREnabled: Bool {

@@ -249,33 +249,59 @@ public struct ResponsesConversationWindow: Sendable, Equatable {
         appendUserMessage(text: text, images: images, imageDetail: imageDetail)
     }
 
-    /// Appends ONE `user` message carrying optional leading text plus zero or more
-    /// `(caption, jpegData)` attachments in chronological order, preserving append-only prompt cache prefix.
+    /// Appends ONE `user` message carrying optional text plus zero or more
+    /// `(caption, jpegData)` attachments, preserving append-only prompt cache prefix.
+    ///
+    /// Visual KV prefix-cache invariant: when all attached images are uncaptioned (such as initial
+    /// user turns `t001-r01`, speculative turns, and single-frame continuations), `input_image`
+    /// part(s) are placed BEFORE dynamic `input_text` (`Date`, `Time`, `Monotonic`, `User request`)
+    /// so the prefix up through `input_image` is byte-for-byte identical between out-of-band
+    /// speech-start visual KV warmup and the real user turn. Multi-step captioned batch turns retain
+    /// leading text followed by paired `(caption, input_image)` parts in chronological order.
     public mutating func appendUserMessage(
         text: String?,
         images: [ScreenImageAttachment],
         imageDetail: ResponsesImageDetail = .auto
     ) {
         var parts: [ResponsesContentPart] = []
-        if let text, !text.isEmpty {
-            parts.append(.inputText(text))
-        }
-        var addedAnyImage = false
-        for img in images where !img.jpegData.isEmpty {
-            if let caption = img.caption?.trimmingCharacters(in: .whitespacesAndNewlines), !caption.isEmpty {
-                parts.append(.inputText(caption))
+        let nonEmptyImages = images.filter { !$0.jpegData.isEmpty }
+        let hasAnyCaption = nonEmptyImages.contains { img in
+            guard let caption = img.caption?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                return false
             }
-            parts.append(.inputImage(
-                jpegBase64: img.jpegData.base64EncodedString(),
-                detail: imageDetail,
-                pruneMarker: img.pruneMarker
-            ))
-            addedAnyImage = true
+            return !caption.isEmpty
+        }
+
+        if !nonEmptyImages.isEmpty && !hasAnyCaption {
+            for img in nonEmptyImages {
+                parts.append(.inputImage(
+                    jpegBase64: img.jpegData.base64EncodedString(),
+                    detail: imageDetail,
+                    pruneMarker: img.pruneMarker
+                ))
+            }
+            if let text, !text.isEmpty {
+                parts.append(.inputText(text))
+            }
+        } else {
+            if let text, !text.isEmpty {
+                parts.append(.inputText(text))
+            }
+            for img in nonEmptyImages {
+                if let caption = img.caption?.trimmingCharacters(in: .whitespacesAndNewlines), !caption.isEmpty {
+                    parts.append(.inputText(caption))
+                }
+                parts.append(.inputImage(
+                    jpegBase64: img.jpegData.base64EncodedString(),
+                    detail: imageDetail,
+                    pruneMarker: img.pruneMarker
+                ))
+            }
         }
         guard !parts.isEmpty else { return }
         items.append(.message(role: .user, content: parts))
         pruneExcessItemsInPlace()
-        if addedAnyImage {
+        if !nonEmptyImages.isEmpty {
             pruneExcessScreenshotsInPlace()
         }
     }
@@ -790,6 +816,7 @@ public enum ResponsesKVWarmupOutcome: String, Sendable, Equatable {
     case skippedDisabled = "disabled"
     case skippedXCTest = "xctest_disabled"
     case skippedCooldown = "already_warm"
+    case skippedFlickerCooldown = "flicker_cooldown"
     case rateLimited = "rate_limit_cooldown"
     case skippedRealTurnCompleted = "real_turn_completed"
     case skippedActiveTurn = "active_turn"
@@ -805,7 +832,7 @@ public enum ResponsesKVWarmupOutcome: String, Sendable, Equatable {
         switch self {
         case .warmed, .skippedActiveTurn, .cancelled, .disconnected, .rateLimited:
             return false
-        case .skippedDisabled, .skippedXCTest, .skippedCooldown,
+        case .skippedDisabled, .skippedXCTest, .skippedCooldown, .skippedFlickerCooldown,
              .skippedRealTurnCompleted, .coalescedInFlight, .failed:
             return true
         }
@@ -1016,6 +1043,8 @@ private final class ResponsesURLSessionStreamBridge: NSObject, URLSessionDataDel
 public actor ResponsesClient: RealtimeTransport {
     public static let defaultModel = "gpt-4.1"
     public static let defaultKVWarmupMaxIdleSeconds: TimeInterval = 240
+    public static let defaultVisualKVWarmupDedupSeconds: TimeInterval = 30
+    public static let defaultVisualKVWarmupMinIntervalSeconds: TimeInterval = 3
     public static let kvWarmupMaxOutputTokens: Int = 16
     public static let kvWarmupProbeText: String = "Reply with ok."
     private static let responsesPathSuffix = "/openai/v1/responses"
@@ -1025,6 +1054,19 @@ public actor ResponsesClient: RealtimeTransport {
         let instructionsHash: String
         let promptCacheKey: String
         let reasoningEffort: String
+    }
+
+    private struct VisualKVWarmupScope: Hashable, Sendable {
+        let prefixKey: KVWarmupPrefixKey
+        let conversationStateVersion: UInt64
+    }
+
+    private struct VisualKVWarmupKey: Hashable, Sendable {
+        let prefixKey: KVWarmupPrefixKey
+        let previousResponseID: String?
+        let conversationStateVersion: UInt64
+        let imageDetail: ResponsesImageDetail
+        let frameHash: String
     }
 
     private let config: EnvConfig
@@ -1159,6 +1201,13 @@ public actor ResponsesClient: RealtimeTransport {
     private var kvWarmupLastWarmedAt: [KVWarmupPrefixKey: CFAbsoluteTime] = [:]
     private var kvWarmupCompletedRealTurnPrefixes: Set<KVWarmupPrefixKey> = []
     private var kvWarmupRunCount: Int = 0
+    private var visualKVWarmupTask: Task<ResponsesKVWarmupOutcome, Never>?
+    private var visualKVWarmupInFlightKey: VisualKVWarmupKey?
+    private var visualKVWarmupGeneration: UInt64 = 0
+    private var visualKVWarmupWaiters: Set<UUID> = []
+    private var visualKVWarmupLastWarmedAt: [VisualKVWarmupKey: CFAbsoluteTime] = [:]
+    private var visualKVWarmupLastAttempt: (scope: VisualKVWarmupScope, startedAt: CFAbsoluteTime)?
+    private var visualKVWarmupRunCount: Int = 0
     private var completedRealTurnInConversation = false
     private var lastServerResponseID: String?
     private var prePrunePrefix: (window: ResponsesConversationWindow, responseID: String)?
@@ -1304,6 +1353,7 @@ public actor ResponsesClient: RealtimeTransport {
         activeSpeculativeEntry?.task?.cancel()
         prewarmTask?.cancel()
         kvWarmupTask?.cancel()
+        visualKVWarmupTask?.cancel()
     }
 
     private nonisolated static func normalizeMemorySnapshot(_ raw: String?) -> String? {
@@ -1314,7 +1364,11 @@ public actor ResponsesClient: RealtimeTransport {
     }
 
     private nonisolated static func sha256Hex(_ text: String) -> String {
-        let digest = SHA256.hash(data: Data(text.utf8))
+        sha256Hex(Data(text.utf8))
+    }
+
+    private nonisolated static func sha256Hex(_ data: Data) -> String {
+        let digest = SHA256.hash(data: data)
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
@@ -1525,6 +1579,9 @@ public actor ResponsesClient: RealtimeTransport {
         if let inFlight = kvWarmupInFlightPrefix, inFlight != currentKVWarmupPrefixKey() {
             cancelKVWarmup()
         }
+        if let inFlightVisual = visualKVWarmupInFlightKey, inFlightVisual.prefixKey != currentKVWarmupPrefixKey() {
+            cancelVisualKVWarmupNow()
+        }
     }
 
     public func currentReasoningEffort() -> ResponsesReasoningEffort {
@@ -1548,6 +1605,9 @@ public actor ResponsesClient: RealtimeTransport {
         resetServerChain()
         if let inFlight = kvWarmupInFlightPrefix, inFlight != currentKVWarmupPrefixKey() {
             cancelKVWarmup()
+        }
+        if let inFlightVisual = visualKVWarmupInFlightKey, inFlightVisual.prefixKey != currentKVWarmupPrefixKey() {
+            cancelVisualKVWarmupNow()
         }
         return true
     }
@@ -1607,6 +1667,9 @@ public actor ResponsesClient: RealtimeTransport {
     private func resetConversationState(rotateCacheKey: Bool, refreshManagedPrompt: Bool) {
         isExplicitlyDisconnected = false
         discardAllUnpromotedSpeculativeResponses()
+        cancelVisualKVWarmupNow()
+        visualKVWarmupLastWarmedAt.removeAll()
+        visualKVWarmupLastAttempt = nil
         conversationWindow.resetConversation(rotateCacheKey: rotateCacheKey)
         conversationStateVersion &+= 1
         committedItemCount = 0
@@ -1892,6 +1955,7 @@ public actor ResponsesClient: RealtimeTransport {
         resetServerChain()
         cancelPrewarmConnection()
         cancelKVWarmup()
+        cancelVisualKVWarmupNow()
         lastConnectionActivityAt = nil
         streamBridge?.invalidate()
         streamBridge = nil
@@ -1906,12 +1970,28 @@ public actor ResponsesClient: RealtimeTransport {
         kvWarmupRunCount
     }
 
+    public func visualKVWarmupExecutionCount() -> Int {
+        visualKVWarmupRunCount
+    }
+
     public func cancelKVWarmup() {
         kvWarmupGeneration &+= 1
         kvWarmupTask?.cancel()
         kvWarmupTask = nil
         kvWarmupInFlightPrefix = nil
         kvWarmupWaiters.removeAll()
+    }
+
+    public func cancelVisualKVWarmup() async {
+        cancelVisualKVWarmupNow()
+    }
+
+    private func cancelVisualKVWarmupNow() {
+        visualKVWarmupGeneration &+= 1
+        visualKVWarmupTask?.cancel()
+        visualKVWarmupTask = nil
+        visualKVWarmupInFlightKey = nil
+        visualKVWarmupWaiters.removeAll()
     }
 
     /// Builds the isolated 1-token Tier-1 KV Cache warmup JSON payload matching the exact
@@ -2222,6 +2302,385 @@ public actor ResponsesClient: RealtimeTransport {
             let finishedAt = nowProvider()
             let elapsedMs = max(0, Int(((finishedAt - startedAt) * 1000.0).rounded()))
             telemetry.logEvent("responses.kv_warmup_done", fields: [
+                "status_code": 0,
+                "elapsed_ms": elapsedMs,
+                "input_tokens": 0,
+                "cached_tokens": 0,
+                "output_tokens": 0,
+                "error": String(error.localizedDescription.prefix(200))
+            ])
+            return .failed
+        }
+    }
+
+    // MARK: - Speech-Start Visual KV Prompt Cache Warmup
+
+    /// Builds the isolated out-of-band visual KV Cache warmup JSON payload matching the exact
+    /// prefix up through the `input_image` item that the next real user turn will send:
+    /// identical `(model, instructions, prompt_cache_key, reasoning)`, identical `previous_response_id`
+    /// or full history prefix (including identical watermark-pruning boundary behavior), `input_image`
+    /// placed FIRST inside the user message content before the minimal static probe text, with
+    /// `store: false`, `stream: false`, and `max_output_tokens: 16` (Azure Responses API minimum).
+    public func buildVisualKVWarmupRequestPayload(jpegData: Data) -> [String: Any] {
+        var snapshotWindow = conversationWindow
+        let snapshotPrunedScreenshotsBefore = snapshotWindow.prunedScreenshotCount
+        let snapshotPrunedItemsBefore = snapshotWindow.prunedItemCount
+        snapshotWindow.appendUserMessage(
+            text: Self.kvWarmupProbeText,
+            jpegData: jpegData,
+            imageDetail: defaultImageDetail
+        )
+        let snapshotDidPrune =
+            snapshotWindow.prunedScreenshotCount > snapshotPrunedScreenshotsBefore
+            || snapshotWindow.prunedItemCount > snapshotPrunedItemsBefore
+        let snapshotLastServerResponseID = snapshotDidPrune ? nil : lastServerResponseID
+        let snapshotSyncedItemCount = snapshotDidPrune ? 0 : syncedItemCount
+        let snapshotSyncedPrunedScreenshots = snapshotDidPrune ? 0 : syncedPrunedScreenshotCount
+        let snapshotSyncedPrunedItems = snapshotDidPrune ? 0 : syncedPrunedItemCount
+
+        var (payload, _) = Self.buildRequestPayload(
+            window: snapshotWindow,
+            model: model,
+            reasoningEffort: reasoningEffort,
+            maxOutputTokens: Self.kvWarmupMaxOutputTokens,
+            lastServerResponseID: snapshotLastServerResponseID,
+            syncedItemCount: snapshotSyncedItemCount,
+            syncedPrunedScreenshotCount: snapshotSyncedPrunedScreenshots,
+            syncedPrunedItemCount: snapshotSyncedPrunedItems,
+            forceFullWindow: false
+        )
+        payload["stream"] = false
+        payload["store"] = false
+        return payload
+    }
+
+    private func buildVisualKVWarmupURLRequest(
+        jpegData: Data,
+        frameHash: String
+    ) async throws -> (request: URLRequest, key: VisualKVWarmupKey) {
+        let endpoint = try Self.resolveEndpointURL(config: config, explicitURL: explicitEndpointURL)
+        let authHeaders = try await resolveAuthHeaders()
+        // Build payload & key synchronously AFTER `resolveAuthHeaders()` so accounting matches the exact wire prefix.
+        let payload = buildVisualKVWarmupRequestPayload(jpegData: jpegData)
+        let key = currentVisualKVWarmupKey(frameHash: frameHash)
+        let body = try JSONSerialization.data(withJSONObject: payload, options: [])
+
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 15
+        for (headerKey, value) in authHeaders {
+            request.setValue(value, forHTTPHeaderField: headerKey)
+        }
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = body
+        return (request, key)
+    }
+
+    private func currentVisualKVWarmupKey(frameHash: String) -> VisualKVWarmupKey {
+        VisualKVWarmupKey(
+            prefixKey: currentKVWarmupPrefixKey(),
+            previousResponseID: lastServerResponseID,
+            conversationStateVersion: conversationStateVersion,
+            imageDetail: defaultImageDetail,
+            frameHash: frameHash
+        )
+    }
+
+    private func logVisualKVWarmupSkipped(_ reason: String, startedAt: CFAbsoluteTime? = nil) {
+        let elapsedMs: Int
+        if let startedAt {
+            elapsedMs = max(0, Int(((nowProvider() - startedAt) * 1000.0).rounded()))
+        } else {
+            elapsedMs = 0
+        }
+        telemetry.logEvent("responses.visual_kv_warmup_done", fields: [
+            "status_code": 0,
+            "elapsed_ms": elapsedMs,
+            "input_tokens": 0,
+            "cached_tokens": 0,
+            "output_tokens": 0,
+            "skipped_reason": reason
+        ])
+    }
+
+    private func recordVisualKVWarmupSuccess(key: VisualKVWarmupKey, finishedAt: CFAbsoluteTime) {
+        visualKVWarmupLastWarmedAt[key] = finishedAt
+        if visualKVWarmupLastWarmedAt.count > 16,
+           let oldestKey = visualKVWarmupLastWarmedAt.min(by: { $0.value < $1.value })?.key {
+            visualKVWarmupLastWarmedAt.removeValue(forKey: oldestKey)
+        }
+        // Only arm flicker cooldown after a visual warmup actually completes — never on cancelled attempts.
+        visualKVWarmupLastAttempt = (
+            scope: VisualKVWarmupScope(
+                prefixKey: key.prefixKey,
+                conversationStateVersion: key.conversationStateVersion
+            ),
+            startedAt: finishedAt
+        )
+        // Visual KV warmup also warms Tier-1 instructions and the shared HTTP/2 socket.
+        kvWarmupLastWarmedAt[key.prefixKey] = finishedAt
+        if kvWarmupLastWarmedAt.count > 16,
+           let oldestKey = kvWarmupLastWarmedAt.min(by: { $0.value < $1.value })?.key {
+            kvWarmupLastWarmedAt.removeValue(forKey: oldestKey)
+        }
+        if let existing = lastConnectionActivityAt {
+            lastConnectionActivityAt = max(existing, finishedAt)
+        } else {
+            lastConnectionActivityAt = finishedAt
+        }
+        visualKVWarmupRunCount += 1
+    }
+
+    private func clearVisualKVWarmupTaskIfMatching(generation: UInt64) {
+        guard visualKVWarmupGeneration == generation else { return }
+        visualKVWarmupTask = nil
+        visualKVWarmupInFlightKey = nil
+        visualKVWarmupWaiters.removeAll()
+    }
+
+    private func removeVisualKVWarmupWaiter(_ waiterID: UUID, generation: UInt64, cancelIfEmpty: Bool) {
+        guard visualKVWarmupGeneration == generation else { return }
+        visualKVWarmupWaiters.remove(waiterID)
+        if cancelIfEmpty && visualKVWarmupWaiters.isEmpty {
+            cancelVisualKVWarmupNow()
+        }
+    }
+
+    @discardableResult
+    public func prewarmVisualKVCache(jpegData: Data, frameHash: String? = nil) async -> ResponsesKVWarmupOutcome {
+        await prewarmVisualKVCache(
+            jpegData: jpegData,
+            frameHash: frameHash,
+            dedupSeconds: Self.defaultVisualKVWarmupDedupSeconds,
+            minIntervalSeconds: Self.defaultVisualKVWarmupMinIntervalSeconds
+        )
+    }
+
+    /// Runs an isolated, non-mutating visual KV Prompt Cache warmup on `/openai/v1/responses`
+    /// (`store: false`, `stream: false`, `max_output_tokens: 16`) for a static speech-start
+    /// screenshot so both Tier-1 system instructions and the ~1,000 visual tokens hit Azure's
+    /// prefix cache when `turn.start` / `dispatch_early` reuses the exact same JPEG bytes.
+    @discardableResult
+    public func prewarmVisualKVCache(
+        jpegData: Data,
+        frameHash: String? = nil,
+        dedupSeconds: TimeInterval = ResponsesClient.defaultVisualKVWarmupDedupSeconds,
+        minIntervalSeconds: TimeInterval = ResponsesClient.defaultVisualKVWarmupMinIntervalSeconds
+    ) async -> ResponsesKVWarmupOutcome {
+        guard !jpegData.isEmpty else {
+            logVisualKVWarmupSkipped("empty_image")
+            return .failed
+        }
+        guard !_rateLimitGate.isCoolingDown else {
+            logVisualKVWarmupSkipped(ResponsesKVWarmupOutcome.rateLimited.rawValue)
+            return .rateLimited
+        }
+        guard !Task.isCancelled else {
+            logVisualKVWarmupSkipped("cancelled")
+            return .cancelled
+        }
+        guard !isExplicitlyDisconnected else {
+            logVisualKVWarmupSkipped("disconnected")
+            return .disconnected
+        }
+        guard config.visualKVWarmupEnabled else {
+            logVisualKVWarmupSkipped("disabled")
+            return .skippedDisabled
+        }
+        if kvWarmupExecutorOverride == nil && (TelemetryLogger.isRunningUnderXCTest || streamExecutorOverride != nil) {
+            logVisualKVWarmupSkipped("xctest_disabled")
+            return .skippedXCTest
+        }
+        if isPreparingResponse || activeStreamTask != nil {
+            logVisualKVWarmupSkipped("active_turn")
+            return .skippedActiveTurn
+        }
+
+        let resolvedHash: String
+        if let frameHash, !frameHash.isEmpty {
+            resolvedHash = frameHash
+        } else {
+            resolvedHash = Self.sha256Hex(jpegData)
+        }
+        let visualKey = currentVisualKVWarmupKey(frameHash: resolvedHash)
+        let now = nowProvider()
+
+        if let last = visualKVWarmupLastWarmedAt[visualKey], dedupSeconds > 0, (now - last) < dedupSeconds {
+            logVisualKVWarmupSkipped("already_warm")
+            return .skippedCooldown
+        }
+
+        if let existing = visualKVWarmupTask, visualKVWarmupInFlightKey == visualKey {
+            let targetGeneration = visualKVWarmupGeneration
+            let waiterID = UUID()
+            visualKVWarmupWaiters.insert(waiterID)
+            logVisualKVWarmupSkipped("in_flight")
+            let outcome = await withTaskCancellationHandler {
+                let result = await existing.value
+                self.removeVisualKVWarmupWaiter(waiterID, generation: targetGeneration, cancelIfEmpty: false)
+                return result
+            } onCancel: {
+                Task {
+                    await self.removeVisualKVWarmupWaiter(waiterID, generation: targetGeneration, cancelIfEmpty: true)
+                }
+            }
+            return Task.isCancelled ? .cancelled : outcome
+        }
+
+        let scope = VisualKVWarmupScope(
+            prefixKey: visualKey.prefixKey,
+            conversationStateVersion: visualKey.conversationStateVersion
+        )
+        if let lastAttempt = visualKVWarmupLastAttempt,
+           lastAttempt.scope == scope,
+           minIntervalSeconds > 0,
+           (now - lastAttempt.startedAt) < minIntervalSeconds {
+            logVisualKVWarmupSkipped(ResponsesKVWarmupOutcome.skippedFlickerCooldown.rawValue)
+            return .skippedFlickerCooldown
+        }
+
+        if visualKVWarmupTask != nil {
+            cancelVisualKVWarmupNow()
+        }
+        // Supersede any in-flight text-only warmup or HEAD prewarm so visual warmup owns the socket cleanly.
+        cancelKVWarmup()
+        cancelPrewarmConnection()
+
+        visualKVWarmupGeneration &+= 1
+        let generation = visualKVWarmupGeneration
+        let waiterID = UUID()
+        visualKVWarmupInFlightKey = visualKey
+        visualKVWarmupWaiters = [waiterID]
+        let task = Task<ResponsesKVWarmupOutcome, Never> {
+            await self.performVisualKVWarmup(
+                jpegData: jpegData,
+                visualKey: visualKey,
+                generation: generation,
+                startedAt: now
+            )
+        }
+        visualKVWarmupTask = task
+
+        let outcome = await withTaskCancellationHandler {
+            let result = await task.value
+            self.removeVisualKVWarmupWaiter(waiterID, generation: generation, cancelIfEmpty: false)
+            return result
+        } onCancel: {
+            Task {
+                await self.removeVisualKVWarmupWaiter(waiterID, generation: generation, cancelIfEmpty: true)
+            }
+        }
+        return Task.isCancelled ? .cancelled : outcome
+    }
+
+    private func performVisualKVWarmup(
+        jpegData: Data,
+        visualKey: VisualKVWarmupKey,
+        generation: UInt64,
+        startedAt: CFAbsoluteTime
+    ) async -> ResponsesKVWarmupOutcome {
+        defer { clearVisualKVWarmupTaskIfMatching(generation: generation) }
+        guard !Task.isCancelled, visualKVWarmupGeneration == generation else {
+            logVisualKVWarmupSkipped("cancelled", startedAt: startedAt)
+            return .cancelled
+        }
+        if isExplicitlyDisconnected {
+            logVisualKVWarmupSkipped("disconnected", startedAt: startedAt)
+            return .disconnected
+        }
+        if isPreparingResponse || activeStreamTask != nil {
+            logVisualKVWarmupSkipped("active_turn", startedAt: startedAt)
+            return .skippedActiveTurn
+        }
+        do {
+            let (request, builtKey) = try await buildVisualKVWarmupURLRequest(
+                jpegData: jpegData,
+                frameHash: visualKey.frameHash
+            )
+            guard !Task.isCancelled,
+                  visualKVWarmupGeneration == generation,
+                  builtKey == visualKey else {
+                logVisualKVWarmupSkipped("cancelled", startedAt: startedAt)
+                return .cancelled
+            }
+            if isExplicitlyDisconnected {
+                logVisualKVWarmupSkipped("disconnected", startedAt: startedAt)
+                return .disconnected
+            }
+            if isPreparingResponse || activeStreamTask != nil {
+                logVisualKVWarmupSkipped("active_turn", startedAt: startedAt)
+                return .skippedActiveTurn
+            }
+            guard !_rateLimitGate.isCoolingDown else {
+                logVisualKVWarmupSkipped(ResponsesKVWarmupOutcome.rateLimited.rawValue, startedAt: startedAt)
+                return .rateLimited
+            }
+
+            let responseData: Data
+            let statusCode: Int
+            var retryAfter: TimeInterval?
+            if let override = kvWarmupExecutorOverride {
+                let result = try await override(request)
+                responseData = result.data
+                statusCode = result.statusCode
+            } else {
+                let bridge = ensureStreamBridge()
+                let result = try await bridge.executeNonStreaming(request)
+                responseData = result.data
+                statusCode = result.statusCode
+                retryAfter = result.retryAfter
+            }
+            if statusCode == 429 {
+                let bodyHint = ResponsesRateLimitGate.retryAfter(nil, message: String(data: responseData, encoding: .utf8))
+                _rateLimitGate.arm(retryAfter: [retryAfter, bodyHint].compactMap { $0 }.max())
+            }
+
+            guard !Task.isCancelled, visualKVWarmupGeneration == generation else {
+                logVisualKVWarmupSkipped("cancelled", startedAt: startedAt)
+                return .cancelled
+            }
+            if isExplicitlyDisconnected {
+                logVisualKVWarmupSkipped("disconnected", startedAt: startedAt)
+                return .disconnected
+            }
+
+            let finishedAt = nowProvider()
+            let elapsedMs = max(0, Int(((finishedAt - startedAt) * 1000.0).rounded()))
+            guard (200..<300).contains(statusCode) else {
+                let detail = Self.formatHTTPErrorDetail(body: responseData, statusCode: statusCode)
+                telemetry.logEvent("responses.visual_kv_warmup_done", fields: [
+                    "status_code": statusCode,
+                    "elapsed_ms": elapsedMs,
+                    "input_tokens": 0,
+                    "cached_tokens": 0,
+                    "output_tokens": 0,
+                    "error": String(detail.prefix(200))
+                ])
+                return .failed
+            }
+
+            let parsedJSON = (try? JSONSerialization.jsonObject(with: responseData, options: [])) as? [String: Any]
+            let usage = parsedJSON.flatMap { ResponsesSSEParser.parseUsage(from: $0) }
+            recordVisualKVWarmupSuccess(key: builtKey, finishedAt: finishedAt)
+            telemetry.logEvent("responses.visual_kv_warmup_done", fields: [
+                "status_code": statusCode,
+                "elapsed_ms": elapsedMs,
+                "input_tokens": usage?.inputTokens ?? 0,
+                "cached_tokens": usage?.cachedTokens ?? 0,
+                "output_tokens": usage?.outputTokens ?? 0
+            ])
+            return .warmed
+        } catch is CancellationError {
+            logVisualKVWarmupSkipped("cancelled", startedAt: startedAt)
+            return .cancelled
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            logVisualKVWarmupSkipped("cancelled", startedAt: startedAt)
+            return .cancelled
+        } catch {
+            let finishedAt = nowProvider()
+            let elapsedMs = max(0, Int(((finishedAt - startedAt) * 1000.0).rounded()))
+            telemetry.logEvent("responses.visual_kv_warmup_done", fields: [
                 "status_code": 0,
                 "elapsed_ms": elapsedMs,
                 "input_tokens": 0,
@@ -3266,6 +3725,7 @@ public actor ResponsesClient: RealtimeTransport {
     private func createResponse(responseGeneration: UInt64?) async throws {
         isExplicitlyDisconnected = false
         cancelKVWarmup()
+        cancelVisualKVWarmupNow()
         cancelPrewarmConnection()
         await cancelResponse()
         let generation = responseGeneration ?? generationCounter.next()
@@ -3316,6 +3776,7 @@ public actor ResponsesClient: RealtimeTransport {
         }
 
         cancelKVWarmup()
+        cancelVisualKVWarmupNow()
         cancelPrewarmConnection()
         let executor = resolveStreamExecutor()
 

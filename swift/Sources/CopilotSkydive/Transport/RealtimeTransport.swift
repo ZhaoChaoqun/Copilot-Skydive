@@ -259,6 +259,12 @@ public protocol RealtimeTransport: Sendable {
     func clearVoiceAudioBuffer() async
     /// Compacts committed history at the end of a user turn, after all continuations.
     func compactAfterCompletedTurn() async
+    /// Runs an isolated, non-mutating visual KV Prompt Cache warmup for a static speech-start
+    /// screenshot (`store: false`, exact prefix alignment through `input_image`).
+    @discardableResult
+    func prewarmVisualKVCache(jpegData: Data, frameHash: String?) async -> ResponsesKVWarmupOutcome
+    /// Cancels any in-flight visual KV Prompt Cache warmup cleanly without mutating conversation state.
+    func cancelVisualKVWarmup() async
     /// Resets conversation history and server response chain state (optional; no-op for stateless mocks).
     func resetConversation(rotateCacheKey: Bool) async
     /// Synchronizes Tier-1 system instructions with actual captured frame geometry.
@@ -356,6 +362,11 @@ public extension RealtimeTransport {
     func stopVoiceTranscription() async {}
     func clearVoiceAudioBuffer() async {}
     func compactAfterCompletedTurn() async {}
+    @discardableResult
+    func prewarmVisualKVCache(jpegData: Data, frameHash: String?) async -> ResponsesKVWarmupOutcome {
+        .skippedDisabled
+    }
+    func cancelVisualKVWarmup() async {}
     func resetConversation(rotateCacheKey: Bool) async {}
 
     func resetConversation() async {

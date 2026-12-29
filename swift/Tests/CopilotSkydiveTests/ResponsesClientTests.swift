@@ -297,14 +297,14 @@ final class ResponsesClientTests: XCTestCase {
         let serialized = window.serializedInput()
         XCTAssertEqual(serialized.count, 7, "All 7 turns must remain aligned in exact chronological order")
 
-        // Turn 1: user text preserved, img1 replaced in-place with pruned marker
+        // Turn 1: uncaptioned image placed first for visual KV prefix alignment; img1 replaced in-place with pruned marker
         let t1Content = try XCTUnwrap(serialized[0]["content"] as? [[String: Any]])
         XCTAssertEqual(serialized[0]["role"] as? String, "user")
         XCTAssertEqual(t1Content.count, 2)
         XCTAssertEqual(t1Content[0]["type"] as? String, "input_text")
-        XCTAssertEqual(t1Content[0]["text"] as? String, "Turn 1 user prompt")
+        XCTAssertEqual(t1Content[0]["text"] as? String, ResponsesConversationWindow.prunedScreenshotMarker)
         XCTAssertEqual(t1Content[1]["type"] as? String, "input_text")
-        XCTAssertEqual(t1Content[1]["text"] as? String, ResponsesConversationWindow.prunedScreenshotMarker)
+        XCTAssertEqual(t1Content[1]["text"] as? String, "Turn 1 user prompt")
 
         // Turn 2: assistant prior turn serialized as output_text
         let t2Content = try XCTUnwrap(serialized[1]["content"] as? [[String: Any]])
@@ -312,21 +312,21 @@ final class ResponsesClientTests: XCTestCase {
         XCTAssertEqual(t2Content[0]["type"] as? String, "output_text")
         XCTAssertEqual(t2Content[0]["text"] as? String, "Turn 1 assistant reply")
 
-        // Turn 3 (index 2): user text preserved, img2 replaced in-place with pruned marker
+        // Turn 3 (index 2): uncaptioned img2 replaced in-place with pruned marker before user text
         let t3Content = try XCTUnwrap(serialized[2]["content"] as? [[String: Any]])
-        XCTAssertEqual(t3Content[0]["text"] as? String, "Turn 2 user prompt")
-        XCTAssertEqual(t3Content[1]["type"] as? String, "input_text")
-        XCTAssertEqual(t3Content[1]["text"] as? String, ResponsesConversationWindow.prunedScreenshotMarker)
+        XCTAssertEqual(t3Content[0]["type"] as? String, "input_text")
+        XCTAssertEqual(t3Content[0]["text"] as? String, ResponsesConversationWindow.prunedScreenshotMarker)
+        XCTAssertEqual(t3Content[1]["text"] as? String, "Turn 2 user prompt")
 
-        // Turn 5 (index 4): img3 retained with high detail
+        // Turn 5 (index 4): uncaptioned img3 retained first with high detail before user text
         let t5Content = try XCTUnwrap(serialized[4]["content"] as? [[String: Any]])
-        XCTAssertEqual(t5Content[0]["text"] as? String, "Turn 3 user prompt")
-        XCTAssertEqual(t5Content[1]["type"] as? String, "input_image")
+        XCTAssertEqual(t5Content[0]["type"] as? String, "input_image")
         XCTAssertEqual(
-            t5Content[1]["image_url"] as? String,
+            t5Content[0]["image_url"] as? String,
             "data:image/jpeg;base64,\(img3.base64EncodedString())"
         )
-        XCTAssertEqual(t5Content[1]["detail"] as? String, "high")
+        XCTAssertEqual(t5Content[0]["detail"] as? String, "high")
+        XCTAssertEqual(t5Content[1]["text"] as? String, "Turn 3 user prompt")
 
         // Turn 7 (index 6): img4 retained with high detail
         let t7Content = try XCTUnwrap(serialized[6]["content"] as? [[String: Any]])

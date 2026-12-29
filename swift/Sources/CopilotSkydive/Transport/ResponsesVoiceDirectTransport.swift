@@ -429,6 +429,25 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         await responsesClient.prewarmKVCache(maxIdleSeconds: maxIdleSeconds)
     }
 
+    /// Runs an isolated, non-mutating visual KV Cache warmup on `responsesClient` for a static
+    /// speech-start screenshot, cancelling any superseded background text-only warmup first.
+    @discardableResult
+    public func prewarmVisualKVCache(
+        jpegData: Data,
+        frameHash: String? = nil
+    ) async -> ResponsesKVWarmupOutcome {
+        cancelAllPrewarmTasks()
+        return await responsesClient.prewarmVisualKVCache(
+            jpegData: jpegData,
+            frameHash: frameHash
+        )
+    }
+
+    /// Cancels any in-flight visual KV Cache warmup on `responsesClient`.
+    public func cancelVisualKVWarmup() async {
+        await responsesClient.cancelVisualKVWarmup()
+    }
+
     private func cancelAllPrewarmTasks() {
         backgroundPrewarmTask?.cancel()
         backgroundPrewarmTask = nil
