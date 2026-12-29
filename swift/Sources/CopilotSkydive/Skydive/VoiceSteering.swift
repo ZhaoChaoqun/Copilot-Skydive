@@ -79,6 +79,157 @@ struct SteeringInbox {
     }
 }
 
+/// Bounded active-turn incomplete steering-fragment coalescer (default 650 ms window).
+/// Holds dangling trailing-connector fragments (e.g. `"send a message to..."` -> `"myself, leave early."`)
+/// so rapid two-part steering arrives as ONE clean round while never delaying complete commands,
+/// standalone directional/speed commands, or 0 ms brakes.
+struct SteeringFragmentCoalescer {
+    static let defaultWindowMs: Double = 650.0
+    private static let maxFragments = 3
+    private static let trailingBoundaryTrimSet = CharacterSet.whitespacesAndNewlines
+        .union(CharacterSet(charactersIn: "。.,，!！?？;；:：、…"))
+
+    let windowMs: Double
+    private var fragments: [String] = []
+    private var utteranceIDs: [String] = []
+    private var firstBufferedAt: TimeInterval?
+
+    init(windowMs: Double = SteeringFragmentCoalescer.defaultWindowMs) {
+        self.windowMs = max(10.0, windowMs)
+    }
+
+    var isEmpty: Bool { fragments.isEmpty }
+
+    mutating func cancel() {
+        fragments.removeAll()
+        utteranceIDs.removeAll()
+        firstBufferedAt = nil
+    }
+
+    @discardableResult
+    mutating func flush() -> (text: String, utteranceID: String?)? {
+        guard !fragments.isEmpty else { return nil }
+        let combined = AzureTranscriptionClient.joinContinuationSegments(fragments)
+        let uid = utteranceIDs.last
+        cancel()
+        guard !combined.isEmpty else { return nil }
+        return (combined, uid)
+    }
+
+    func remainingWindowMs(now: TimeInterval) -> Double {
+        guard !fragments.isEmpty, let firstAt = firstBufferedAt else { return 0.0 }
+        return max(0.0, windowMs - max(0.0, (now - firstAt) * 1000.0))
+    }
+
+    mutating func evaluate(
+        _ text: String,
+        utteranceID: String?,
+        now: TimeInterval
+    ) -> (text: String, shouldFlush: Bool) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", false) }
+
+        if let firstAt = firstBufferedAt, (now - firstAt) * 1000.0 >= windowMs {
+            fragments.append(trimmed)
+            if let uid = utteranceID, !uid.isEmpty { utteranceIDs.append(uid) }
+            let combined = AzureTranscriptionClient.joinContinuationSegments(fragments)
+            cancel()
+            return (combined, true)
+        }
+
+        if fragments.isEmpty {
+            if Self.looksLikeIncompleteSteeringFragment(trimmed) {
+                fragments = [trimmed]
+                utteranceIDs = utteranceID.flatMap { $0.isEmpty ? nil : [$0] } ?? []
+                firstBufferedAt = now
+                return (trimmed, false)
+            }
+            return (trimmed, true)
+        }
+
+        fragments.append(trimmed)
+        if let uid = utteranceID, !uid.isEmpty { utteranceIDs.append(uid) }
+        let combined = AzureTranscriptionClient.joinContinuationSegments(fragments)
+        let elapsedMs = firstBufferedAt.map { max(0.0, (now - $0) * 1000.0) } ?? windowMs
+        if Self.looksLikeIncompleteSteeringFragment(combined)
+            && elapsedMs < windowMs
+            && fragments.count < Self.maxFragments {
+            return (combined, false)
+        }
+        cancel()
+        return (combined, true)
+    }
+
+    static func looksLikeIncompleteSteeringFragment(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.hasSuffix("...") || trimmed.hasSuffix("…") {
+            return true
+        }
+
+        let compact = ActiveTurnBargeInGuard.normalizedSegments(from: trimmed).joined()
+        let immediateSingleCommands: Set<String> = [
+            "上", "下", "左", "右", "往上", "往下", "往左", "往右", "向上", "向下", "向左", "向右",
+            "快点", "慢点", "更快", "更慢", "换", "换个", "换一个",
+            "up", "down", "left", "right", "faster", "slower"
+        ]
+        if immediateSingleCommands.contains(compact) {
+            return false
+        }
+
+        let stripped = trimmed.trimmingCharacters(in: trailingBoundaryTrimSet)
+        guard !stripped.isEmpty else { return false }
+
+        let trailingConnectorsZH = [
+            "然后再", "然后帮我", "然后把", "然后给", "然后",
+            "并且", "而且", "顺便", "接着", "另外", "还有", "但是", "不过",
+            "再帮我", "再把", "再给", "再",
+            "请帮我", "帮我把", "帮我给", "帮我", "给我",
+            "改一下", "改成", "换成", "发给", "如果", "把", "先", "给"
+        ]
+        if trailingConnectorsZH.contains(where: { stripped.hasSuffix($0) }) {
+            return true
+        }
+
+        let loneIncompleteVerbsZH: Set<String> = ["打开", "启动", "切到", "发", "发送", "查", "找", "搜", "写", "点"]
+        if loneIncompleteVerbsZH.contains(stripped) {
+            return true
+        }
+
+        let enWords = stripped.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        guard !enWords.isEmpty else { return false }
+
+        if enWords.count >= 2 {
+            let lastTwo = (enWords[enWords.count - 2], enWords[enWords.count - 1])
+            let trailingTwoWordConnectorsEN: [(String, String)] = [
+                ("and", "then"), ("help", "me"), ("can", "you"), ("could", "you"),
+                ("switch", "to"), ("change", "to"), ("send", "to"), ("move", "to"),
+                ("give", "it"), ("tell", "him"), ("tell", "her")
+            ]
+            if trailingTwoWordConnectorsEN.contains(where: { $0 == lastTwo }) {
+                return true
+            }
+        }
+
+        let trailingSingleConnectorsEN: Set<String> = [
+            "and", "then", "also", "but", "so", "or", "because", "if", "to", "for", "with"
+        ]
+        if let lastWord = enWords.last, trailingSingleConnectorsEN.contains(lastWord) {
+            return true
+        }
+
+        let loneIncompleteVerbsEN: Set<String> = [
+            "open", "launch", "send", "check", "search", "click", "type", "message", "please"
+        ]
+        if enWords.count == 1, let only = enWords.first, loneIncompleteVerbsEN.contains(only) {
+            return true
+        }
+        return false
+    }
+}
+
 /// Single entry in the per-turn `EffectLedger` distinguishing confirmed executed actions from
 /// failed, cancelled/unexecuted, or partially-dispatched unknown-outcome actions.
 struct EffectLedgerEntry: Sendable, Equatable {

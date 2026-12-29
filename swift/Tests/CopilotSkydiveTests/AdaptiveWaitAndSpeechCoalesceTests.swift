@@ -667,7 +667,6 @@ final class AdaptiveWaitAndSpeechCoalesceTests: XCTestCase {
                 state: state,
                 config: EnvConfig(values: [
                     "SKYDIVE_POINTER_MARKER": "0",
-                    "SKYDIVE_JEV_MODE": "active",
                 ]),
                 realtime: transport,
                 telemetry: TelemetryLogger(enabledOverride: false),

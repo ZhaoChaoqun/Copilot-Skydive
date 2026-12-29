@@ -19,33 +19,6 @@ public enum VoicePipelinePreset: String, CaseIterable, Sendable {
     }
 }
 
-/// Runtime mode for the async Jev partial-ASR semantic pre-dispatcher (`SKYDIVE_JEV_MODE`).
-/// - `off`: disabled completely.
-/// - `shadow`: evaluates partials and emits `voice.jev_shadow_eval` / `voice.jev_decision` without local prep or steer coalescing.
-/// - `active` (default): emits shadow & decision telemetry and enables zero-token local app prep + bounded active-turn `STEER_COALESCE`.
-public enum JevMode: String, CaseIterable, Sendable, Equatable {
-    case off = "off"
-    case shadow = "shadow"
-    case active = "active"
-
-    public static func parse(_ raw: String?) -> JevMode {
-        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !raw.isEmpty else {
-            return .active
-        }
-        switch raw {
-        case "off", "0", "false", "no", "disabled", "none":
-            return .off
-        case "shadow", "observe", "dry_run", "dryrun":
-            return .shadow
-        case "active", "1", "true", "yes", "on", "enabled":
-            return .active
-        default:
-            return .active
-        }
-    }
-}
-
 /// Shared Layer-1 voice decision mode (`SKYDIVE_CLOUD_DECISION_MODE`).
 /// - `off`: disabled completely (default for `cloud` without an explicit `SKYDIVE_DECISION_DEPLOYMENT`,
 ///   and fail-closed fallback for unrecognized values).
@@ -793,30 +766,6 @@ public struct EnvConfig: Sendable {
     /// (`SKYDIVE_SPECULATIVE_PARTIAL_ASR`, default `true`; `"0"` / `"false"` / `"off"` disables cleanly).
     public var speculativePartialASREnabled: Bool {
         guard let raw = self["SKYDIVE_SPECULATIVE_PARTIAL_ASR"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-              !raw.isEmpty else {
-            return true
-        }
-        switch raw {
-        case "0", "false", "off", "no", "disabled":
-            return false
-        case "1", "true", "yes", "on", "enabled":
-            return true
-        default:
-            return true
-        }
-    }
-
-    /// Runtime mode for the async Jev partial-ASR semantic pre-dispatcher (`SKYDIVE_JEV_MODE`: `off` | `shadow` | `active`, default `active`).
-    public var jevMode: JevMode {
-        JevMode.parse(self["SKYDIVE_JEV_MODE"])
-    }
-
-    /// Enables zero-token local `NSWorkspace` app pre-launch during compound mid-utterance partials
-    /// when `jevMode == .active` (`SKYDIVE_JEV_PREP_ENABLED`, default `true`; `"0"` / `"false"` / `"off"` disables).
-    public var jevPrepEnabled: Bool {
-        guard let raw = self["SKYDIVE_JEV_PREP_ENABLED"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased(),
               !raw.isEmpty else {

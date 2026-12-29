@@ -76,26 +76,6 @@ final class VoiceAdmissionAndDualRailTests: XCTestCase {
 
     // MARK: - Shared Helpers
 
-    private func makeTestCatalog() -> LocalInstalledAppCatalog {
-        LocalInstalledAppCatalog(installedApps: [
-            InstalledAppRecord(
-                canonicalName: "Microsoft Teams",
-                bundleID: "com.microsoft.teams2",
-                appURL: URL(fileURLWithPath: "/Applications/Microsoft Teams.app")
-            ),
-            InstalledAppRecord(
-                canonicalName: "Google Chrome",
-                bundleID: "com.google.Chrome",
-                appURL: URL(fileURLWithPath: "/Applications/Google Chrome.app")
-            ),
-            InstalledAppRecord(
-                canonicalName: "Safari",
-                bundleID: "com.apple.Safari",
-                appURL: URL(fileURLWithPath: "/Applications/Safari.app")
-            ),
-        ])
-    }
-
     private func makeMatch(
         speaker: SpeakerLabel = .owner,
         similarity: Float = 0.84,
@@ -201,7 +181,7 @@ final class VoiceAdmissionAndDualRailTests: XCTestCase {
     // MARK: - 1. Safety Critical: Urgent Brake Phrases ALWAYS Bypass Everything
 
     func testUrgentBrakePhrasesAlwaysReturnBrakeBypassEvenForShortFarHighConfNonOwner() {
-        let policy = VoiceAdmissionPolicy(catalog: makeTestCatalog())
+        let policy = VoiceAdmissionPolicy()
         let hostileMatch = makeMatch(
             speaker: .other(1),
             similarity: 0.12,
@@ -243,7 +223,7 @@ final class VoiceAdmissionAndDualRailTests: XCTestCase {
     // MARK: - 2. Soft-Tag-Only Never Hard-Drops Short / Unknown / Low / Uncalibrated Utterances
 
     func testSoftTagOnlyNeverHardDropsShortUnknownLowConfidenceOrUncalibratedAirPods() {
-        let policy = VoiceAdmissionPolicy(catalog: makeTestCatalog())
+        let policy = VoiceAdmissionPolicy()
 
         let mustAdmitCases: [(label: String, match: SpeakerMatchResult?)] = [
             ("nil_match_models_missing", nil),
@@ -337,7 +317,7 @@ final class VoiceAdmissionAndDualRailTests: XCTestCase {
     // MARK: - 3. High-Confidence Far Non-Owner Chatter & 15s Volatile RecentAmbientBuffer
 
     func testHighConfidenceFarNonOwnerChatterRoutesToRecentAmbientBufferWithTTLEvictionAndClear() {
-        let policy = VoiceAdmissionPolicy(catalog: makeTestCatalog())
+        let policy = VoiceAdmissionPolicy()
         let buffer = RecentAmbientBuffer(ttlSeconds: 15.0, maxEntries: 6)
 
         let farColleague = makeMatch(
@@ -396,7 +376,7 @@ final class VoiceAdmissionAndDualRailTests: XCTestCase {
     // MARK: - 4. Owner Replying to Colleague vs Desktop Command With Same Ambient History
 
     func testOwnerReplyingToRecentColleagueQuestionIsSuppressedWhileDesktopCommandAdmits() {
-        let policy = VoiceAdmissionPolicy(catalog: makeTestCatalog())
+        let policy = VoiceAdmissionPolicy()
         let buffer = RecentAmbientBuffer()
         buffer.append(
             speakerTag: "other_1",
@@ -466,7 +446,7 @@ final class VoiceAdmissionAndDualRailTests: XCTestCase {
     // MARK: - 5. Meeting Assist, Push-to-Talk & Non-Forcing ActiveCallHintDetector
 
     func testMeetingAssistSuppressesUnaddressedDiscussionAndAdmitsWakeWordAndOwnerDirective() {
-        let policy = VoiceAdmissionPolicy(catalog: makeTestCatalog())
+        let policy = VoiceAdmissionPolicy()
         let ownerHigh = makeMatch(speaker: .owner, confidence: .high, voicedMs: 2_200)
 
         // Ordinary meeting discussion without wake word or desktop command -> .listenOnly
@@ -528,7 +508,7 @@ final class VoiceAdmissionAndDualRailTests: XCTestCase {
     }
 
     func testPushToTalkModeIs100PercentImmuneToAmbientUnlessHeldAndActiveCallHintNeverAutoSwitches() {
-        let policy = VoiceAdmissionPolicy(catalog: makeTestCatalog())
+        let policy = VoiceAdmissionPolicy()
         let ownerHigh = makeMatch(speaker: .owner, confidence: .high, voicedMs: 2_000)
 
         let passive = policy.evaluateAddressee(
@@ -1377,7 +1357,7 @@ final class VoiceAdmissionAndDualRailTests: XCTestCase {
     }
 
     func testOwnerDesktopEditCommandsAfterColleagueQuestionAreAdmittedWhileExplicitReplySuppressed() {
-        let policy = VoiceAdmissionPolicy(catalog: makeTestCatalog())
+        let policy = VoiceAdmissionPolicy()
         let buffer = RecentAmbientBuffer()
         buffer.append(
             speakerTag: "other_1",
