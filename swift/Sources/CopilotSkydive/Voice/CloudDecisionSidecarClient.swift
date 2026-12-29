@@ -9,12 +9,28 @@ import os
 /// short-circuiting against Layer-1 cloud `Microsoft-Decision-1.1` sidecar ticks.
 public struct SpeechChainTracker: Sendable, Equatable {
     public static let defaultChainContinuationWindowMs: Double = 1200.0
+    public static let defaultInactivityTTLSeconds: TimeInterval = UnactedVoiceFragmentBuffer.defaultMaxWindowSeconds
+    public static let defaultMaxRetentionTTLSeconds: TimeInterval = UnactedVoiceFragmentBuffer.defaultMaxTotalRetentionSeconds
+    public static let defaultMaxDeferredFragments: Int = UnactedVoiceFragmentBuffer.defaultMaxFragments
+
+    public struct DeferredFragment: Sendable, Equatable {
+        public let text: String
+        public let utteranceID: String
+        public let capturedAtMonotonic: TimeInterval
+
+        public init(text: String, utteranceID: String, capturedAtMonotonic: TimeInterval) {
+            self.text = text
+            self.utteranceID = utteranceID
+            self.capturedAtMonotonic = capturedAtMonotonic
+        }
+    }
 
     public struct ActiveChain: Sendable, Equatable {
         public let chainID: String
         public let startedAtMonotonic: TimeInterval
         public var utteranceIDs: [String]
-        public var deferredFragments: [String]
+        public var deferredEntries: [DeferredFragment]
+        public var lastDeferredActivityAtMonotonic: TimeInterval?
         public var livePartialText: String
         public var lastSegmentEndedAtMonotonic: TimeInterval?
         public var claimedLocalPrepBundleIDs: Set<String>
@@ -26,7 +42,8 @@ public struct SpeechChainTracker: Sendable, Equatable {
             chainID: String,
             startedAtMonotonic: TimeInterval,
             utteranceIDs: [String] = [],
-            deferredFragments: [String] = [],
+            deferredEntries: [DeferredFragment] = [],
+            lastDeferredActivityAtMonotonic: TimeInterval? = nil,
             livePartialText: String = "",
             lastSegmentEndedAtMonotonic: TimeInterval? = nil,
             claimedLocalPrepBundleIDs: Set<String> = [],
@@ -37,7 +54,8 @@ public struct SpeechChainTracker: Sendable, Equatable {
             self.chainID = chainID
             self.startedAtMonotonic = startedAtMonotonic
             self.utteranceIDs = utteranceIDs
-            self.deferredFragments = deferredFragments
+            self.deferredEntries = deferredEntries
+            self.lastDeferredActivityAtMonotonic = lastDeferredActivityAtMonotonic
             self.livePartialText = livePartialText
             self.lastSegmentEndedAtMonotonic = lastSegmentEndedAtMonotonic
             self.claimedLocalPrepBundleIDs = claimedLocalPrepBundleIDs
@@ -46,7 +64,11 @@ public struct SpeechChainTracker: Sendable, Equatable {
             self.braked = braked
         }
 
-        public var hasDeferredBoundary: Bool { !deferredFragments.isEmpty }
+        public var deferredFragments: [String] {
+            deferredEntries.map(\.text)
+        }
+
+        public var hasDeferredBoundary: Bool { !deferredEntries.isEmpty }
         public var isClaimedByLocalPrep: Bool { !claimedLocalPrepBundleIDs.isEmpty }
 
         public var joinedDeferredPrefix: String {
@@ -60,12 +82,35 @@ public struct SpeechChainTracker: Sendable, Equatable {
 
         /// Combined cross-UID transcript (`deferred_voice_fragments` + live streaming partial).
         public var combinedChainText: String {
-            var parts = deferredFragments
-            let live = livePartialText.trimmingCharacters(in: .whitespacesAndNewlines)
+            Self.joinChainText(deferredTexts: deferredFragments, livePartial: livePartialText)
+        }
+
+        fileprivate static func joinChainText(deferredTexts: [String], livePartial: String) -> String {
+            var parts = deferredTexts
+            let live = livePartial.trimmingCharacters(in: .whitespacesAndNewlines)
             if !live.isEmpty {
                 parts.append(live)
             }
             return AzureTranscriptionClient.joinContinuationSegments(parts)
+        }
+
+        fileprivate func effectiveDeferredActivityAnchor() -> TimeInterval? {
+            guard let latestCaptured = deferredEntries.map(\.capturedAtMonotonic).max() else { return nil }
+            return lastDeferredActivityAtMonotonic.map { max($0, latestCaptured) } ?? latestCaptured
+        }
+
+        fileprivate func retainedDeferredEntries(
+            at now: TimeInterval,
+            inactivityTTLSeconds: TimeInterval,
+            maxRetentionTTLSeconds: TimeInterval
+        ) -> [DeferredFragment] {
+            guard !deferredEntries.isEmpty, let anchor = effectiveDeferredActivityAnchor() else {
+                return []
+            }
+            if (now - anchor) > inactivityTTLSeconds {
+                return []
+            }
+            return deferredEntries.filter { (now - $0.capturedAtMonotonic) <= maxRetentionTTLSeconds }
         }
 
         public func elapsedMs(at now: TimeInterval) -> Double {
@@ -79,11 +124,137 @@ public struct SpeechChainTracker: Sendable, Equatable {
     }
 
     public let chainContinuationWindowMs: Double
+    public let inactivityTTLSeconds: TimeInterval
+    public let maxRetentionTTLSeconds: TimeInterval
+    public let maxDeferredFragments: Int
     private var nextSequence: UInt64 = 0
     public private(set) var activeChain: ActiveChain?
 
-    public init(chainContinuationWindowMs: Double = SpeechChainTracker.defaultChainContinuationWindowMs) {
+    public init(
+        chainContinuationWindowMs: Double = SpeechChainTracker.defaultChainContinuationWindowMs,
+        inactivityTTLSeconds: TimeInterval = SpeechChainTracker.defaultInactivityTTLSeconds,
+        maxRetentionTTLSeconds: TimeInterval? = nil,
+        maxDeferredFragments: Int = SpeechChainTracker.defaultMaxDeferredFragments
+    ) {
         self.chainContinuationWindowMs = max(0.0, chainContinuationWindowMs)
+        self.inactivityTTLSeconds = max(0.0, inactivityTTLSeconds)
+        let defaultMaxCap = max(self.inactivityTTLSeconds * 2.0, self.inactivityTTLSeconds)
+        self.maxRetentionTTLSeconds = max(self.inactivityTTLSeconds, maxRetentionTTLSeconds ?? defaultMaxCap)
+        self.maxDeferredFragments = max(1, maxDeferredFragments)
+    }
+
+    @discardableResult
+    private func pruneDeferredEntries(
+        in chain: inout ActiveChain,
+        at now: TimeInterval
+    ) -> [DeferredFragment] {
+        guard !chain.deferredEntries.isEmpty, let anchor = chain.effectiveDeferredActivityAnchor() else {
+            chain.lastDeferredActivityAtMonotonic = nil
+            return []
+        }
+        let evicted: [DeferredFragment]
+        if (now - anchor) > inactivityTTLSeconds {
+            evicted = chain.deferredEntries
+            chain.deferredEntries.removeAll()
+            chain.lastDeferredActivityAtMonotonic = nil
+        } else {
+            var dropped: [DeferredFragment] = []
+            chain.deferredEntries.removeAll { entry in
+                if (now - entry.capturedAtMonotonic) > maxRetentionTTLSeconds {
+                    dropped.append(entry)
+                    return true
+                }
+                return false
+            }
+            evicted = dropped
+            if chain.deferredEntries.isEmpty {
+                chain.lastDeferredActivityAtMonotonic = nil
+            }
+        }
+        if !evicted.isEmpty {
+            removeEvictedUtteranceIDs(from: &chain, evicted: evicted)
+        }
+        return evicted
+    }
+
+    private func removeEvictedUtteranceIDs(
+        from chain: inout ActiveChain,
+        evicted: [DeferredFragment]
+    ) {
+        let stillReferenced = Set(chain.deferredEntries.map(\.utteranceID))
+        let toRemove = Set(evicted.map(\.utteranceID)).subtracting(stillReferenced)
+        if !toRemove.isEmpty {
+            chain.utteranceIDs.removeAll { toRemove.contains($0) }
+        }
+    }
+
+    /// Evicts deferred fragments that exceeded `inactivityTTLSeconds` (15s) or `maxRetentionTTLSeconds` (30s),
+    /// removing evicted fragment UIDs from `activeChain.utteranceIDs`.
+    @discardableResult
+    public mutating func pruneExpiredDeferredFragments(at now: TimeInterval) -> [DeferredFragment] {
+        guard var chain = activeChain else { return [] }
+        let evicted = pruneDeferredEntries(in: &chain, at: now)
+        activeChain = chain
+        return evicted
+    }
+
+    /// Extends the deferred-fragment inactivity anchor while admitted speech continues within the
+    /// active retention window (never revives already-expired entries; still enforces the 30s hard cap).
+    @discardableResult
+    public mutating func noteSpeechActivity(at now: TimeInterval) -> [DeferredFragment] {
+        guard var chain = activeChain else { return [] }
+        let evicted = pruneDeferredEntries(in: &chain, at: now)
+        if !chain.deferredEntries.isEmpty {
+            chain.lastDeferredActivityAtMonotonic = max(chain.lastDeferredActivityAtMonotonic ?? now, now)
+        }
+        activeChain = chain
+        return evicted
+    }
+
+    /// UID-guarded variant: prunes expired deferred fragments and ONLY extends the inactivity anchor
+    /// when `utteranceID` explicitly belongs to `activeChain` (anonymous or stranger UIDs never extend TTL).
+    @discardableResult
+    public mutating func noteSpeechActivity(utteranceID: String?, at now: TimeInterval) -> [DeferredFragment] {
+        guard var chain = activeChain else { return [] }
+        let evicted = pruneDeferredEntries(in: &chain, at: now)
+        if let uid = utteranceID, !uid.isEmpty,
+           chain.utteranceIDs.contains(uid),
+           !chain.deferredEntries.isEmpty {
+            chain.lastDeferredActivityAtMonotonic = max(chain.lastDeferredActivityAtMonotonic ?? now, now)
+        }
+        activeChain = chain
+        return evicted
+    }
+
+    /// Reconciles `activeChain.deferredEntries` against an authoritative `UnactedVoiceFragmentBuffer`
+    /// retention set so fragments evicted by the buffer can never linger in `SpeechChainTracker`.
+    @discardableResult
+    public mutating func reconcileDeferredFragments(
+        retainingUtteranceIDs: Set<String>,
+        maxCount: Int? = nil
+    ) -> [DeferredFragment] {
+        guard var chain = activeChain, !chain.deferredEntries.isEmpty else { return [] }
+        var evicted: [DeferredFragment] = []
+        chain.deferredEntries.removeAll { entry in
+            if !retainingUtteranceIDs.contains(entry.utteranceID) {
+                evicted.append(entry)
+                return true
+            }
+            return false
+        }
+        if let maxCount, maxCount >= 0, chain.deferredEntries.count > maxCount {
+            let overflow = chain.deferredEntries.count - maxCount
+            evicted.append(contentsOf: chain.deferredEntries.prefix(overflow))
+            chain.deferredEntries.removeFirst(overflow)
+        }
+        if chain.deferredEntries.isEmpty {
+            chain.lastDeferredActivityAtMonotonic = nil
+        }
+        if !evicted.isEmpty {
+            removeEvictedUtteranceIDs(from: &chain, evicted: evicted)
+            activeChain = chain
+        }
+        return evicted
     }
 
     /// Starts a new logical speech chain, or inherits the existing `chainID` and `startedAtMonotonic`
@@ -99,6 +270,7 @@ public struct SpeechChainTracker: Sendable, Equatable {
             let referenceEnd = existing.lastSegmentEndedAtMonotonic ?? existing.startedAtMonotonic
             let gapMs = max(0.0, (now - referenceEnd) * 1000.0)
             if gapMs <= chainContinuationWindowMs + 1e-6 {
+                _ = pruneDeferredEntries(in: &existing, at: now)
                 if !utteranceID.isEmpty && !existing.utteranceIDs.contains(utteranceID) {
                     existing.utteranceIDs.append(utteranceID)
                 }
@@ -128,17 +300,21 @@ public struct SpeechChainTracker: Sendable, Equatable {
               chain.utteranceIDs.contains(uid) else {
             return
         }
+        _ = pruneDeferredEntries(in: &chain, at: now)
         chain.lastSegmentEndedAtMonotonic = now
         activeChain = chain
     }
 
     /// Records a finalized deferred voice fragment (`u024`) onto the active chain.
     /// Requires a non-empty `utteranceID` and explicit tracked UID membership when an active chain already exists.
+    /// Applies the exact same `inactivityTTLSeconds` (15s), `maxRetentionTTLSeconds` (30s), and
+    /// `maxDeferredFragments` (4) retention rules as `UnactedVoiceFragmentBuffer`.
     @discardableResult
     public mutating func recordDeferredFinal(
         _ text: String,
         utteranceID: String?,
-        at now: TimeInterval
+        at capturedAt: TimeInterval,
+        now: TimeInterval? = nil
     ) -> ActiveChain? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -146,26 +322,56 @@ public struct SpeechChainTracker: Sendable, Equatable {
               !uid.isEmpty else {
             return nil
         }
+        let effectiveNow = now ?? capturedAt
         if activeChain == nil {
+            guard (effectiveNow - capturedAt) <= inactivityTTLSeconds else {
+                return nil
+            }
             nextSequence &+= 1
             activeChain = ActiveChain(
                 chainID: "chain_\(nextSequence)",
-                startedAtMonotonic: now,
+                startedAtMonotonic: effectiveNow,
                 utteranceIDs: [uid]
             )
         }
         guard var chain = activeChain, chain.utteranceIDs.contains(uid) else {
             return nil
         }
-        chain.deferredFragments.append(trimmed)
+        _ = pruneDeferredEntries(in: &chain, at: effectiveNow)
+        let allowedAge = chain.deferredEntries.isEmpty ? inactivityTTLSeconds : maxRetentionTTLSeconds
+        guard (effectiveNow - capturedAt) <= allowedAge else {
+            if !chain.deferredEntries.contains(where: { $0.utteranceID == uid }),
+               chain.utteranceIDs.last != uid {
+                chain.utteranceIDs.removeAll { $0 == uid }
+            }
+            activeChain = chain
+            return chain
+        }
+        chain.deferredEntries.append(DeferredFragment(
+            text: trimmed,
+            utteranceID: uid,
+            capturedAtMonotonic: capturedAt
+        ))
+        let latestActivity = max(capturedAt, effectiveNow)
+        chain.lastDeferredActivityAtMonotonic = max(
+            chain.lastDeferredActivityAtMonotonic ?? latestActivity,
+            latestActivity
+        )
+        if chain.deferredEntries.count > maxDeferredFragments {
+            let overflow = chain.deferredEntries.count - maxDeferredFragments
+            let dropped = Array(chain.deferredEntries.prefix(overflow))
+            chain.deferredEntries.removeFirst(overflow)
+            removeEvictedUtteranceIDs(from: &chain, evicted: dropped)
+        }
         if chain.lastSegmentEndedAtMonotonic == nil {
-            chain.lastSegmentEndedAtMonotonic = now
+            chain.lastSegmentEndedAtMonotonic = effectiveNow
         }
         activeChain = chain
         return chain
     }
 
     /// Updates the live streaming partial text on the active chain for a tracked non-empty `utteranceID`.
+    /// Prunes expired deferred fragments before extending the activity anchor so expired fragments are never revived.
     /// Creates a fresh chain only when `activeChain == nil`; never lets an unknown or anonymous UID hijack an existing chain.
     @discardableResult
     public mutating func updateLivePartial(
@@ -183,8 +389,14 @@ public struct SpeechChainTracker: Sendable, Equatable {
                 utteranceIDs: [uid]
             )
         }
-        guard var chain = activeChain, chain.utteranceIDs.contains(uid) else {
+        guard var chain = activeChain else { return nil }
+        _ = pruneDeferredEntries(in: &chain, at: now)
+        guard chain.utteranceIDs.contains(uid) else {
+            activeChain = chain
             return nil
+        }
+        if !trimmed.isEmpty && !chain.deferredEntries.isEmpty {
+            chain.lastDeferredActivityAtMonotonic = max(chain.lastDeferredActivityAtMonotonic ?? now, now)
         }
         chain.livePartialText = trimmed
         activeChain = chain
@@ -220,21 +432,66 @@ public struct SpeechChainTracker: Sendable, Equatable {
         activeChain = chain
     }
 
-    /// Composes the full Final transcript across any retained deferred segments of `chainID`
+    /// Non-mutating combined transcript view at `now`, automatically excluding expired deferred fragments.
+    public func combinedChainText(at now: TimeInterval) -> String {
+        guard let chain = activeChain else { return "" }
+        let retained = chain.retainedDeferredEntries(
+            at: now,
+            inactivityTTLSeconds: inactivityTTLSeconds,
+            maxRetentionTTLSeconds: maxRetentionTTLSeconds
+        )
+        return ActiveChain.joinChainText(
+            deferredTexts: retained.map(\.text),
+            livePartial: chain.livePartialText
+        )
+    }
+
+    /// Non-mutating `utteranceIDs` view at `now`, automatically excluding evicted deferred fragment UIDs.
+    public func utteranceIDs(at now: TimeInterval) -> [String] {
+        guard let chain = activeChain else { return [] }
+        let retained = chain.retainedDeferredEntries(
+            at: now,
+            inactivityTTLSeconds: inactivityTTLSeconds,
+            maxRetentionTTLSeconds: maxRetentionTTLSeconds
+        )
+        let retainedUIDs = Set(retained.map(\.utteranceID))
+        let expiredDeferredUIDs = Set(chain.deferredEntries.map(\.utteranceID)).subtracting(retainedUIDs)
+        return chain.utteranceIDs.filter { !expiredDeferredUIDs.contains($0) }
+    }
+
+    /// Composes the full Final transcript across any non-expired retained deferred segments of `chainID`
     /// plus the arriving `finalSegment`.
-    public func composeFinalText(finalSegment: String, forChainID chainID: String) -> String {
+    public func composeFinalText(
+        finalSegment: String,
+        forChainID chainID: String,
+        at now: TimeInterval? = nil
+    ) -> String {
         let trimmed = finalSegment.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let chain = activeChain,
-              chain.chainID == chainID,
-              !chain.deferredFragments.isEmpty else {
+        guard let chain = activeChain, chain.chainID == chainID else {
             return trimmed
         }
-        let deferredJoined = chain.joinedDeferredPrefix
+        let retainedTexts: [String]
+        if let now {
+            retainedTexts = chain.retainedDeferredEntries(
+                at: now,
+                inactivityTTLSeconds: inactivityTTLSeconds,
+                maxRetentionTTLSeconds: maxRetentionTTLSeconds
+            ).map(\.text)
+        } else {
+            retainedTexts = chain.deferredFragments
+        }
+        return Self.composeFinalText(finalSegment: trimmed, deferredTexts: retainedTexts)
+    }
+
+    public static func composeFinalText(finalSegment: String, deferredTexts: [String]) -> String {
+        let trimmed = finalSegment.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !deferredTexts.isEmpty else { return trimmed }
+        let deferredJoined = AzureTranscriptionClient.joinContinuationSegments(deferredTexts)
         if !deferredJoined.isEmpty,
            PartialASRShadowEvaluator.normalize(trimmed).hasPrefix(PartialASRShadowEvaluator.normalize(deferredJoined)) {
             return trimmed
         }
-        return AzureTranscriptionClient.joinContinuationSegments(chain.deferredFragments + [trimmed])
+        return AzureTranscriptionClient.joinContinuationSegments(deferredTexts + [trimmed])
     }
 
     /// Returns whether `utteranceID` explicitly belongs to `chainID`.
@@ -396,6 +653,7 @@ public enum CloudDecisionOutcome: String, Sendable, Equatable {
 /// Layer-1 verdict. Apple Foundation Models supplies discrete labels without scores.
 public struct CloudDecisionResult: Sendable, Equatable {
     public let backend: EnvConfig.DecisionBackend
+    public let evaluationSequence: UInt64
     public let speechChainID: String
     public let evaluatedText: String
     public let mode: CloudDecisionMode
@@ -413,6 +671,7 @@ public struct CloudDecisionResult: Sendable, Equatable {
     /// Privacy-safe telemetry payload for `voice.cloud_decision_tick` — NEVER logs raw transcript text.
     public var telemetryFields: [String: Any] {
         var fields: [String: Any] = [
+            "eval_seq": evaluationSequence,
             "chain_id": speechChainID,
             "backend": backend.rawValue,
             "mode": mode.rawValue,
@@ -553,14 +812,21 @@ public actor CloudDecisionSidecarClient {
     private let sessionDelegate: CloudDecisionSessionDelegate
     private let ownsSession: Bool
 
+    private struct PendingFollowUp: Sendable {
+        let snapshot: CloudDecisionSnapshot
+        let onResult: (@Sendable (CloudDecisionResult) -> Void)?
+    }
+
     private var lastWarmOrUsedAt: TimeInterval = -.infinity
     private var physicalInFlight: Bool = false
     private var physicalFlightToken: UUID?
     // A hard timeout releases the scheduler token, but an uncancellable model may still be running.
     private var canStartFlight: Bool { !physicalInFlight && localFlight == nil }
+    private var awaitingResultDeliveryToken: UUID?
+    private var nextEvaluationSequence: UInt64 = 0
     private var globalResetGeneration: UInt64 = 0
-    private var pendingSnapshot: CloudDecisionSnapshot?
-    private var pendingFollowUpHandler: (@Sendable (CloudDecisionResult) -> Void)?
+    private var pendingFollowUp: PendingFollowUp?
+    private var activeFlightFallback: (chainID: String, onResult: @Sendable (CloudDecisionResult) -> Void)?
     private var pendingCadenceRetryTask: Task<Void, Never>?
     private var lastRequestStartedAtByChain: [String: TimeInterval] = [:]
     private var lastScoredTextByChain: [String: String] = [:]
@@ -764,8 +1030,8 @@ public actor CloudDecisionSidecarClient {
         if localFlight?.chainID == speechChainID { localFlight?.task.cancel() }
         chainGenerationByChain[speechChainID, default: 0] &+= 1
         trackChainOrder(speechChainID)
-        if pendingSnapshot?.speechChainID == speechChainID {
-            pendingSnapshot = nil
+        if pendingFollowUp?.snapshot.speechChainID == speechChainID {
+            pendingFollowUp = nil
             pendingCadenceRetryTask?.cancel()
             pendingCadenceRetryTask = nil
         }
@@ -798,8 +1064,8 @@ public actor CloudDecisionSidecarClient {
         localFlight?.task.cancel()
         pendingCadenceRetryTask?.cancel()
         pendingCadenceRetryTask = nil
-        pendingSnapshot = nil
-        pendingFollowUpHandler = nil
+        pendingFollowUp = nil
+        activeFlightFallback = nil
         lastRequestStartedAtByChain.removeAll()
         lastScoredTextByChain.removeAll()
         latestSubmittedTextByChain.removeAll()
@@ -860,13 +1126,34 @@ public actor CloudDecisionSidecarClient {
 
     /// Submits a streaming partial snapshot through all 5 gates.
     /// - Enforces true physical single-flight: if an HTTP request is still physically running
-    ///   (including after an 850ms logical timeout until the shielded task finishes), overwrites
-    ///   `pendingSnapshot` and returns `nil` without starting an overlapping request.
+    ///   (including after an 850ms logical timeout until the shielded task finishes), atomically
+    ///   overwrites `pendingFollowUp` (`snapshot` + its bound `onResult` closure) and returns `nil`
+    ///   without starting an overlapping request or mutating an in-flight follow-up's handler.
     /// - Measures minimum cadence (`>= 400ms`) from actual wall-clock request start time (`monotonicNowProvider()`).
+    /// - When `onResult` is provided, delivers the primary `firstResult` strictly BEFORE draining any
+    ///   queued follow-up snapshot so callers observe verdicts in strict monotonic evaluation sequence order.
     /// - Never throws; network errors, redirects, malformed JSON, and logical timeouts yield `.abstain`.
     public func evaluate(
         snapshot: CloudDecisionSnapshot,
         onFollowUpResult: (@Sendable (CloudDecisionResult) -> Void)? = nil
+    ) async -> CloudDecisionResult? {
+        await evaluateInternal(snapshot: snapshot, onResult: nil, onFollowUpResult: onFollowUpResult)
+    }
+
+    /// Evaluates `snapshot` and invokes `onResult` for BOTH the primary verdict (strictly before any
+    /// queued follow-up drains) and any queued follow-up verdicts in monotonic evaluation order.
+    @discardableResult
+    public func evaluate(
+        snapshot: CloudDecisionSnapshot,
+        onResult: @escaping @Sendable (CloudDecisionResult) -> Void
+    ) async -> CloudDecisionResult? {
+        await evaluateInternal(snapshot: snapshot, onResult: onResult, onFollowUpResult: nil)
+    }
+
+    private func evaluateInternal(
+        snapshot: CloudDecisionSnapshot,
+        onResult: (@Sendable (CloudDecisionResult) -> Void)?,
+        onFollowUpResult: (@Sendable (CloudDecisionResult) -> Void)?
     ) async -> CloudDecisionResult? {
         guard mode != .off else { return nil }
         let chainID = snapshot.speechChainID
@@ -881,9 +1168,6 @@ public actor CloudDecisionSidecarClient {
         // mid-flight revisions (`"Search Alice"` -> `"Search Bob"`).
         latestSubmittedTextByChain[chainID] = snapshot.combinedText
         trackChainOrder(chainID)
-        if let onFollowUpResult {
-            pendingFollowUpHandler = onFollowUpResult
-        }
 
         // Gate 1: short-turn protection (`chainElapsedMs >= minElapsedMs`, default 1200ms).
         let elapsedMs = max(0.0, (snapshot.timestampMonotonic - snapshot.chainStartedAtMonotonic) * 1000.0)
@@ -891,21 +1175,43 @@ public actor CloudDecisionSidecarClient {
             return nil
         }
 
-        // Gate 2: keep only the latest partial until the previous worker exits.
+        // Gate 2: keep only the latest partial until the previous worker exits, atomically binding
+        // `(snapshot, onResult)` in `pendingFollowUp` without mutating any in-flight follow-up's handler.
+        let sameChainPendingHandler = (pendingFollowUp?.snapshot.speechChainID == chainID)
+            ? pendingFollowUp?.onResult
+            : nil
+        let sameChainActiveFallback = (activeFlightFallback?.chainID == chainID)
+            ? activeFlightFallback?.onResult
+            : nil
+        let boundHandler = onFollowUpResult ?? onResult ?? sameChainPendingHandler ?? sameChainActiveFallback
         if !canStartFlight {
-            pendingSnapshot = snapshot
+            pendingFollowUp = PendingFollowUp(snapshot: snapshot, onResult: boundHandler)
             return nil
         }
 
         // Even a reversion to already-scored text supersedes an older queued revision.
         pendingCadenceRetryTask?.cancel()
         pendingCadenceRetryTask = nil
-        pendingSnapshot = nil
-        guard let deltaChars = checkCadenceAndDeltaGates(for: snapshot, now: monotonicNowProvider()) else {
+        pendingFollowUp = nil
+        guard let deltaChars = checkCadenceAndDeltaGates(
+            for: snapshot,
+            onResult: boundHandler,
+            now: monotonicNowProvider()
+        ) else {
             return nil
         }
 
-        let firstResult = await executeSingleFlightTick(snapshot: snapshot, elapsedMs: elapsedMs, deltaChars: deltaChars)
+        activeFlightFallback = (onFollowUpResult ?? onResult).map { (chainID: chainID, onResult: $0) }
+        let (firstResult, flightToken) = await executeSingleFlightTick(
+            snapshot: snapshot,
+            elapsedMs: elapsedMs,
+            deltaChars: deltaChars
+        )
+        // Deliver primary verdict strictly BEFORE any queued follow-up can execute or emit.
+        onResult?(firstResult)
+        if awaitingResultDeliveryToken == flightToken {
+            awaitingResultDeliveryToken = nil
+        }
 
         await drainPendingSnapshots()
 
@@ -913,26 +1219,46 @@ public actor CloudDecisionSidecarClient {
     }
 
     private func drainPendingSnapshots() async {
-        while canStartFlight, let next = pendingSnapshot {
+        while canStartFlight, let item = pendingFollowUp {
+            let next = item.snapshot
+            let boundHandler = item.onResult
             guard !dispatchedChains.contains(next.speechChainID),
                   !endedChains.contains(next.speechChainID) else {
-                pendingSnapshot = nil
+                pendingFollowUp = nil
                 continue
             }
             let nextElapsed = max(0.0, (next.timestampMonotonic - next.chainStartedAtMonotonic) * 1000.0)
-            pendingSnapshot = nil
+            guard nextElapsed + 1e-6 >= minElapsedMs else {
+                pendingFollowUp = nil
+                continue
+            }
+            // Extract both `snapshot` and `onResult` synchronously before `await`, so a newer caller
+            // arriving during this network/local call queues cleanly into `pendingFollowUp` without
+            // overwriting `boundHandler`.
+            pendingFollowUp = nil
             pendingCadenceRetryTask?.cancel()
             pendingCadenceRetryTask = nil
-            guard let deltaChars = checkCadenceAndDeltaGates(for: next, now: monotonicNowProvider()) else {
+            guard let deltaChars = checkCadenceAndDeltaGates(
+                for: next,
+                onResult: boundHandler,
+                now: monotonicNowProvider()
+            ) else {
+                if canStartFlight { activeFlightFallback = nil }
                 return
             }
-            let onFollowUpResult = pendingFollowUpHandler
-            let followUp = await executeSingleFlightTick(
+            activeFlightFallback = boundHandler.map { (chainID: next.speechChainID, onResult: $0) }
+            let (followUp, followUpToken) = await executeSingleFlightTick(
                 snapshot: next,
                 elapsedMs: nextElapsed,
                 deltaChars: deltaChars
             )
-            onFollowUpResult?(followUp)
+            boundHandler?(followUp)
+            if awaitingResultDeliveryToken == followUpToken {
+                awaitingResultDeliveryToken = nil
+            }
+        }
+        if canStartFlight {
+            activeFlightFallback = nil
         }
     }
 
@@ -975,10 +1301,19 @@ public actor CloudDecisionSidecarClient {
         guard physicalFlightToken == token else { return }
         physicalInFlight = false
         physicalFlightToken = nil
+        if awaitingResultDeliveryToken == token {
+            // The logical-timeout result for `token` has not been delivered yet; defer draining
+            // until the caller finishes delivering that verdict (`drainPendingSnapshots` will run).
+            return
+        }
         await drainPendingSnapshots()
     }
 
-    private func checkCadenceAndDeltaGates(for snapshot: CloudDecisionSnapshot, now: TimeInterval) -> Int? {
+    private func checkCadenceAndDeltaGates(
+        for snapshot: CloudDecisionSnapshot,
+        onResult: (@Sendable (CloudDecisionResult) -> Void)?,
+        now: TimeInterval
+    ) -> Int? {
         let chainID = snapshot.speechChainID
         let delta = Self.hasMeaningfulDelta(
             previous: lastScoredTextByChain[chainID],
@@ -989,8 +1324,8 @@ public actor CloudDecisionSidecarClient {
         if let lastStart = lastRequestStartedAtByChain[chainID] {
             let sinceLastMs = max(0.0, (now - lastStart) * 1000.0)
             if sinceLastMs + 1e-6 < cadenceMs {
-                // Keep the latest meaningful partial even if the previous inference already finished.
-                pendingSnapshot = snapshot
+                // Keep the latest meaningful partial and its bound handler even if the previous inference already finished.
+                pendingFollowUp = PendingFollowUp(snapshot: snapshot, onResult: onResult)
                 schedulePendingCadenceRetry(chainID: chainID, delayMs: cadenceMs - sinceLastMs)
                 return nil
             }
@@ -1026,6 +1361,13 @@ public actor CloudDecisionSidecarClient {
     private func finishLocalFlight(token: UUID) async {
         guard localFlight?.token == token else { return }
         localFlight = nil
+        if awaitingResultDeliveryToken == token {
+            if physicalFlightToken == token {
+                physicalInFlight = false
+                physicalFlightToken = nil
+            }
+            return
+        }
         if physicalFlightToken == nil {
             await drainPendingSnapshots()
         } else {
@@ -1037,8 +1379,10 @@ public actor CloudDecisionSidecarClient {
         snapshot: CloudDecisionSnapshot,
         elapsedMs: Double,
         deltaChars: Int
-    ) async -> CloudDecisionResult {
+    ) async -> (result: CloudDecisionResult, flightToken: UUID) {
         let chainID = snapshot.speechChainID
+        nextEvaluationSequence &+= 1
+        let evalSeq = nextEvaluationSequence
         let flightToken = UUID()
         let requestGlobalGen = globalResetGeneration
         let requestChainGen = chainGenerationByChain[chainID] ?? 0
@@ -1057,27 +1401,32 @@ public actor CloudDecisionSidecarClient {
             metrics: CloudDecisionSessionDelegate.TaskMetrics? = nil,
             canStartNow: Double? = nil,
             isCancelOrCorrection: Double? = nil
-        ) -> CloudDecisionResult {
-            CloudDecisionResult(
-                backend: backend,
-                speechChainID: chainID,
-                evaluatedText: snapshot.combinedText,
-                mode: mode,
-                outcome: .abstain,
-                canStartNow: canStartNow,
-                isCancelOrCorrection: isCancelOrCorrection,
-                wouldDispatch: false,
-                elapsedMs: elapsedMs,
-                deltaChars: deltaChars,
-                latencyMs: latencyMs ?? max(0.0, (monotonicNowProvider() - startedAt) * 1000.0),
-                networkProtocol: metrics?.networkProtocol,
-                connectionReused: metrics?.connectionReused,
-                abstainReason: reason
+        ) -> (result: CloudDecisionResult, flightToken: UUID) {
+            (
+                CloudDecisionResult(
+                    backend: backend,
+                    evaluationSequence: evalSeq,
+                    speechChainID: chainID,
+                    evaluatedText: snapshot.combinedText,
+                    mode: mode,
+                    outcome: .abstain,
+                    canStartNow: canStartNow,
+                    isCancelOrCorrection: isCancelOrCorrection,
+                    wouldDispatch: false,
+                    elapsedMs: elapsedMs,
+                    deltaChars: deltaChars,
+                    latencyMs: latencyMs ?? max(0.0, (monotonicNowProvider() - startedAt) * 1000.0),
+                    networkProtocol: metrics?.networkProtocol,
+                    connectionReused: metrics?.connectionReused,
+                    abstainReason: reason
+                ),
+                flightToken
             )
         }
 
         physicalInFlight = true
         physicalFlightToken = flightToken
+        awaitingResultDeliveryToken = flightToken
         trackChainOrder(chainID)
 
         switch backend {
@@ -1202,7 +1551,7 @@ public actor CloudDecisionSidecarClient {
             wouldDispatch: Bool, correction: Bool, latencyMs: Double,
             metrics: CloudDecisionSessionDelegate.TaskMetrics? = nil,
             scores: (canStartNow: Double, isCancelOrCorrection: Double)? = nil
-        ) -> CloudDecisionResult {
+        ) -> (result: CloudDecisionResult, flightToken: UUID) {
             // P1 #1: If a newer partial revised earlier words while this request was in flight
             // (e.g. `"Search Alice"` -> `"Search Bob"`), discard this stale positive verdict WITHOUT
             // marking `dispatchedChains` or dropping `pendingSnapshot` so the revised partial is scored!
@@ -1225,7 +1574,7 @@ public actor CloudDecisionSidecarClient {
                 if mode == .active {
                     outcome = .dispatchEarly
                     dispatchedChains.insert(chainID)
-                    if pendingSnapshot?.speechChainID == chainID { pendingSnapshot = nil }
+                    if pendingFollowUp?.snapshot.speechChainID == chainID { pendingFollowUp = nil }
                 } else {
                     outcome = .shadowWouldDispatch
                 }
@@ -1233,21 +1582,25 @@ public actor CloudDecisionSidecarClient {
                 outcome = .hold
             }
 
-            return CloudDecisionResult(
-                backend: backend,
-                speechChainID: chainID,
-                evaluatedText: snapshot.combinedText,
-                mode: mode,
-                outcome: outcome,
-                canStartNow: scores?.canStartNow,
-                isCancelOrCorrection: scores?.isCancelOrCorrection,
-                wouldDispatch: wouldDispatch,
-                elapsedMs: elapsedMs,
-                deltaChars: deltaChars,
-                latencyMs: latencyMs,
-                networkProtocol: metrics?.networkProtocol,
-                connectionReused: metrics?.connectionReused,
-                abstainReason: nil
+            return (
+                CloudDecisionResult(
+                    backend: backend,
+                    evaluationSequence: evalSeq,
+                    speechChainID: chainID,
+                    evaluatedText: snapshot.combinedText,
+                    mode: mode,
+                    outcome: outcome,
+                    canStartNow: scores?.canStartNow,
+                    isCancelOrCorrection: scores?.isCancelOrCorrection,
+                    wouldDispatch: wouldDispatch,
+                    elapsedMs: elapsedMs,
+                    deltaChars: deltaChars,
+                    latencyMs: latencyMs,
+                    networkProtocol: metrics?.networkProtocol,
+                    connectionReused: metrics?.connectionReused,
+                    abstainReason: nil
+                ),
+                flightToken
             )
         }
     }

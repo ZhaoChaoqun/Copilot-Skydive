@@ -928,7 +928,7 @@ final class TelemetryReplayLineageTests: XCTestCase {
                 postActionSleep: { _ in }
             )
         )
-        session.nowProvider = { clock.now }
+        session.monotonicNowProvider = { clock.now }
         await session.wireRealtimeEventsForTesting()
 
         let nearField = SpeechUtteranceMetrics(peakRMS: 0.09, meanRMS: 0.05, speechDurationMs: 350, frameCount: 9)

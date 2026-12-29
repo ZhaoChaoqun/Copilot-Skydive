@@ -1054,7 +1054,7 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
                 )
             )
             defer { session.interrupt(playCue: false) }
-            session.nowProvider = { clock.now }
+            session.monotonicNowProvider = { clock.now }
             session.frontmostWindowIDProviderForTesting = { _ in 1 }
             session.activeDisplayIDProviderForTesting = { 401 }
             state.isVoiceActive = true

@@ -612,6 +612,20 @@ public struct UnactedVoiceFragmentBuffer: Equatable, Sendable {
     }
 
     @discardableResult
+    public mutating func removeFragments(matchingUtteranceIDs utteranceIDs: Set<String>) -> Int {
+        guard !utteranceIDs.isEmpty, !entries.isEmpty else { return 0 }
+        let before = entries.count
+        entries.removeAll { entry in
+            guard let uid = entry.telemetryUtteranceID else { return false }
+            return utteranceIDs.contains(uid)
+        }
+        if entries.isEmpty {
+            lastActivityAt = nil
+        }
+        return before - entries.count
+    }
+
+    @discardableResult
     public mutating func clearAndCount() -> Int {
         let count = entries.count
         entries.removeAll()
