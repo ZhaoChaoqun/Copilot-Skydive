@@ -5674,14 +5674,16 @@ public final class DesktopSession {
     private func handleCloudDecisionResult(_ result: CloudDecisionResult, expectedEpoch: UInt64) {
         telemetry.logEvent("voice.cloud_decision_tick", fields: result.telemetryFields)
 
-        guard config.cloudDecisionMode == .active, result.backend != .gemmaShadow else { return }
+        guard config.cloudDecisionMode == .active, result.backend != .invalid else { return }
         if var early = activeEarlyPlannerTurn,
            early.speechChainID == result.speechChainID,
            result.elapsedMs > early.decisionElapsedMs {
-            if let score = result.isCancelOrCorrection {
+            if result.backend == .local {
+                if result.outcome == .cancelOrCorrection {
+                    early.localCorrection = true
+                }
+            } else if let score = result.isCancelOrCorrection {
                 early.lastCloudCancelScore = max(early.lastCloudCancelScore ?? score, score)
-            } else if result.backend == .local && result.outcome == .cancelOrCorrection {
-                early.localCorrection = true
             }
             activeEarlyPlannerTurn = early
         }

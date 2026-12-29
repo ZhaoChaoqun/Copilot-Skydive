@@ -46,30 +46,27 @@ public enum JevMode: String, CaseIterable, Sendable, Equatable {
     }
 }
 
-/// Shared Layer-1 mode (`SKYDIVE_CLOUD_DECISION_MODE`).
-/// - `off`: disabled completely (default for cloud without an explicit deployment).
-/// - `shadow`: evaluates partials and emits `voice.cloud_decision_tick` without launching early planner turns
-///   (default for local or a configured cloud deployment).
-/// - `active`: permits early planner dispatch on local start or qualifying cloud scores.
+/// Shared Layer-1 voice decision mode (`SKYDIVE_CLOUD_DECISION_MODE`).
+/// - `off`: disabled completely (default for `cloud` without an explicit `SKYDIVE_DECISION_DEPLOYMENT`,
+///   and fail-closed fallback for unrecognized values).
+/// - `active`: evaluates partials and dispatches early planner turns on qualifying `cloud` or `local` scores
+///   (default for `local` or a configured `cloud` deployment).
 public enum CloudDecisionMode: String, CaseIterable, Sendable, Equatable {
     case off = "off"
-    case shadow = "shadow"
     case active = "active"
 
     public static func parse(_ raw: String?, deploymentConfigured: Bool) -> CloudDecisionMode {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !raw.isEmpty else {
-            return deploymentConfigured ? .shadow : .off
+            return deploymentConfigured ? .active : .off
         }
         switch raw {
         case "off", "0", "false", "no", "disabled", "none":
             return .off
-        case "shadow", "observe", "dry_run", "dryrun":
-            return .shadow
         case "active", "1", "true", "yes", "on", "enabled":
             return .active
         default:
-            return deploymentConfigured ? .shadow : .off
+            return .off
         }
     }
 }
@@ -814,7 +811,6 @@ public struct EnvConfig: Sendable {
 
     public enum DecisionBackend: String, Sendable {
         case cloud, local, invalid
-        case gemmaShadow = "gemma_shadow"
     }
 
     public var decisionBackend: DecisionBackend {
@@ -824,8 +820,8 @@ public struct EnvConfig: Sendable {
     }
 
     public var decisionLocalURL: URL? {
-        let raw = self["SKYDIVE_DECISION_LOCAL_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? "http://127.0.0.1:8088"
+        let trimmed = self["SKYDIVE_DECISION_LOCAL_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = (trimmed?.isEmpty == false) ? trimmed! : "http://127.0.0.1:8088"
         guard var parts = URLComponents(string: raw),
               parts.scheme?.lowercased() == "http",
               let host = parts.percentEncodedHost?.lowercased(),
@@ -838,17 +834,17 @@ public struct EnvConfig: Sendable {
         return parts.url
     }
 
-    /// Gemma can be disabled, but never promoted to active.
+    /// Effective Layer-1 voice decision mode (`off` | `active`).
+    /// Defaults to `active` for `local` (Gemma 4 E2B) or a configured `cloud` deployment, and `off` otherwise.
     public var cloudDecisionMode: CloudDecisionMode {
         let deploymentConfigured = (self["SKYDIVE_DECISION_DEPLOYMENT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .isEmpty == false)
         let backend = decisionBackend
-        let mode = CloudDecisionMode.parse(
+        return CloudDecisionMode.parse(
             self["SKYDIVE_CLOUD_DECISION_MODE"],
-            deploymentConfigured: backend == .local || backend == .gemmaShadow || deploymentConfigured
+            deploymentConfigured: backend == .local || (backend == .cloud && deploymentConfigured)
         )
-        return backend == .gemmaShadow && mode == .active ? .shadow : mode
     }
 
     /// Optional explicit Foundry endpoint override (`SKYDIVE_DECISION_ENDPOINT`). When unset, derived from

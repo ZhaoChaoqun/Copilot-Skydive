@@ -561,7 +561,8 @@ public enum EarlyTurnFinalClassification: Equatable, Sendable {
             break
         }
 
-        // 3. A discrete correction has no calibrated probability.
+        // 3. Local Gemma correction uses `gemmaCancelThreshold` (already evaluated by the sidecar);
+        //    cloud correction uses `minCancelScoreForCorrection`.
         if localCorrection {
             return .contradictionOrCancel(reason: "local_cancel_or_correction", isPureCancel: false)
         }
@@ -644,13 +645,12 @@ public struct CloudDecisionSnapshot: Sendable, Equatable {
 
 public enum CloudDecisionOutcome: String, Sendable, Equatable {
     case dispatchEarly = "dispatch_early"
-    case shadowWouldDispatch = "shadow_would_dispatch"
     case cancelOrCorrection = "cancel_or_correction"
     case hold = "hold"
     case abstain = "abstain"
 }
 
-/// Layer-1 verdict. Apple Foundation Models supplies discrete labels without scores.
+/// Layer-1 voice decision verdict from the `cloud` (`Microsoft-Decision-1.1`) or `local` (Gemma 4 E2B) sidecar.
 public struct CloudDecisionResult: Sendable, Equatable {
     public let backend: EnvConfig.DecisionBackend
     public let evaluationSequence: UInt64
@@ -683,9 +683,9 @@ public struct CloudDecisionResult: Sendable, Equatable {
             "outcome": outcome.rawValue,
             "would_dispatch": wouldDispatch,
         ]
-        // Keep the full calibrated distribution for offline Gemma threshold sweeps.
+        // Keep the full calibrated distribution for offline local Gemma threshold sweeps.
         func loggedScore(_ score: Double) -> Double {
-            backend == .gemmaShadow ? score : (score * 10000.0).rounded() / 10000.0
+            backend == .local ? score : (score * 10000.0).rounded() / 10000.0
         }
         if let canStartNow { fields["can_start_now"] = loggedScore(canStartNow) }
         if let isCancelOrCorrection { fields["is_cancel_or_correction"] = loggedScore(isCancelOrCorrection) }
@@ -796,7 +796,7 @@ public actor CloudDecisionSidecarClient {
     public let mode: CloudDecisionMode
     public let deployment: String
     private let backend: EnvConfig.DecisionBackend
-    private let localModel: any LocalDecisionPredicting
+    private let localModel: (any LocalDecisionPredicting)?
     private let localHardTimeoutSeconds: TimeInterval
     private var localFlight: (token: UUID, chainID: String, task: Task<Void, Never>)?
     public let minElapsedMs: Double
@@ -852,10 +852,10 @@ public actor CloudDecisionSidecarClient {
     ) {
         self.mode = config.cloudDecisionMode
         self.backend = config.decisionBackend
-        if config.decisionBackend == .gemmaShadow {
+        if config.decisionBackend == .local {
             self.localModel = localModel ?? LlamaGemmaDecisionSidecar(config: config, protocolClasses: protocolClasses)
         } else {
-            self.localModel = localModel ?? makeLocalDecisionSidecar()
+            self.localModel = nil
         }
         self.localHardTimeoutSeconds = localHardTimeoutSeconds
         self.deployment = config.decisionDeployment
@@ -979,9 +979,9 @@ public actor CloudDecisionSidecarClient {
         guard mode != .off else { return }
         switch backend {
         case .invalid: return
-        case .local, .gemmaShadow:
+        case .local:
             guard localFlight == nil else { return }
-            await localModel.warmUp()
+            await localModel?.warmUp()
             return
         case .cloud: break
         }
@@ -1337,7 +1337,7 @@ public actor CloudDecisionSidecarClient {
     }
 
     private func classifyLocally(_ snapshot: CloudDecisionSnapshot, token: UUID) async -> LocalDecision? {
-        let model = localModel
+        guard let model = localModel else { return .abstain("invalid_backend") }
         let startedAt = DispatchTime.now()
         let hardDeadline = startedAt + localHardTimeoutSeconds
         return await withCheckedContinuation { continuation in
@@ -1436,7 +1436,7 @@ public actor CloudDecisionSidecarClient {
         case .invalid:
             releasePhysicalSlot()
             return abstain("invalid_backend")
-        case .local, .gemmaShadow:
+        case .local:
             lastRequestStartedAtByChain[chainID] = startedAt
             lastScoredTextByChain[chainID] = snapshot.combinedText
             let verdict = await classifyLocally(snapshot, token: flightToken)
@@ -1448,16 +1448,19 @@ public actor CloudDecisionSidecarClient {
                   (chainGenerationByChain[chainID] ?? 0) == requestChainGen else {
                 return abstain("chain_cancelled")
             }
-            if case .abstain(let reason) = verdict { return abstain(reason) }
-            let latency = max(0, (monotonicNowProvider() - startedAt) * 1000)
-            if case .gemmaScores(let start, let cancel) = verdict {
-                guard backend == .gemmaShadow else { return abstain("unexpected_gemma_scores") }
+            switch verdict {
+            case .abstain(let reason):
+                return abstain(reason)
+            case .scores(let start, let cancel):
+                let latency = max(0, (monotonicNowProvider() - startedAt) * 1000)
                 let correction = cancel >= Self.gemmaCancelThreshold
-                return finish(wouldDispatch: !correction && start >= gemmaThreshold,
-                              correction: correction, latencyMs: latency, scores: (start, cancel))
+                return finish(
+                    wouldDispatch: !correction && start >= gemmaThreshold,
+                    correction: correction,
+                    latencyMs: latency,
+                    scores: (start, cancel)
+                )
             }
-            return finish(wouldDispatch: verdict == .start, correction: verdict == .correction,
-                          latencyMs: latency)
         case .cloud: break
         }
 
@@ -1558,7 +1561,7 @@ public actor CloudDecisionSidecarClient {
             // P1 #1: If a newer partial revised earlier words while this request was in flight
             // (e.g. `"Search Alice"` -> `"Search Bob"`), discard this stale positive verdict WITHOUT
             // marking `dispatchedChains` or dropping `pendingSnapshot` so the revised partial is scored!
-            if wouldDispatch && mode == .active,
+            if wouldDispatch,
                let latestText = latestSubmittedTextByChain[chainID],
                !Self.isConsistentPrefix(evaluatedText: snapshot.combinedText, currentText: latestText) {
                 return abstain(
@@ -1574,13 +1577,9 @@ public actor CloudDecisionSidecarClient {
             if correction {
                 outcome = .cancelOrCorrection
             } else if wouldDispatch {
-                if mode == .active {
-                    outcome = .dispatchEarly
-                    dispatchedChains.insert(chainID)
-                    if pendingFollowUp?.snapshot.speechChainID == chainID { pendingFollowUp = nil }
-                } else {
-                    outcome = .shadowWouldDispatch
-                }
+                outcome = .dispatchEarly
+                dispatchedChains.insert(chainID)
+                if pendingFollowUp?.snapshot.speechChainID == chainID { pendingFollowUp = nil }
             } else {
                 outcome = .hold
             }
