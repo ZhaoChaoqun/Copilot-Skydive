@@ -938,13 +938,37 @@ final class CloudDecisionSidecarTests: XCTestCase {
         }
         XCTAssertTrue(delivered)
         let ticks = try readTelemetryRecords(at: url).filter { $0["name"] as? String == "voice.cloud_decision_tick" }
-        XCTAssertEqual(ticks.compactMap { $0["outcome"] as? String }, ["dispatch_early", "cancel_or_correction"])
+        XCTAssertEqual(ticks.compactMap { $0["outcome"] as? String }, ["cancel_or_correction", "dispatch_early"])
         let requested = await waitUntil { await recorder.requestCount() == 1 }
         XCTAssertTrue(requested)
         let earlyText = try await recorder.userMessageText(at: 0)
         XCTAssertTrue(earlyText.contains(revised))
         let first = await recorder.handle(at: 0)
         let stream = try XCTUnwrap(first)
+
+        // Preserve defensive coverage of the `result.elapsedMs > early.decisionElapsedMs` guard:
+        // even if an older correction verdict (`elapsedMs = 1300 < 1750`) arrives after `dispatch_early`,
+        // it must never undo the newer early dispatch on an identical Final.
+        if let chainID = session.speechChainTracker.activeChain?.chainID {
+            let lateOlderCorrection = CloudDecisionResult(
+                backend: backend,
+                evaluationSequence: 1,
+                speechChainID: chainID,
+                evaluatedText: "Search Alice",
+                mode: .active,
+                outcome: .cancelOrCorrection,
+                canStartNow: backend == .cloud ? 0.9965 : nil,
+                isCancelOrCorrection: backend == .cloud ? 0.99 : nil,
+                wouldDispatch: false,
+                elapsedMs: 1300,
+                deltaChars: 12,
+                latencyMs: 10,
+                networkProtocol: nil,
+                connectionReused: nil,
+                abstainReason: nil
+            )
+            session.deliverCloudDecisionForTesting(lateOlderCorrection)
+        }
 
         session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: uid)
         session.dispatchEventForTesting(.userTranscript(revised, isFinal: true), telemetryUtteranceID: uid)
@@ -3625,7 +3649,40 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let b3Done = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
         XCTAssertTrue(b3Done)
 
-        // --- Part B: Branch 1 (`branch1_completed_continue`) preserves unrelated prior unacted fragment & syncs flag ---
+        // Completion boundary verification: completing the Branch-3 replanned turn MUST NOT wipe
+        // the unrelated prior unacted fragment or desync `hasDeferredPreemptedVoiceFragments`!
+        XCTAssertEqual(
+            session.unactedVoiceBuffer.entries.map(\.text),
+            ["Prior unfinished draft"],
+            "Unrelated prior unacted fragment must survive AFTER Branch-3 replan turn completes"
+        )
+        XCTAssertEqual(session.unactedVoiceBuffer.retainedUtteranceIDs, ["u_prior_b3"])
+        XCTAssertTrue(
+            session.hasDeferredPreemptedVoiceFragmentsForTesting,
+            "hasDeferredPreemptedVoiceFragments must stay true after Branch-3 replan completes while unrelated fragment remains"
+        )
+
+        // A subsequent ordinary voice turn within TTL consumes the surviving prior fragment cleanly,
+        // and completing THAT normal turn clears the buffer and flag.
+        clock.advance(ms: 1_000)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_consume_b3_prior")
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_consume_b3_prior")
+        session.dispatchEventForTesting(.userTranscript("Finish draft", isFinal: true), telemetryUtteranceID: "u_consume_b3_prior")
+        let reqConsumeSent = await waitUntil { await responsesRecorder.requestCount() == 3 }
+        XCTAssertTrue(reqConsumeSent)
+        let reqConsumeText = try await responsesRecorder.userMessageText(at: 2)
+        XCTAssertTrue(reqConsumeText.contains("[Earlier unexecuted voice]: Prior unfinished draft\n[Latest voice]: Finish draft"))
+        let rawHConsume = await responsesRecorder.handle(at: 2)
+        let hConsume = try XCTUnwrap(rawHConsume)
+        await hConsume.yieldSSE(sseCompletedPayload(responseID: "resp_158_b3_consumed", deltas: ["stop\n"]))
+        await hConsume.finish()
+        let consumeDone = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+        XCTAssertTrue(consumeDone)
+        XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
+        XCTAssertFalse(session.hasDeferredPreemptedVoiceFragmentsForTesting)
+
+        // --- Part B: Branch 1 (`branch1_completed_continue`) preserves unrelated prior unacted fragment across completion ---
         clock.advance(ms: 2_000)
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_prior_b1")
         clock.advance(ms: 300)
@@ -3641,14 +3698,14 @@ final class CloudDecisionSidecarTests: XCTestCase {
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_early_b1")
         clock.advance(ms: 1_300)
         session.dispatchEventForTesting(.userTranscript("Open Notes then", isFinal: false), telemetryUtteranceID: "u_early_b1")
-        let req3Sent = await waitUntil { await responsesRecorder.requestCount() == 3 }
-        XCTAssertTrue(req3Sent)
+        let req4Sent = await waitUntil { await responsesRecorder.requestCount() == 4 }
+        XCTAssertTrue(req4Sent)
 
         // Complete early turn BEFORE Final arrives -> Branch 1 path.
-        let rawH3 = await responsesRecorder.handle(at: 2)
-        let h3 = try XCTUnwrap(rawH3)
-        await h3.yieldSSE(sseCompletedPayload(responseID: "resp_158_b1_early", deltas: ["stop\n"]))
-        await h3.finish()
+        let rawH4 = await responsesRecorder.handle(at: 3)
+        let h4 = try XCTUnwrap(rawH4)
+        await h4.yieldSSE(sseCompletedPayload(responseID: "resp_158_b1_early", deltas: ["stop\n"]))
+        await h4.finish()
         let earlyCompleted = await waitUntil { !session.isEarlyPlannerTurnRunningForTesting && session.hasActiveEarlyPlannerTurnForTesting }
         XCTAssertTrue(earlyCompleted)
         XCTAssertEqual(session.unactedVoiceBuffer.retainedUtteranceIDs, ["u_prior_b1"])
@@ -3658,13 +3715,13 @@ final class CloudDecisionSidecarTests: XCTestCase {
         clock.advance(ms: 200)
         session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_early_b1")
         session.dispatchEventForTesting(.userTranscript("Open Notes then write summary", isFinal: true), telemetryUtteranceID: "u_early_b1")
-        let req4Sent = await waitUntil { await responsesRecorder.requestCount() == 4 }
-        XCTAssertTrue(req4Sent)
+        let req5Sent = await waitUntil { await responsesRecorder.requestCount() == 5 }
+        XCTAssertTrue(req5Sent)
 
-        let req4Obj = try await responsesRecorder.decodedBody(at: 3)
-        let req4Text = try await responsesRecorder.userMessageText(at: 3)
-        XCTAssertEqual(req4Obj["previous_response_id"] as? String, "resp_158_b1_early")
-        XCTAssertTrue(req4Text.contains("Open Notes then write summary"))
+        let req5Obj = try await responsesRecorder.decodedBody(at: 4)
+        let req5Text = try await responsesRecorder.userMessageText(at: 4)
+        XCTAssertEqual(req5Obj["previous_response_id"] as? String, "resp_158_b1_early")
+        XCTAssertTrue(req5Text.contains("Open Notes then write summary"))
         XCTAssertEqual(
             session.unactedVoiceBuffer.entries.map(\.text),
             ["Prior calendar note"],
@@ -3676,15 +3733,26 @@ final class CloudDecisionSidecarTests: XCTestCase {
             "Branch 1 must keep hasDeferredPreemptedVoiceFragments synced to !unactedVoiceBuffer.isEmpty"
         )
 
-        let rawH4 = await responsesRecorder.handle(at: 3)
-        let h4 = try XCTUnwrap(rawH4)
-        await h4.yieldSSE(sseCompletedPayload(responseID: "resp_158_b1_cont", deltas: ["stop\n"]))
-        await h4.finish()
+        let rawH5 = await responsesRecorder.handle(at: 4)
+        let h5 = try XCTUnwrap(rawH5)
+        await h5.yieldSSE(sseCompletedPayload(responseID: "resp_158_b1_cont", deltas: ["stop\n"]))
+        await h5.finish()
         let b1Done = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
         XCTAssertTrue(b1Done)
 
+        // Completion boundary verification for Branch 1 as well: unrelated prior fragment survives completion!
+        XCTAssertEqual(
+            session.unactedVoiceBuffer.entries.map(\.text),
+            ["Prior calendar note"],
+            "Unrelated prior unacted fragment must survive AFTER Branch-1 continuation turn completes"
+        )
+        XCTAssertEqual(session.unactedVoiceBuffer.retainedUtteranceIDs, ["u_prior_b1"])
+        XCTAssertTrue(session.hasDeferredPreemptedVoiceFragmentsForTesting)
+
+        // Expire `u_prior_b1` past 15s inactivity before Part C negative control.
+        clock.advance(ms: 16_000)
+
         // --- Part C: Negative control — chain with ONLY its own deferred fragment clears buffer & flag to false ---
-        clock.advance(ms: 2_000)
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_own_1")
         clock.advance(ms: 400)
         session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_own_1")
@@ -3694,16 +3762,25 @@ final class CloudDecisionSidecarTests: XCTestCase {
         session.dispatchEventForTesting(.userTranscript("Open Mail", isFinal: true), telemetryUtteranceID: "u_own_1")
         clock.advance(ms: 500)
         session.dispatchEventForTesting(.userTranscript("Search Alice", isFinal: false), telemetryUtteranceID: "u_own_2")
-        let req5Sent = await waitUntil { await responsesRecorder.requestCount() == 5 }
-        XCTAssertTrue(req5Sent)
+        let req6Sent = await waitUntil { await responsesRecorder.requestCount() == 6 }
+        XCTAssertTrue(req6Sent)
 
         clock.advance(ms: 200)
         session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_own_2")
         session.dispatchEventForTesting(.userTranscript("Search Bob", isFinal: true), telemetryUtteranceID: "u_own_2")
-        let req6Sent = await waitUntil { await responsesRecorder.requestCount() == 6 }
-        XCTAssertTrue(req6Sent)
+        let req7Sent = await waitUntil { await responsesRecorder.requestCount() == 7 }
+        XCTAssertTrue(req7Sent)
 
         XCTAssertTrue(session.unactedVoiceBuffer.isEmpty, "Superseded chain's own deferred fragments must be removed")
         XCTAssertFalse(session.hasDeferredPreemptedVoiceFragmentsForTesting, "hasDeferredPreemptedVoiceFragments must be false when buffer is empty")
+
+        let rawH7 = await responsesRecorder.handle(at: 6)
+        let h7 = try XCTUnwrap(rawH7)
+        await h7.yieldSSE(sseCompletedPayload(responseID: "resp_158_own_done", deltas: ["stop\n"]))
+        await h7.finish()
+        let ownDone = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+        XCTAssertTrue(ownDone)
+        XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
+        XCTAssertFalse(session.hasDeferredPreemptedVoiceFragmentsForTesting)
     }
 }

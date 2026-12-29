@@ -548,6 +548,10 @@ public final class DesktopSession {
     internal var yieldingToSteering: Bool { !steeringInbox.pending.isEmpty }
     private var activeTurnRawVoicePrompt: String?
     private var activeTurnStartedAt: CFAbsoluteTime?
+    /// Non-nil when the active turn intentionally preserved unrelated prior `unactedVoiceBuffer`
+    /// fragments (early-planner partial or `supersedingEarlyTurn` handoff), so normal completion
+    /// removes ONLY the utterance IDs owned/consumed by this turn instead of wiping the buffer.
+    private var activeTurnScopedUnactedUtteranceIDs: Set<String>? = nil
     internal var pendingDisplayNotices: [String] = []
     internal var pendingMemoryUpdateNotices: [String] = []
     internal var pendingUserClearedAnnotationsNotice: String? = nil
@@ -822,6 +826,7 @@ public final class DesktopSession {
     internal var isEarlyPlannerTurnRunningForTesting: Bool { activeEarlyPlannerTurn?.isRunning == true }
     internal func awaitCloudDecisionEvaluationForTesting() async {
         await cloudDecisionEvalTask?.value
+        drainEnqueuedCloudDecisionResults()
     }
     internal func deliverCloudDecisionForTesting(_ result: CloudDecisionResult) {
         handleCloudDecisionResult(result, expectedEpoch: turnEpoch)
@@ -3059,6 +3064,7 @@ public final class DesktopSession {
         clearSpeechStartPTTBindings()
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
+        activeTurnScopedUnactedUtteranceIDs = nil
         clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: !hasActiveTurn)
         if hasActiveTurn {
             recordActiveTurnTrajectoryIfNonEmpty(interrupted: true)
@@ -3178,6 +3184,7 @@ public final class DesktopSession {
         clearDeferredPreemptedVoiceState(clearBuffer: true)
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
+        activeTurnScopedUnactedUtteranceIDs = nil
         activeTurnAppliedAnyVFSPatch = false
         checkedTransitions.removeAll()
         stopErrorSelfHealUsedInTurn = false
@@ -3326,6 +3333,12 @@ public final class DesktopSession {
             if let uid = utteranceID, !uid.isEmpty, !turnUtteranceIDs.contains(uid) {
                 turnUtteranceIDs.append(uid)
             }
+            var earlyScoped = Set(turnUtteranceIDs)
+            if let activeChain = speechChainTracker.activeChain,
+               activeChain.chainID == earlyDecision?.speechChainID {
+                for entry in activeChain.deferredEntries { earlyScoped.insert(entry.utteranceID) }
+            }
+            activeTurnScopedUnactedUtteranceIDs = earlyScoped
             activeTurnRawVoicePrompt = trimmed
             activeTurnRawVoiceUtteranceID = (utteranceID?.isEmpty == false) ? utteranceID : nil
         } else if source == "voice" && supersedingEarlyTurn {
@@ -3348,11 +3361,13 @@ public final class DesktopSession {
             removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs: supersededUIDs)
             pruneUnactedVoiceBuffer(now: now)
             hasDeferredPreemptedVoiceFragments = !unactedVoiceBuffer.isEmpty
+            activeTurnScopedUnactedUtteranceIDs = supersededUIDs
             effectivePrompt = trimmed
             turnUtteranceIDs = ids
             activeTurnRawVoicePrompt = trimmed
             activeTurnRawVoiceUtteranceID = (utteranceID?.isEmpty == false) ? utteranceID : nil
         } else if source == "voice" {
+            activeTurnScopedUnactedUtteranceIDs = nil
             if ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(trimmed) {
                 let discardedBuffered = unactedVoiceBuffer.clearAndCount()
                 let totalDiscarded = discardedBuffered + (previousWasUnactedVoiceTurn ? 1 : 0)
@@ -3392,6 +3407,7 @@ public final class DesktopSession {
             unactedVoiceBuffer.clear()
             activeEarlyPlannerTurn = nil
             pendingEarlyPartialHeaderNotice = nil
+            activeTurnScopedUnactedUtteranceIDs = nil
             activeTurnRawVoicePrompt = nil
             activeTurnRawVoiceUtteranceID = nil
             effectivePrompt = trimmed
@@ -3582,6 +3598,7 @@ public final class DesktopSession {
         clearDeferredPreemptedVoiceState(clearBuffer: true)
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
+        activeTurnScopedUnactedUtteranceIDs = nil
         cancelSpeechStoppedWatchdog()
         awaitingVoiceUtteranceFinal = false
         voiceUtteranceActive = false
@@ -5613,6 +5630,7 @@ public final class DesktopSession {
                     )
                 }
             )
+            self.drainEnqueuedCloudDecisionResults()
         }
     }
 
@@ -5737,6 +5755,7 @@ public final class DesktopSession {
                         )
                     }
                 )
+                self.drainEnqueuedCloudDecisionResults()
             }
             return
         }
@@ -7271,6 +7290,7 @@ public final class DesktopSession {
         let effectivePrompt = resolved.fragments.promptWithRetainedFragments(latestVoice: finalPrompt)
         let spokenFinal = AzureTranscriptionClient.joinContinuationSegments(resolved.fragments.entries.map(\.text) + [finalPrompt])
         clearDeferredPreemptedVoiceState(clearBuffer: true)
+        activeTurnScopedUnactedUtteranceIDs = nil
         if isAdditive {
             pendingAdditiveContinuation = AdditiveContinuation(
                 turnEpoch: epoch,
@@ -10521,6 +10541,11 @@ public final class DesktopSession {
             activeTurnUserPrompt = earlyCont.prompt
             activeTurnRawVoicePrompt = earlyCont.finalText
             activeTurnRawVoiceUtteranceID = earlyCont.utteranceID
+            if var scoped = activeTurnScopedUnactedUtteranceIDs {
+                for uid in earlyCont.utteranceIDs where !uid.isEmpty { scoped.insert(uid) }
+                if let uid = earlyCont.utteranceID, !uid.isEmpty { scoped.insert(uid) }
+                activeTurnScopedUnactedUtteranceIDs = scoped
+            }
             activeTurnVisualProgress = VisualProgress(request: earlyCont.finalText)
             currentTurnInputSource = "voice"
             state.liveTranscript = earlyCont.finalText
@@ -10743,10 +10768,15 @@ public final class DesktopSession {
         activeTurnRawVoiceUtteranceID = nil
         telemetry.clearActiveLLMRound()
         activeResponseGeneration = realtime.reserveResponseGeneration()
+        let scopedUnactedUIDs = activeTurnScopedUnactedUtteranceIDs
+        activeTurnScopedUnactedUtteranceIDs = nil
         if let early = activeEarlyPlannerTurn, early.turnEpoch == epoch {
-            var earlyUIDs = Set(early.utteranceIDs)
+            var earlyUIDs = scopedUnactedUIDs ?? Set<String>()
+            for uid in early.utteranceIDs where !uid.isEmpty { earlyUIDs.insert(uid) }
             for entry in early.committedDeferredEntries { earlyUIDs.insert(entry.utteranceID) }
             removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs: earlyUIDs)
+        } else if let scopedUnactedUIDs {
+            removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs: scopedUnactedUIDs)
         } else {
             unactedVoiceBuffer.clear()
             hasDeferredPreemptedVoiceFragments = false
@@ -10953,6 +10983,7 @@ public final class DesktopSession {
         clearDeferredPreemptedVoiceState(clearBuffer: true)
         activeTurnRawVoicePrompt = nil
         activeTurnStartedAt = nil
+        activeTurnScopedUnactedUtteranceIDs = nil
         activeTurnAppliedAnyVFSPatch = false
         checkedTransitions.removeAll()
         stopErrorSelfHealUsedInTurn = false

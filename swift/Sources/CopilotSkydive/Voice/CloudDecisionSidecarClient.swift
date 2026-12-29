@@ -1135,8 +1135,25 @@ public actor CloudDecisionSidecarClient {
     /// - Never throws; network errors, redirects, malformed JSON, and logical timeouts yield `.abstain`.
     public func evaluate(
         snapshot: CloudDecisionSnapshot,
-        onResult: (@Sendable (CloudDecisionResult) -> Void)? = nil,
         onFollowUpResult: (@Sendable (CloudDecisionResult) -> Void)? = nil
+    ) async -> CloudDecisionResult? {
+        await evaluateInternal(snapshot: snapshot, onResult: nil, onFollowUpResult: onFollowUpResult)
+    }
+
+    /// Evaluates `snapshot` and invokes `onResult` for BOTH the primary verdict (strictly before any
+    /// queued follow-up drains) and any queued follow-up verdicts in monotonic evaluation order.
+    @discardableResult
+    public func evaluate(
+        snapshot: CloudDecisionSnapshot,
+        onResult: @escaping @Sendable (CloudDecisionResult) -> Void
+    ) async -> CloudDecisionResult? {
+        await evaluateInternal(snapshot: snapshot, onResult: onResult, onFollowUpResult: nil)
+    }
+
+    private func evaluateInternal(
+        snapshot: CloudDecisionSnapshot,
+        onResult: (@Sendable (CloudDecisionResult) -> Void)?,
+        onFollowUpResult: (@Sendable (CloudDecisionResult) -> Void)?
     ) async -> CloudDecisionResult? {
         guard mode != .off else { return nil }
         let chainID = snapshot.speechChainID
@@ -1344,6 +1361,13 @@ public actor CloudDecisionSidecarClient {
     private func finishLocalFlight(token: UUID) async {
         guard localFlight?.token == token else { return }
         localFlight = nil
+        if awaitingResultDeliveryToken == token {
+            if physicalFlightToken == token {
+                physicalInFlight = false
+                physicalFlightToken = nil
+            }
+            return
+        }
         if physicalFlightToken == nil {
             await drainPendingSnapshots()
         } else {
