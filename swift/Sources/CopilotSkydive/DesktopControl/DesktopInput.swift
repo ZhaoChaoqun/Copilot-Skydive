@@ -228,8 +228,10 @@ public enum DesktopInput {
         /// after `clearContents()`, implementations must restore `fallbackSnapshot` immediately before returning.
         public var writePlainText: @Sendable (String, ClipboardSnapshot) -> ClipboardWriteResult
         public var changeCount: @Sendable () -> Int
-        /// Restores `snapshot` onto the pasteboard. Returns `true` when restoration succeeded.
-        public var restore: @Sendable (ClipboardSnapshot) -> Bool
+        /// Atomically verifies `currentChangeCount == expectedChangeCount` and restores `snapshot`
+        /// in a single main-thread critical section. Returns `true` if restored or intentionally
+        /// skipped due to a concurrent user copy, and `false` only if restoration itself failed.
+        public var restoreIfUnchanged: @Sendable (ClipboardSnapshot, Int) -> Bool
         /// Optional override for the post-`Cmd+V` commit wait (µs). When `nil`, live execution uses `usleep`.
         public var waitAfterPaste: (@Sendable (UInt32) -> Void)?
 
@@ -237,13 +239,13 @@ public enum DesktopInput {
             snapshot: @escaping @Sendable () -> ClipboardSnapshot,
             writePlainText: @escaping @Sendable (String, ClipboardSnapshot) -> ClipboardWriteResult,
             changeCount: @escaping @Sendable () -> Int,
-            restore: @escaping @Sendable (ClipboardSnapshot) -> Bool,
+            restoreIfUnchanged: @escaping @Sendable (ClipboardSnapshot, Int) -> Bool,
             waitAfterPaste: (@Sendable (UInt32) -> Void)? = nil
         ) {
             self.snapshot = snapshot
             self.writePlainText = writePlainText
             self.changeCount = changeCount
-            self.restore = restore
+            self.restoreIfUnchanged = restoreIfUnchanged
             self.waitAfterPaste = waitAfterPaste
         }
 
@@ -253,7 +255,7 @@ public enum DesktopInput {
             snapshot: { ClipboardSnapshot(changeCount: 0, items: []) },
             writePlainText: { _, snapshot in .written(changeCount: snapshot.changeCount) },
             changeCount: { 0 },
-            restore: { _ in true },
+            restoreIfUnchanged: { _, _ in true },
             waitAfterPaste: { _ in }
         )
 
@@ -277,16 +279,19 @@ public enum DesktopInput {
             let restoreOnMain: @Sendable (NSPasteboard, ClipboardSnapshot) -> Bool = { pb, snapshot in
                 _ = pb.clearContents()
                 guard !snapshot.items.isEmpty else { return true }
+                var allSetDataSucceeded = true
                 let pbItems: [NSPasteboardItem] = snapshot.items.compactMap { savedItem in
                     guard !savedItem.entries.isEmpty else { return nil }
                     let pbItem = NSPasteboardItem()
                     for entry in savedItem.entries {
-                        _ = pbItem.setData(entry.data, forType: NSPasteboard.PasteboardType(entry.typeRawValue))
+                        if !pbItem.setData(entry.data, forType: NSPasteboard.PasteboardType(entry.typeRawValue)) {
+                            allSetDataSucceeded = false
+                        }
                     }
                     return pbItem
                 }
-                guard !pbItems.isEmpty else { return true }
-                return pb.writeObjects(pbItems)
+                guard !pbItems.isEmpty else { return allSetDataSucceeded }
+                return pb.writeObjects(pbItems) && allSetDataSucceeded
             }
             return ClipboardBackend(
                 snapshot: {
@@ -337,10 +342,12 @@ public enum DesktopInput {
                         return resolvePasteboard().changeCount
                     }
                 },
-                restore: { snapshot in
+                restoreIfUnchanged: { snapshot, expectedChangeCount in
                     VirtualInput.runOnMainSync {
-                        onMainThreadOperation?("restore", Thread.isMainThread)
-                        return restoreOnMain(resolvePasteboard(), snapshot)
+                        onMainThreadOperation?("restoreIfUnchanged", Thread.isMainThread)
+                        let pb = resolvePasteboard()
+                        guard pb.changeCount == expectedChangeCount else { return true }
+                        return restoreOnMain(pb, snapshot)
                     }
                 }
             )
@@ -1401,10 +1408,8 @@ public final class CommandExecutor: @unchecked Sendable {
                                             usleep(DesktopInput.clipboardPasteCommitDelayUs)
                                         }
                                     }
-                                    if clipboard.changeCount() == writtenChangeCount {
-                                        if !clipboard.restore(savedClipboard) {
-                                            clipboardRestoreFailed = true
-                                        }
+                                    if !clipboard.restoreIfUnchanged(savedClipboard, writtenChangeCount) {
+                                        clipboardRestoreFailed = true
                                     }
                                 }
 
