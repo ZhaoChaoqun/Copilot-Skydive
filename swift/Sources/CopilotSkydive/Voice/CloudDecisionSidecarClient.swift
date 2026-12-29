@@ -613,6 +613,75 @@ public enum EarlyTurnFinalClassification: Equatable, Sendable {
         )
         return .contradictionOrCancel(reason: mismatchKind.rawValue, isPureCancel: false)
     }
+
+    /// Returns `true` only when `self` fell through to the non-cancel structural mismatch fallback
+    /// (never for explicit cancel, `classifyBrakeIntent`, `localCorrection`, `lastCloudCancelScore`,
+    /// or `tail_negation`), excluding strict literal-revision cases (`case_only`, `internal_punctuation`,
+    /// and mid-token ASCII `tail_append` extensions).
+    public func isSemanticRescueEligible(dispatchedPartial: String, fullFinal: String) -> Bool {
+        guard case .contradictionOrCancel(let reason, let isPureCancel) = self,
+              !isPureCancel,
+              let kind = PartialASRStrictDiffKind(rawValue: reason) else {
+            return false
+        }
+        let trimmedPartial = dispatchedPartial.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedFinal = fullFinal.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPartial.isEmpty, !trimmedFinal.isEmpty else { return false }
+
+        switch kind {
+        case .lexicalRewrite, .trailingPunctuation, .internalWhitespace, .tailDelete:
+            return true
+        case .tailAppend:
+            let pLower = PartialASRShadowEvaluator.strictPromotionKey(trimmedPartial).lowercased()
+            let fLower = PartialASRShadowEvaluator.strictPromotionKey(trimmedFinal).lowercased()
+            if CloudDecisionSidecarClient.hasBoundaryAlignedPrefix(fLower, prefix: pLower) {
+                return true
+            }
+            let clauseSeparators = CharacterSet.whitespacesAndNewlines
+                .union(CharacterSet(charactersIn: "，。；：、！？"))
+            let strip: (String) -> String = { text in
+                String(String.UnicodeScalarView(text.unicodeScalars.filter { !clauseSeparators.contains($0) }))
+            }
+            return CloudDecisionSidecarClient.hasBoundaryAlignedPrefix(strip(fLower), prefix: strip(pLower))
+        case .caseOnly, .internalPunctuation, .identical, .outerWhitespace:
+            return false
+        }
+    }
+}
+
+public struct SemanticHandoffVerificationResult: Sendable, Equatable {
+    public let verdict: LocalHandoffVerdict
+    public let latencyMs: Double
+
+    public init(verdict: LocalHandoffVerdict, latencyMs: Double) {
+        self.verdict = verdict
+        self.latencyMs = latencyMs
+    }
+
+    public var isCompatible: Bool {
+        if case .compatible = verdict { return true }
+        return false
+    }
+
+    public var sameProbability: Double? {
+        switch verdict {
+        case .compatible(let prob), .incompatible(let prob):
+            return prob
+        case .abstain:
+            return nil
+        }
+    }
+
+    public var outcomeLabel: String {
+        switch verdict {
+        case .compatible:
+            return "compatible"
+        case .incompatible:
+            return "incompatible"
+        case .abstain(let reason):
+            return "abstain_\(reason)"
+        }
+    }
 }
 
 // MARK: - CloudDecisionSidecarClient (Azure Microsoft-Decision-1.1 ~2.5 Hz Sidecar)
@@ -766,6 +835,7 @@ private final class DecisionOnceContinuationBox<T: Sendable>: @unchecked Sendabl
 public actor CloudDecisionSidecarClient {
     public static let decisionPath = "/providers/microsoft/v1/systemone"
     public static let hardRequestTimeoutSeconds: TimeInterval = 3.0
+    public static let handoffRequestTimeoutSeconds: TimeInterval = 0.35
     public static let keepaliveIdleSeconds: TimeInterval = 120.0
     public static let maxCancelScoreForDispatch: Double = 0.15
     public static let minCancelScoreForCorrection: Double = 0.85
@@ -798,7 +868,11 @@ public actor CloudDecisionSidecarClient {
     private let backend: EnvConfig.DecisionBackend
     private let localModel: (any LocalDecisionPredicting)?
     private let localHardTimeoutSeconds: TimeInterval
+    private let handoffTimeoutSeconds: TimeInterval
     private var localFlight: (token: UUID, chainID: String, task: Task<Void, Never>)?
+    public nonisolated var supportsSemanticHandoffVerification: Bool {
+        backend == .local && mode != .off && localModel != nil
+    }
     public let minElapsedMs: Double
     public let cadenceMs: Double
     public let threshold: Double
@@ -846,6 +920,7 @@ public actor CloudDecisionSidecarClient {
         auth: AuthProvider? = nil,
         localModel: (any LocalDecisionPredicting)? = nil,
         localHardTimeoutSeconds: TimeInterval = CloudDecisionSidecarClient.hardRequestTimeoutSeconds,
+        handoffTimeoutSeconds: TimeInterval = CloudDecisionSidecarClient.handoffRequestTimeoutSeconds,
         protocolClasses: [AnyClass]? = nil,
         headersProviderOverride: (@Sendable () async throws -> [String: String])? = nil,
         monotonicNowProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
@@ -853,11 +928,16 @@ public actor CloudDecisionSidecarClient {
         self.mode = config.cloudDecisionMode
         self.backend = config.decisionBackend
         if config.decisionBackend == .local {
-            self.localModel = localModel ?? LlamaGemmaDecisionSidecar(config: config, protocolClasses: protocolClasses)
+            self.localModel = localModel ?? LlamaGemmaDecisionSidecar(
+                config: config,
+                protocolClasses: protocolClasses,
+                handoffTimeoutSeconds: handoffTimeoutSeconds
+            )
         } else {
             self.localModel = nil
         }
         self.localHardTimeoutSeconds = localHardTimeoutSeconds
+        self.handoffTimeoutSeconds = handoffTimeoutSeconds
         self.deployment = config.decisionDeployment
         self.minElapsedMs = config.decisionMinElapsedMs
         self.cadenceMs = config.decisionCadenceMs
@@ -1334,6 +1414,92 @@ public actor CloudDecisionSidecarClient {
             }
         }
         return delta.deltaChars
+    }
+
+    /// Verifies whether `finalTranscript` is semantically compatible with the already-started
+    /// `dispatchedPartial` via the local Gemma sidecar, strictly bounded by `handoffTimeoutSeconds`
+    /// and failing closed (`.abstain`) on timeout, cancellation, non-local backend, or server errors.
+    public func verifyEarlyHandoffCompatibility(
+        dispatchedPartial: String,
+        finalTranscript: String,
+        chainID: String? = nil
+    ) async -> SemanticHandoffVerificationResult {
+        let startedAt = monotonicNowProvider()
+        if let chainID, !chainID.isEmpty {
+            endChain(chainID)
+        }
+        guard mode != .off, backend == .local, let model = localModel else {
+            let elapsed = max(0.0, (monotonicNowProvider() - startedAt) * 1000.0)
+            return SemanticHandoffVerificationResult(
+                verdict: .abstain("non_local_backend"),
+                latencyMs: elapsed
+            )
+        }
+        let timeoutSec = max(0.01, handoffTimeoutSeconds)
+        let deadline = DispatchTime.now() + timeoutSec
+        let stateLock = OSAllocatedUnfairLock<(
+            worker: Task<Void, Never>?,
+            box: DecisionOnceContinuationBox<LocalHandoffVerdict>?,
+            cancelled: Bool
+        )>(initialState: (nil, nil, false))
+        let verdict: LocalHandoffVerdict = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let box = DecisionOnceContinuationBox<LocalHandoffVerdict>(continuation)
+                let alreadyCancelled = stateLock.withLock { $0.cancelled }
+                if alreadyCancelled || Task.isCancelled {
+                    box.resumeOnce(with: .abstain("cancelled"))
+                    return
+                }
+                let worker = Task.detached(priority: .userInitiated) {
+                    let result = await model.verifyEarlyHandoffCompatibility(
+                        dispatchedPartial: dispatchedPartial,
+                        finalTranscript: finalTranscript
+                    )
+                    stateLock.withLock { state in
+                        if state.box === box {
+                            state.worker = nil
+                            state.box = nil
+                        }
+                    }
+                    box.resumeOnce(with: result)
+                }
+                let cancelNow = stateLock.withLock { state -> Bool in
+                    if state.cancelled { return true }
+                    state.worker = worker
+                    state.box = box
+                    return false
+                }
+                if cancelNow {
+                    worker.cancel()
+                    box.resumeOnce(with: .abstain("cancelled"))
+                    return
+                }
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: deadline) {
+                    let timedOutWorker = stateLock.withLock { state -> Task<Void, Never>? in
+                        guard state.box === box else { return nil }
+                        let active = state.worker
+                        state.worker = nil
+                        state.box = nil
+                        return active
+                    }
+                    if box.resumeOnce(with: .abstain("timeout")) {
+                        timedOutWorker?.cancel()
+                    }
+                }
+            }
+        } onCancel: {
+            let (worker, box) = stateLock.withLock { state -> (Task<Void, Never>?, DecisionOnceContinuationBox<LocalHandoffVerdict>?) in
+                state.cancelled = true
+                let pair = (state.worker, state.box)
+                state.worker = nil
+                state.box = nil
+                return pair
+            }
+            worker?.cancel()
+            box?.resumeOnce(with: .abstain("cancelled"))
+        }
+        let elapsed = max(0.0, (monotonicNowProvider() - startedAt) * 1000.0)
+        return SemanticHandoffVerificationResult(verdict: verdict, latencyMs: elapsed)
     }
 
     private func classifyLocally(_ snapshot: CloudDecisionSnapshot, token: UUID) async -> LocalDecision? {

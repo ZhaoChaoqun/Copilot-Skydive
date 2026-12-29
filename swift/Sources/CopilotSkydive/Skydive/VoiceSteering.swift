@@ -267,6 +267,10 @@ enum ExecutionBlocker: Hashable, Sendable, CaseIterable {
     /// Local hard confirmation gate pending explicit user approval: blocks all interactive external
     /// dispatches regardless of `commit`.
     case pendingApproval
+    /// In-flight semantic early-handoff verification (~14–28 ms, bounded at 350 ms): pauses
+    /// interactive external dispatches on the running early turn until compatibility is confirmed
+    /// or the contradicted early turn is revoked.
+    case earlyHandoffVerification
 }
 
 /// One permit per execution plan. The runner suspends asynchronously on MainActor via
@@ -300,6 +304,7 @@ final class ExecutionPermit: @unchecked Sendable {
             lifecycle == .revoked
                 || blockers.contains(.physicalYield)
                 || blockers.contains(.pendingApproval)
+                || blockers.contains(.earlyHandoffVerification)
         }
     }
 
@@ -420,8 +425,11 @@ final class ExecutionPermit: @unchecked Sendable {
             return commit
                 || blockers.contains(.physicalYield)
                 || blockers.contains(.pendingApproval)
+                || blockers.contains(.earlyHandoffVerification)
         case .active:
-            if blockers.contains(.physicalYield) || blockers.contains(.pendingApproval) {
+            if blockers.contains(.physicalYield)
+                || blockers.contains(.pendingApproval)
+                || blockers.contains(.earlyHandoffVerification) {
                 return true
             }
             return commit && blockers.contains(.voiceCorrection)
