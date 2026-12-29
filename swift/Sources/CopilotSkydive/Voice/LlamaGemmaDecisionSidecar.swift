@@ -37,7 +37,7 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
 
     private let baseURL: URL?
     private let session: URLSession
-    private var setupTask: Task<Setup, Error>?
+    private var setupTask: (id: UUID, task: Task<Setup, Error>)?
 
     init(config: EnvConfig, protocolClasses: [AnyClass]? = nil) {
         baseURL = config.decisionLocalURL
@@ -115,15 +115,21 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
 
     // Warm-up and the first partial can overlap. Cache success, but retry failed setup on the next tick.
     private func setup() async throws -> Setup {
-        if let setupTask { return try await setupTask.value }
-        let task = Task { try await prepare() }
-        setupTask = task
+        let id: UUID
+        let task: Task<Setup, Error>
+        if let setupTask {
+            (id, task) = setupTask
+        } else {
+            id = UUID()
+            task = Task { try await prepare() }
+            setupTask = (id, task)
+        }
         do {
             return try await withTaskCancellationHandler {
                 try await task.value
             } onCancel: { task.cancel() }
         } catch {
-            setupTask = nil
+            if setupTask?.id == id { setupTask = nil }
             throw error
         }
     }
@@ -145,7 +151,8 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
               let pair = reply.completion_probabilities.first?.top_probs, pair.count == 2,
               let yes = pair.first(where: { $0.id == setup.yes })?.prob,
               let no = pair.first(where: { $0.id == setup.no })?.prob,
-              (0...1).contains(yes), (0...1).contains(no), yes + no > 0 else { throw Failure.completion }
+              (0...1).contains(yes), (0...1).contains(no),
+              abs((yes + no) - 1.0) < 1e-4 else { throw Failure.completion }
         let raw = min(1 - 1e-9, max(1e-9, yes / (yes + no)))
         let (a, b) = slot == 0 ? (0.1538982287277053, 0.8881435252687626)
                                : (1.4603312928737358, 23.050934446864993)

@@ -544,6 +544,8 @@ final class CloudDecisionSidecarTests: XCTestCase {
     }
 
     func testGemmaRejectsNonLoopbackRedirectsAndMalformedResponses() async {
+        let ipv6 = EnvConfig(values: ["SKYDIVE_DECISION_LOCAL_URL": "http://[::1]:8088"])
+        XCTAssertEqual(ipv6.decisionLocalURL?.absoluteString, "http://[::1]:8088")
         MockDecisionHTTPProtocol.reset()
         for url in ["https://example.com", "http://10.0.0.1:8088", "https://localhost",
                     "http://127.0.0.1@example.com", "http://localhost.evil.example", "http://localhost/path"] {
@@ -564,11 +566,43 @@ final class CloudDecisionSidecarTests: XCTestCase {
             ("/tokenize", #"{"tokens":[1,2]}"#, "invalid_label_tokens"),
             ("/apply-template", #"{"prompt":"missing"}"#, "invalid_local_template"),
             ("/completion", #"{"tokens_predicted":1,"completion_probabilities":[{"top_probs":[{"id":3397,"prob":1},{"id":7,"prob":0}]}]}"#, "invalid_local_completion"),
+            ("/completion", #"{"tokens_predicted":1,"completion_probabilities":[{"top_probs":[{"id":3397,"prob":0.1},{"id":4530,"prob":0.2}]}]}"#, "invalid_local_completion"),
         ] {
             MockDecisionHTTPProtocol.reset { $0.url.path == path ? .json(statusCode: 200, body: body) : Self.gemmaReply($0) }
             let result = await gemmaClient().evaluate(snapshot: partial("private"))
             XCTAssertEqual(result?.abstainReason, reason)
         }
+    }
+
+    @MainActor
+    func testGemmaCancelledClassificationCancelsSharedWarmUpAndAllowsRetry() async {
+        let firstHealth = OSAllocatedUnfairLock(initialState: true)
+        MockDecisionHTTPProtocol.reset { request in
+            if request.url.path == "/health", firstHealth.withLock({ first in
+                defer { first = false }
+                return first
+            }) {
+                return .json(statusCode: 200, body: #"{"status":"ok"}"#, delayMs: 350)
+            }
+            return Self.gemmaReply(request)
+        }
+        let model = LlamaGemmaDecisionSidecar(config: EnvConfig(values: [:]),
+                                             protocolClasses: [MockDecisionHTTPProtocol.self])
+        let warm = Task { await model.warmUp() }
+        let started = await waitUntil { MockDecisionHTTPProtocol.getRequests.count == 1 }
+        XCTAssertTrue(started)
+        let snapshot = partial("Search Bob")
+        let classification = Task { await model.classify(snapshot) }
+        classification.cancel()
+        let result = await classification.value
+        await warm.value
+        XCTAssertEqual(result, .abstain("chain_cancelled"))
+        XCTAssertEqual(MockDecisionHTTPProtocol.cancelledTasks, 1)
+        XCTAssertEqual(MockDecisionHTTPProtocol.requests.map(\.url.path), ["/health"])
+
+        let retry = await model.classify(snapshot)
+        guard case .gemmaScores = retry else { return XCTFail("Expected scores after retry; got \(retry)") }
+        XCTAssertEqual(MockDecisionHTTPProtocol.getRequests.count, 2)
     }
 
     @MainActor

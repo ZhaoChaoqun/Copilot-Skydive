@@ -833,7 +833,7 @@ public struct EnvConfig: Sendable {
               parts.path.isEmpty || parts.path == "/",
               (1...65535).contains(parts.port ?? 80) else { return nil }
         // Pin localhost to loopback rather than resolving a hostname at request time.
-        parts.host = host == "localhost" ? "127.0.0.1" : host
+        if host == "localhost" { parts.host = "127.0.0.1" }
         return parts.url
     }
 
