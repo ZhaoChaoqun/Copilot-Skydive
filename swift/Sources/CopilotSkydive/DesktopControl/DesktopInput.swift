@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import CoreGraphics
 import Foundation
 
@@ -139,6 +140,154 @@ public enum DesktopInput {
     /// Virtual key codes for UI-boundary keys (`return`/`enter`, `tab`, `escape`) that always
     /// retain full safe pacing rather than rapid unmodified keystroke cadence.
     public static let boundaryKeyCodes: Set<CGKeyCode> = [36, 48, 53]
+
+    /// Bundle IDs of remote-mirroring apps whose input bridges ignore `CGEvent.keyboardSetUnicodeString`
+    /// and forward raw `virtualKey: 0` (`kVK_ANSI_A`), requiring atomic clipboard paste (`Cmd+V`) instead.
+    public static let clipboardPasteBundleIDs: Set<String> = [
+        "com.apple.ScreenContinuity",
+    ]
+
+    private static let normalizedClipboardPasteBundleIDs: Set<String> = Set(
+        clipboardPasteBundleIDs.map { $0.lowercased() }
+    )
+
+    /// Hardware virtual key code (`kVK_ANSI_V` == `9`) paired with `.maskCommand` for clipboard paste.
+    public static let clipboardPasteKeyCode: CGKeyCode = CGKeyCode(kVK_ANSI_V)
+
+    /// Key-down hold duration (µs) for synthetic `Cmd+V` paste (matches `PressPacing.standard`).
+    public static let clipboardPasteKeyHoldUs: UInt32 = PressPacing.standard.keyDownHoldUs
+
+    /// Post-`Cmd+V` settle window (µs) before restoring `NSPasteboard.general` so Continuity bridges
+    /// finish reading temporary paste text before the previous clipboard contents are restored.
+    public static let clipboardPasteCommitDelayUs: UInt32 = 120_000
+
+    /// Returns `true` when `bundleID` belongs to a remote-mirroring app whose `.text` segments must
+    /// bypass `virtualKey: 0` Unicode CGEvents and route through atomic clipboard paste (`Cmd+V`).
+    public static func requiresClipboardPaste(bundleID: String?) -> Bool {
+        guard let normalized = bundleID?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+              !normalized.isEmpty else {
+            return false
+        }
+        return normalizedClipboardPasteBundleIDs.contains(normalized)
+    }
+
+    /// Complete value-type snapshot of a pasteboard's `changeCount` and all item/type `Data` payloads.
+    public struct ClipboardSnapshot: Equatable, Sendable {
+        public struct Entry: Equatable, Sendable {
+            public let typeRawValue: String
+            public let data: Data
+
+            public init(typeRawValue: String, data: Data) {
+                self.typeRawValue = typeRawValue
+                self.data = data
+            }
+        }
+
+        public struct Item: Equatable, Sendable {
+            public let entries: [Entry]
+
+            public init(entries: [Entry]) {
+                self.entries = entries
+            }
+        }
+
+        public let changeCount: Int
+        public let items: [Item]
+
+        public init(changeCount: Int, items: [Item]) {
+            self.changeCount = changeCount
+            self.items = items
+        }
+    }
+
+    /// Injectable clipboard & paste-commit backend used by `CommandExecutor.executeText` when routing
+    /// text through atomic clipboard paste. Production uses `.live` (`NSPasteboard.general`); headless
+    /// tests (`postEvents == false`) default to `.noop` unless an explicit backend is injected.
+    public struct ClipboardBackend: Sendable {
+        public var snapshot: @Sendable () -> ClipboardSnapshot
+        /// Replaces pasteboard contents with plain UTF-8 text and returns the resulting `changeCount`,
+        /// or `nil` if writing failed.
+        public var writePlainText: @Sendable (String) -> Int?
+        public var changeCount: @Sendable () -> Int
+        public var restore: @Sendable (ClipboardSnapshot) -> Void
+        /// Optional override for the post-`Cmd+V` commit wait (µs). When `nil`, live execution uses `usleep`.
+        public var waitAfterPaste: (@Sendable (UInt32) -> Void)?
+
+        public init(
+            snapshot: @escaping @Sendable () -> ClipboardSnapshot,
+            writePlainText: @escaping @Sendable (String) -> Int?,
+            changeCount: @escaping @Sendable () -> Int,
+            restore: @escaping @Sendable (ClipboardSnapshot) -> Void,
+            waitAfterPaste: (@Sendable (UInt32) -> Void)? = nil
+        ) {
+            self.snapshot = snapshot
+            self.writePlainText = writePlainText
+            self.changeCount = changeCount
+            self.restore = restore
+            self.waitAfterPaste = waitAfterPaste
+        }
+
+        public static let live: ClipboardBackend = makePasteboardBackend(pasteboardName: nil)
+
+        public static let noop = ClipboardBackend(
+            snapshot: { ClipboardSnapshot(changeCount: 0, items: []) },
+            writePlainText: { _ in 1 },
+            changeCount: { 1 },
+            restore: { _ in },
+            waitAfterPaste: { _ in }
+        )
+
+        internal static func makePasteboardBackend(pasteboardName: String?) -> ClipboardBackend {
+            let resolvePasteboard: @Sendable () -> NSPasteboard = {
+                if let pasteboardName {
+                    return NSPasteboard(name: NSPasteboard.Name(pasteboardName))
+                }
+                return NSPasteboard.general
+            }
+            return ClipboardBackend(
+                snapshot: {
+                    let pb = resolvePasteboard()
+                    let count = pb.changeCount
+                    let items: [ClipboardSnapshot.Item] = (pb.pasteboardItems ?? []).compactMap { item in
+                        let entries: [ClipboardSnapshot.Entry] = item.types.compactMap { type in
+                            guard let data = item.data(forType: type) else { return nil }
+                            return ClipboardSnapshot.Entry(typeRawValue: type.rawValue, data: data)
+                        }
+                        guard !entries.isEmpty else { return nil }
+                        return ClipboardSnapshot.Item(entries: entries)
+                    }
+                    return ClipboardSnapshot(changeCount: count, items: items)
+                },
+                writePlainText: { text in
+                    let pb = resolvePasteboard()
+                    _ = pb.clearContents()
+                    guard pb.setString(text, forType: .string) else { return nil }
+                    return pb.changeCount
+                },
+                changeCount: {
+                    resolvePasteboard().changeCount
+                },
+                restore: { snapshot in
+                    let pb = resolvePasteboard()
+                    _ = pb.clearContents()
+                    guard !snapshot.items.isEmpty else { return }
+                    let pbItems: [NSPasteboardItem] = snapshot.items.compactMap { savedItem in
+                        guard !savedItem.entries.isEmpty else { return nil }
+                        let pbItem = NSPasteboardItem()
+                        for entry in savedItem.entries {
+                            _ = pbItem.setData(entry.data, forType: NSPasteboard.PasteboardType(entry.typeRawValue))
+                        }
+                        return pbItem
+                    }
+                    if !pbItems.isEmpty {
+                        _ = pb.writeObjects(pbItems)
+                    }
+                }
+            )
+        }
+    }
 
     /// Keystroke timing profile for `press` commands.
     public struct PressPacing: Equatable, Sendable {
@@ -350,6 +499,15 @@ public final class CommandExecutor: @unchecked Sendable {
         public var checkKeyboardInFlight: (@Sendable () -> KeyboardTargetBlockReason?)?
         /// Optional observation hook fired after each UTF-16 chunk is posted (for deterministic tests).
         public var onUnicodeChunkPosted: (@Sendable ([UInt16]) -> Void)?
+        /// Optional observation hook fired after `executeText` posts a hardware key event
+        /// (`Cmd+V` clipboard paste `9`, Return `36`, or Tab `48`) for deterministic tests.
+        public var onTextKeyPosted: (@Sendable (CGKeyCode, Bool, CGEventFlags) -> Void)?
+        /// Optional provider returning the current target app's bundle ID for text delivery routing.
+        /// When `nil`, live execution (`postEvents == true`) queries `ExternalAppTracker.shared.resolveLiveTargetApp()`.
+        public var frontmostBundleID: (@Sendable () -> String?)?
+        /// Optional clipboard backend override for atomic clipboard-paste text delivery (Issue #157).
+        /// When `nil`, uses `.live` (`NSPasteboard.general`) when `postEvents == true` and `.noop` otherwise.
+        public var clipboardBackend: DesktopInput.ClipboardBackend?
         public var sleepAsync: (@Sendable (UInt64) async -> Void)?
         public var sleepWithModeAsync: (@Sendable (UInt64, Bool) async -> Void)?
         public var pressPacingSleepAsync: (@Sendable (UInt64) async -> Void)?
@@ -1043,6 +1201,9 @@ public final class CommandExecutor: @unchecked Sendable {
         let (postEvents, pictureTime) = lock.withLock { (settings.postEvents, _currentPictureMonotonicTime) }
         let inFlightCheck = delegates.checkKeyboardInFlight
         let onChunkPosted = delegates.onUnicodeChunkPosted
+        let onTextKeyPosted = delegates.onTextKeyPosted
+        let frontmostBundleIDProvider = delegates.frontmostBundleID
+        let clipboardBackend = delegates.clipboardBackend
         let totalUTF16 = payload.utf16.count
         let isShort = totalUTF16 <= DesktopText.shortTextNaturalTypingThreshold
         let chunkLimit = isShort ? 2 : DesktopText.unicodeChunkSize
@@ -1050,10 +1211,19 @@ public final class CommandExecutor: @unchecked Sendable {
         let tokens = DesktopText.tokenizeTypeText(payload)
         let requiresBarrier = tokens.contains(.returnKey)
 
-        let res = await VirtualInput.performOffMain { [self] () -> Result<Void, DesktopControlError> in
+        let resolveFrontmostBundleID: @Sendable () -> String? = {
+            if let provider = frontmostBundleIDProvider {
+                return provider()
+            }
+            guard postEvents else { return nil }
+            return ExternalAppTracker.shared.resolveLiveTargetApp().bundleID
+        }
+
+        let res = await VirtualInput.performOffMain { [self] () -> Result<Bool, DesktopControlError> in
             self.periodGuard.withDisabled {
                 var postedAnyToken = false
                 var deliveredUTF16Units = 0
+                var usedClipboardPaste = false
                 do {
                     try ExecutionPermit.checkDispatch(commit: requiresBarrier)
                     for token in tokens {
@@ -1070,7 +1240,7 @@ public final class CommandExecutor: @unchecked Sendable {
                         }
                         switch token {
                         case .text(let seg):
-                            for chunk in DesktopText.chunkUTF16(seg, maxUnitsPerChunk: chunkLimit) {
+                            if DesktopInput.requiresClipboardPaste(bundleID: resolveFrontmostBundleID()) {
                                 if let blockReason = inFlightCheck?() {
                                     let deliveryState: KeyboardDeliveryState = (postedAnyToken || deliveredUTF16Units > 0)
                                         ? .partiallyDelivered
@@ -1081,8 +1251,9 @@ public final class CommandExecutor: @unchecked Sendable {
                                         detail: "Aborted remaining text after \(deliveredUTF16Units)/\(totalUTF16) UTF-16 unit(s) without stealing focus back."
                                     )
                                 }
+                                // Confirm permit before mutating the clipboard so withheld dispatches never touch NSPasteboard.
                                 do {
-                                    try VirtualInput.postUnicodeChunk(chunk, interChunkDelayUs: chunkDelayUs, postEvents: postEvents)
+                                    try ExecutionPermit.checkDispatch(commit: false)
                                 } catch let err as DesktopControlError {
                                     if postedAnyToken {
                                         throw DesktopControlError.partiallyDispatchedOutcomeUnknown(
@@ -1091,9 +1262,109 @@ public final class CommandExecutor: @unchecked Sendable {
                                     }
                                     throw err
                                 }
+
+                                let clipboard = clipboardBackend ?? (postEvents ? .live : .noop)
+                                let savedClipboard = clipboard.snapshot()
+                                guard let writtenChangeCount = clipboard.writePlainText(seg) else {
+                                    if postedAnyToken {
+                                        throw DesktopControlError.partiallyDispatchedOutcomeUnknown(
+                                            "text input clipboard write failed mid-sequence"
+                                        )
+                                    }
+                                    throw DesktopControlError.executionFailed("Failed to write text segment to clipboard.")
+                                }
+                                var didPostPasteDown = false
+                                defer {
+                                    if didPostPasteDown {
+                                        if let waitOverride = clipboard.waitAfterPaste {
+                                            waitOverride(DesktopInput.clipboardPasteCommitDelayUs)
+                                        } else if postEvents {
+                                            usleep(DesktopInput.clipboardPasteCommitDelayUs)
+                                        }
+                                    }
+                                    if clipboard.changeCount() == writtenChangeCount {
+                                        clipboard.restore(savedClipboard)
+                                    }
+                                }
+
+                                // Re-check target window & physical input after clipboard snapshot/write so a slow
+                                // snapshot (e.g. large image on clipboard) cannot paste into a drifted window.
+                                if let blockReason = inFlightCheck?() {
+                                    let deliveryState: KeyboardDeliveryState = (postedAnyToken || deliveredUTF16Units > 0)
+                                        ? .partiallyDelivered
+                                        : .notStarted
+                                    throw DesktopControlError.keyboardTargetBlocked(
+                                        deliveryState: deliveryState,
+                                        reason: blockReason,
+                                        detail: "Aborted remaining text after \(deliveredUTF16Units)/\(totalUTF16) UTF-16 unit(s) without stealing focus back."
+                                    )
+                                }
+                                if let conflict = self.physicalMonitor.activeConflict(
+                                    forCommandScope: .keyboard,
+                                    pictureTime: pictureTime
+                                ) {
+                                    if postedAnyToken {
+                                        throw DesktopControlError.partiallyDispatchedOutcomeUnknown(
+                                            "text input interrupted after partial output"
+                                        )
+                                    }
+                                    throw DesktopControlError.userInputConflict(conflict.reason)
+                                }
+
+                                do {
+                                    try VirtualInput.postKey(
+                                        keyCode: DesktopInput.clipboardPasteKeyCode,
+                                        down: true,
+                                        flags: .maskCommand,
+                                        postEvents: postEvents
+                                    )
+                                } catch let err as DesktopControlError {
+                                    if postedAnyToken {
+                                        throw DesktopControlError.partiallyDispatchedOutcomeUnknown(
+                                            "text input interrupted mid-sequence"
+                                        )
+                                    }
+                                    throw err
+                                }
+                                didPostPasteDown = true
                                 postedAnyToken = true
-                                deliveredUTF16Units += chunk.count
-                                onChunkPosted?(chunk)
+                                usedClipboardPaste = true
+                                onTextKeyPosted?(DesktopInput.clipboardPasteKeyCode, true, .maskCommand)
+                                if postEvents { usleep(DesktopInput.clipboardPasteKeyHoldUs) }
+                                try VirtualInput.postKey(
+                                    keyCode: DesktopInput.clipboardPasteKeyCode,
+                                    down: false,
+                                    flags: .maskCommand,
+                                    postEvents: postEvents
+                                )
+                                onTextKeyPosted?(DesktopInput.clipboardPasteKeyCode, false, .maskCommand)
+                                deliveredUTF16Units += seg.utf16.count
+                            } else {
+                                for chunk in DesktopText.chunkUTF16(seg, maxUnitsPerChunk: chunkLimit) {
+                                    if let blockReason = inFlightCheck?() {
+                                        let deliveryState: KeyboardDeliveryState = (postedAnyToken || deliveredUTF16Units > 0)
+                                            ? .partiallyDelivered
+                                            : .notStarted
+                                        throw DesktopControlError.keyboardTargetBlocked(
+                                            deliveryState: deliveryState,
+                                            reason: blockReason,
+                                            detail: "Aborted remaining text after \(deliveredUTF16Units)/\(totalUTF16) UTF-16 unit(s) without stealing focus back."
+                                        )
+                                    }
+                                    do {
+                                        try VirtualInput.postUnicodeChunk(chunk, interChunkDelayUs: chunkDelayUs, postEvents: postEvents)
+                                    } catch let err as DesktopControlError {
+                                        if postedAnyToken {
+                                            throw DesktopControlError.partiallyDispatchedOutcomeUnknown(
+                                                "text input interrupted mid-sequence"
+                                            )
+                                        }
+                                        throw err
+                                    }
+                                    postedAnyToken = true
+                                    deliveredUTF16Units += chunk.count
+                                    onChunkPosted?(chunk)
+                                }
                             }
                         case .returnKey:
                             if let blockReason = inFlightCheck?() {
@@ -1118,8 +1389,10 @@ public final class CommandExecutor: @unchecked Sendable {
                             }
                             postedAnyToken = true
                             deliveredUTF16Units += 1
+                            onTextKeyPosted?(36, true, [])
                             if postEvents { usleep(12_000) }
                             try VirtualInput.postKey(keyCode: 36, down: false, flags: [], postEvents: postEvents)
+                            onTextKeyPosted?(36, false, [])
                             if postEvents { usleep(16_000) }
                         case .tabKey:
                             if let blockReason = inFlightCheck?() {
@@ -1144,12 +1417,14 @@ public final class CommandExecutor: @unchecked Sendable {
                             }
                             postedAnyToken = true
                             deliveredUTF16Units += 1
+                            onTextKeyPosted?(48, true, [])
                             if postEvents { usleep(12_000) }
                             try VirtualInput.postKey(keyCode: 48, down: false, flags: [], postEvents: postEvents)
+                            onTextKeyPosted?(48, false, [])
                             if postEvents { usleep(16_000) }
                         }
                     }
-                    return .success(())
+                    return .success(usedClipboardPaste)
                 } catch let err as DesktopControlError {
                     return .failure(err)
                 } catch {
@@ -1157,8 +1432,12 @@ public final class CommandExecutor: @unchecked Sendable {
                 }
             }
         }
-        try res.get()
-        return DesktopInput.CompletedCommand(command: command, summary: "Typed \(payload.count) character(s).")
+        let usedClipboardPaste = try res.get()
+        return DesktopInput.CompletedCommand(
+            command: command,
+            summary: "Typed \(payload.count) character(s).",
+            telemetryNote: usedClipboardPaste ? "clipboard_paste" : nil
+        )
     }
 
     private func executeHotkey(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {

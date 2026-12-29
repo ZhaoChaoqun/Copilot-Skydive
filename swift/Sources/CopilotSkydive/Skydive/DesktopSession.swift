@@ -2352,6 +2352,11 @@ public final class DesktopSession {
 
         let safetyFrontmostProvider = env.frontmostAppProvider
         let safetyFrontmostTuple = env.frontmostApp
+        if let provider = safetyFrontmostProvider {
+            delegates.frontmostBundleID = { provider().bundleID }
+        } else if let tuple = safetyFrontmostTuple {
+            delegates.frontmostBundleID = { tuple().bundleID }
+        }
         delegates.checkSafetyPolicy = { [weak self] command, screenPoint in
             guard let self else { return nil }
             if let dockCheck = self.env.dockCheck, command.kind == .click, let pt = screenPoint, dockCheck(pt) {
@@ -9116,6 +9121,7 @@ public final class DesktopSession {
                         }
                         if cmd.kind == .text, let guardInstance = kbPreflight.guardInstance {
                             let previousInFlight = commandExecutor.delegates.checkKeyboardInFlight
+                            let previousFrontmost = commandExecutor.delegates.frontmostBundleID
                             let gate2Checker = guardInstance.makeInFlightChecker(
                                 expected: kbPreflight.expected,
                                 baselineGeneration: kbPreflight.baselineGeneration,
@@ -9129,7 +9135,15 @@ public final class DesktopSession {
                                 }
                                 return gate2Checker()
                             }
-                            defer { commandExecutor.delegates.checkKeyboardInFlight = previousInFlight }
+                            if kbPreflight.expected?.isSpotlight == true {
+                                // Spotlight (`com.apple.Spotlight` / `com.apple.campo`) is a non-activating Layer 23 overlay
+                                // whose underlying frontmost app can still be `com.apple.ScreenContinuity`.
+                                commandExecutor.delegates.frontmostBundleID = { "com.apple.Spotlight" }
+                            }
+                            defer {
+                                commandExecutor.delegates.checkKeyboardInFlight = previousInFlight
+                                commandExecutor.delegates.frontmostBundleID = previousFrontmost
+                            }
                             completed = try await executeSingleCommand(cmd, streamingInkTextID: streamingInkTextID)
                         } else {
                             completed = try await executeSingleCommand(cmd, streamingInkTextID: streamingInkTextID)
