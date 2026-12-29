@@ -46,12 +46,11 @@ public enum JevMode: String, CaseIterable, Sendable, Equatable {
     }
 }
 
-/// Runtime mode for the Azure `Microsoft-Decision-1.1` ~2.5 Hz cloud pre-dispatch sidecar (`SKYDIVE_CLOUD_DECISION_MODE`).
-/// - `off`: disabled completely (default when `SKYDIVE_DECISION_DEPLOYMENT` is unconfigured).
+/// Shared Layer-1 mode (`SKYDIVE_CLOUD_DECISION_MODE`).
+/// - `off`: disabled completely (default for cloud without an explicit deployment).
 /// - `shadow`: evaluates partials and emits `voice.cloud_decision_tick` without launching early planner turns
-///   (default when `SKYDIVE_DECISION_DEPLOYMENT` is configured).
-/// - `active`: dispatches early `gpt-6.1-terra` planner turns when `can_start_now >= threshold` and
-///   `is_cancel_or_correction <= 0.15`.
+///   (default for local or a configured cloud deployment).
+/// - `active`: permits early planner dispatch on local start or qualifying cloud scores.
 public enum CloudDecisionMode: String, CaseIterable, Sendable, Equatable {
     case off = "off"
     case shadow = "shadow"
@@ -812,17 +811,43 @@ public struct EnvConfig: Sendable {
     public static let defaultDecisionThreshold: Double = 0.85
     public static let defaultDecisionTimeoutMs: Double = 850.0
 
-    /// Runtime mode for the Azure `Microsoft-Decision-1.1` cloud sidecar (`SKYDIVE_CLOUD_DECISION_MODE`:
-    /// `off` | `shadow` | `active`). Defaults to `.shadow` when `SKYDIVE_DECISION_DEPLOYMENT` is explicitly
-    /// configured, or `.off` when unconfigured.
+    public enum DecisionBackend: String, Sendable {
+        case cloud, local, invalid
+        case gemmaShadow = "gemma_shadow"
+    }
+
+    public var decisionBackend: DecisionBackend {
+        guard let raw = self["SKYDIVE_DECISION_BACKEND"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return .cloud }
+        return DecisionBackend(rawValue: raw.lowercased()) ?? .invalid
+    }
+
+    public var decisionLocalURL: URL? {
+        let raw = self["SKYDIVE_DECISION_LOCAL_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? "http://127.0.0.1:8088"
+        guard var parts = URLComponents(string: raw),
+              parts.scheme?.lowercased() == "http",
+              let host = parts.percentEncodedHost?.lowercased(),
+              ["127.0.0.1", "localhost", "[::1]"].contains(host),
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+              parts.path.isEmpty || parts.path == "/",
+              (1...65535).contains(parts.port ?? 80) else { return nil }
+        // Pin localhost to loopback rather than resolving a hostname at request time.
+        if host == "localhost" { parts.host = "127.0.0.1" }
+        return parts.url
+    }
+
+    /// Gemma can be disabled, but never promoted to active.
     public var cloudDecisionMode: CloudDecisionMode {
         let deploymentConfigured = (self["SKYDIVE_DECISION_DEPLOYMENT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .isEmpty == false)
-        return CloudDecisionMode.parse(
+        let backend = decisionBackend
+        let mode = CloudDecisionMode.parse(
             self["SKYDIVE_CLOUD_DECISION_MODE"],
-            deploymentConfigured: deploymentConfigured
+            deploymentConfigured: backend == .local || backend == .gemmaShadow || deploymentConfigured
         )
+        return backend == .gemmaShadow && mode == .active ? .shadow : mode
     }
 
     /// Optional explicit Foundry endpoint override (`SKYDIVE_DECISION_ENDPOINT`). When unset, derived from

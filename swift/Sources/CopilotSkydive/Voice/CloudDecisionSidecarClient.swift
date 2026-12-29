@@ -279,7 +279,8 @@ public enum EarlyTurnFinalClassification: Equatable, Sendable {
     public static func classify(
         dispatchedPartial: String,
         fullFinal: String,
-        lastCloudCancelScore: Double = 0.0
+        lastCloudCancelScore: Double? = nil,
+        localCorrection: Bool = false
     ) -> EarlyTurnFinalClassification {
         let trimmedFinal = fullFinal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedFinal.isEmpty else {
@@ -303,8 +304,11 @@ public enum EarlyTurnFinalClassification: Equatable, Sendable {
             break
         }
 
-        // 3. Cloud Decision cancel/correction verdict (`>= 0.85`).
-        if lastCloudCancelScore >= 0.85 {
+        // 3. A discrete correction has no calibrated probability.
+        if localCorrection {
+            return .contradictionOrCancel(reason: "local_cancel_or_correction", isPureCancel: false)
+        }
+        if let lastCloudCancelScore, lastCloudCancelScore >= CloudDecisionSidecarClient.minCancelScoreForCorrection {
             return .contradictionOrCancel(reason: "cloud_cancel_or_correction", isPureCancel: false)
         }
 
@@ -389,8 +393,9 @@ public enum CloudDecisionOutcome: String, Sendable, Equatable {
     case abstain = "abstain"
 }
 
-/// Verdict returned by a single `Microsoft-Decision-1.1` `/providers/microsoft/v1/systemone` tick.
+/// Layer-1 verdict. Apple Foundation Models supplies discrete labels without scores.
 public struct CloudDecisionResult: Sendable, Equatable {
+    public let backend: EnvConfig.DecisionBackend
     public let speechChainID: String
     public let evaluatedText: String
     public let mode: CloudDecisionMode
@@ -409,6 +414,7 @@ public struct CloudDecisionResult: Sendable, Equatable {
     public var telemetryFields: [String: Any] {
         var fields: [String: Any] = [
             "chain_id": speechChainID,
+            "backend": backend.rawValue,
             "mode": mode.rawValue,
             "elapsed_ms": (elapsedMs * 10.0).rounded() / 10.0,
             "delta_chars": deltaChars,
@@ -418,12 +424,12 @@ public struct CloudDecisionResult: Sendable, Equatable {
             "outcome": outcome.rawValue,
             "would_dispatch": wouldDispatch,
         ]
-        if let canStartNow {
-            fields["can_start_now"] = (canStartNow * 10000.0).rounded() / 10000.0
+        // Keep the full calibrated distribution for offline Gemma threshold sweeps.
+        func loggedScore(_ score: Double) -> Double {
+            backend == .gemmaShadow ? score : (score * 10000.0).rounded() / 10000.0
         }
-        if let isCancelOrCorrection {
-            fields["is_cancel_or_correction"] = (isCancelOrCorrection * 10000.0).rounded() / 10000.0
-        }
+        if let canStartNow { fields["can_start_now"] = loggedScore(canStartNow) }
+        if let isCancelOrCorrection { fields["is_cancel_or_correction"] = loggedScore(isCancelOrCorrection) }
         if let abstainReason, !abstainReason.isEmpty {
             fields["abstain_reason"] = abstainReason
         }
@@ -495,7 +501,7 @@ private final class DecisionOnceContinuationBox<T: Sendable>: @unchecked Sendabl
     }
 }
 
-/// Process-wide Swift `actor` driving Azure `Microsoft-Decision-1.1` (`/providers/microsoft/v1/systemone`)
+/// Shared scheduler driving either local inference or Azure `Microsoft-Decision-1.1`
 /// at ~2.5 Hz with single-flight deduplication, 5-gate short-turn protection, strict no-redirect security,
 /// HTTP/2 keep-alive warm-up, and non-destructive logical timeout shielding.
 public actor CloudDecisionSidecarClient {
@@ -529,6 +535,10 @@ public actor CloudDecisionSidecarClient {
 
     public let mode: CloudDecisionMode
     public let deployment: String
+    private let backend: EnvConfig.DecisionBackend
+    private let localModel: any LocalDecisionPredicting
+    private let localHardTimeoutSeconds: TimeInterval
+    private var localFlight: (token: UUID, chainID: String, task: Task<Void, Never>)?
     public let minElapsedMs: Double
     public let cadenceMs: Double
     public let threshold: Double
@@ -546,6 +556,8 @@ public actor CloudDecisionSidecarClient {
     private var lastWarmOrUsedAt: TimeInterval = -.infinity
     private var physicalInFlight: Bool = false
     private var physicalFlightToken: UUID?
+    // A hard timeout releases the scheduler token, but an uncancellable model may still be running.
+    private var canStartFlight: Bool { !physicalInFlight && localFlight == nil }
     private var globalResetGeneration: UInt64 = 0
     private var pendingSnapshot: CloudDecisionSnapshot?
     private var pendingFollowUpHandler: (@Sendable (CloudDecisionResult) -> Void)?
@@ -564,17 +576,26 @@ public actor CloudDecisionSidecarClient {
     public init(
         config: EnvConfig,
         auth: AuthProvider? = nil,
+        localModel: (any LocalDecisionPredicting)? = nil,
+        localHardTimeoutSeconds: TimeInterval = CloudDecisionSidecarClient.hardRequestTimeoutSeconds,
         protocolClasses: [AnyClass]? = nil,
         headersProviderOverride: (@Sendable () async throws -> [String: String])? = nil,
         monotonicNowProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.mode = config.cloudDecisionMode
+        self.backend = config.decisionBackend
+        if config.decisionBackend == .gemmaShadow {
+            self.localModel = localModel ?? LlamaGemmaDecisionSidecar(config: config, protocolClasses: protocolClasses)
+        } else {
+            self.localModel = localModel ?? makeLocalDecisionSidecar()
+        }
+        self.localHardTimeoutSeconds = localHardTimeoutSeconds
         self.deployment = config.decisionDeployment
         self.minElapsedMs = config.decisionMinElapsedMs
         self.cadenceMs = config.decisionCadenceMs
         self.threshold = config.decisionThreshold
         self.timeoutMs = config.decisionTimeoutMs
-        self.resolvedEndpointURL = Self.resolveEndpointURL(config: config)
+        self.resolvedEndpointURL = config.decisionBackend == .cloud ? Self.resolveEndpointURL(config: config) : nil
         self.explicitApiKey = config.decisionApiKey
         self.auth = auth
         self.headersProviderOverride = headersProviderOverride
@@ -684,11 +705,18 @@ public actor CloudDecisionSidecarClient {
 
     // MARK: - Connection Pool Warm-Up
 
-    /// Opens a warm TLS/HTTP2 pooled connection using an unauthenticated `GET /` (zero token or
-    /// transcript exposure) on voice start or after `>= 120s` idle. Never throws.
+    /// Prewarms one unused local session or opens a pooled cloud connection via unauthenticated GET.
     public func warmUp() async {
-        guard mode != .off,
-              let endpointURL = resolvedEndpointURL,
+        guard mode != .off else { return }
+        switch backend {
+        case .invalid: return
+        case .local, .gemmaShadow:
+            guard localFlight == nil else { return }
+            await localModel.warmUp()
+            return
+        case .cloud: break
+        }
+        guard let endpointURL = resolvedEndpointURL,
               let rootURL = Self.warmUpRootURL(from: endpointURL) else {
             return
         }
@@ -733,6 +761,7 @@ public actor CloudDecisionSidecarClient {
     public func endChain(_ speechChainID: String) {
         guard !speechChainID.isEmpty else { return }
         endedChains.insert(speechChainID)
+        if localFlight?.chainID == speechChainID { localFlight?.task.cancel() }
         chainGenerationByChain[speechChainID, default: 0] &+= 1
         trackChainOrder(speechChainID)
         if pendingSnapshot?.speechChainID == speechChainID {
@@ -758,14 +787,7 @@ public actor CloudDecisionSidecarClient {
     public func markChainClosed(_ speechChainID: String) {
         guard !speechChainID.isEmpty else { return }
         dispatchedChains.insert(speechChainID)
-        endedChains.insert(speechChainID)
-        chainGenerationByChain[speechChainID, default: 0] &+= 1
-        trackChainOrder(speechChainID)
-        if pendingSnapshot?.speechChainID == speechChainID {
-            pendingSnapshot = nil
-            pendingCadenceRetryTask?.cancel()
-            pendingCadenceRetryTask = nil
-        }
+        endChain(speechChainID)
     }
 
     public func reset() {
@@ -773,6 +795,7 @@ public actor CloudDecisionSidecarClient {
         // still be draining; bump the monotonic `globalResetGeneration` and let the physical
         // task's completion clear `physicalInFlight`.
         globalResetGeneration &+= 1
+        localFlight?.task.cancel()
         pendingCadenceRetryTask?.cancel()
         pendingCadenceRetryTask = nil
         pendingSnapshot = nil
@@ -868,68 +891,46 @@ public actor CloudDecisionSidecarClient {
             return nil
         }
 
-        // Gate 2: true physical single-flight (`!physicalInFlight`); newer partials overwrite `pendingSnapshot`.
-        if physicalInFlight {
+        // Gate 2: keep only the latest partial until the previous worker exits.
+        if !canStartFlight {
             pendingSnapshot = snapshot
             return nil
         }
 
+        // Even a reversion to already-scored text supersedes an older queued revision.
+        pendingCadenceRetryTask?.cancel()
+        pendingCadenceRetryTask = nil
+        pendingSnapshot = nil
         guard let deltaChars = checkCadenceAndDeltaGates(for: snapshot, now: monotonicNowProvider()) else {
             return nil
         }
 
         let firstResult = await executeSingleFlightTick(snapshot: snapshot, elapsedMs: elapsedMs, deltaChars: deltaChars)
 
-        // Only drain synchronously when the physical HTTP task already finished (not still shielded after timeout).
-        if !physicalInFlight {
-            await drainPendingSnapshots(onFollowUpResult: onFollowUpResult ?? pendingFollowUpHandler)
-        }
+        await drainPendingSnapshots()
 
         return firstResult
     }
 
-    private func drainPendingSnapshots(onFollowUpResult: (@Sendable (CloudDecisionResult) -> Void)?) async {
-        while !physicalInFlight, let next = pendingSnapshot {
+    private func drainPendingSnapshots() async {
+        while canStartFlight, let next = pendingSnapshot {
             guard !dispatchedChains.contains(next.speechChainID),
                   !endedChains.contains(next.speechChainID) else {
                 pendingSnapshot = nil
                 continue
             }
-            let now = monotonicNowProvider()
             let nextElapsed = max(0.0, (next.timestampMonotonic - next.chainStartedAtMonotonic) * 1000.0)
-            guard nextElapsed + 1e-6 >= minElapsedMs else {
-                pendingSnapshot = nil
-                continue
-            }
-            let delta = Self.hasMeaningfulDelta(
-                previous: lastScoredTextByChain[next.speechChainID],
-                current: next.combinedText
-            )
-            guard delta.meaningful else {
-                pendingSnapshot = nil
-                continue
-            }
-            // If the prior request finished in < cadenceMs (e.g. 100ms), preserve `pendingSnapshot`
-            // and retry automatically after the remaining cadence window instead of dropping it!
-            if let lastStart = lastRequestStartedAtByChain[next.speechChainID] {
-                let sinceLastMs = max(0.0, (now - lastStart) * 1000.0)
-                if sinceLastMs + 1e-6 < cadenceMs {
-                    let remainingMs = max(1.0, cadenceMs - sinceLastMs)
-                    schedulePendingCadenceRetry(
-                        chainID: next.speechChainID,
-                        delayMs: remainingMs,
-                        onFollowUpResult: onFollowUpResult
-                    )
-                    return
-                }
-            }
             pendingSnapshot = nil
             pendingCadenceRetryTask?.cancel()
             pendingCadenceRetryTask = nil
+            guard let deltaChars = checkCadenceAndDeltaGates(for: next, now: monotonicNowProvider()) else {
+                return
+            }
+            let onFollowUpResult = pendingFollowUpHandler
             let followUp = await executeSingleFlightTick(
                 snapshot: next,
                 elapsedMs: nextElapsed,
-                deltaChars: delta.deltaChars
+                deltaChars: deltaChars
             )
             onFollowUpResult?(followUp)
         }
@@ -937,8 +938,7 @@ public actor CloudDecisionSidecarClient {
 
     private func schedulePendingCadenceRetry(
         chainID: String,
-        delayMs: Double,
-        onFollowUpResult: (@Sendable (CloudDecisionResult) -> Void)?
+        delayMs: Double
     ) {
         pendingCadenceRetryTask?.cancel()
         let expectedGlobalGen = globalResetGeneration
@@ -950,8 +950,7 @@ public actor CloudDecisionSidecarClient {
             await self.runScheduledPendingCadenceRetry(
                 chainID: chainID,
                 expectedGlobalGen: expectedGlobalGen,
-                expectedChainGen: expectedChainGen,
-                onFollowUpResult: onFollowUpResult
+                expectedChainGen: expectedChainGen
             )
         }
     }
@@ -959,43 +958,79 @@ public actor CloudDecisionSidecarClient {
     private func runScheduledPendingCadenceRetry(
         chainID: String,
         expectedGlobalGen: UInt64,
-        expectedChainGen: UInt64,
-        onFollowUpResult: (@Sendable (CloudDecisionResult) -> Void)?
+        expectedChainGen: UInt64
     ) async {
-        pendingCadenceRetryTask = nil
-        guard globalResetGeneration == expectedGlobalGen,
+        guard !Task.isCancelled, globalResetGeneration == expectedGlobalGen,
               (chainGenerationByChain[chainID] ?? 0) == expectedChainGen,
               !endedChains.contains(chainID),
               !dispatchedChains.contains(chainID),
-              !physicalInFlight else {
+              canStartFlight else {
             return
         }
-        await drainPendingSnapshots(onFollowUpResult: onFollowUpResult ?? pendingFollowUpHandler)
+        pendingCadenceRetryTask = nil
+        await drainPendingSnapshots()
     }
 
     private func onShieldedPhysicalFlightFinished(token: UUID) async {
         guard physicalFlightToken == token else { return }
         physicalInFlight = false
         physicalFlightToken = nil
-        await drainPendingSnapshots(onFollowUpResult: pendingFollowUpHandler)
+        await drainPendingSnapshots()
     }
 
     private func checkCadenceAndDeltaGates(for snapshot: CloudDecisionSnapshot, now: TimeInterval) -> Int? {
         let chainID = snapshot.speechChainID
-        // Gate 3: minimum cadence interval (`>= 400ms`) measured from actual wall-clock request start time.
-        if let lastStart = lastRequestStartedAtByChain[chainID] {
-            let sinceLastMs = max(0.0, (now - lastStart) * 1000.0)
-            if sinceLastMs + 1e-6 < cadenceMs {
-                return nil
-            }
-        }
-        // Gate 4: meaningful delta (`>= 2` new CJK chars or `>= 1` new Latin word).
         let delta = Self.hasMeaningfulDelta(
             previous: lastScoredTextByChain[chainID],
             current: snapshot.combinedText
         )
         guard delta.meaningful else { return nil }
+        // Gate 3: minimum cadence interval (`>= 400ms`) measured from actual wall-clock request start time.
+        if let lastStart = lastRequestStartedAtByChain[chainID] {
+            let sinceLastMs = max(0.0, (now - lastStart) * 1000.0)
+            if sinceLastMs + 1e-6 < cadenceMs {
+                // Keep the latest meaningful partial even if the previous inference already finished.
+                pendingSnapshot = snapshot
+                schedulePendingCadenceRetry(chainID: chainID, delayMs: cadenceMs - sinceLastMs)
+                return nil
+            }
+        }
         return delta.deltaChars
+    }
+
+    private func classifyLocally(_ snapshot: CloudDecisionSnapshot, token: UUID) async -> LocalDecision? {
+        let model = localModel
+        let startedAt = DispatchTime.now()
+        let hardDeadline = startedAt + localHardTimeoutSeconds
+        return await withCheckedContinuation { continuation in
+            let box = DecisionOnceContinuationBox<LocalDecision?>(continuation)
+            let task = Task.detached(priority: .userInitiated) { [weak self] in
+                let verdict = await model.classify(snapshot)
+                if !box.resumeOnce(with: verdict) {
+                    // Pending work must not inherit the expired worker's cancellation.
+                    Task { await self?.finishLocalFlight(token: token) }
+                }
+            }
+            localFlight = (token, snapshot.speechChainID, task)
+            let logicalDeadline = startedAt + min(timeoutMs / 1000, localHardTimeoutSeconds)
+            DispatchQueue.global().asyncAfter(deadline: logicalDeadline) { [weak self] in
+                guard box.resumeOnce(with: nil) else { return }
+                task.cancel()
+                DispatchQueue.global().asyncAfter(deadline: hardDeadline) { [weak self] in
+                    Task { await self?.onShieldedPhysicalFlightFinished(token: token) }
+                }
+            }
+        }
+    }
+
+    private func finishLocalFlight(token: UUID) async {
+        guard localFlight?.token == token else { return }
+        localFlight = nil
+        if physicalFlightToken == nil {
+            await drainPendingSnapshots()
+        } else {
+            await onShieldedPhysicalFlightFinished(token: token)
+        }
     }
 
     private func executeSingleFlightTick(
@@ -1008,10 +1043,6 @@ public actor CloudDecisionSidecarClient {
         let requestGlobalGen = globalResetGeneration
         let requestChainGen = chainGenerationByChain[chainID] ?? 0
         let startedAt = monotonicNowProvider()
-
-        physicalInFlight = true
-        physicalFlightToken = flightToken
-        trackChainOrder(chainID)
 
         func releasePhysicalSlot() {
             if physicalFlightToken == flightToken {
@@ -1028,6 +1059,7 @@ public actor CloudDecisionSidecarClient {
             isCancelOrCorrection: Double? = nil
         ) -> CloudDecisionResult {
             CloudDecisionResult(
+                backend: backend,
                 speechChainID: chainID,
                 evaluatedText: snapshot.combinedText,
                 mode: mode,
@@ -1042,6 +1074,39 @@ public actor CloudDecisionSidecarClient {
                 connectionReused: metrics?.connectionReused,
                 abstainReason: reason
             )
+        }
+
+        physicalInFlight = true
+        physicalFlightToken = flightToken
+        trackChainOrder(chainID)
+
+        switch backend {
+        case .invalid:
+            releasePhysicalSlot()
+            return abstain("invalid_backend")
+        case .local, .gemmaShadow:
+            lastRequestStartedAtByChain[chainID] = startedAt
+            lastScoredTextByChain[chainID] = snapshot.combinedText
+            let verdict = await classifyLocally(snapshot, token: flightToken)
+            guard let verdict else { return abstain("timeout") }
+            localFlight = nil
+            releasePhysicalSlot()
+            guard !Task.isCancelled, globalResetGeneration == requestGlobalGen,
+                  !endedChains.contains(chainID),
+                  (chainGenerationByChain[chainID] ?? 0) == requestChainGen else {
+                return abstain("chain_cancelled")
+            }
+            if case .abstain(let reason) = verdict { return abstain(reason) }
+            let latency = max(0, (monotonicNowProvider() - startedAt) * 1000)
+            if case .gemmaScores(let start, let cancel) = verdict {
+                guard backend == .gemmaShadow else { return abstain("unexpected_gemma_scores") }
+                let correction = cancel >= 0.32847715446080833
+                return finish(wouldDispatch: !correction && start >= 0.8873804524876341,
+                              correction: correction, latencyMs: latency, scores: (start, cancel))
+            }
+            return finish(wouldDispatch: verdict == .start, correction: verdict == .correction,
+                          latencyMs: latency)
+        case .cloud: break
         }
 
         guard let endpointURL = resolvedEndpointURL,
@@ -1128,7 +1193,16 @@ public actor CloudDecisionSidecarClient {
 
             let wouldDispatch = scores.canStartNow >= threshold
                 && scores.isCancelOrCorrection <= Self.maxCancelScoreForDispatch
+            return finish(wouldDispatch: wouldDispatch,
+                          correction: scores.isCancelOrCorrection >= Self.minCancelScoreForCorrection,
+                          latencyMs: latencyMs, metrics: metrics, scores: scores)
+        }
 
+        func finish(
+            wouldDispatch: Bool, correction: Bool, latencyMs: Double,
+            metrics: CloudDecisionSessionDelegate.TaskMetrics? = nil,
+            scores: (canStartNow: Double, isCancelOrCorrection: Double)? = nil
+        ) -> CloudDecisionResult {
             // P1 #1: If a newer partial revised earlier words while this request was in flight
             // (e.g. `"Search Alice"` -> `"Search Bob"`), discard this stale positive verdict WITHOUT
             // marking `dispatchedChains` or dropping `pendingSnapshot` so the revised partial is scored!
@@ -1139,13 +1213,13 @@ public actor CloudDecisionSidecarClient {
                     "stale_revised_partial",
                     latencyMs: latencyMs,
                     metrics: metrics,
-                    canStartNow: scores.canStartNow,
-                    isCancelOrCorrection: scores.isCancelOrCorrection
+                    canStartNow: scores?.canStartNow,
+                    isCancelOrCorrection: scores?.isCancelOrCorrection
                 )
             }
 
             let outcome: CloudDecisionOutcome
-            if scores.isCancelOrCorrection >= Self.minCancelScoreForCorrection {
+            if correction {
                 outcome = .cancelOrCorrection
             } else if wouldDispatch {
                 if mode == .active {
@@ -1160,12 +1234,13 @@ public actor CloudDecisionSidecarClient {
             }
 
             return CloudDecisionResult(
+                backend: backend,
                 speechChainID: chainID,
                 evaluatedText: snapshot.combinedText,
                 mode: mode,
                 outcome: outcome,
-                canStartNow: scores.canStartNow,
-                isCancelOrCorrection: scores.isCancelOrCorrection,
+                canStartNow: scores?.canStartNow,
+                isCancelOrCorrection: scores?.isCancelOrCorrection,
                 wouldDispatch: wouldDispatch,
                 elapsedMs: elapsedMs,
                 deltaChars: deltaChars,
