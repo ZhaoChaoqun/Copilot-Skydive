@@ -809,6 +809,7 @@ public struct EnvConfig: Sendable {
     public static let defaultDecisionMinElapsedMs: Double = 1200.0
     public static let defaultDecisionCadenceMs: Double = 400.0
     public static let defaultDecisionThreshold: Double = 0.85
+    public static let defaultGemmaDecisionThreshold: Double = 0.78
     public static let defaultDecisionTimeoutMs: Double = 850.0
 
     public enum DecisionBackend: String, Sendable {
@@ -902,6 +903,20 @@ public struct EnvConfig: Sendable {
             return Self.defaultDecisionThreshold
         }
         return min(1.0, max(0.0, parsed))
+    }
+
+    /// Calibrated Gemma `can_start_now` probability threshold in `(0, 1)` (`SKYDIVE_GEMMA_DECISION_THRESHOLD`,
+    /// default `0.78`). Unset, blank, non-finite, or out-of-range values fall back to `0.78`.
+    public var gemmaDecisionThreshold: Double {
+        guard let raw = self["SKYDIVE_GEMMA_DECISION_THRESHOLD"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Double(raw),
+              parsed.isFinite,
+              parsed > 0.0,
+              parsed < 1.0 else {
+            return Self.defaultGemmaDecisionThreshold
+        }
+        return parsed
     }
 
     /// Logical timeout (ms) before abstaining while leaving the HTTP/2 request shielded (`SKYDIVE_DECISION_TIMEOUT_MS`, default `850`).

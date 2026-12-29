@@ -10,6 +10,9 @@ private final class NoLocalRedirects: NSObject, URLSessionTaskDelegate {
 }
 
 actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
+    static let warmUpRequestTimeoutSeconds: TimeInterval = 5.0
+    private static let allSlots: [Int] = [0, 1]
+
     private enum Failure: String, Error {
         case endpoint = "non_loopback_local_url"
         case unreachable = "local_server_unreachable"
@@ -37,34 +40,88 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
 
     private let baseURL: URL?
     private let session: URLSession
+    private let warmUpSession: URLSession
+    private let warmUpTimeoutSeconds: TimeInterval
     private var setupTask: (id: UUID, task: Task<Setup, Error>)?
+    private var warmUpCompletionsTask: (id: UUID, task: Task<Void, Never>)?
+    private var warmedSlots: Set<Int> = []
 
-    init(config: EnvConfig, protocolClasses: [AnyClass]? = nil) {
-        baseURL = config.decisionLocalURL
+    private static func makeSession(
+        timeout: TimeInterval, protocolClasses: [AnyClass]?
+    ) -> URLSession {
         let options = URLSessionConfiguration.ephemeral
         options.connectionProxyDictionary = [:]
         options.urlCredentialStorage = nil
         options.httpCookieStorage = nil
         options.urlCache = nil
-        options.timeoutIntervalForResource = CloudDecisionSidecarClient.hardRequestTimeoutSeconds
+        options.timeoutIntervalForRequest = timeout
+        options.timeoutIntervalForResource = timeout
         if let protocolClasses { options.protocolClasses = protocolClasses }
-        session = URLSession(configuration: options, delegate: NoLocalRedirects(), delegateQueue: nil)
+        return URLSession(configuration: options, delegate: NoLocalRedirects(), delegateQueue: nil)
     }
 
-    deinit { session.invalidateAndCancel() }
+    init(
+        config: EnvConfig,
+        protocolClasses: [AnyClass]? = nil,
+        warmUpTimeoutSeconds: TimeInterval = LlamaGemmaDecisionSidecar.warmUpRequestTimeoutSeconds
+    ) {
+        baseURL = config.decisionLocalURL
+        self.warmUpTimeoutSeconds = warmUpTimeoutSeconds
+        session = Self.makeSession(
+            timeout: CloudDecisionSidecarClient.hardRequestTimeoutSeconds,
+            protocolClasses: protocolClasses
+        )
+        warmUpSession = Self.makeSession(
+            timeout: warmUpTimeoutSeconds,
+            protocolClasses: protocolClasses
+        )
+    }
+
+    deinit {
+        session.invalidateAndCancel()
+        warmUpSession.invalidateAndCancel()
+    }
+
+    private static func encodeState(
+        activeTurnStatus: String,
+        frontmostApp: String,
+        partialTranscript: String
+    ) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: [
+            "active_turn_status": activeTurnStatus,
+            "frontmost_app": frontmostApp,
+            "user_partial_transcript": partialTranscript,
+        ], options: [.sortedKeys, .withoutEscapingSlashes])
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func shouldInvalidateWarmedSlot(for error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if let urlError = error as? URLError {
+            return urlError.code != .cancelled
+        }
+        return (error as? Failure) == .unreachable
+    }
 
     private func request<T: Decodable & Sendable>(
-        _ path: String, body: [String: Any]? = nil, invalid: Failure
+        _ path: String,
+        body: [String: Any]? = nil,
+        invalid: Failure,
+        forWarmUp: Bool = false
     ) async throws -> T {
         try Task.checkCancellation()
         guard let baseURL else { throw Failure.endpoint }
         var request = URLRequest(url: baseURL.appendingPathComponent(path))
+        request.timeoutInterval = forWarmUp
+            ? warmUpTimeoutSeconds
+            : CloudDecisionSidecarClient.hardRequestTimeoutSeconds
         if let body {
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
-        let (data, response) = try await session.data(for: request)
+        let activeSession = forWarmUp ? warmUpSession : session
+        let (data, response) = try await activeSession.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw Failure.unreachable }
         if (300...399).contains(http.statusCode) { throw Failure.endpoint }
         guard http.statusCode == 200 else { throw Failure.unreachable }
@@ -134,25 +191,84 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
         }
     }
 
-    func warmUp() async {
-        // Best effort only; classify reports setup failures as privacy-safe abstentions.
-        _ = try? await setup()
+    private func runWarmUpCompletions(id: UUID, slots: [Int], setup: Setup) async {
+        defer {
+            if warmUpCompletionsTask?.id == id {
+                warmUpCompletionsTask = nil
+            }
+        }
+        guard !Task.isCancelled,
+              let state = try? Self.encodeState(
+                  activeTurnStatus: "idle",
+                  frontmostApp: "",
+                  partialTranscript: ""
+              ) else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for slot in slots {
+                group.addTask {
+                    _ = try? await self.score(slot: slot, setup: setup, state: state, forWarmUp: true)
+                }
+            }
+            await group.waitForAll()
+        }
     }
 
-    private func score(slot: Int, setup: Setup, state: String) async throws -> Double {
+    func warmUp() async {
+        // Best effort only; classify reports setup failures as privacy-safe abstentions
+        // and never blocks behind warm-up completions.
+        guard Self.allSlots.contains(where: { !warmedSlots.contains($0) }) else { return }
+        guard let setup = try? await setup() else { return }
+        guard !Task.isCancelled else { return }
+        let slotsToWarm = Self.allSlots.filter { !warmedSlots.contains($0) }
+        guard !slotsToWarm.isEmpty else { return }
+
+        let id: UUID
+        let task: Task<Void, Never>
+        if let active = warmUpCompletionsTask {
+            (id, task) = active
+        } else {
+            id = UUID()
+            task = Task { await self.runWarmUpCompletions(id: id, slots: slotsToWarm, setup: setup) }
+            warmUpCompletionsTask = (id, task)
+        }
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        if warmUpCompletionsTask?.id == id {
+            warmUpCompletionsTask = nil
+        }
+    }
+
+    private func score(
+        slot: Int,
+        setup: Setup,
+        state: String,
+        forWarmUp: Bool = false
+    ) async throws -> Double {
         let parts = slot == 0 ? setup.start : setup.cancel
-        let reply: Completion = try await request("completion", body: [
-            "prompt": parts[0] + state + parts[1], "id_slot": slot, "cache_prompt": true,
-            "n_predict": 1, "n_probs": 2, "post_sampling_probs": true, "temperature": 1.0,
-            "top_k": 2, "top_p": 1.0, "min_p": 0.0, "repeat_penalty": 1.0,
-            "logit_bias": [[setup.yes, 75.0], [setup.no, 75.0]] as [[Any]], "seed": 83, "stream": false,
-        ], invalid: .completion)
+        let reply: Completion
+        do {
+            reply = try await request("completion", body: [
+                "prompt": parts[0] + state + parts[1], "id_slot": slot, "cache_prompt": true,
+                "n_predict": 1, "n_probs": 2, "post_sampling_probs": true, "temperature": 1.0,
+                "top_k": 2, "top_p": 1.0, "min_p": 0.0, "repeat_penalty": 1.0,
+                "logit_bias": [[setup.yes, 75.0], [setup.no, 75.0]] as [[Any]], "seed": 83, "stream": false,
+            ], invalid: .completion, forWarmUp: forWarmUp)
+        } catch {
+            if !forWarmUp && Self.shouldInvalidateWarmedSlot(for: error) {
+                warmedSlots.remove(slot)
+            }
+            throw error
+        }
         guard reply.tokens_predicted == 1, reply.completion_probabilities.count == 1,
               let pair = reply.completion_probabilities.first?.top_probs, pair.count == 2,
               let yes = pair.first(where: { $0.id == setup.yes })?.prob,
               let no = pair.first(where: { $0.id == setup.no })?.prob,
               (0...1).contains(yes), (0...1).contains(no),
               abs((yes + no) - 1.0) < 1e-4 else { throw Failure.completion }
+        warmedSlots.insert(slot)
         let raw = min(1 - 1e-9, max(1e-9, yes / (yes + no)))
         let (a, b) = slot == 0 ? (0.1538982287277053, 0.8881435252687626)
                                : (1.4603312928737358, 23.050934446864993)
@@ -163,11 +279,11 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
         do {
             let setup = try await setup()
             try Task.checkCancellation()
-            let data = try JSONSerialization.data(withJSONObject: [
-                "active_turn_status": snapshot.activeTurnStatus, "frontmost_app": snapshot.frontmostApp,
-                "user_partial_transcript": snapshot.combinedText,
-            ], options: [.sortedKeys, .withoutEscapingSlashes])
-            let state = String(decoding: data, as: UTF8.self)
+            let state = try Self.encodeState(
+                activeTurnStatus: snapshot.activeTurnStatus,
+                frontmostApp: snapshot.frontmostApp,
+                partialTranscript: snapshot.combinedText
+            )
             async let start = score(slot: 0, setup: setup, state: state)
             async let cancel = score(slot: 1, setup: setup, state: state)
             return try await .gemmaScores(start: start, cancel: cancel)

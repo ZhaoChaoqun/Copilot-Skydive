@@ -24,6 +24,7 @@ private final class MockDecisionHTTPProtocol: URLProtocol, @unchecked Sendable {
         let url: URL
         let headers: [String: String]
         let bodyData: Data
+        let timeoutInterval: TimeInterval
     }
 
     enum MockBehavior: Sendable {
@@ -83,7 +84,8 @@ private final class MockDecisionHTTPProtocol: URLProtocol, @unchecked Sendable {
             method: request.httpMethod ?? "GET",
             url: request.url ?? URL(string: "https://invalid.local/")!,
             headers: request.allHTTPHeaderFields ?? [:],
-            bodyData: bodyData
+            bodyData: bodyData,
+            timeoutInterval: request.timeoutInterval
         )
         let currentHandler: (@Sendable (RecordedRequest) -> MockBehavior)? = Self.lock.withLock {
             Self.recorded.append(rec)
@@ -487,7 +489,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertEqual(EnvConfig(values: ["SKYDIVE_DECISION_BACKEND": "gemma_shadow"]).cloudDecisionMode, .shadow)
         MockDecisionHTTPProtocol.reset { request in
             let text = String(decoding: request.bodyData, as: UTF8.self)
-            return Self.gemmaReply(request, start: text.contains("unclear") ? 0.999 : 0.9999,
+            return Self.gemmaReply(request, start: text.contains("unclear") ? 0.9 : 0.9999,
                                    cancel: text.contains("stop") ? 1e-7 : 1e-8, delay: 30)
         }
         let off = gemmaClient(["SKYDIVE_CLOUD_DECISION_MODE": "off"])
@@ -530,9 +532,18 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let completions = try requests.filter { $0.url.path == "/completion" }.map {
             try XCTUnwrap(JSONSerialization.jsonObject(with: $0.bodyData) as? [String: Any])
         }
-        XCTAssertEqual(completions.count, 6)
+        XCTAssertEqual(completions.count, 8)
         XCTAssertEqual(completions.prefix(2).compactMap { $0["id_slot"] as? Int }.sorted(), [0, 1])
         for request in completions.prefix(2) {
+            let axis = request["id_slot"] as? Int == 0 ? "start" : "cancel"
+            XCTAssertEqual(
+                request["prompt"] as? String,
+                axis + #"{"active_turn_status":"idle","frontmost_app":"","user_partial_transcript":""}end"#
+            )
+        }
+        let firstLiveCompletions = Array(completions.dropFirst(2).prefix(2))
+        XCTAssertEqual(firstLiveCompletions.compactMap { $0["id_slot"] as? Int }.sorted(), [0, 1])
+        for request in firstLiveCompletions {
             let axis = request["id_slot"] as? Int == 0 ? "start" : "cancel"
             XCTAssertEqual(request["prompt"] as? String, axis + #"{"active_turn_status":"idle","frontmost_app":"Finder","user_partial_transcript":"private phrase"}end"#)
             XCTAssertEqual(request["logit_bias"] as? [[Double]], [[3397, 75], [4530, 75]])
@@ -612,7 +623,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
             let client = gemmaClient(["SKYDIVE_DECISION_TIMEOUT_MS": cancel ? "850" : "150"])
             await client.warmUp()
             let first = Task { await client.evaluate(snapshot: partial("private")) }
-            let launched = await waitUntil { MockDecisionHTTPProtocol.requestCount == 7 }
+            let launched = await waitUntil { MockDecisionHTTPProtocol.requestCount == 9 }
             XCTAssertTrue(launched)
             let pending = await client.evaluate(snapshot: partial("queued revision"))
             XCTAssertNil(pending)
@@ -622,8 +633,324 @@ final class CloudDecisionSidecarTests: XCTestCase {
             await client.endChain("local")
             let drained = await waitUntil { await !client.isPhysicalInFlightForTesting }
             XCTAssertTrue(drained)
-            XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, 7)
+            XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, 9)
         }
+    }
+
+    func testGemmaWarmUpSendsCompletionsToBothSlotsWithBaselineStateAndDedicatedTimeout() async throws {
+        MockDecisionHTTPProtocol.reset { Self.gemmaReply($0, delay: 20) }
+        let client = gemmaClient()
+        await client.warmUp()
+
+        let warmUpRequests = MockDecisionHTTPProtocol.requests
+        XCTAssertEqual(
+            warmUpRequests.map(\.url.path),
+            ["/health", "/tokenize", "/tokenize", "/apply-template", "/apply-template", "/completion", "/completion"]
+        )
+        let warmUpCompletions = warmUpRequests.filter { $0.url.path == "/completion" }
+        XCTAssertEqual(warmUpCompletions.count, 2)
+        XCTAssertEqual(MockDecisionHTTPProtocol.peakConcurrency, 2)
+
+        let decodedWarmUp = try warmUpCompletions.map { req -> (RecordedRequest: MockDecisionHTTPProtocol.RecordedRequest, body: [String: Any]) in
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: req.bodyData) as? [String: Any])
+            return (req, body)
+        }
+        XCTAssertEqual(decodedWarmUp.compactMap { $0.body["id_slot"] as? Int }.sorted(), [0, 1])
+        for (req, body) in decodedWarmUp {
+            let axis = body["id_slot"] as? Int == 0 ? "start" : "cancel"
+            XCTAssertEqual(
+                body["prompt"] as? String,
+                axis + #"{"active_turn_status":"idle","frontmost_app":"","user_partial_transcript":""}end"#
+            )
+            XCTAssertEqual(body["cache_prompt"] as? Bool, true)
+            XCTAssertEqual(body["n_predict"] as? Int, 1)
+            XCTAssertEqual(body["n_probs"] as? Int, 2)
+            XCTAssertEqual(body["post_sampling_probs"] as? Bool, true)
+            XCTAssertEqual(body["logit_bias"] as? [[Double]], [[3397, 75], [4530, 75]])
+            XCTAssertEqual(req.timeoutInterval, LlamaGemmaDecisionSidecar.warmUpRequestTimeoutSeconds, accuracy: 1e-9)
+        }
+
+        // Subsequent warmUp() calls after both slots succeed are idempotent (no redundant dummy completions).
+        await client.warmUp()
+        XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, 7)
+
+        // Live classify() still enforces the tighter hardRequestTimeoutSeconds (not loosened to warm-up timeout).
+        let verdict = await client.evaluate(snapshot: partial("open Safari"))
+        XCTAssertEqual(verdict?.outcome, .shadowWouldDispatch)
+        let liveCompletions = MockDecisionHTTPProtocol.requests.filter { $0.url.path == "/completion" }.dropFirst(2)
+        XCTAssertEqual(liveCompletions.count, 2)
+        for req in liveCompletions {
+            XCTAssertEqual(req.timeoutInterval, CloudDecisionSidecarClient.hardRequestTimeoutSeconds, accuracy: 1e-9)
+        }
+    }
+
+    @MainActor
+    func testGemmaWarmUpFailureDoesNotBlockLiveClassifyAndIsCancellationSafe() async throws {
+        // Part A: A slow/failing warm-up completion must never block or serialize a live classify(),
+        // and its late failure must not clobber slots already warmed by live classify().
+        let warmUpMockHits = OSAllocatedUnfairLock(initialState: 0)
+        MockDecisionHTTPProtocol.reset { request in
+            if request.url.path == "/completion",
+               let body = (try? JSONSerialization.jsonObject(with: request.bodyData)) as? [String: Any],
+               let prompt = body["prompt"] as? String,
+               prompt.contains(#""user_partial_transcript":"""#) {
+                warmUpMockHits.withLock { $0 += 1 }
+                return .json(statusCode: 500, body: #"{"error":"metal_oom"}"#, delayMs: 500)
+            }
+            return Self.gemmaReply(request)
+        }
+        let model = LlamaGemmaDecisionSidecar(
+            config: EnvConfig(values: [:]),
+            protocolClasses: [MockDecisionHTTPProtocol.self]
+        )
+        let warm = Task { await model.warmUp() }
+        let warmCompletionsStarted = await waitUntil {
+            warmUpMockHits.withLock { $0 } == 2
+        }
+        XCTAssertTrue(warmCompletionsStarted)
+
+        let classifyStart = CFAbsoluteTimeGetCurrent()
+        let liveResult = await model.classify(partial("open Safari"))
+        let classifyElapsedMs = (CFAbsoluteTimeGetCurrent() - classifyStart) * 1000.0
+        guard case .gemmaScores = liveResult else {
+            return XCTFail("Expected live classify to succeed without waiting for slow warm-up; got \(liveResult)")
+        }
+        XCTAssertLessThan(classifyElapsedMs, 350.0, "Live classify must not serialize behind a 500ms failing warm-up")
+        await warm.value
+        XCTAssertEqual(warmUpMockHits.withLock { $0 }, 2)
+
+        // Late warm-up failure must not undo slots already warmed by live classify().
+        let countAfterLive = MockDecisionHTTPProtocol.requestCount
+        await model.warmUp()
+        XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, countAfterLive)
+
+        // Part B: Failed warm-up without a live classify leaves slots unwarmed so a later warmUp() retries.
+        let retryHits = OSAllocatedUnfairLock(initialState: 0)
+        MockDecisionHTTPProtocol.reset { request in
+            if request.url.path == "/completion" {
+                let hit = retryHits.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if hit <= 2 {
+                    return .json(statusCode: 500, body: #"{"error":"loading"}"#)
+                }
+            }
+            return Self.gemmaReply(request)
+        }
+        let retryModel = LlamaGemmaDecisionSidecar(
+            config: EnvConfig(values: [:]),
+            protocolClasses: [MockDecisionHTTPProtocol.self]
+        )
+        await retryModel.warmUp()
+        XCTAssertEqual(retryHits.withLock { $0 }, 2)
+        await retryModel.warmUp()
+        XCTAssertEqual(retryHits.withLock { $0 }, 4)
+        // Third call is now a no-op since retry succeeded on both slots.
+        await retryModel.warmUp()
+        XCTAssertEqual(retryHits.withLock { $0 }, 4)
+
+        // Part C: Concurrent warmUp() calls deduplicate into a single pair of dummy completions.
+        MockDecisionHTTPProtocol.reset { Self.gemmaReply($0, delay: 120) }
+        let dedupModel = LlamaGemmaDecisionSidecar(
+            config: EnvConfig(values: [:]),
+            protocolClasses: [MockDecisionHTTPProtocol.self]
+        )
+        async let w1: Void = dedupModel.warmUp()
+        async let w2: Void = dedupModel.warmUp()
+        _ = await (w1, w2)
+        let dedupCompletions = MockDecisionHTTPProtocol.requests.filter { $0.url.path == "/completion" }
+        XCTAssertEqual(dedupCompletions.count, 2)
+
+        // Part D: Cancelling warmUp() while completions are in flight cancels HTTP tasks and allows retry.
+        MockDecisionHTTPProtocol.reset { Self.gemmaReply($0, delay: 350) }
+        let cancelModel = LlamaGemmaDecisionSidecar(
+            config: EnvConfig(values: [:]),
+            protocolClasses: [MockDecisionHTTPProtocol.self]
+        )
+        let cancellableWarm = Task { await cancelModel.warmUp() }
+        let inFlight = await waitUntil {
+            MockDecisionHTTPProtocol.requests.filter { $0.url.path == "/completion" }.count == 2
+        }
+        XCTAssertTrue(inFlight)
+        cancellableWarm.cancel()
+        await cancellableWarm.value
+        XCTAssertGreaterThanOrEqual(MockDecisionHTTPProtocol.cancelledTasks, 1)
+
+        MockDecisionHTTPProtocol.reset { Self.gemmaReply($0) }
+        await cancelModel.warmUp()
+        let retriedSlots = try MockDecisionHTTPProtocol.requests
+            .filter { $0.url.path == "/completion" }
+            .compactMap { req -> Int? in
+                let body = try XCTUnwrap(JSONSerialization.jsonObject(with: req.bodyData) as? [String: Any])
+                return body["id_slot"] as? Int
+            }
+            .sorted()
+        XCTAssertEqual(retriedSlots, [0, 1])
+
+        // Part E: Warm-up never follows HTTP redirects on /completion.
+        MockDecisionHTTPProtocol.reset { request in
+            if request.url.path == "/completion" {
+                return .redirect(location: "https://example.com")
+            }
+            return Self.gemmaReply(request)
+        }
+        let redirectModel = LlamaGemmaDecisionSidecar(
+            config: EnvConfig(values: [:]),
+            protocolClasses: [MockDecisionHTTPProtocol.self]
+        )
+        await redirectModel.warmUp()
+        XCTAssertTrue(MockDecisionHTTPProtocol.requests.allSatisfy { $0.url.host == "127.0.0.1" })
+    }
+
+    func testGemmaDefaultThreshold078EvaluatesU006AndHoldBoundary() async throws {
+        // Direct calibrated score verification at 0.7876 (real utterance u006), 0.78 boundary, and 0.77.
+        let scoresToExpect: [(start: Double, cancel: Double, expectedWouldDispatch: Bool, expectedOutcome: CloudDecisionOutcome)] = [
+            (0.7876, 0.01, true, .shadowWouldDispatch),
+            (0.78, 0.01, true, .shadowWouldDispatch),
+            (0.77, 0.01, false, .hold),
+            // Cancel threshold remains unchanged at 0.32847715446080833 and overrides a high start score.
+            (0.95, 0.32847715446080833, false, .cancelOrCorrection),
+            (0.95, 0.32, true, .shadowWouldDispatch),
+        ]
+        for (idx, tc) in scoresToExpect.enumerated() {
+            let config = EnvConfig(values: [
+                "SKYDIVE_DECISION_BACKEND": "gemma_shadow",
+                "SKYDIVE_CLOUD_DECISION_MODE": "active",
+            ])
+            XCTAssertEqual(config.gemmaDecisionThreshold, 0.78, accuracy: 1e-12)
+            XCTAssertEqual(config.cloudDecisionMode, .shadow)
+            let fake = FakeLocalDecision { _ in .gemmaScores(start: tc.start, cancel: tc.cancel) }
+            let client = CloudDecisionSidecarClient(
+                config: config,
+                localModel: fake,
+                protocolClasses: [MockDecisionHTTPProtocol.self],
+                headersProviderOverride: { XCTFail("Unexpected cloud auth"); return [:] }
+            )
+            let clientThreshold = await client.gemmaThreshold
+            XCTAssertEqual(clientThreshold, 0.78, accuracy: 1e-12)
+            let rawResult = await client.evaluate(snapshot: partial("utterance \(idx)", chain: "c\(idx)"))
+            let result = try XCTUnwrap(rawResult)
+            XCTAssertEqual(result.mode, .shadow)
+            XCTAssertEqual(result.wouldDispatch, tc.expectedWouldDispatch, "start=\(tc.start), cancel=\(tc.cancel)")
+            XCTAssertEqual(result.outcome, tc.expectedOutcome, "start=\(tc.start), cancel=\(tc.cancel)")
+        }
+
+        // End-to-end verification through LlamaGemmaDecisionSidecar calibration (raw -> calibrated 0.7876 vs 0.77).
+        MockDecisionHTTPProtocol.reset { request in
+            let text = String(decoding: request.bodyData, as: UTF8.self)
+            let rawStart = text.contains("u006") ? 0.9396026576399522 : 0.8889821089356532
+            return Self.gemmaReply(request, start: rawStart, cancel: 1e-8)
+        }
+        let e2eClient = gemmaClient()
+        let rawU006 = await e2eClient.evaluate(snapshot: partial("u006 real utterance", chain: "e2e-u006"))
+        let u006Result = try XCTUnwrap(rawU006)
+        XCTAssertEqual(try XCTUnwrap(u006Result.canStartNow), 0.7876, accuracy: 1e-6)
+        XCTAssertTrue(u006Result.wouldDispatch)
+        XCTAssertEqual(u006Result.outcome, .shadowWouldDispatch)
+
+        let rawHold = await e2eClient.evaluate(snapshot: partial("below knee utterance", chain: "e2e-hold"))
+        let holdResult = try XCTUnwrap(rawHold)
+        XCTAssertEqual(try XCTUnwrap(holdResult.canStartNow), 0.77, accuracy: 1e-6)
+        XCTAssertFalse(holdResult.wouldDispatch)
+        XCTAssertEqual(holdResult.outcome, .hold)
+    }
+
+    func testGemmaDecisionThresholdEnvOverrideAndCloudIsolation() async throws {
+        // 1. Valid SKYDIVE_GEMMA_DECISION_THRESHOLD overrides Gemma start threshold without touching cloud threshold.
+        let lowerConfig = EnvConfig(values: [
+            "SKYDIVE_DECISION_BACKEND": "gemma_shadow",
+            "SKYDIVE_CLOUD_DECISION_MODE": "active",
+            "SKYDIVE_GEMMA_DECISION_THRESHOLD": "0.72",
+        ])
+        XCTAssertEqual(lowerConfig.gemmaDecisionThreshold, 0.72, accuracy: 1e-12)
+        XCTAssertEqual(lowerConfig.decisionThreshold, EnvConfig.defaultDecisionThreshold, accuracy: 1e-12)
+        XCTAssertEqual(lowerConfig.cloudDecisionMode, .shadow)
+
+        let lowerClient = CloudDecisionSidecarClient(
+            config: lowerConfig,
+            localModel: FakeLocalDecision { snapshot in
+                let score = snapshot.combinedText.contains("above") ? 0.75 : 0.71
+                return .gemmaScores(start: score, cancel: 0.01)
+            },
+            protocolClasses: [MockDecisionHTTPProtocol.self],
+            headersProviderOverride: { XCTFail("Unexpected cloud auth"); return [:] }
+        )
+        let rawAboveLower = await lowerClient.evaluate(snapshot: partial("above 0.72", chain: "low-1"))
+        let aboveLower = try XCTUnwrap(rawAboveLower)
+        let rawBelowLower = await lowerClient.evaluate(snapshot: partial("below 0.72", chain: "low-2"))
+        let belowLower = try XCTUnwrap(rawBelowLower)
+        XCTAssertTrue(aboveLower.wouldDispatch)
+        XCTAssertEqual(aboveLower.outcome, .shadowWouldDispatch)
+        XCTAssertFalse(belowLower.wouldDispatch)
+        XCTAssertEqual(belowLower.outcome, .hold)
+
+        let stricterConfig = EnvConfig(values: [
+            "SKYDIVE_DECISION_BACKEND": "gemma_shadow",
+            "SKYDIVE_GEMMA_DECISION_THRESHOLD": " 0.85 ",
+        ])
+        XCTAssertEqual(stricterConfig.gemmaDecisionThreshold, 0.85, accuracy: 1e-12)
+        let stricterClient = CloudDecisionSidecarClient(
+            config: stricterConfig,
+            localModel: FakeLocalDecision { _ in .gemmaScores(start: 0.7876, cancel: 0.01) },
+            protocolClasses: [MockDecisionHTTPProtocol.self],
+            headersProviderOverride: { XCTFail("Unexpected cloud auth"); return [:] }
+        )
+        let rawBlockedByOverride = await stricterClient.evaluate(snapshot: partial("u006 under 0.85", chain: "strict-1"))
+        let blockedByOverride = try XCTUnwrap(rawBlockedByOverride)
+        XCTAssertFalse(blockedByOverride.wouldDispatch)
+        XCTAssertEqual(blockedByOverride.outcome, .hold)
+
+        // 2. Invalid / blank / non-finite / out-of-range values safely default to 0.78.
+        for bad in ["", "   ", "abc", "nan", "NaN", "inf", "-inf", "-0.1", "0", "0.0", "1", "1.0", "1.5"] {
+            let cfg = EnvConfig(values: [
+                "SKYDIVE_DECISION_BACKEND": "gemma_shadow",
+                "SKYDIVE_GEMMA_DECISION_THRESHOLD": bad,
+            ])
+            XCTAssertEqual(cfg.gemmaDecisionThreshold, 0.78, accuracy: 1e-12, "Expected default 0.78 for '\(bad)'")
+        }
+
+        // 3. Cloud SKYDIVE_DECISION_THRESHOLD and Gemma SKYDIVE_GEMMA_DECISION_THRESHOLD stay strictly isolated.
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(
+                statusCode: 200,
+                body: #"{"model":"microsoft-decision-1.1","answers":{"can_start_now":{"type":"noul","noul":0.80},"is_cancel_or_correction":{"type":"noul","noul":0.01}}}"#
+            )
+        }
+        let cloudWithGemmaEnv = EnvConfig(values: [
+            "SKYDIVE_DECISION_BACKEND": "cloud",
+            "SKYDIVE_CLOUD_DECISION_MODE": "shadow",
+            "SKYDIVE_DECISION_DEPLOYMENT": "test-decision",
+            "SKYDIVE_DECISION_ENDPOINT": "https://unit.test",
+            "SKYDIVE_GEMMA_DECISION_THRESHOLD": "0.50",
+        ])
+        XCTAssertEqual(cloudWithGemmaEnv.decisionThreshold, 0.85, accuracy: 1e-12)
+        let cloudClient = CloudDecisionSidecarClient(
+            config: cloudWithGemmaEnv,
+            protocolClasses: [MockDecisionHTTPProtocol.self],
+            headersProviderOverride: { ["api-key": "test"] }
+        )
+        let rawCloudResult = await cloudClient.evaluate(snapshot: partial("cloud isolation check", chain: "cloud-iso"))
+        let cloudResult = try XCTUnwrap(rawCloudResult)
+        XCTAssertFalse(cloudResult.wouldDispatch, "SKYDIVE_GEMMA_DECISION_THRESHOLD must not lower cloud's 0.85 threshold")
+        XCTAssertEqual(cloudResult.outcome, .hold)
+
+        let gemmaWithCloudEnv = EnvConfig(values: [
+            "SKYDIVE_DECISION_BACKEND": "gemma_shadow",
+            "SKYDIVE_DECISION_THRESHOLD": "0.95",
+        ])
+        XCTAssertEqual(gemmaWithCloudEnv.decisionThreshold, 0.95, accuracy: 1e-12)
+        XCTAssertEqual(gemmaWithCloudEnv.gemmaDecisionThreshold, 0.78, accuracy: 1e-12)
+        let gemmaIsoClient = CloudDecisionSidecarClient(
+            config: gemmaWithCloudEnv,
+            localModel: FakeLocalDecision { _ in .gemmaScores(start: 0.7876, cancel: 0.01) },
+            protocolClasses: [MockDecisionHTTPProtocol.self],
+            headersProviderOverride: { XCTFail("Unexpected cloud auth"); return [:] }
+        )
+        let rawGemmaIsoResult = await gemmaIsoClient.evaluate(snapshot: partial("gemma isolation check", chain: "gemma-iso"))
+        let gemmaIsoResult = try XCTUnwrap(rawGemmaIsoResult)
+        XCTAssertTrue(gemmaIsoResult.wouldDispatch, "SKYDIVE_DECISION_THRESHOLD must not alter Gemma's 0.78 threshold")
+        XCTAssertEqual(gemmaIsoResult.outcome, .shadowWouldDispatch)
     }
 
     func testLocalModesAndInvalidBackendNeverUseCloud() async {
