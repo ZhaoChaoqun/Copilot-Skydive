@@ -34,7 +34,7 @@ extension DesktopSession {
         let candidate = verification == nil
             ? spotlightOpenedByCurrentTurn?.dismissalTarget : verification?.dismissalTarget
         guard let target = candidate, target.epoch == epoch, canDismissSpotlight(epoch),
-              let current = spotlightPreflight(), current.queryFocus == nil,
+              let current = spotlightPreflight(), current.overlayState == .actionOnly,
               SpotlightDismissalTarget(snapshot: current, epoch: epoch) == target else { return false }
 
         result = "dismissal_unavailable"

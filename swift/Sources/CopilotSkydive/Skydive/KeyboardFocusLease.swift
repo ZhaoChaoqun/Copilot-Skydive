@@ -80,6 +80,7 @@ extension DesktopSession {
         // that same field still has to produce fresh result evidence before committing.
         guard reason != .spotlightQueryStale else { return }
         keyboardFocusLoss = KeyboardFocusLoss(reason: reason, delivery: delivery)
+        let priorSpotlight = spotlightOpenedByCurrentTurn
         let wasSpotlight = expectedKeyboardTarget?.isSpotlight == true || verification != nil
         expectedKeyboardTarget = nil
         expectedKeyboardModalSheet = nil
@@ -89,9 +90,26 @@ extension DesktopSession {
         replyState.preHotkeySpotlightSnapshot = nil
         replyState.coldSpotlightLaunchAt = nil
         replyState.spotlightLaunchUnderlyingAppPID = nil
+        var dismissedSpotlight = false
         if wasSpotlight {
-            await failCleanSpotlight(epoch: epoch, verification: verification)
+            dismissedSpotlight = await failCleanSpotlight(epoch: epoch, verification: verification)
             guard epoch == turnEpoch else { return }
+        }
+        if reason == .spotlightNotQueryReady,
+           delivery != .partiallyDelivered,
+           delivery != .submissionUncertain,
+           delivery != .submitted,
+           !dismissedSpotlight,
+           let priorSpotlight,
+           priorSpotlight.turnEpoch == epoch,
+           priorSpotlight.deliveredQueryText {
+            // Retain the turn-owned Spotlight window identity for cross-round `.resultReady`
+            // self-healing on a subsequent `press enter`/`up`/`down`/`tab` ONLY when a complete
+            // query was delivered (never on `.partiallyDelivered` / `.submissionUncertain` / `.submitted`,
+            // never for `text`, never if fail-clean dismissed it, never if focus drifted).
+            revokedSpotlightRecoveryCandidate = priorSpotlight
+        } else {
+            revokedSpotlightRecoveryCandidate = nil
         }
         spotlightOpenedByCurrentTurn = nil
     }

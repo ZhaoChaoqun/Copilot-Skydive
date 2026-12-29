@@ -1326,3 +1326,135 @@ final class PhysicalInputYieldTests: XCTestCase {
         XCTAssertNotNil(keyMonitor.satisfyFenceIfFresh(pictureTime: 200.8, now: 200.8))
     }
 }
+
+// MARK: - PhysicalInputMonitorTests (Synthetic Modifier Isolation & Hardware Hold Reconciliation)
+
+final class PhysicalInputMonitorTests: XCTestCase {
+
+    func testStaleSyntheticModifierClearedByEmptyHardwareHoldProbeDoesNotTrapClickInYoureInControl() throws {
+        let liveHardwareModifiers = SharedLockedBox<CGEventFlags>([])
+        let probe = PhysicalInputMonitor.HardwareHoldProbe(
+            isMouseButtonDown: { _ in false },
+            isKeyDown: { _ in false },
+            modifierFlags: { liveHardwareModifiers.value },
+            initialModifierFlags: { liveHardwareModifiers.value }
+        )
+
+        let monitor = PhysicalInputMonitor(
+            quietPeriods: .init(pointerMs: 100, keyboardMs: 100, clickMs: 100),
+            hardwareHoldProbe: probe
+        )
+        monitor.setObservationActive(true)
+
+        // Simulate a stale/synthetic Command flag entering `_activePhysicalModifiers` (e.g. lingering
+        // after an earlier `press cmd+m` while physical `.hidSystemState` reports NO keys held).
+        monitor.recordObservedFlagsChanged(flags: .maskCommand, isSyntheticEvent: false, timestamp: 100.0)
+        XCTAssertEqual(monitor.activePhysicalModifiers, [.maskCommand])
+
+        // Hardware probe reports empty (no physical modifier held): `activeConflict(for: click)` MUST
+        // reconcile and clear `_activePhysicalModifiers` immediately instead of trapping `click`!
+        let clickCmd = SkydiveAppEvent.Command(kind: .click, rawLine: "click", button: .left, clickCount: 1)
+        let moveCmd = SkydiveAppEvent.Command(kind: .move, rawLine: "move 307,572", point: .init(x: 307, y: 572))
+        XCTAssertNil(
+            monitor.activeConflict(for: moveCmd, pictureTime: 99.0, now: 100.05),
+            "Pointer move should not be trapped by cleared modifier state"
+        )
+        XCTAssertNil(
+            monitor.activeConflict(for: clickCmd, pictureTime: 99.0, now: 100.096),
+            "Stale/synthetic modifier flag cleared by empty hardwareHoldProbe.modifierFlags() must NOT trap `click` in \"You're in control\""
+        )
+        XCTAssertTrue(monitor.activePhysicalModifiers.isEmpty, "Reconciliation must clear stale _activePhysicalModifiers")
+        XCTAssertNil(monitor.activeYieldFence, "Cleared stale modifier must not fabricate an active yield fence")
+
+        // Negative control: genuine physical Command hold reported by hardware probe MUST still yield `click`!
+        liveHardwareModifiers.value = .maskCommand
+        monitor.recordObservedFlagsChanged(flags: .maskCommand, isSyntheticEvent: false, timestamp: 110.0)
+        let realHoldConflict = try XCTUnwrap(
+            monitor.activeConflict(for: clickCmd, pictureTime: 109.0, now: 110.05),
+            "Genuine physical Command hold reported by hardwareHoldProbe must still pause `click`"
+        )
+        XCTAssertEqual(realHoldConflict.fence.scope, .keyboard)
+        XCTAssertEqual(realHoldConflict.reason, "Physical modifier key held by user")
+
+        // Turning observation off must also clear `_activePhysicalModifiers` cleanly.
+        liveHardwareModifiers.value = []
+        monitor.setObservationActive(false)
+        XCTAssertTrue(monitor.activePhysicalModifiers.isEmpty, "Disabling observation must reset _activePhysicalModifiers")
+    }
+
+    func testVirtualInputMakeKeyEventUsesIsolatedPrivateSourceAndStampsSyntheticTag() throws {
+        let downEv = try XCTUnwrap(
+            VirtualInput.makeKeyEvent(keyCode: CGKeyCode(kVK_ANSI_M), down: true, flags: .maskCommand)
+        )
+        let upEv = try XCTUnwrap(
+            VirtualInput.makeKeyEvent(keyCode: CGKeyCode(kVK_ANSI_M), down: false, flags: .maskCommand)
+        )
+        XCTAssertEqual(downEv.getIntegerValueField(.eventSourceUserData), VirtualInput.syntheticEventUserData)
+        XCTAssertEqual(upEv.getIntegerValueField(.eventSourceUserData), VirtualInput.syntheticEventUserData)
+        XCTAssertTrue(downEv.flags.contains(.maskCommand))
+        XCTAssertTrue(upEv.flags.contains(.maskCommand))
+        XCTAssertEqual(downEv.getIntegerValueField(.keyboardEventKeycode), Int64(kVK_ANSI_M))
+        XCTAssertEqual(upEv.getIntegerValueField(.keyboardEventKeycode), Int64(kVK_ANSI_M))
+    }
+
+    @MainActor
+    func testPhysicalYieldTelemetryIncludesReasonDistinguishingModifierHoldFromKeyDown() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-phys-yield-reason-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let telemetry = TelemetryLogger(directory: tmpDir, enabledOverride: true, keepTextOverride: true)
+        let transport = SharedMockRealtimeTransport()
+        let heldMods = SharedLockedBox<CGEventFlags>([.maskCommand])
+        let probe = PhysicalInputMonitor.HardwareHoldProbe(
+            isMouseButtonDown: { _ in false },
+            isKeyDown: { _ in false },
+            modifierFlags: { heldMods.value },
+            initialModifierFlags: { heldMods.value }
+        )
+        let monitor = PhysicalInputMonitor(
+            quietPeriods: .init(pointerMs: 20, keyboardMs: 20, clickMs: 20),
+            hardwareHoldProbe: probe
+        )
+        let frame = makeSharedSyntheticFrame()
+        let session = DesktopSession(
+            state: AppState(),
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+            realtime: transport,
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Finder", bundleID: "com.apple.finder", pid: 400) },
+                clickAction: { _, _, _, _ in },
+                postActionSleep: { _ in }
+            ),
+            physicalMonitor: monitor
+        )
+        defer { session.interrupt(playCue: false) }
+
+        session.submitTextPrompt("Click icon")
+        let sent1 = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(sent1)
+
+        // Physically hold Command so `click` triggers modifier-hold yield and logs exact `reason`.
+        monitor.recordObservedFlagsChanged(flags: .maskCommand, isSyntheticEvent: false, timestamp: session.monotonicNowProvider())
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click\n"))
+        session.dispatchEventForTesting(.responseDone)
+
+        let yielded = await waitUntil { session.state.blossomStatus.taskTitle == "You're in control" }
+        XCTAssertTrue(yielded)
+        heldMods.value = []
+
+        telemetry.flush()
+        let eventsURL = try XCTUnwrap(telemetry.fileURL)
+        let lines = try String(contentsOf: eventsURL, encoding: .utf8).split(separator: "\n")
+        let yieldEvent = lines.compactMap { line -> [String: Any]? in
+            guard let data = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["name"] as? String) == "input.physical_yield" else { return nil }
+            return obj
+        }.first
+        XCTAssertEqual(yieldEvent?["scope"] as? String, "keyboard")
+        XCTAssertEqual(yieldEvent?["reason"] as? String, "Physical modifier key held by user")
+    }
+}

@@ -2590,4 +2590,403 @@ final class ResponsesKVCacheWarmupTests: XCTestCase {
         let retryOutcome = await cancelClient.prewarmVisualKVCache(jpegData: Data("retry-frame-2".utf8))
         XCTAssertEqual(retryOutcome, .warmed, "A cancelled warmup must never arm flicker_cooldown")
     }
+
+    @MainActor
+    func testVisualKVWarmupProceedsWithNilStreamSequenceOnMicroFlickerAndSkipsGenuineMotion() async throws {
+        final class LockedBox<T>: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: T
+            init(_ value: T) { self.storage = value }
+            var value: T {
+                get { lock.lock(); defer { lock.unlock() }; return storage }
+                set { lock.lock(); storage = newValue; lock.unlock() }
+            }
+        }
+
+        actor WireBodyCapture {
+            var bodies: [[String: Any]] = []
+            func append(_ req: URLRequest) throws {
+                let data = try XCTUnwrap(req.httpBody)
+                let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data, options: []) as? [String: Any])
+                bodies.append(obj)
+            }
+            func snapshot() -> [[String: Any]] { bodies }
+        }
+
+        let eventsURL = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: eventsURL) }
+        let (state, cleanup) = try makeIsolatedAppState()
+        defer { cleanup() }
+
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://example-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key",
+            "SKYDIVE_KV_WARMUP": "0",
+            "SKYDIVE_VISUAL_KV_WARMUP": "1",
+            "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0"
+        ])
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: true, eventsFileURL: eventsURL)
+        let warmupProbe = WarmupRequestProbe()
+        let realWire = WireBodyCapture()
+        let clock = WarmupFakeClock(90_000.0)
+
+        let responsesClient = ResponsesClient(
+            config: cfg,
+            model: "gpt-4.1",
+            reasoningEffort: .none,
+            sessionID: "micro-flicker-warmup",
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "mock-key"] },
+            streamExecutorOverride: { req in
+                try await realWire.append(req)
+                return self.makeRealTurnSSEResponse(responseID: "resp_mf_\(await realWire.snapshot().count)")
+            },
+            kvWarmupExecutorOverride: { req in
+                try await warmupProbe.handle(req)
+            },
+            nowProvider: { clock.now() }
+        )
+        let transport = ResponsesVoiceDirectTransport(
+            config: cfg,
+            telemetry: telemetry,
+            transcriptionClient: WarmupMockTranscriptionTransport(),
+            responsesClient: responsesClient
+        )
+        try await transport.connect()
+
+        // Base 32x20 luma thumbnail (uniform 80) + tiny menu-bar/cursor micro-flicker (1 tile nudged
+        // by +3 luma -> maxBlockMAD = 3.0 <= 4.0, globalMAD = 0.075 <= 1.5).
+        let baseThumb = [UInt8](repeating: 80, count: 32 * 20)
+        let microFlickerThumb: [UInt8] = {
+            var buf = baseThumb
+            for y in 0..<4 {
+                for x in 28..<32 {
+                    buf[y * 32 + x] = 83
+                }
+            }
+            return buf
+        }()
+        XCTAssertLessThanOrEqual(
+            ScreenCaptureManager.thumbnailMAD(baseThumb, microFlickerThumb),
+            WarmedSpeechStartFrame.microFlickerMaxGlobalMAD
+        )
+        XCTAssertLessThanOrEqual(
+            ScreenCaptureManager.thumbnailMaxBlockMAD(baseThumb, microFlickerThumb),
+            WarmedSpeechStartFrame.microFlickerMaxBlockMAD
+        )
+        XCTAssertTrue(WarmedSpeechStartFrame.isMicroFlickerStatic(baseThumb, microFlickerThumb))
+
+        // Genuine localized motion (1 tile jumps +24 -> maxBlockMAD = 24.0 > 4.0) MUST NOT be static!
+        let genuineMotionThumb: [UInt8] = {
+            var buf = baseThumb
+            for y in 8..<12 {
+                for x in 8..<12 {
+                    buf[y * 32 + x] = 104
+                }
+            }
+            return buf
+        }()
+        XCTAssertFalse(WarmedSpeechStartFrame.isMicroFlickerStatic(baseThumb, genuineMotionThumb))
+
+        let jpegWarmed = Data("warmed-micro-flicker-static-bytes".utf8)
+        let jpegFreshIdenticalPixels = Data("fresh-reencoded-identical-pixels-bytes".utf8)
+        let jpegFreshChangedBadge = Data("fresh-with-real-ui-badge-change".utf8)
+        let frameWarmed = try makeSyntheticVisualFrame(displayID: 101, lumaFill: 80, jpegBytes: jpegWarmed, capturedAt: clock.now())
+        let frameFreshSamePixels = try makeSyntheticVisualFrame(displayID: 101, lumaFill: 80, jpegBytes: jpegFreshIdenticalPixels, capturedAt: clock.now() + 0.5)
+        let frameFreshChangedBadge = try makeSyntheticVisualFrame(
+            displayID: 101,
+            lumaFill: 80,
+            badgeRect: CGRect(x: 300, y: 200, width: 16, height: 16),
+            jpegBytes: jpegFreshChangedBadge,
+            capturedAt: clock.now() + 0.5
+        )
+
+        enum CaptureMode {
+            case microFlickerReuseSamePixels
+            case microFlickerRejectChangedBadge
+            case genuineMotionSkipsWarmup
+        }
+        let mode = LockedBox<CaptureMode>(.microFlickerReuseSamePixels)
+        let captureCalls = LockedBox<Int>(0)
+        let liveSample = LockedBox<ScreenCaptureManager.StreamThumbnailSample?>(
+            ScreenCaptureManager.StreamThumbnailSample(sequence: 10, displayID: 101, timestamp: clock.now(), thumbnail: baseThumb)
+        )
+
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in
+                    let n = captureCalls.value
+                    captureCalls.value = n + 1
+                    switch mode.value {
+                    case .microFlickerReuseSamePixels:
+                        if n == 0 {
+                            // Menu-bar recording indicator advances SCStream sequence 10 -> 11 mid-capture!
+                            liveSample.value = ScreenCaptureManager.StreamThumbnailSample(
+                                sequence: 11,
+                                displayID: 101,
+                                timestamp: clock.now(),
+                                thumbnail: microFlickerThumb
+                            )
+                            return frameWarmed
+                        }
+                        return frameFreshSamePixels
+                    case .microFlickerRejectChangedBadge:
+                        if n == 2 {
+                            liveSample.value = ScreenCaptureManager.StreamThumbnailSample(
+                                sequence: 21,
+                                displayID: 101,
+                                timestamp: clock.now(),
+                                thumbnail: microFlickerThumb
+                            )
+                            return frameWarmed
+                        }
+                        return frameFreshChangedBadge
+                    case .genuineMotionSkipsWarmup:
+                        liveSample.value = ScreenCaptureManager.StreamThumbnailSample(
+                            sequence: 31,
+                            displayID: 101,
+                            timestamp: clock.now(),
+                            thumbnail: genuineMotionThumb
+                        )
+                        return frameWarmed
+                    }
+                },
+                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 7001) },
+                postActionSleep: { _ in }
+            )
+        )
+        session.activeDisplayIDProviderForTesting = { 101 }
+        session.frontmostWindowIDProviderForTesting = { _ in 8001 }
+        session.wallClockNowProvider = { clock.now() }
+        session.liveStreamThumbnailSampleProvider = { _ in liveSample.value }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+
+        // Subcase 1: Tiny menu-bar micro-flicker advances sequence 10 -> 11 -> warmup PROCEEDS with
+        // `streamSequence == nil`, and turn.start verifies full-res `pixelHashHex` on fresh capture
+        // and reuses the exact warmed JPEG bytes!
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_mf_1")
+        let warmed1 = await waitUntil { await warmupProbe.count() == 1 && session.warmedSpeechStartFrame != nil }
+        XCTAssertTrue(warmed1, "Micro-flicker sequence advance (MAD <= 1.5, maxBlock <= 4.0) must NOT skip visual KV warmup")
+        XCTAssertNil(
+            session.warmedSpeechStartFrame?.streamSequence,
+            "Must keep streamSequence == nil so older frame is NEVER bound to newer seq 11"
+        )
+
+        clock.advance(by: 0.4)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_mf_1")
+        session.dispatchEventForTesting(.userTranscript("打开会议", isFinal: true), telemetryUtteranceID: "u_mf_1")
+        let t1Done = await waitUntil { await realWire.snapshot().count == 1 && !session.isCommandRunnerActive && state.phase == .listening }
+        XCTAssertTrue(t1Done)
+        XCTAssertEqual(captureCalls.value, 2, "streamSequence == nil must verify via fresh capture")
+        let bodies1 = await realWire.snapshot()
+        let img1 = try XCTUnwrap(((bodies1[0]["input"] as? [[String: Any]])?.first?["content"] as? [[String: Any]])?.first)
+        XCTAssertEqual(
+            img1["image_url"] as? String,
+            "data:image/jpeg;base64,\(jpegWarmed.base64EncodedString())",
+            "Identical full-resolution pixelHashHex must substitute exact warmed JPEG bytes for KV hit"
+        )
+
+        // Subcase 2: Micro-flicker warmed with `streamSequence == nil`, then real UI badge appears before
+        // turn.start -> fresh full-res `pixelHashHex` mismatch MUST reject warmed JPEG (0% stale reuse)!
+        clock.advance(by: 5.0)
+        mode.value = .microFlickerRejectChangedBadge
+        liveSample.value = ScreenCaptureManager.StreamThumbnailSample(sequence: 20, displayID: 101, timestamp: clock.now(), thumbnail: baseThumb)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_mf_2")
+        let warmed2 = await waitUntil { session.warmedSpeechStartFrame != nil }
+        XCTAssertTrue(warmed2)
+        XCTAssertNil(session.warmedSpeechStartFrame?.streamSequence)
+
+        clock.advance(by: 0.4)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_mf_2")
+        session.dispatchEventForTesting(.userTranscript("点通知", isFinal: true), telemetryUtteranceID: "u_mf_2")
+        let t2Done = await waitUntil { await realWire.snapshot().count == 2 && !session.isCommandRunnerActive && state.phase == .listening }
+        XCTAssertTrue(t2Done)
+        let bodies2 = await realWire.snapshot()
+        let img2 = try XCTUnwrap(((bodies2[1]["input"] as? [[String: Any]])?.first?["content"] as? [[String: Any]])?.first)
+        XCTAssertEqual(
+            img2["image_url"] as? String,
+            "data:image/jpeg;base64,\(jpegFreshChangedBadge.base64EncodedString())",
+            "Full-res pixelHashHex check must reject warmed JPEG when any UI badge changed"
+        )
+
+        // Subcase 3 (Negative control): Genuine localized motion (maxBlockMAD = 24.0 > 4.0) STILL skips `screen_moving`!
+        clock.advance(by: 5.0)
+        mode.value = .genuineMotionSkipsWarmup
+        liveSample.value = ScreenCaptureManager.StreamThumbnailSample(sequence: 30, displayID: 101, timestamp: clock.now(), thumbnail: baseThumb)
+        let warmupsBeforeMotion = await warmupProbe.count()
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_mf_3")
+        let motionCaptured = await waitUntil { session.prewarmedFrame != nil }
+        XCTAssertTrue(motionCaptured)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let warmupsAfterMotion = await warmupProbe.count()
+        XCTAssertEqual(warmupsAfterMotion, warmupsBeforeMotion, "Genuine motion (maxBlockMAD > 4.0) must still skip warmup")
+        XCTAssertNil(session.warmedSpeechStartFrame)
+
+        telemetry.flush()
+        let records = try readTelemetryRecords(from: eventsURL)
+        let skippedReasons = records
+            .filter { ($0["name"] as? String) == "responses.visual_kv_warmup_done" }
+            .compactMap { $0["skipped_reason"] as? String }
+        XCTAssertTrue(skippedReasons.contains("screen_moving"))
+    }
+
+    @MainActor
+    func testInFlightMicroFlickerWarmupWithNilSequenceNeverFallsBackToThumbnailMADForPrewarmedReuse() async throws {
+        // Negative control P1 #3 (`DesktopSession.swift:7805`):
+        // When a micro-flicker visual KV warmup (`streamSequence == nil`) is still IN-FLIGHT
+        // (`warmedSpeechStartFrame == nil`, `inFlightVisualWarmupFrame != nil`), `turn.start`
+        // MUST NOT fall back to `thumbnailMaxBlockMAD == 0.0` on `prewarmedFrame` and substitute
+        // stale JPEG bytes when a small 12x12 UI badge appeared at seq 11!
+        final class LockedBox<T>: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: T
+            init(_ value: T) { self.storage = value }
+            var value: T {
+                get { lock.lock(); defer { lock.unlock() }; return storage }
+                set { lock.lock(); storage = newValue; lock.unlock() }
+            }
+        }
+
+        actor WireBodyCapture {
+            var bodies: [[String: Any]] = []
+            func append(_ req: URLRequest) throws {
+                let data = try XCTUnwrap(req.httpBody)
+                let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data, options: []) as? [String: Any])
+                bodies.append(obj)
+            }
+            func snapshot() -> [[String: Any]] { bodies }
+        }
+
+        let (state, cleanup) = try makeIsolatedAppState()
+        defer { cleanup() }
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://example-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key",
+            "SKYDIVE_KV_WARMUP": "0",
+            "SKYDIVE_VISUAL_KV_WARMUP": "1",
+            "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0"
+        ])
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: false)
+        let warmupProbe = WarmupRequestProbe()
+        // Hold the visual KV warmup HTTP request in-flight so `warmedSpeechStartFrame` stays nil when turn.start fires!
+        await warmupProbe.configure(delayNanoseconds: 500_000_000)
+        let realWire = WireBodyCapture()
+        let clock = WarmupFakeClock(95_000.0)
+
+        let responsesClient = ResponsesClient(
+            config: cfg,
+            model: "gpt-4.1",
+            reasoningEffort: .none,
+            sessionID: "neg-inflight-microflicker-mad",
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "mock-key"] },
+            streamExecutorOverride: { req in
+                try await realWire.append(req)
+                return self.makeRealTurnSSEResponse(responseID: "resp_inflight_mf_1")
+            },
+            kvWarmupExecutorOverride: { req in
+                try await warmupProbe.handle(req)
+            },
+            nowProvider: { clock.now() }
+        )
+        let transport = ResponsesVoiceDirectTransport(
+            config: cfg,
+            telemetry: telemetry,
+            transcriptionClient: WarmupMockTranscriptionTransport(),
+            responsesClient: responsesClient
+        )
+        try await transport.connect()
+
+        let jpegOldSeq10 = Data("stale-seq10-before-small-badge".utf8)
+        let jpegFreshSeq11Badge = Data("fresh-seq11-with-small-12x12-badge".utf8)
+        let frameOldSeq10 = try makeSyntheticVisualFrame(
+            displayID: 101,
+            lumaFill: 80,
+            badgeRect: nil,
+            jpegBytes: jpegOldSeq10,
+            capturedAt: clock.now()
+        )
+        // Small 12x12 badge on full-res CGImage whose coarse 32x20 luma thumbnail is STILL identical (MAD == 0.0)!
+        let frameFreshSeq11Badge = try makeSyntheticVisualFrame(
+            displayID: 101,
+            lumaFill: 80,
+            badgeRect: CGRect(x: 420, y: 240, width: 12, height: 12),
+            jpegBytes: jpegFreshSeq11Badge,
+            capturedAt: clock.now() + 0.2
+        )
+        XCTAssertEqual(
+            ScreenCaptureManager.thumbnailMaxBlockMAD(frameOldSeq10.thumbnail, frameFreshSeq11Badge.thumbnail),
+            0.0,
+            "Precondition: coarse 32x20 luma MAD must be 0.0 despite full-resolution 12x12 badge edit"
+        )
+
+        let captureCount = LockedBox<Int>(0)
+        let liveSample = LockedBox<ScreenCaptureManager.StreamThumbnailSample?>(
+            ScreenCaptureManager.StreamThumbnailSample(
+                sequence: 10,
+                displayID: 101,
+                timestamp: clock.now(),
+                thumbnail: frameOldSeq10.thumbnail
+            )
+        )
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in
+                    let n = captureCount.value
+                    captureCount.value = n + 1
+                    if n == 0 {
+                        // SCStream advances 10 -> 11 mid-capture with 0.0 coarse thumbnail MAD (12x12 badge!).
+                        liveSample.value = ScreenCaptureManager.StreamThumbnailSample(
+                            sequence: 11,
+                            displayID: 101,
+                            timestamp: clock.now(),
+                            thumbnail: frameFreshSeq11Badge.thumbnail
+                        )
+                        return frameOldSeq10
+                    }
+                    return frameFreshSeq11Badge
+                },
+                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 7001) },
+                postActionSleep: { _ in }
+            )
+        )
+        session.activeDisplayIDProviderForTesting = { 101 }
+        session.frontmostWindowIDProviderForTesting = { _ in 8001 }
+        session.wallClockNowProvider = { clock.now() }
+        session.liveStreamThumbnailSampleProvider = { _ in liveSample.value }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_inflight_mf")
+        await warmupProbe.waitForStart(expectedCount: 1)
+        XCTAssertNil(session.warmedSpeechStartFrame, "Warmup must still be in-flight")
+        XCTAssertNotNil(session.inFlightVisualWarmupFrame)
+        XCTAssertNil(session.inFlightVisualWarmupFrame?.streamSequence, "Micro-flicker warmup must have streamSequence == nil")
+
+        // Trigger turn.start while micro-flicker warmup is still in-flight:
+        // MUST NOT fall back to thumbnail MAD == 0.0 on prewarmedFrame — MUST capture fresh and send badge frame!
+        clock.advance(by: 0.2)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_inflight_mf")
+        session.dispatchEventForTesting(.userTranscript("点小红点", isFinal: true), telemetryUtteranceID: "u_inflight_mf")
+        let done = await waitUntil { await realWire.snapshot().count == 1 && !session.isCommandRunnerActive && state.phase == .listening }
+        XCTAssertTrue(done)
+
+        XCTAssertEqual(captureCount.value, 2, "In-flight nil-sequence warmup must force fresh capture instead of thumbnail MAD reuse")
+        let bodies = await realWire.snapshot()
+        let img = try XCTUnwrap(((bodies[0]["input"] as? [[String: Any]])?.first?["content"] as? [[String: Any]])?.first)
+        XCTAssertEqual(
+            img["image_url"] as? String,
+            "data:image/jpeg;base64,\(jpegFreshSeq11Badge.base64EncodedString())",
+            "Must send the fresh full-resolution badge frame, never stale seq-10 JPEG bytes via thumbnail MAD"
+        )
+    }
 }

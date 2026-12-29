@@ -424,6 +424,7 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
 
     func testTier1SessionPromptIncludesAppAgnosticPinyinContactSearchFallback() {
         let expectedRule = #"When searching for a person or contact by a Chinese/non-Latin name returns no results, retry with romanized Pinyin (e.g., "Given Family" or "Family Given")."#
+        let expectedDockRule = "Dock-first app launch: when launching or switching to an app whose icon is clearly visible on the Dock, prefer clicking its Dock icon directly in 1 step rather than opening Spotlight."
         let disallowedAppNames = ["Teams", "Slack", "Outlook", "WeChat", "Messages", "WhatsApp"]
 
         for format in [SkydiveSystemPrompt.CommandFormat.reply, .appAction] {
@@ -436,6 +437,13 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
             )
             let occurrences = prompt.components(separatedBy: expectedRule).count - 1
             XCTAssertEqual(occurrences, 1, "Fallback rule should appear once without duplication in \(format.rawValue) prompt")
+
+            XCTAssertTrue(
+                prompt.contains(expectedDockRule),
+                "Expected Dock-first app launch preference in \(format.rawValue) Tier-1 session prompt"
+            )
+            let dockOccurrences = prompt.components(separatedBy: expectedDockRule).count - 1
+            XCTAssertEqual(dockOccurrences, 1, "Dock-first rule should appear once without duplication in \(format.rawValue) prompt")
 
             for appName in disallowedAppNames {
                 XCTAssertFalse(

@@ -391,7 +391,9 @@ public enum VirtualInput {
         flags: CGEventFlags = [],
         isModifierFlagsChanged: Bool = false
     ) -> CGEvent? {
-        let source = CGEventSource(stateID: .hidSystemState)
+        // Use an isolated `.privateState` event source so synthetic modifier flags (e.g. `press cmd+m`)
+        // never contaminate global `.hidSystemState` or `.combinedSessionState` hardware hold state.
+        let source = CGEventSource(stateID: .privateState)
         guard let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: down) else {
             return nil
         }

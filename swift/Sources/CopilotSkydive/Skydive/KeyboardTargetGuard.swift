@@ -61,14 +61,40 @@ public enum KeyboardTargetValidation: Equatable, Sendable {
     }
 }
 
-/// 3-state Spotlight overlay classification enforced by `SpotlightInputPolicy`.
+/// 4-state Spotlight overlay classification enforced by `SpotlightInputPolicy`.
 public enum SpotlightOverlayState: String, Equatable, Sendable {
     /// Visible `com.apple.campo` / `com.apple.Spotlight` overlay AND verified editable query field focus.
     case queryReady = "query_ready"
-    /// Visible Spotlight/Campo overlay (e.g. macOS 27.3 Layer 23 App Intent pill) where `queryFocus == nil`.
+    /// Visible full-size Spotlight search panel where `systemWide` is NOT focused on another app's
+    /// editable field and positive Spotlight result/query readiness holds (non-empty query field or
+    /// focused/selected result row in Spotlight's own AX tree, or same-turn verified window that just
+    /// received `text <query>` with zero focus drift). Permits submit/selection keys (`enter`/`return`,
+    /// `up`, `down`, `tab`) while STILL blocking `text` / query-editing keys!
+    case resultReady = "result_ready"
+    /// Visible Spotlight/Campo overlay with NO search field and NO result-ready proof
+    /// (e.g. macOS 27.3 Layer 23 Siri/Campo App Intent pill) — STILL HARD-BLOCKED!
     case actionOnly = "action_only"
-    /// No visible Spotlight overlay.
+    /// No visible Spotlight overlay — STILL HARD-BLOCKED!
     case closed = "closed"
+}
+
+/// Action-specific Spotlight readiness contract enforced by `KeyboardTargetGuard`.
+public enum SpotlightReadinessRequirement: Equatable, Sendable {
+    /// Typing and query-editing commands (`text`, `backspace`, `delete`, `cmd+a`, `cmd+v`, etc.)
+    /// strictly require `.queryReady`.
+    case queryReady
+    /// Submit and result-selection commands (`press enter`/`return`, `up`, `down`, `tab`)
+    /// accept `.queryReady` OR `.resultReady`.
+    case queryOrResultReady
+
+    public func isSatisfied(by state: SpotlightOverlayState) -> Bool {
+        switch self {
+        case .queryReady:
+            return state == .queryReady
+        case .queryOrResultReady:
+            return state == .queryReady || state == .resultReady
+        }
+    }
 }
 
 /// Process identity pairing `(pid, launchDate)` to guard against PID recycling across app restarts.
@@ -225,6 +251,7 @@ public struct KeyboardTargetSnapshot: Equatable, Sendable {
     public let axContext: KeyboardAXFocusContext?
     public let spotlightState: SpotlightOverlayState?
     public let spotlightFocus: DesktopSession.SpotlightWindowSnapshot.QueryFocus?
+    public let spotlightResultReadyWindowID: Int?
     public let spotlightVisibleWindowIDs: Set<Int>?
     public let hasFocusedModalSheet: Bool
     public let isComposerFocused: Bool
@@ -238,6 +265,7 @@ public struct KeyboardTargetSnapshot: Equatable, Sendable {
         axContext: KeyboardAXFocusContext? = nil,
         spotlightState: SpotlightOverlayState? = nil,
         spotlightFocus: DesktopSession.SpotlightWindowSnapshot.QueryFocus? = nil,
+        spotlightResultReadyWindowID: Int? = nil,
         spotlightVisibleWindowIDs: Set<Int>? = nil,
         hasFocusedModalSheet: Bool = false,
         isComposerFocused: Bool = false,
@@ -250,12 +278,35 @@ public struct KeyboardTargetSnapshot: Equatable, Sendable {
         self.axContext = axContext
         self.spotlightState = spotlightState
         self.spotlightFocus = spotlightFocus
+        self.spotlightResultReadyWindowID = spotlightResultReadyWindowID
         self.spotlightVisibleWindowIDs = spotlightVisibleWindowIDs
         self.hasFocusedModalSheet = hasFocusedModalSheet
         self.isComposerFocused = isComposerFocused
         self.isSecureInputActive = isSecureInputActive
         self.focusGeneration = focusGeneration
         self.focusDisposition = focusDisposition
+    }
+
+    public func updatingSpotlight(
+        state: SpotlightOverlayState?,
+        focus: DesktopSession.SpotlightWindowSnapshot.QueryFocus?,
+        resultReadyWindowID: Int? = nil,
+        visibleWindowIDs: Set<Int>? = nil
+    ) -> KeyboardTargetSnapshot {
+        KeyboardTargetSnapshot(
+            process: process,
+            windowID: windowID,
+            axContext: axContext,
+            spotlightState: state,
+            spotlightFocus: focus,
+            spotlightResultReadyWindowID: resultReadyWindowID,
+            spotlightVisibleWindowIDs: visibleWindowIDs ?? spotlightVisibleWindowIDs,
+            hasFocusedModalSheet: hasFocusedModalSheet,
+            isComposerFocused: isComposerFocused,
+            isSecureInputActive: isSecureInputActive,
+            focusGeneration: focusGeneration,
+            focusDisposition: focusDisposition
+        )
     }
 }
 
@@ -342,6 +393,11 @@ public struct KeyboardTargetGuard: Sendable {
         public var isComposerFocused: @Sendable () -> Bool
         public var spotlightState: (@Sendable () -> SpotlightOverlayState)?
         public var spotlightFocus: (@Sendable () -> DesktopSession.SpotlightWindowSnapshot.QueryFocus?)?
+        public var spotlightResultReadyWindowID: (@Sendable () -> Int?)?
+        /// Optional atomic live Spotlight snapshot probe used by Gate 3 bounded re-probes so
+        /// state, query focus, result-ready window ID, visible IDs, and external editable focus
+        /// are read consistently in one probe instead of reusing a stale pre-retry `.actionOnly` snapshot.
+        public var spotlightSnapshot: (@Sendable () -> DesktopSession.SpotlightWindowSnapshot?)?
         /// Lightweight `CGWindowList`-only window visibility check for Gate 2 (`in_flight` mid-typing)
         /// verifying that the already Gate-1-verified Spotlight `windowID` is still on screen without
         /// running the heavy AX query probe or 24-node AX children walk on every chunk.
@@ -361,6 +417,8 @@ public struct KeyboardTargetGuard: Sendable {
             isComposerFocused: @escaping @Sendable () -> Bool = { false },
             spotlightState: (@Sendable () -> SpotlightOverlayState)? = nil,
             spotlightFocus: (@Sendable () -> DesktopSession.SpotlightWindowSnapshot.QueryFocus?)? = nil,
+            spotlightResultReadyWindowID: (@Sendable () -> Int?)? = nil,
+            spotlightSnapshot: (@Sendable () -> DesktopSession.SpotlightWindowSnapshot?)? = nil,
             spotlightWindowVisible: (@Sendable (Int) -> Bool)? = nil,
             spotlightVisibleWindowIDs: (@Sendable () -> Set<Int>?)? = nil,
             frontmostWindowID: (@Sendable (pid_t) -> CGWindowID?)? = nil,
@@ -373,6 +431,8 @@ public struct KeyboardTargetGuard: Sendable {
             self.isComposerFocused = isComposerFocused
             self.spotlightState = spotlightState
             self.spotlightFocus = spotlightFocus
+            self.spotlightResultReadyWindowID = spotlightResultReadyWindowID
+            self.spotlightSnapshot = spotlightSnapshot
             self.spotlightWindowVisible = spotlightWindowVisible
             self.spotlightVisibleWindowIDs = spotlightVisibleWindowIDs
             self.frontmostWindowID = frontmostWindowID
@@ -386,13 +446,38 @@ public struct KeyboardTargetGuard: Sendable {
         self.probes = probes
     }
 
+    /// Red-line check: returns `true` when `systemWide` AX explicitly reports an **editable**
+    /// focused element belonging to a DIFFERENT (non-Spotlight/non-Campo) app such as WeChat,
+    /// Teams, or Notes. When `true`, `.resultReady` is NEVER permitted (0% cross-app key leakage).
+    public static func hasExternalEditableAXFocus(_ ax: KeyboardAXFocusContext?) -> Bool {
+        guard let ax,
+              ax.axAvailable,
+              let focusedPID = ax.focusedElementPID,
+              focusedPID > 0,
+              ax.confirmsEditableInput else {
+            return false
+        }
+        let focusedBundle = (ax.focusedElementBundleID
+            ?? NSRunningApplication(processIdentifier: focusedPID)?.bundleIdentifier)?.lowercased()
+        if focusedBundle == "com.apple.spotlight" || focusedBundle == "com.apple.campo" {
+            return false
+        }
+        if focusedBundle == nil,
+           let name = ax.focusedElementAppName,
+           name == "Spotlight" || name == "聚焦" || name == "Siri" || name == "Siri AI" {
+            return false
+        }
+        return true
+    }
+
     // MARK: Gate 1 — Preflight
 
     /// Evaluates Gate 1 preflight validation comparing `expected` (established by prior intent,
     /// NEVER self-seeded here) against `observed`.
     public func preflight(
         expected: ExpectedKeyboardTarget?,
-        observed: KeyboardTargetSnapshot
+        observed: KeyboardTargetSnapshot,
+        spotlightRequirement: SpotlightReadinessRequirement = .queryReady
     ) -> KeyboardTargetValidation {
         if observed.isSecureInputActive || probes.isSecureInputActive() {
             return .mismatch(.secureInputActive)
@@ -428,9 +513,20 @@ public struct KeyboardTargetGuard: Sendable {
 
         switch expected {
         case .spotlight:
+            // Red line FIRST: if systemWide AX explicitly reports an editable focused element
+            // belonging to another app (e.g. WeChat / Notes AXTextArea), NEVER let a stale or
+            // pre-populated `.queryReady` or `.resultReady` snapshot override it.
+            if Self.hasExternalEditableAXFocus(observed.axContext) {
+                return .mismatch(.spotlightNotQueryReady)
+            }
             let effectiveSpotlightState = observed.spotlightState ?? probes.spotlightState?() ?? .closed
             switch effectiveSpotlightState {
             case .queryReady:
+                return .verified
+            case .resultReady:
+                guard spotlightRequirement == .queryOrResultReady else {
+                    return .mismatch(.spotlightNotQueryReady)
+                }
                 return .verified
             case .actionOnly, .closed:
                 return .mismatch(.spotlightNotQueryReady)
@@ -500,10 +596,18 @@ public struct KeyboardTargetGuard: Sendable {
     }
 
     public func preflight(
-        expected: ExpectedKeyboardTarget?
+        expected: ExpectedKeyboardTarget?,
+        spotlightRequirement: SpotlightReadinessRequirement = .queryReady
     ) -> (validation: KeyboardTargetValidation, observed: KeyboardTargetSnapshot) {
         let observed = probes.observeTarget()
-        return (preflight(expected: expected, observed: observed), observed)
+        return (
+            preflight(
+                expected: expected,
+                observed: observed,
+                spotlightRequirement: spotlightRequirement
+            ),
+            observed
+        )
     }
 
     // MARK: Gate 2 — In-flight Multi-Chunk Guard
@@ -585,12 +689,55 @@ public struct KeyboardTargetGuard: Sendable {
 
     // MARK: Gate 3 — Coupled Transaction Commit (`text` + `press enter`)
 
+    private func matchesExpectedSpotlightCommitFocus(
+        expectedFocus: DesktopSession.SpotlightWindowSnapshot.QueryFocus?,
+        state: SpotlightOverlayState,
+        observedFocus: DesktopSession.SpotlightWindowSnapshot.QueryFocus?,
+        resultReadyWindowID: Int?,
+        visibleWindowIDs: Set<Int>?
+    ) -> Bool {
+        guard let expectedFocus else { return true }
+        switch state {
+        case .queryReady:
+            guard let observedFocus else { return false }
+            return observedFocus == expectedFocus
+        case .resultReady:
+            switch expectedFocus {
+            case .injected:
+                return true
+            case .window(let expectedWID):
+                if let visibleWindowIDs, !visibleWindowIDs.contains(expectedWID) {
+                    return false
+                }
+                if let resultReadyWindowID {
+                    return resultReadyWindowID == expectedWID
+                }
+                if let observedFocus {
+                    return observedFocus == .window(expectedWID)
+                }
+                if let visibleWindowIDs {
+                    return visibleWindowIDs.contains(expectedWID)
+                }
+                if let visibleProbe = probes.spotlightWindowVisible {
+                    return visibleProbe(expectedWID)
+                }
+                return true
+            }
+        case .actionOnly, .closed:
+            return false
+        }
+    }
+
     /// Verifies target continuity before dispatching a coupled commit key (`press enter` / `return`)
     /// following a `text` command in the same transaction.
+    /// When a Spotlight snapshot initially reports `.actionOnly` or missing focus, re-probes live
+    /// Spotlight state and replaces `observed` with the freshly acquired snapshot so validation
+    /// never stays stuck rejecting against a stale pre-retry `.actionOnly` state.
     public func verifyCommit(
-        transaction: KeyboardInputTransaction
+        transaction: KeyboardInputTransaction,
+        spotlightRequirement: SpotlightReadinessRequirement = .queryOrResultReady
     ) -> (validation: KeyboardTargetValidation, observed: KeyboardTargetSnapshot) {
-        let observed = probes.observeTarget()
+        var observed = probes.observeTarget()
         if observed.isSecureInputActive || probes.isSecureInputActive() {
             return (.mismatch(.secureInputActive), observed)
         }
@@ -606,14 +753,107 @@ public struct KeyboardTargetGuard: Sendable {
            sheetProbe(expectedProc.pid) != transaction.baselineHasModalSheet {
             return (.mismatch(.windowChanged), observed)
         }
-        if transaction.expectedTarget?.isSpotlight == true,
-           let expectedFocus = transaction.baselineSpotlightFocus {
-            let liveFocus = observed.spotlightFocus ?? probes.spotlightFocus?()
-            if liveFocus != expectedFocus {
+        if transaction.expectedTarget?.isSpotlight == true {
+            var liveState = observed.spotlightState ?? probes.spotlightState?() ?? .closed
+            var liveFocus = observed.spotlightFocus
+            var liveResultReadyWID = observed.spotlightResultReadyWindowID
+            var liveVisibleIDs = observed.spotlightVisibleWindowIDs
+            var externalEditableFocus = Self.hasExternalEditableAXFocus(observed.axContext)
+
+            var stateOK = !externalEditableFocus && spotlightRequirement.isSatisfied(by: liveState)
+            var focusOK = !externalEditableFocus && matchesExpectedSpotlightCommitFocus(
+                expectedFocus: transaction.baselineSpotlightFocus,
+                state: liveState,
+                observedFocus: liveFocus,
+                resultReadyWindowID: liveResultReadyWID,
+                visibleWindowIDs: liveVisibleIDs
+            )
+
+            if !stateOK || !focusOK {
+                // Re-probe fresh state and ALWAYS validate & return the newly acquired snapshot.
+                let freshObserved = probes.observeTarget()
+                if freshObserved.isSecureInputActive || probes.isSecureInputActive() {
+                    return (.mismatch(.secureInputActive), freshObserved)
+                }
+                if freshObserved.isComposerFocused || probes.isComposerFocused() {
+                    return (.mismatch(.composerFocused), freshObserved)
+                }
+                if freshObserved.focusGeneration != transaction.baselineFocusGeneration
+                    || probes.focusGeneration() != transaction.baselineFocusGeneration {
+                    return (.mismatch(.focusGenerationDrifted), freshObserved)
+                }
+
+                externalEditableFocus = Self.hasExternalEditableAXFocus(freshObserved.axContext)
+                let freshObsState = freshObserved.spotlightState
+                let freshObsSatisfied = !externalEditableFocus && (freshObsState.map {
+                    spotlightRequirement.isSatisfied(by: $0)
+                        && matchesExpectedSpotlightCommitFocus(
+                            expectedFocus: transaction.baselineSpotlightFocus,
+                            state: $0,
+                            observedFocus: freshObserved.spotlightFocus,
+                            resultReadyWindowID: freshObserved.spotlightResultReadyWindowID,
+                            visibleWindowIDs: freshObserved.spotlightVisibleWindowIDs
+                        )
+                } ?? false)
+
+                if freshObsSatisfied, let freshObsState {
+                    observed = freshObserved
+                    liveState = freshObsState
+                    liveFocus = freshObserved.spotlightFocus
+                    liveResultReadyWID = freshObserved.spotlightResultReadyWindowID
+                    liveVisibleIDs = freshObserved.spotlightVisibleWindowIDs
+                } else if let snapProbe = probes.spotlightSnapshot {
+                    let freshSnap = snapProbe()
+                    externalEditableFocus = externalEditableFocus || (freshSnap?.externalEditableFocusDetected == true)
+                    liveState = SpotlightInputPolicy.classify(freshSnap)
+                    liveFocus = freshSnap?.queryFocus
+                    liveResultReadyWID = freshSnap?.resultReadyWindowID
+                    liveVisibleIDs = freshSnap.map(\.allVisibleWindowIDs)
+                    observed = freshObserved.updatingSpotlight(
+                        state: liveState,
+                        focus: liveFocus,
+                        resultReadyWindowID: liveResultReadyWID,
+                        visibleWindowIDs: liveVisibleIDs
+                    )
+                } else {
+                    liveState = probes.spotlightState?() ?? freshObserved.spotlightState ?? .closed
+                    liveFocus = probes.spotlightFocus?() ?? freshObserved.spotlightFocus
+                    liveResultReadyWID = probes.spotlightResultReadyWindowID?() ?? freshObserved.spotlightResultReadyWindowID
+                    liveVisibleIDs = probes.spotlightVisibleWindowIDs?() ?? freshObserved.spotlightVisibleWindowIDs
+                    observed = freshObserved.updatingSpotlight(
+                        state: liveState,
+                        focus: liveFocus,
+                        resultReadyWindowID: liveResultReadyWID,
+                        visibleWindowIDs: liveVisibleIDs
+                    )
+                }
+
+                stateOK = !externalEditableFocus && spotlightRequirement.isSatisfied(by: liveState)
+                focusOK = !externalEditableFocus && matchesExpectedSpotlightCommitFocus(
+                    expectedFocus: transaction.baselineSpotlightFocus,
+                    state: liveState,
+                    observedFocus: liveFocus,
+                    resultReadyWindowID: liveResultReadyWID,
+                    visibleWindowIDs: liveVisibleIDs
+                )
+            } else if observed.spotlightState == nil {
+                observed = observed.updatingSpotlight(
+                    state: liveState,
+                    focus: liveFocus,
+                    resultReadyWindowID: liveResultReadyWID,
+                    visibleWindowIDs: liveVisibleIDs
+                )
+            }
+
+            if !stateOK || !focusOK {
                 return (.mismatch(.spotlightNotQueryReady), observed)
             }
         }
-        let preflightResult = preflight(expected: transaction.expectedTarget, observed: observed)
+        let preflightResult = preflight(
+            expected: transaction.expectedTarget,
+            observed: observed,
+            spotlightRequirement: spotlightRequirement
+        )
         return (preflightResult, observed)
     }
 
@@ -698,13 +938,18 @@ public enum SpotlightHotReuseRefreshStatus: Equatable, Sendable {
     case lostFocus(SpotlightOverlayState)
 }
 
-/// Scoped Spotlight adapter enforcing `.queryReady` vs `.actionOnly` vs `.closed` classification
-/// and bounded hot-reuse `QueryRevision` refresh verification (zero added delay on cold opens).
+/// Scoped Spotlight adapter enforcing `.queryReady` vs `.resultReady` vs `.actionOnly` vs `.closed`
+/// classification and bounded hot-reuse `QueryRevision` refresh verification (zero added delay on cold opens).
 public enum SpotlightInputPolicy {
     /// Maximum bounded wall-clock poll window (~350ms, within 250–450ms) for Spotlight hot-reuse result refresh.
     public static let hotReuseRefreshTimeoutNs: UInt64 = 350_000_000
     /// Poll cadence while awaiting Spotlight hot-reuse query/result refresh.
     public static let hotReusePollIntervalNs: UInt64 = 25_000_000
+    /// Bounded re-probe cadence (~20ms, distinct from hot-reuse poll interval) when Spotlight transiently
+    /// reports `.actionOnly` right before a submit/selection key.
+    public static let commitReprobeIntervalNs: UInt64 = 20_000_000
+    /// Maximum bounded async re-probe attempts before failing closed on persistent `.actionOnly`.
+    public static let commitReprobeMaxAttempts: Int = 2
 
     /// Computes a quantized 4-bit luma digest strictly over the Spotlight dropdown **results list
     /// region below the query input bar** in a 32×20 `SCStream` grayscale thumbnail (columns `6..<26`,
@@ -730,14 +975,21 @@ public enum SpotlightInputPolicy {
         return hex
     }
 
-    /// Classifies a `SpotlightWindowSnapshot` into `.queryReady`, `.actionOnly`, or `.closed`.
+    /// Classifies a `SpotlightWindowSnapshot` into `.queryReady`, `.resultReady`, `.actionOnly`, or `.closed`.
+    /// - Red line: if `externalEditableFocusDetected` is `true` (systemWide AX reports an editable
+    ///   focused element in another app such as WeChat or Notes), NEVER returns `.queryReady` or `.resultReady`.
     /// - `.queryReady`: visible Spotlight/Campo window AND verified editable query field focus
     ///   (or `.injected` for bool test doubles).
-    /// - `.actionOnly`: visible Spotlight/Campo window (e.g. macOS 27.3 Layer 23 App Intent pill)
-    ///   with `queryFocus == nil` (or focus referencing a non-visible window ID).
+    /// - `.resultReady`: visible full-size Spotlight search panel AND positive Spotlight result/query
+    ///   readiness on that visible window (`resultReadyWindowID`), while no external app owns editable focus.
+    /// - `.actionOnly`: visible Spotlight/Campo overlay (e.g. macOS 27.3 Layer 23 Siri/Campo App Intent pill)
+    ///   with NO query focus and NO result-ready proof.
     /// - `.closed`: no visible Spotlight/Campo overlay.
     public static func classify(_ snapshot: DesktopSession.SpotlightWindowSnapshot?) -> SpotlightOverlayState {
         guard let snapshot else { return .closed }
+        if snapshot.externalEditableFocusDetected {
+            return snapshot.isVisible ? .actionOnly : .closed
+        }
         if let focus = snapshot.queryFocus {
             switch focus {
             case .injected:
@@ -749,6 +1001,13 @@ public enum SpotlightInputPolicy {
                 }
                 return snapshot.isVisible ? .actionOnly : .closed
             }
+        }
+        if let resultWID = snapshot.resultReadyWindowID,
+           snapshot.containsVisibleWindow(id: resultWID) {
+            if let fullSizeIDs = snapshot.fullSizeSearchPanelWindowIDs {
+                return fullSizeIDs.contains(resultWID) ? .resultReady : .actionOnly
+            }
+            return .resultReady
         }
         return snapshot.isVisible ? .actionOnly : .closed
     }
@@ -765,7 +1024,26 @@ public enum SpotlightInputPolicy {
     ) -> SpotlightHotReuseRefreshStatus {
         _ = elapsedNs
         let overlayState = classify(snapshot)
-        guard overlayState == .queryReady, let snapshot, snapshot.queryFocus == state.queryFocus else {
+        let focusMatches: Bool = {
+            guard let snapshot else { return false }
+            switch overlayState {
+            case .queryReady:
+                return snapshot.queryFocus == state.queryFocus
+            case .resultReady:
+                switch state.queryFocus {
+                case .injected:
+                    return true
+                case .window(let expectedWID):
+                    return snapshot.resultReadyWindowID == expectedWID
+                        && snapshot.containsVisibleWindow(id: expectedWID)
+                }
+            case .actionOnly, .closed:
+                return false
+            }
+        }()
+        guard (overlayState == .queryReady || overlayState == .resultReady),
+              let snapshot,
+              focusMatches else {
             return .lostFocus(overlayState)
         }
 
@@ -865,6 +1143,59 @@ public enum SpotlightInputPolicy {
             return false
         }
         return raw == "enter" || raw == "return" || raw == "kp_enter" || raw == "keypad_enter"
+    }
+
+    /// Returns `true` for unmodified Spotlight submit/selection commands (`enter`/`return`, `up`,
+    /// `down`, `tab`) that are allowed in both `.queryReady` and `.resultReady` Spotlight states.
+    public static func isSpotlightSubmitOrSelectionKey(
+        _ command: SkydiveAppEvent.Command,
+        activeModifierFlags: CGEventFlags = []
+    ) -> Bool {
+        if isCoupledCommitKey(command, activeModifierFlags: activeModifierFlags) {
+            return true
+        }
+        guard command.kind == .press,
+              activeModifierFlags.isEmpty,
+              let raw = command.keyToken?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
+        return raw == "up" || raw == "up_arrow" || raw == "arrow_up"
+            || raw == "down" || raw == "down_arrow" || raw == "arrow_down"
+            || raw == "tab"
+    }
+
+    /// Returns `true` for Spotlight selection-only navigation keys (`up`, `down`, `tab`) — distinct
+    /// from commit keys (`enter`/`return`).
+    public static func isSpotlightSelectionOnlyKey(
+        _ command: SkydiveAppEvent.Command,
+        activeModifierFlags: CGEventFlags = []
+    ) -> Bool {
+        isSpotlightSubmitOrSelectionKey(command, activeModifierFlags: activeModifierFlags)
+            && !isCoupledCommitKey(command, activeModifierFlags: activeModifierFlags)
+    }
+
+    /// Returns `true` for Spotlight query-editing commands (`text`, `backspace`, `delete`,
+    /// `forward_delete`, `cmd+a`, `cmd+v`, `cmd+x`, `cmd+z`) that strictly require `.queryReady`.
+    public static func isSpotlightQueryEditingCommand(
+        _ command: SkydiveAppEvent.Command,
+        activeModifierFlags: CGEventFlags = []
+    ) -> Bool {
+        if command.kind == .text { return true }
+        guard command.kind == .press || command.kind == .hold,
+              let raw = command.keyToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let chord = try? DesktopText.Layout.parseChord(raw),
+              let key = chord.key else {
+            return false
+        }
+        let mods = chord.modifierFlags.union(activeModifierFlags)
+        if key.keyCode == 51 || key.keyCode == 117 { // backspace / delete / forwarddelete
+            return true
+        }
+        if mods == .maskCommand {
+            return key.canonicalName == "a" || key.canonicalName == "v"
+                || key.canonicalName == "x" || key.canonicalName == "z"
+        }
+        return false
     }
 
     /// Identifies keyboard shortcuts that intentionally establish a new expected keyboard target

@@ -287,10 +287,15 @@ final class FocusGuardAndSpotlightTests: XCTestCase {
         }
         session.keyboardTargetGuardProbes = .init(
             observeTarget: {
-                KeyboardTargetSnapshot(
+                let ax: KeyboardAXFocusContext = queryReady.value
+                    ? .init(axAvailable: true, focusedElementPID: 9942,
+                            focusedElementBundleID: "com.apple.campo", focusedElementAppName: "Siri",
+                            role: "AXTextField", isEditable: true)
+                    : .init(axAvailable: true, focusedElementPID: editor.pid,
+                            focusedElementBundleID: editor.bundleID, role: "AXTextArea", isEditable: true)
+                return KeyboardTargetSnapshot(
                     process: .from(appIdentity: editor),
-                    axContext: .init(axAvailable: true, focusedElementPID: editor.pid,
-                                     focusedElementBundleID: editor.bundleID, role: "AXTextArea", isEditable: true),
+                    axContext: ax,
                     spotlightState: queryReady.value ? .queryReady : .actionOnly,
                     spotlightFocus: queryReady.value ? .window(42) : nil,
                     focusGeneration: 1
@@ -3239,6 +3244,830 @@ extension FocusGuardAndSpotlightTests {
             await assertEventually { await transport.sentTurns.count == 3 }
             XCTAssertEqual(keys.value, ["cmd+l"], "\(change) must block continuation Enter")
             XCTAssertEqual(posted.value, expectedChunks)
+        }
+    }
+
+    // MARK: - RT24 Spotlight 4-State (.resultReady), WeChat Red Line, Sticky Re-Probe & Cross-Round Self-Heal
+
+    func testSpotlightFourStateClassificationActionEnforcementAndRedLine() {
+        typealias Snapshot = DesktopSession.SpotlightWindowSnapshot
+
+        // 1. 4-state SpotlightInputPolicy.classify truth table + geometry + AX signal (a) evaluator.
+        let closedSnap = Snapshot()
+        XCTAssertEqual(SpotlightInputPolicy.classify(closedSnap), .closed)
+        XCTAssertEqual(SpotlightInputPolicy.classify(nil), .closed)
+
+        let actionOnlyPill = Snapshot(
+            campoOverlayWindowIDs: [2042],
+            queryFocus: nil,
+            resultReadyWindowID: nil,
+            fullSizeSearchPanelWindowIDs: []
+        )
+        XCTAssertEqual(SpotlightInputPolicy.classify(actionOnlyPill), .actionOnly)
+
+        // Narrow Campo pill with bounds failing full-size check NEVER becomes .resultReady.
+        let narrowPillWithResultID = Snapshot(
+            campoOverlayWindowIDs: [2042],
+            queryFocus: nil,
+            resultReadyWindowID: 2042,
+            fullSizeSearchPanelWindowIDs: []
+        )
+        XCTAssertEqual(SpotlightInputPolicy.classify(narrowPillWithResultID), .actionOnly)
+        XCTAssertFalse(
+            DesktopSession.isFullSizeSpotlightSearchPanel(
+                source: .campoSearchBar,
+                bounds: CGRect(x: 400, y: 200, width: 500, height: 52)
+            )
+        )
+        XCTAssertTrue(
+            DesktopSession.isFullSizeSpotlightSearchPanel(
+                source: .campoSearchBar,
+                bounds: CGRect(x: 400, y: 200, width: 640, height: 57)
+            )
+        )
+        XCTAssertTrue(
+            DesktopSession.isFullSizeSpotlightSearchPanel(
+                source: .campoSearchBar,
+                bounds: CGRect(x: 400, y: 200, width: 500, height: 340)
+            )
+        )
+
+        // Full-size Spotlight search panel with positive signal (a) -> .resultReady.
+        let resultReadySnap = Snapshot(
+            campoOverlayWindowIDs: [7042],
+            queryFocus: nil,
+            resultReadyWindowID: 7042,
+            fullSizeSearchPanelWindowIDs: [7042],
+            queryText: "Microsoft Teams"
+        )
+        XCTAssertEqual(SpotlightInputPolicy.classify(resultReadySnap), .resultReady)
+
+        // Bare Siri/Campo App Intent AXButton pill with NO query field and NO result list -> NOT resultReady!
+        XCTAssertFalse(
+            DesktopSession.evaluateSpotlightAXResultReadiness(
+                appFocusedRole: "AXButton",
+                appFocusedInBounds: true,
+                appFocusedWindowMatches: true,
+                nonEmptyQueryText: nil,
+                hasQueryFieldInWindow: false,
+                hasResultListOrRowInWindow: false,
+                hasSelectedResultRow: false
+            )
+        )
+        // Spotlight window with non-empty search text field OR focused AXRow OR inline chip with query field -> resultReady!
+        XCTAssertTrue(
+            DesktopSession.evaluateSpotlightAXResultReadiness(
+                appFocusedRole: nil,
+                appFocusedInBounds: false,
+                appFocusedWindowMatches: false,
+                nonEmptyQueryText: "Microsoft Teams",
+                hasQueryFieldInWindow: true,
+                hasResultListOrRowInWindow: false,
+                hasSelectedResultRow: false
+            )
+        )
+        XCTAssertTrue(
+            DesktopSession.evaluateSpotlightAXResultReadiness(
+                appFocusedRole: "AXRow",
+                appFocusedInBounds: true,
+                appFocusedWindowMatches: true,
+                nonEmptyQueryText: nil,
+                hasQueryFieldInWindow: false,
+                hasResultListOrRowInWindow: true,
+                hasSelectedResultRow: false
+            )
+        )
+        XCTAssertTrue(
+            DesktopSession.evaluateSpotlightAXResultReadiness(
+                appFocusedRole: "AXButton",
+                appFocusedInBounds: true,
+                appFocusedWindowMatches: true,
+                nonEmptyQueryText: nil,
+                hasQueryFieldInWindow: true,
+                hasResultListOrRowInWindow: false,
+                hasSelectedResultRow: false
+            )
+        )
+
+        // 2. Red line: external editable focus (WeChat AXTextArea) ALWAYS blocks BOTH .queryReady and .resultReady!
+        let weChatLeakQuery = Snapshot(
+            campoOverlayWindowIDs: [7042],
+            queryFocus: .window(7042),
+            resultReadyWindowID: 7042,
+            externalEditableFocusDetected: true,
+            fullSizeSearchPanelWindowIDs: [7042]
+        )
+        XCTAssertEqual(SpotlightInputPolicy.classify(weChatLeakQuery), .actionOnly)
+
+        // 3. Action-specific enforcement in KeyboardTargetGuard.preflight:
+        let weChatProc = KeyboardProcessIdentity(pid: 5501, bundleID: "com.tencent.xinWeChat", appName: "WeChat")
+        let spotlightTarget = ExpectedKeyboardTarget.spotlight(intent: .spotlightHotkey)
+        let guardObj = KeyboardTargetGuard(probes: .init(
+            observeTarget: { KeyboardTargetSnapshot(process: weChatProc, focusGeneration: 1) },
+            focusGeneration: { 1 },
+            isProcessAlive: { $0.pid > 0 },
+            isSecureInputActive: { false },
+            isComposerFocused: { false }
+        ))
+
+        let resultReadyObs = KeyboardTargetSnapshot(
+            process: weChatProc,
+            axContext: KeyboardAXFocusContext(
+                axAvailable: true,
+                focusedElementPID: weChatProc.pid,
+                focusedElementBundleID: weChatProc.bundleID,
+                focusedElementAppName: weChatProc.appName,
+                role: "AXWindow",
+                isEditable: false
+            ),
+            spotlightState: .resultReady,
+            spotlightResultReadyWindowID: 7042,
+            spotlightVisibleWindowIDs: [7042],
+            focusGeneration: 1
+        )
+        // Typing/editing requires `.queryReady` -> blocked on `.resultReady`!
+        XCTAssertEqual(
+            guardObj.preflight(expected: spotlightTarget, observed: resultReadyObs, spotlightRequirement: .queryReady),
+            .mismatch(.spotlightNotQueryReady),
+            "Typing/editing must still require .queryReady and reject .resultReady"
+        )
+        // Submit/selection accepts `.resultReady`!
+        XCTAssertEqual(
+            guardObj.preflight(expected: spotlightTarget, observed: resultReadyObs, spotlightRequirement: .queryOrResultReady),
+            .verified,
+            "Submit/selection commands must accept .resultReady when external app does not hold editable focus"
+        )
+
+        // Red line in KeyboardTargetGuard.preflight: WeChat editable AXTextArea ALWAYS blocks `.resultReady`!
+        let weChatEditableObs = KeyboardTargetSnapshot(
+            process: weChatProc,
+            axContext: KeyboardAXFocusContext(
+                axAvailable: true,
+                focusedElementPID: weChatProc.pid,
+                focusedElementBundleID: weChatProc.bundleID,
+                focusedElementAppName: weChatProc.appName,
+                role: "AXTextArea",
+                isEditable: true
+            ),
+            spotlightState: .resultReady,
+            spotlightResultReadyWindowID: 7042,
+            spotlightVisibleWindowIDs: [7042],
+            focusGeneration: 1
+        )
+        XCTAssertEqual(
+            guardObj.preflight(expected: spotlightTarget, observed: weChatEditableObs, spotlightRequirement: .queryOrResultReady),
+            .mismatch(.spotlightNotQueryReady),
+            "WeChat editable AXTextArea focus in systemWide MUST hard-block .resultReady (0% key leakage)"
+        )
+
+        // `.actionOnly` and `.closed` STILL block BOTH typing AND submit/selection!
+        for blockedState in [SpotlightOverlayState.actionOnly, .closed] {
+            let blockedObs = KeyboardTargetSnapshot(
+                process: weChatProc,
+                spotlightState: blockedState,
+                focusGeneration: 1
+            )
+            XCTAssertEqual(
+                guardObj.preflight(expected: spotlightTarget, observed: blockedObs, spotlightRequirement: .queryReady),
+                .mismatch(.spotlightNotQueryReady)
+            )
+            XCTAssertEqual(
+                guardObj.preflight(expected: spotlightTarget, observed: blockedObs, spotlightRequirement: .queryOrResultReady),
+                .mismatch(.spotlightNotQueryReady)
+            )
+        }
+    }
+
+    func testStickyActionOnlyReProbeBugFixedInVerifyCommitForQueryReadyAndResultReady() {
+        let weChatProc = KeyboardProcessIdentity(pid: 5501, bundleID: "com.tencent.xinWeChat", appName: "WeChat")
+        let tx = KeyboardInputTransaction(
+            expectedTarget: .spotlight(intent: .spotlightHotkey),
+            baselineFocusGeneration: 7,
+            baselineSpotlightFocus: .window(7042),
+            textUTF16Length: 15,
+            deliveryState: .fullyDelivered,
+            deliveredUTF16Units: 15
+        )
+
+        // Case 1: Dynamic `observeTarget` returns `.actionOnly` on probe #1, recovers `.queryReady` on probe #2.
+        for recoveredState in [SpotlightOverlayState.queryReady, .resultReady] {
+            let calls = FocusGuardLockedBox<Int>(0)
+            let guardObj = KeyboardTargetGuard(probes: .init(
+                observeTarget: {
+                    let idx = calls.mutate { v -> Int in v += 1; return v }
+                    if idx == 1 {
+                        return KeyboardTargetSnapshot(
+                            process: weChatProc,
+                            spotlightState: .actionOnly,
+                            spotlightFocus: nil,
+                            spotlightVisibleWindowIDs: [7042],
+                            focusGeneration: 7
+                        )
+                    }
+                    return KeyboardTargetSnapshot(
+                        process: weChatProc,
+                        spotlightState: recoveredState,
+                        spotlightFocus: recoveredState == .queryReady ? .window(7042) : nil,
+                        spotlightResultReadyWindowID: recoveredState == .resultReady ? 7042 : nil,
+                        spotlightVisibleWindowIDs: [7042],
+                        focusGeneration: 7
+                    )
+                },
+                focusGeneration: { 7 },
+                isProcessAlive: { $0.pid > 0 },
+                isSecureInputActive: { false },
+                isComposerFocused: { false }
+            ))
+            let (validation, observed) = guardObj.verifyCommit(transaction: tx)
+            XCTAssertEqual(validation, .verified, "Re-probe recovering \(recoveredState.rawValue) must NOT keep rejecting with stale action_only")
+            XCTAssertEqual(observed.spotlightState, recoveredState, "verifyCommit must return the newly acquired fresh snapshot")
+            XCTAssertEqual(calls.value, 2)
+        }
+
+        // Case 2: Production `makeKeyboardTargetGuard()` pattern — frozen stale `.actionOnly` snapshot
+        // in `observeTarget`, while live `spotlightSnapshot` probe recovers `.resultReady` (or `.queryReady`)!
+        let staleFrozen = KeyboardTargetSnapshot(
+            process: weChatProc,
+            spotlightState: .actionOnly,
+            spotlightFocus: nil,
+            spotlightVisibleWindowIDs: [7042],
+            focusGeneration: 7
+        )
+        let freshSnapGuard = KeyboardTargetGuard(probes: .init(
+            observeTarget: { staleFrozen },
+            focusGeneration: { 7 },
+            isProcessAlive: { $0.pid > 0 },
+            isSecureInputActive: { false },
+            isComposerFocused: { false },
+            spotlightState: { .resultReady },
+            spotlightSnapshot: {
+                DesktopSession.SpotlightWindowSnapshot(
+                    campoOverlayWindowIDs: [7042],
+                    queryFocus: nil,
+                    resultReadyWindowID: 7042,
+                    fullSizeSearchPanelWindowIDs: [7042],
+                    queryText: "Microsoft Teams"
+                )
+            }
+        ))
+        let (freshValidation, freshObserved) = freshSnapGuard.verifyCommit(transaction: tx)
+        XCTAssertEqual(freshValidation, .verified)
+        XCTAssertEqual(freshObserved.spotlightState, .resultReady)
+        XCTAssertEqual(freshObserved.spotlightResultReadyWindowID, 7042)
+
+        // Negative control: persistent `.actionOnly` across both probes STILL fails closed!
+        let persistentActionOnlyGuard = KeyboardTargetGuard(probes: .init(
+            observeTarget: { staleFrozen },
+            focusGeneration: { 7 },
+            isProcessAlive: { $0.pid > 0 },
+            isSecureInputActive: { false },
+            isComposerFocused: { false },
+            spotlightState: { .actionOnly },
+            spotlightSnapshot: {
+                DesktopSession.SpotlightWindowSnapshot(
+                    campoOverlayWindowIDs: [7042],
+                    queryFocus: nil,
+                    resultReadyWindowID: nil,
+                    fullSizeSearchPanelWindowIDs: []
+                )
+            }
+        ))
+        let (blockedValidation, blockedObserved) = persistentActionOnlyGuard.verifyCommit(transaction: tx)
+        XCTAssertEqual(blockedValidation, .mismatch(.spotlightNotQueryReady))
+        XCTAssertEqual(blockedObserved.spotlightState, .actionOnly)
+    }
+
+    @MainActor
+    func testDesktopSessionResultReadyAllowsEnterAndDownBlocksTextBlocksWeChatLeakAndHealsCrossRound() async throws {
+        let frame = makeFocusGuardFrame(tagByte: 185)
+        let weChat = AppIdentity(name: "WeChat", bundleID: "com.tencent.xinWeChat", pid: 6601)
+
+        // --- Subcase 1: Live `aee601c7` repro — Gate 1 `.queryReady` for `text Microsoft Teams`,
+        //     then Spotlight shifts to `.resultReady` (non-activating panel) for `press down` + `press enter`,
+        //     while `text` on `.resultReady` is STILL blocked! ---
+        do {
+            let transport = FocusGuardMockTransport()
+            let actions = FocusGuardLockedBox<[String]>([])
+            let phase = FocusGuardLockedBox<String>("closed") // "closed" | "query_ready" | "result_ready"
+
+            let env = DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { weChat },
+                textAction: { text in
+                    actions.mutate { $0.append("text:\(text)") }
+                    // Immediately after typing, macOS 26/27 Spotlight shifts focus to result row #1!
+                    phase.value = "result_ready"
+                    return (true, nil)
+                },
+                pressKeysAction: { key, _ in
+                    actions.mutate { $0.append("press:\(key)") }
+                    if key == "enter" { phase.value = "closed" }
+                    return true
+                },
+                postActionSleep: { _ in },
+                symbolicShortcut: { name in
+                    actions.mutate { $0.append("hotkey:\(name)") }
+                    phase.value = "query_ready"
+                    return (true, "Triggered \(name)")
+                }
+            )
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: transport,
+                telemetry: TelemetryLogger(enabledOverride: false),
+                actionGate: ActionGate(),
+                environment: env
+            )
+            session.spotlightWindowSnapshotProvider = {
+                switch phase.value {
+                case "query_ready":
+                    return DesktopSession.SpotlightWindowSnapshot(
+                        campoOverlayWindowIDs: [7042],
+                        queryFocus: .window(7042),
+                        fullSizeSearchPanelWindowIDs: [7042],
+                        queryText: ""
+                    )
+                case "result_ready":
+                    return DesktopSession.SpotlightWindowSnapshot(
+                        campoOverlayWindowIDs: [7042],
+                        queryFocus: nil,
+                        resultReadyWindowID: 7042,
+                        fullSizeSearchPanelWindowIDs: [7042],
+                        queryText: "Microsoft Teams"
+                    )
+                default:
+                    return DesktopSession.SpotlightWindowSnapshot()
+                }
+            }
+
+            session.submitTextPrompt("Open Microsoft Teams")
+            await assertEventually { await transport.sentTurns.count == 1 }
+
+            // Round 1: `hotkey spotlight` -> `text Microsoft Teams` (shifts to `.resultReady`) -> `press down` -> `press enter`!
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\ntext Microsoft Teams\npress down\npress enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+            await assertEventually { await transport.sentTurns.count == 2 }
+
+            XCTAssertEqual(
+                actions.value,
+                ["hotkey:spotlight", "text:Microsoft Teams", "press:down", "press:enter"],
+                "Spotlight .resultReady must permit `press down` and `press enter` cleanly"
+            )
+
+            // Verify `text` is STILL rejected when Spotlight is `.resultReady` (only `.queryReady` allows typing).
+            actions.value = []
+            phase.value = "closed"
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\ntext Microsoft Teams\ntext ExtraShouldBlock\n"))
+            session.dispatchEventForTesting(.responseDone)
+            await assertEventually { await transport.sentTurns.count == 3 }
+            XCTAssertEqual(
+                actions.value,
+                ["hotkey:spotlight", "text:Microsoft Teams"],
+                "Second `text` while Spotlight is only `.resultReady` MUST be blocked (typing requires `.queryReady`)"
+            )
+        }
+
+        // --- Subcase 2 (Negative Control): Underlying WeChat editable field regains focus after `text` ->
+        //     `press enter` MUST be hard-blocked with 0% leak into WeChat! ---
+        do {
+            let transport = FocusGuardMockTransport()
+            let actions = FocusGuardLockedBox<[String]>([])
+            let weChatStoleEditableFocus = FocusGuardLockedBox<Bool>(false)
+            let spotlightOpen = FocusGuardLockedBox<Bool>(false)
+
+            let env = DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { weChat },
+                textAction: { text in
+                    actions.mutate { $0.append("text:\(text)") }
+                    weChatStoleEditableFocus.value = true
+                    return (true, nil)
+                },
+                pressKeysAction: { key, _ in
+                    actions.mutate { $0.append("press:\(key)") }
+                    return true
+                },
+                postActionSleep: { _ in },
+                symbolicShortcut: { name in
+                    actions.mutate { $0.append("hotkey:\(name)") }
+                    spotlightOpen.value = true
+                    return (true, "Triggered \(name)")
+                }
+            )
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: transport,
+                telemetry: TelemetryLogger(enabledOverride: false),
+                actionGate: ActionGate(),
+                environment: env
+            )
+            session.spotlightWindowSnapshotProvider = {
+                guard spotlightOpen.value else { return DesktopSession.SpotlightWindowSnapshot() }
+                return DesktopSession.SpotlightWindowSnapshot(
+                    campoOverlayWindowIDs: [7042],
+                    queryFocus: weChatStoleEditableFocus.value ? nil : .window(7042),
+                    resultReadyWindowID: weChatStoleEditableFocus.value ? 7042 : nil,
+                    externalEditableFocusDetected: weChatStoleEditableFocus.value,
+                    fullSizeSearchPanelWindowIDs: [7042]
+                )
+            }
+
+            session.submitTextPrompt("Open Microsoft Teams")
+            await assertEventually { await transport.sentTurns.count == 1 }
+
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\ntext Microsoft Teams\npress enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+            await assertEventually { await transport.sentTurns.count == 2 }
+
+            XCTAssertEqual(
+                actions.value,
+                ["hotkey:spotlight", "text:Microsoft Teams"],
+                "WeChat editable AX focus red line must hard-block `press enter` with 0% WeChat leak"
+            )
+            XCTAssertNotNil(session.keyboardFocusLoss)
+        }
+
+        // --- Subcase 3: Cross-round self-healing & sticky `action_only` re-probe end-to-end ---
+        do {
+            let tmpDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("skydive-crossround-heal-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+            let telemetry = TelemetryLogger(directory: tmpDir, enabledOverride: true, keepTextOverride: true)
+            let transport = FocusGuardMockTransport()
+            let actions = FocusGuardLockedBox<[String]>([])
+            let spotlightOpen = FocusGuardLockedBox<Bool>(false)
+            let transientExternalEditable = FocusGuardLockedBox<Bool>(false)
+            let round2ProbeCalls = FocusGuardLockedBox<Int>(0)
+            let round2Active = FocusGuardLockedBox<Bool>(false)
+
+            let env = DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { weChat },
+                textAction: { text in
+                    actions.mutate { $0.append("text:\(text)") }
+                    // Force Round 1 Gate 3 to revoke the lease (external editable focus momentarily active).
+                    transientExternalEditable.value = true
+                    return (true, nil)
+                },
+                pressKeysAction: { key, _ in
+                    actions.mutate { $0.append("press:\(key)") }
+                    if key == "enter" { spotlightOpen.value = false }
+                    return true
+                },
+                postActionSleep: { _ in },
+                symbolicShortcut: { name in
+                    actions.mutate { $0.append("hotkey:\(name)") }
+                    spotlightOpen.value = true
+                    return (true, "Triggered \(name)")
+                }
+            )
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: transport,
+                telemetry: telemetry,
+                actionGate: ActionGate(),
+                environment: env
+            )
+            session.spotlightWindowSnapshotProvider = {
+                guard spotlightOpen.value else { return DesktopSession.SpotlightWindowSnapshot() }
+                if !round2Active.value {
+                    return DesktopSession.SpotlightWindowSnapshot(
+                        campoOverlayWindowIDs: [7042],
+                        queryFocus: transientExternalEditable.value ? nil : .window(7042),
+                        externalEditableFocusDetected: transientExternalEditable.value,
+                        fullSizeSearchPanelWindowIDs: [7042]
+                    )
+                }
+                // Round 2: Spotlight search panel is freshly verified `.resultReady`!
+                let call = round2ProbeCalls.mutate { v -> Int in v += 1; return v }
+                return DesktopSession.SpotlightWindowSnapshot(
+                    campoOverlayWindowIDs: [7042],
+                    queryFocus: nil,
+                    resultReadyWindowID: call >= 1 ? 7042 : nil,
+                    externalEditableFocusDetected: false,
+                    fullSizeSearchPanelWindowIDs: [7042],
+                    queryText: "Microsoft Teams"
+                )
+            }
+
+            session.submitTextPrompt("Open Microsoft Teams")
+            await assertEventually { await transport.sentTurns.count == 1 }
+
+            // Round 1: `text Microsoft Teams` succeeds, then `press enter` is revoked (lease lost!).
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\ntext Microsoft Teams\npress enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+            await assertEventually { await transport.sentTurns.count == 2 }
+            XCTAssertEqual(actions.value, ["hotkey:spotlight", "text:Microsoft Teams"])
+            XCTAssertEqual(session.keyboardFocusLoss?.reason, .spotlightNotQueryReady)
+            XCTAssertNotNil(session.revokedSpotlightRecoveryCandidate)
+
+            // Round 2: Attempt `text` first while Spotlight is `.resultReady` -> STILL BLOCKED (`text` never self-heals)!
+            round2Active.value = true
+            transientExternalEditable.value = false
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("text ShouldNotHealTyping\n"))
+            session.dispatchEventForTesting(.responseDone)
+            await assertEventually { await transport.sentTurns.count == 3 }
+            XCTAssertEqual(actions.value, ["hotkey:spotlight", "text:Microsoft Teams"])
+
+            // Round 3: Issue `press enter` while the exact same Spotlight search panel is freshly verified
+            // `.resultReady` -> self-heals cleanly instead of deadlocking forever on the revoked lease!
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("press enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+            await assertEventually { await transport.sentTurns.count == 4 }
+            XCTAssertEqual(actions.value, ["hotkey:spotlight", "text:Microsoft Teams", "press:enter"])
+            XCTAssertNil(session.keyboardFocusLoss)
+
+            let events = try readJSONLEvents(from: telemetry)
+            let healed = events.first { ($0["name"] as? String) == "spotlight.cross_round_self_healed" }
+            XCTAssertEqual(healed?["spotlight_state"] as? String, SpotlightOverlayState.resultReady.rawValue)
+        }
+
+        // --- Subcase 4: Same-turn continuity signal (b) + sticky `.actionOnly` bounded re-probe recovery ---
+        do {
+            let transport = FocusGuardMockTransport()
+            let actions = FocusGuardLockedBox<[String]>([])
+            let spotlightOpen = FocusGuardLockedBox<Bool>(false)
+            let postTextProbes = FocusGuardLockedBox<Int>(0)
+
+            let env = DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { weChat },
+                textAction: { text in
+                    actions.mutate { $0.append("text:\(text)") }
+                    return (true, nil)
+                },
+                pressKeysAction: { key, _ in
+                    actions.mutate { $0.append("press:\(key)") }
+                    if key == "enter" { spotlightOpen.value = false }
+                    return true
+                },
+                postActionSleep: { _ in },
+                symbolicShortcut: { name in
+                    actions.mutate { $0.append("hotkey:\(name)") }
+                    spotlightOpen.value = true
+                    return (true, "Triggered \(name)")
+                }
+            )
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: transport,
+                telemetry: TelemetryLogger(enabledOverride: false),
+                actionGate: ActionGate(),
+                environment: env
+            )
+            // After `text Microsoft Teams`, probe #1 returns transient `.actionOnly`, probe #2 recovers `.resultReady`!
+            session.spotlightWindowSnapshotProvider = {
+                guard spotlightOpen.value else { return DesktopSession.SpotlightWindowSnapshot() }
+                if !actions.value.contains("text:Microsoft Teams") {
+                    return DesktopSession.SpotlightWindowSnapshot(
+                        campoOverlayWindowIDs: [7042],
+                        queryFocus: .window(7042),
+                        fullSizeSearchPanelWindowIDs: [7042]
+                    )
+                }
+                let p = postTextProbes.mutate { v -> Int in v += 1; return v }
+                if p == 1 {
+                    return DesktopSession.SpotlightWindowSnapshot(
+                        campoOverlayWindowIDs: [7042],
+                        queryFocus: nil,
+                        resultReadyWindowID: nil,
+                        fullSizeSearchPanelWindowIDs: [7042]
+                    )
+                }
+                return DesktopSession.SpotlightWindowSnapshot(
+                    campoOverlayWindowIDs: [7042],
+                    queryFocus: nil,
+                    resultReadyWindowID: 7042,
+                    fullSizeSearchPanelWindowIDs: [7042],
+                    queryText: "Microsoft Teams"
+                )
+            }
+
+            session.submitTextPrompt("Open Microsoft Teams")
+            await assertEventually { await transport.sentTurns.count == 1 }
+
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\ntext Microsoft Teams\npress enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+            await assertEventually { await transport.sentTurns.count == 2 }
+
+            XCTAssertEqual(
+                actions.value,
+                ["hotkey:spotlight", "text:Microsoft Teams", "press:enter"],
+                "First probe `.actionOnly` followed by second probe `.resultReady` must succeed cleanly"
+            )
+            XCTAssertGreaterThanOrEqual(postTextProbes.value, 2)
+        }
+    }
+
+    @MainActor
+    func testExternalEditableFocusOverridesStaleQueryReadyAndPartialDeliveryBlocksCrossRoundSelfHeal() async throws {
+        let weChatProc = KeyboardProcessIdentity(pid: 6701, bundleID: "com.tencent.xinWeChat", appName: "WeChat")
+        let weChatAX = KeyboardAXFocusContext(
+            axAvailable: true,
+            focusedElementPID: weChatProc.pid,
+            focusedElementBundleID: weChatProc.bundleID,
+            focusedElementAppName: weChatProc.appName,
+            role: "AXTextArea",
+            isEditable: true
+        )
+        let spotlightTarget = ExpectedKeyboardTarget.spotlight(intent: .spotlightHotkey)
+
+        // --- Negative Control P1 #1 (`KeyboardTargetGuard.swift:509`):
+        //     Pre-populated/stale `observed.spotlightState == .queryReady` MUST NEVER override
+        //     live external editable focus (WeChat `AXTextArea`) in `preflight` OR `verifyCommit`! ---
+        let staleQueryReadyWithWeChatAX = KeyboardTargetSnapshot(
+            process: weChatProc,
+            axContext: weChatAX,
+            spotlightState: .queryReady,
+            spotlightFocus: .window(7042),
+            spotlightVisibleWindowIDs: [7042],
+            focusGeneration: 5
+        )
+        let guardObj = KeyboardTargetGuard(probes: .init(
+            observeTarget: { staleQueryReadyWithWeChatAX },
+            focusGeneration: { 5 },
+            isProcessAlive: { $0.pid > 0 },
+            isSecureInputActive: { false },
+            isComposerFocused: { false },
+            spotlightState: { .queryReady },
+            spotlightFocus: { .window(7042) }
+        ))
+        XCTAssertEqual(
+            guardObj.preflight(expected: spotlightTarget, observed: staleQueryReadyWithWeChatAX, spotlightRequirement: .queryReady),
+            .mismatch(.spotlightNotQueryReady),
+            "Live external editable AX focus must beat stale/pre-populated .queryReady in Gate 1 typing"
+        )
+        XCTAssertEqual(
+            guardObj.preflight(expected: spotlightTarget, observed: staleQueryReadyWithWeChatAX, spotlightRequirement: .queryOrResultReady),
+            .mismatch(.spotlightNotQueryReady),
+            "Live external editable AX focus must beat stale/pre-populated .queryReady in Gate 1 submit"
+        )
+        let tx = KeyboardInputTransaction(
+            expectedTarget: spotlightTarget,
+            baselineFocusGeneration: 5,
+            baselineSpotlightFocus: .window(7042),
+            textUTF16Length: 15,
+            deliveryState: .fullyDelivered,
+            deliveredUTF16Units: 15
+        )
+        XCTAssertEqual(
+            guardObj.verifyCommit(transaction: tx, spotlightRequirement: .queryOrResultReady).validation,
+            .mismatch(.spotlightNotQueryReady),
+            "Live external editable AX focus must beat stale/pre-populated .queryReady in Gate 3 verifyCommit"
+        )
+
+        // --- Negative Control P1 #2 (`SessionCaptureCoordinator.swift:1806`):
+        //     Cross-round `.resultReady` self-healing MUST NEVER bypass `.partiallyDelivered`
+        //     or `.submissionUncertain` guards (partial text must never blindly submit Enter)! ---
+        let frame = makeFocusGuardFrame(tagByte: 190)
+        let weChat = AppIdentity(name: "WeChat", bundleID: "com.tencent.xinWeChat", pid: 6701)
+
+        // 2a. End-to-end: Gate 2 aborts multi-chunk Spotlight `text` mid-typing -> `partiallyDelivered`.
+        //     Round 2 sees Spotlight freshly `.resultReady` and tries `press enter` -> MUST remain blocked!
+        do {
+            let tmpDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("skydive-no-partial-selfheal-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+            let telemetry = TelemetryLogger(directory: tmpDir, enabledOverride: true, keepTextOverride: true)
+            let transport = FocusGuardMockTransport()
+            let postedChunks = FocusGuardLockedBox<Int>(0)
+            let pressedKeys = FocusGuardLockedBox<[String]>([])
+            let spotlightVisibleIDs = FocusGuardLockedBox<Set<Int>>([])
+            let round2ResultReady = FocusGuardLockedBox<Bool>(false)
+
+            let env = DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { weChat },
+                pressKeysAction: { key, _ in
+                    pressedKeys.mutate { $0.append(key) }
+                    return true
+                },
+                postActionSleep: { _ in },
+                symbolicShortcut: { name in
+                    spotlightVisibleIDs.value = [7042]
+                    return (true, "Triggered \(name)")
+                }
+            )
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: transport,
+                telemetry: telemetry,
+                actionGate: ActionGate(),
+                environment: env
+            )
+            var settings = session.commandExecutor.settings
+            settings.postEvents = false
+            session.commandExecutor.updateSettings(settings)
+            session.liveSpotlightLiveQueryForTesting = { identifyFocusedQuery, _ in
+                let ids = spotlightVisibleIDs.value
+                guard !ids.isEmpty else { return DesktopSession.SpotlightWindowSnapshot() }
+                if round2ResultReady.value {
+                    return DesktopSession.SpotlightWindowSnapshot(
+                        campoOverlayWindowIDs: ids,
+                        queryFocus: nil,
+                        resultReadyWindowID: 7042,
+                        fullSizeSearchPanelWindowIDs: ids,
+                        queryText: "Micro"
+                    )
+                }
+                return DesktopSession.SpotlightWindowSnapshot(
+                    campoOverlayWindowIDs: ids,
+                    queryFocus: identifyFocusedQuery ? .window(7042) : nil,
+                    fullSizeSearchPanelWindowIDs: ids
+                )
+            }
+            session.commandExecutor.delegates.onUnicodeChunkPosted = { _ in
+                let n = postedChunks.mutate { v -> Int in v += 1; return v }
+                if n == 2 {
+                    // Simulate transient window disappearance mid-typing -> Gate 2 aborts with `.partiallyDelivered`!
+                    spotlightVisibleIDs.value = []
+                }
+            }
+
+            session.submitTextPrompt("Open Microsoft Teams")
+            await assertEventually { await transport.sentTurns.count == 1 }
+
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\ntext Microsoft Teams Full Query\npress enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+            await assertEventually { await transport.sentTurns.count == 2 }
+            XCTAssertEqual(postedChunks.value, 2)
+            XCTAssertTrue(pressedKeys.value.isEmpty)
+            XCTAssertEqual(session.keyboardFocusLoss?.delivery, .partiallyDelivered)
+
+            // Round 2: Spotlight reappears on the same window as `.resultReady`; `press enter` MUST stay blocked!
+            spotlightVisibleIDs.value = [7042]
+            round2ResultReady.value = true
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("press enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+            await assertEventually { await transport.sentTurns.count == 3 }
+            XCTAssertTrue(pressedKeys.value.isEmpty, "Partial delivery must NEVER self-heal to blindly press Enter")
+            XCTAssertNotNil(session.keyboardFocusLoss)
+
+            let events = try readJSONLEvents(from: telemetry)
+            XCTAssertNil(
+                events.first { ($0["name"] as? String) == "spotlight.cross_round_self_healed" },
+                "Must not emit cross_round_self_healed after partiallyDelivered loss"
+            )
+        }
+
+        // 2b. Direct guard check: even if `revokedSpotlightRecoveryCandidate` were populated,
+        //     `.partiallyDelivered` and `.submissionUncertain` losses are ALWAYS rejected by
+        //     `trySelfHealRevokedSpotlightForSubmitIfEligible`.
+        do {
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: FocusGuardMockTransport(),
+                telemetry: TelemetryLogger(enabledOverride: false),
+                environment: DesktopEnvironment(
+                    captureFrame: { _ in frame },
+                    frontmostAppProvider: { weChat },
+                    postActionSleep: { _ in }
+                )
+            )
+            session.spotlightWindowSnapshotProvider = {
+                DesktopSession.SpotlightWindowSnapshot(
+                    campoOverlayWindowIDs: [7042],
+                    queryFocus: nil,
+                    resultReadyWindowID: 7042,
+                    fullSizeSearchPanelWindowIDs: [7042],
+                    queryText: "Micro"
+                )
+            }
+            let enterCmd = SkydiveAppEvent.Command(kind: .press, rawLine: "press enter", keyToken: "enter")
+            for unsafeDelivery in [KeyboardDeliveryState.partiallyDelivered, .submissionUncertain, .submitted] {
+                session.keyboardFocusLoss = .init(reason: .spotlightNotQueryReady, delivery: unsafeDelivery)
+                session.revokedSpotlightRecoveryCandidate = .init(
+                    turnEpoch: session.turnEpoch,
+                    verifiedFocus: .window(7042),
+                    underlyingAppPID: weChat.pid,
+                    deliveredQueryText: true,
+                    verifiedFocusGeneration: ExternalAppTracker.shared.currentFocusGeneration
+                )
+                XCTAssertNil(
+                    session.trySelfHealRevokedSpotlightForSubmitIfEligible(
+                        cmd: enterCmd,
+                        modifiers: [],
+                        epoch: session.turnEpoch
+                    ),
+                    "Delivery state \(unsafeDelivery.rawValue) must NEVER bypass partial/uncertain delivery guard"
+                )
+                XCTAssertNotNil(session.keyboardFocusLoss)
+            }
         }
     }
 }
