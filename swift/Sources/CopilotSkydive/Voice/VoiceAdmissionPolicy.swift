@@ -1148,7 +1148,7 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
                 self.activeUtteranceID = utteranceID
                 self.activeUtteranceProfileGeneration = onsetProfileGen
                 self.activeUtterancePCM = self.preRollBuffer
-                self.preRollBuffer.removeAll(keepingCapacity: true)
+                self.preRollBuffer = Data()
             }
         }
     }
@@ -1171,7 +1171,7 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
                 self.isSpeechActive = false
                 self.activeUtteranceID = nil
                 let pcm = self.activeUtterancePCM
-                self.activeUtterancePCM.removeAll(keepingCapacity: true)
+                self.activeUtterancePCM = Data()
                 return (pcm, profileGen)
             }
             guard let captured else { return }
@@ -1272,8 +1272,8 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
             sessionGeneration &+= 1
             isSpeechActive = false
             activeUtteranceID = nil
-            preRollBuffer.removeAll(keepingCapacity: false)
-            activeUtterancePCM.removeAll(keepingCapacity: false)
+            preRollBuffer = Data()
+            activeUtterancePCM = Data()
             let tasks = Array(inFlightTasksByUtteranceID.values)
             inFlightTasksByUtteranceID.removeAll()
             completedByUtteranceID.removeAll()
@@ -1305,13 +1305,13 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
             if isSpeechActive {
                 activeUtterancePCM.append(data)
                 if activeUtterancePCM.count > Self.maxBufferedPCMBytes {
-                    activeUtterancePCM.removeFirst(activeUtterancePCM.count - Self.maxBufferedPCMBytes)
+                    activeUtterancePCM = Data(activeUtterancePCM.suffix(Self.maxBufferedPCMBytes))
                 }
                 return true
             } else {
                 preRollBuffer.append(data)
                 if preRollBuffer.count > Self.preRollBytes {
-                    preRollBuffer.removeFirst(preRollBuffer.count - Self.preRollBytes)
+                    preRollBuffer = Data(preRollBuffer.suffix(Self.preRollBytes))
                 }
                 return false
             }

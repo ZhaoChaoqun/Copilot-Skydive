@@ -1879,4 +1879,126 @@ final class VoiceAdmissionAndDualRailTests: XCTestCase {
         }
         XCTAssertTrue(invalidated, "Successful onClearSpeakerProfiles must invalidate cached speakerAudioTap evaluations")
     }
+
+    // MARK: - 13. Regression Guard: Foundation.Data Shifted-Slice COW SIGILL Crash
+
+    func testVoiceSpeakerAudioTapRapidOverflowAndBackToBackSpeechTransitionsProduceZeroBasedPCMWithoutCrash() async throws {
+        let embOwner = [Float](repeating: 0.0, count: SpeakerEmbeddingMath.embeddingDimension).enumerated().map {
+            $0.offset == 0 ? Float(1.0) : 0
+        }
+        let backendCalls = AdmissionTestLockedBox<Int>(0)
+        let backend = ClosureSpeakerEmbeddingBackend(isAvailable: true) { _ in
+            backendCalls.mutate { $0 += 1 }
+            return embOwner
+        }
+        let engine = SpeakerEmbeddingEngine(backend: backend)
+        let (dir, cleanup) = try makeTempDir()
+        defer { cleanup() }
+        let store = SpeakerProfileStore(
+            storageURL: dir.appendingPathComponent("tap-slice-stress.json"),
+            loadFromDisk: false
+        )
+        XCTAssertTrue(store.enrollOwnerPrototype(embedding: embOwner, deviceBucket: .builtInMic))
+
+        let tap = VoiceSpeakerAudioTap(
+            engine: engine,
+            profileStore: store,
+            dualRailEnabled: true,
+            deviceBucketProvider: { .builtInMic }
+        )
+
+        let basePreRollChunk = Data(repeating: 0x11, count: 1_920)
+        let baseOverflowChunk = Data(repeating: 0x22, count: 200_000)
+
+        // Phase 1: 60 cycles verifying pre-roll overflow, 0ms / 0-frame back-to-back speech start/stop,
+        // and active utterance overflow (> maxBufferedPCMBytes) all yield zero-based Data (`startIndex == 0`).
+        for cycle in 0..<60 {
+            let tailByte = UInt8(0x80 + (cycle % 64))
+            let tailPreRollChunk = Data(repeating: tailByte, count: 1_920)
+            // 15 * 1920 = 28,800 bytes > preRollBytes (24,000), trimming preRollBuffer repeatedly.
+            for _ in 0..<14 {
+                tap.appendPCM24kChunk(basePreRollChunk)
+            }
+            tap.appendPCM24kChunk(tailPreRollChunk)
+
+            let uidA = "utt_stress_\(cycle)_a"
+            let uidB = "utt_stress_\(cycle)_b"
+            tap.markSpeechStarted(utteranceID: uidA)
+            tap.markSpeechStopped(utteranceID: uidA, voicedDurationMs: 500)
+            // Exact 0ms / 0-incoming-frame back-to-back transition that previously trapped in Data COW reset.
+            tap.markSpeechStarted(utteranceID: uidB)
+            tap.markSpeechStopped(utteranceID: uidB, voicedDurationMs: 0)
+
+            let runOverflow = (cycle % 10 == 0)
+            let uidOverflow = "utt_stress_\(cycle)_overflow"
+            let overflowTailByte = UInt8(0x40 + (cycle / 10))
+            if runOverflow {
+                tap.markSpeechStarted(utteranceID: uidOverflow)
+                for _ in 0..<3 {
+                    tap.appendPCM24kChunk(baseOverflowChunk)
+                }
+                tap.appendPCM24kChunk(Data(repeating: overflowTailByte, count: 200_000))
+                tap.markSpeechStopped(utteranceID: uidOverflow, voicedDurationMs: 16_000)
+            }
+
+            let cycleReady = await waitUntil(timeoutSeconds: 5.0) {
+                tap.latestEvaluation(forUtteranceID: uidA) != nil
+                    && tap.latestEvaluation(forUtteranceID: uidB) != nil
+                    && (!runOverflow || tap.latestEvaluation(forUtteranceID: uidOverflow) != nil)
+            }
+            XCTAssertTrue(cycleReady, "Cycle \(cycle) evaluations must complete without crashing")
+
+            let pcmA = try XCTUnwrap(tap.consumeRetainedPCM(forUtteranceID: uidA))
+            XCTAssertEqual(pcmA.startIndex, 0, "Pre-roll overflow PCM for \(uidA) must be zero-based")
+            XCTAssertEqual(pcmA.count, VoiceSpeakerAudioTap.preRollBytes)
+            XCTAssertEqual(pcmA.last, tailByte)
+
+            let pcmB = try XCTUnwrap(tap.consumeRetainedPCM(forUtteranceID: uidB))
+            XCTAssertEqual(pcmB.startIndex, 0, "Back-to-back empty PCM for \(uidB) must be zero-based")
+            XCTAssertEqual(pcmB.count, 0)
+
+            if runOverflow {
+                let pcmOverflow = try XCTUnwrap(tap.consumeRetainedPCM(forUtteranceID: uidOverflow))
+                XCTAssertEqual(pcmOverflow.startIndex, 0, "Active overflow PCM for \(uidOverflow) must be zero-based")
+                XCTAssertEqual(pcmOverflow.count, VoiceSpeakerAudioTap.maxBufferedPCMBytes)
+                XCTAssertEqual(pcmOverflow.last, overflowTailByte)
+            }
+        }
+
+        // Phase 2: Unthrottled 60-cycle zero-await rapid-fire burst directly onto the serial tap queue.
+        let callsBeforeBurst = backendCalls.value
+        for cycle in 0..<60 {
+            for _ in 0..<15 {
+                tap.appendPCM24kChunk(basePreRollChunk)
+            }
+            tap.markSpeechStarted(utteranceID: "utt_burst_\(cycle)_a")
+            tap.markSpeechStopped(utteranceID: "utt_burst_\(cycle)_a", voicedDurationMs: 500)
+            tap.markSpeechStarted(utteranceID: "utt_burst_\(cycle)_b")
+            tap.markSpeechStopped(utteranceID: "utt_burst_\(cycle)_b", voicedDurationMs: 0)
+            // Back-to-back start without intermediate stop (superseded onset).
+            tap.markSpeechStarted(utteranceID: "utt_burst_\(cycle)_c1")
+            tap.markSpeechStarted(utteranceID: "utt_burst_\(cycle)_c2")
+            tap.markSpeechStopped(utteranceID: "utt_burst_\(cycle)_c2", voicedDurationMs: 0)
+        }
+
+        let burstCompleted = await waitUntil(timeoutSeconds: 5.0) {
+            backendCalls.value >= callsBeforeBurst + 60
+        }
+        XCTAssertTrue(burstCompleted, "All 60 unthrottled burst cycles must evaluate cleanly without SIGILL")
+
+        // Reset and verify post-reset capture also produces zero-based PCM.
+        tap.reset()
+        for _ in 0..<15 {
+            tap.appendPCM24kChunk(basePreRollChunk)
+        }
+        tap.markSpeechStarted(utteranceID: "utt_post_reset")
+        tap.markSpeechStopped(utteranceID: "utt_post_reset", voicedDurationMs: 500)
+        let postResetReady = await waitUntil(timeoutSeconds: 3.0) {
+            tap.latestEvaluation(forUtteranceID: "utt_post_reset") != nil
+        }
+        XCTAssertTrue(postResetReady)
+        let postResetPCM = try XCTUnwrap(tap.consumeRetainedPCM(forUtteranceID: "utt_post_reset"))
+        XCTAssertEqual(postResetPCM.startIndex, 0)
+        XCTAssertEqual(postResetPCM.count, VoiceSpeakerAudioTap.preRollBytes)
+    }
 }
