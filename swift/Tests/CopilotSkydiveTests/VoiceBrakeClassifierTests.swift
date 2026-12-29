@@ -145,6 +145,21 @@ final class VoiceBrakeClassifierTests: XCTestCase {
             ),
             .equivalent
         )
+        // Phonetic homophone / cross-script ASR normalization stays eligible for Gemma verification
+        XCTAssertEqual(
+            DesktopSession.speculativeSemanticRescueEligibility(
+                partial: "打开 Teams 给玉林发消息",
+                final: "打开 Teams 给玉玲发消息"
+            ),
+            .equivalent
+        )
+        XCTAssertEqual(
+            DesktopSession.speculativeSemanticRescueEligibility(
+                partial: "打开提姆斯",
+                final: "打开 Teams"
+            ),
+            .equivalent
+        )
 
         // Leading filler + safe additive continuation (non-dictation partial) -> .additive
         XCTAssertEqual(
@@ -155,8 +170,8 @@ final class VoiceBrakeClassifierTests: XCTestCase {
             .additive
         )
 
-        // CRITICAL DICTATION-SAFETY INVARIANT: Fail-closed whenever literal dictation payload,
-        // quoted text, digits, casing, internal punctuation, or brake/override changed.
+        // CRITICAL DICTATION & ENTITY-SWAP INVARIANT: Fail-closed whenever literal dictation payload,
+        // quoted text, digits, casing, internal punctuation, entities/apps/contacts, or brake/override changed.
         let forbiddenPairs: [(String, String, String)] = [
             ("给我发一条消息说，呃，明天早点来吧", "给我发一条消息说明天早点来吧", "filler inside ZH dictation payload"),
             ("发消息给张三说，呃，明天早点来", "发消息给张三说明天早点来", "filler inside recipient-interleaved ZH dictation payload"),
@@ -167,6 +182,11 @@ final class VoiceBrakeClassifierTests: XCTestCase {
             ("输入 1.5", "输入 1/5", "internal punctuation revision"),
             ("搜索 \"abc\"", "搜索 \"abd\"", "quoted literal alteration"),
             ("把音量调到 50", "把音量调到 80", "digit token change"),
+            ("打开 Teams", "打开 Chrome", "ASCII target app swap"),
+            ("send email to Alice", "send email to Bob", "ASCII recipient swap"),
+            ("给张三发消息说明天见", "给李四发消息说明天见", "CJK recipient swap"),
+            ("打开微信", "打开日历", "CJK app swap"),
+            ("查一下明天日程", "查一下今天日程", "CJK date swap"),
             ("打开 Teams", "算了，别打开 Teams", "brake/negation intent"),
             ("打开 Teams", "不对，打开 Chrome", "self-correction override"),
             ("open Teams", "open Chrome instead", "English override"),

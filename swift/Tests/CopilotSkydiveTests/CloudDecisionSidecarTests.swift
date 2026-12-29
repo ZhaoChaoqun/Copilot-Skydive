@@ -5010,16 +5010,123 @@ final class CloudDecisionSidecarTests: XCTestCase {
     }
 
     @MainActor
-    func testSpeculativeSemanticRescueFailClosedOnIncompatibleTimeoutErrorDictationAndCloudMode() async throws {
-        // 1. Target swap ("打开 Teams" -> "打开 Chrome") -> Gemma returns .incompatible -> discards & falls back.
+    func testSpeculativeSemanticVerifierComparesFullComposedPromptWithPrependedUnactedFragments() async throws {
+        // Part A: When speculative inference was dispatched with prepended unacted prior fragments
+        // ("打开日历" + "嗯，切到明天"), verifyEarlyHandoffCompatibility MUST receive the full composed
+        // apples-to-apples text ("打开日历 嗯，切到明天" vs "打开日历 切到明天"), NOT bare trailing segments!
         do {
+            let capturedPairs = OSAllocatedUnfairLock<[(String, String)]>(initialState: [])
+            let clock = DecisionFakeClock(start: 6500.0)
+            let recorder = DecisionResponsesRecorder()
+            let (session, state, cleanup) = try makeSessionFixture(
+                envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1"],
+                localModel: FakeLocalDecision(
+                    predict: { _ in .scores(start: 0.1, cancel: 0.0) },
+                    verify: { early, final in
+                        capturedPairs.withLock { $0.append((early, final)) }
+                        return .compatible(probability: 0.96)
+                    }
+                ),
+                clock: clock,
+                responsesRecorder: recorder
+            )
+            defer { cleanup() }
+            await session.wireRealtimeEventsForTesting()
+            state.isVoiceActive = true
+            state.phase = .listening
+
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_comp_1")
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_comp_1")
+            clock.advance(ms: 80)
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_comp_2")
+            session.dispatchEventForTesting(.userTranscript("打开日历", isFinal: true), telemetryUtteranceID: "u_comp_1")
+
+            clock.advance(ms: 200)
+            session.dispatchEventForTesting(.userTranscript("嗯，切到明天", isFinal: false), telemetryUtteranceID: "u_comp_2")
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_comp_2")
+            let sent1 = await waitUntil { await recorder.requestCount() == 1 }
+            XCTAssertTrue(sent1)
+            let rawH1 = await recorder.handle(at: 0)
+            let h1 = try XCTUnwrap(rawH1)
+
+            session.dispatchEventForTesting(.userTranscript("切到明天", isFinal: true), telemetryUtteranceID: "u_comp_2")
+            await session.awaitSpeculativeSemanticVerificationForTesting()
+            let promoted = await waitUntil { !session.hasPendingSpeculativeTurnForTesting && state.phase == .thinking }
+            XCTAssertTrue(promoted)
+            let pairs = capturedPairs.withLock { $0 }
+            XCTAssertEqual(pairs.count, 1)
+            XCTAssertEqual(pairs.first?.0, "打开日历 嗯，切到明天")
+            XCTAssertEqual(pairs.first?.1, "打开日历 切到明天")
+            XCTAssertEqual(session.speculativeMismatchStreak, 0)
+            await h1.yieldSSE(sseCompletedPayload(responseID: "resp_comp_sem_1", deltas: ["stop\n"]))
+            await h1.finish()
+            let done = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+            XCTAssertTrue(done)
+        }
+
+        // Part B (Cross-fragment dictation safety): When prior fragment introduced a dictation payload
+        // ("给我发一条消息说") and trailing segment injected a filler ("呃，明天早点来" -> "明天早点来"),
+        // full-text comparison MUST catch the altered dictation payload deterministically with 0 Gemma calls!
+        do {
+            let verifyCalls = OSAllocatedUnfairLock(initialState: 0)
+            let clock = DecisionFakeClock(start: 6600.0)
+            let recorder = DecisionResponsesRecorder()
+            let (session, state, cleanup) = try makeSessionFixture(
+                envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1"],
+                localModel: FakeLocalDecision(
+                    predict: { _ in .scores(start: 0.1, cancel: 0.0) },
+                    verify: { _, _ in
+                        verifyCalls.withLock { $0 += 1 }
+                        return .compatible(probability: 0.99)
+                    }
+                ),
+                clock: clock,
+                responsesRecorder: recorder
+            )
+            defer { cleanup() }
+            await session.wireRealtimeEventsForTesting()
+            state.isVoiceActive = true
+            state.phase = .listening
+
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_cdict_1")
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_cdict_1")
+            clock.advance(ms: 80)
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_cdict_2")
+            session.dispatchEventForTesting(.userTranscript("给我发一条消息说", isFinal: true), telemetryUtteranceID: "u_cdict_1")
+
+            clock.advance(ms: 200)
+            session.dispatchEventForTesting(.userTranscript("呃，明天早点来", isFinal: false), telemetryUtteranceID: "u_cdict_2")
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_cdict_2")
+            let sent1 = await waitUntil { await recorder.requestCount() == 1 }
+            XCTAssertTrue(sent1)
+            let rawH1 = await recorder.handle(at: 0)
+            let h1 = try XCTUnwrap(rawH1)
+
+            session.dispatchEventForTesting(.userTranscript("明天早点来", isFinal: true), telemetryUtteranceID: "u_cdict_2")
+            let term1 = await waitUntil { await h1.isTerminated }
+            XCTAssertTrue(term1, "Cross-fragment dictation filler mismatch must fail closed immediately")
+            let sent2 = await waitUntil { await recorder.requestCount() == 2 }
+            XCTAssertTrue(sent2)
+            XCTAssertEqual(verifyCalls.withLock { $0 }, 0, "Full-context dictation guard must reject BEFORE calling Gemma")
+            session.interrupt(playCue: false)
+        }
+    }
+
+    @MainActor
+    func testSpeculativeSemanticRescueFailClosedOnIncompatibleTimeoutErrorDictationAndCloudMode() async throws {
+        // 1a. Target swap ("打开 Teams" -> "打开 Chrome") -> deterministic 0 ms entity guard rejects BEFORE Gemma!
+        do {
+            let verifyCalls = OSAllocatedUnfairLock(initialState: 0)
             let clock = DecisionFakeClock(start: 7000.0)
             let recorder = DecisionResponsesRecorder()
             let (session, state, cleanup) = try makeSessionFixture(
                 envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1"],
                 localModel: FakeLocalDecision(
                     predict: { _ in .scores(start: 0.1, cancel: 0.0) },
-                    verify: { _, _ in .incompatible(probability: 0.04) }
+                    verify: { _, _ in
+                        verifyCalls.withLock { $0 += 1 }
+                        return .incompatible(probability: 0.04)
+                    }
                 ),
                 clock: clock,
                 responsesRecorder: recorder
@@ -5039,14 +5146,56 @@ final class CloudDecisionSidecarTests: XCTestCase {
             let h1 = try XCTUnwrap(rawH1)
 
             session.dispatchEventForTesting(.userTranscript("打开 Chrome", isFinal: true), telemetryUtteranceID: "u_swap")
-            await session.awaitSpeculativeSemanticVerificationForTesting()
             let term1 = await waitUntil { await h1.isTerminated }
             XCTAssertTrue(term1, "Target swap must discard speculative response")
             let sent2 = await waitUntil { await recorder.requestCount() == 2 }
             XCTAssertTrue(sent2, "Target swap must submit fresh fallback")
+            XCTAssertEqual(verifyCalls.withLock { $0 }, 0, "ASCII target swap must fail closed deterministically at 0 ms")
             XCTAssertEqual(session.speculativeMismatchStreak, 1)
             let req2Text = try await recorder.userMessageText(at: 1)
             XCTAssertTrue(req2Text.contains("打开 Chrome"))
+            session.interrupt(playCue: false)
+        }
+
+        // 1b. Gemma low-score (< 0.80) rejection on an eligible phonetic pair -> discards & falls back.
+        do {
+            let verifyCalls = OSAllocatedUnfairLock(initialState: 0)
+            let clock = DecisionFakeClock(start: 7050.0)
+            let recorder = DecisionResponsesRecorder()
+            let (session, state, cleanup) = try makeSessionFixture(
+                envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1"],
+                localModel: FakeLocalDecision(
+                    predict: { _ in .scores(start: 0.1, cancel: 0.0) },
+                    verify: { _, _ in
+                        verifyCalls.withLock { $0 += 1 }
+                        return .incompatible(probability: 0.04)
+                    }
+                ),
+                clock: clock,
+                responsesRecorder: recorder
+            )
+            defer { cleanup() }
+            await session.wireRealtimeEventsForTesting()
+            state.isVoiceActive = true
+            state.phase = .listening
+
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_low_score")
+            clock.advance(ms: 300)
+            session.dispatchEventForTesting(.userTranscript("打开提姆斯", isFinal: false), telemetryUtteranceID: "u_low_score")
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_low_score")
+            let sent1 = await waitUntil { await recorder.requestCount() == 1 }
+            XCTAssertTrue(sent1)
+            let rawH1 = await recorder.handle(at: 0)
+            let h1 = try XCTUnwrap(rawH1)
+
+            session.dispatchEventForTesting(.userTranscript("打开 Teams", isFinal: true), telemetryUtteranceID: "u_low_score")
+            await session.awaitSpeculativeSemanticVerificationForTesting()
+            let term1 = await waitUntil { await h1.isTerminated }
+            XCTAssertTrue(term1, "Gemma incompatible verdict must discard speculative response")
+            let sent2 = await waitUntil { await recorder.requestCount() == 2 }
+            XCTAssertTrue(sent2)
+            XCTAssertEqual(verifyCalls.withLock { $0 }, 1)
+            XCTAssertEqual(session.speculativeMismatchStreak, 1)
             session.interrupt(playCue: false)
         }
 

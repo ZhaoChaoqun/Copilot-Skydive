@@ -1008,7 +1008,11 @@ public final class DesktopSession {
     private var pttActiveAtSpeechStartByUID: [String: Bool] = [:]
     private var pttActiveAtSpeechStartOrder: [String] = []
     internal var speakerMatchOverrideForTesting: ((_ utteranceID: String?, _ transcript: String) -> SpeakerMatchResult?)? = nil
+    private var steeringCoalescer = SteeringFragmentCoalescer()
+    private var steerCoalesceTimerTask: Task<Void, Never>?
+    private var steerCoalesceTimerID: UInt64 = 0
     private var activePartialClauseTimeline: SessionPartialClauseTimeline?
+    internal var isSteerCoalesceTimerArmedForTesting: Bool { steerCoalesceTimerTask != nil }
     internal var hasActiveEarlyPlannerTurnForTesting: Bool { activeEarlyPlannerTurn != nil }
     internal var isEarlyPlannerTurnRunningForTesting: Bool { activeEarlyPlannerTurn?.isRunning == true }
     internal var isEarlyHandoffVerificationBlockingForTesting: Bool {
@@ -3820,6 +3824,7 @@ public final class DesktopSession {
         speakerProfileStore.resetSessionClusters()
         speakerAudioTap.reset()
         cancelCloudDecisionEvaluation()
+        cancelSteerCoalesceTimerAndBuffer()
         speechChainTracker.reset()
         resetEarlyPlanner()
         await cloudDecisionSidecar.reset()
@@ -3851,6 +3856,7 @@ public final class DesktopSession {
         discardPendingSpeculative(reason: nil)
         cancelSpeculativePromotionInFlight()
         cancelCloudDecisionEvaluation()
+        cancelSteerCoalesceTimerAndBuffer()
         speechChainTracker.reset()
         resetEarlyPlanner()
         pendingVoiceAdmissionContext = nil
@@ -5011,6 +5017,9 @@ public final class DesktopSession {
         if !activeTurnFollowUpSpeechUIDs.isEmpty {
             return true
         }
+        if steerCoalesceTimerTask != nil {
+            return true
+        }
         if let early = activeEarlyPlannerTurn,
            early.isRunning,
            early.speechChainID != continuationSpeechHoldTimedOutEarlyChainID,
@@ -5127,6 +5136,7 @@ public final class DesktopSession {
             "timeout_ms": Int(timeoutMs.rounded()),
             "foreground_app_switched": foregroundAppSwitched,
             "completed_turns": completedModelTurns,
+            "has_steer_coalesce_timer": steerCoalesceTimerTask != nil,
         ])
 
         var outcome = "resolved_without_steering"
@@ -5156,6 +5166,18 @@ public final class DesktopSession {
             let now = monotonicNowProvider()
             let remainingSec = deadline - now
             if timedOutByTimer || remainingSec <= 0.001 {
+                if steerCoalesceTimerTask != nil,
+                   let flushed = takePendingSteerCoalesceWithoutCancelling() {
+                    let resolvedUID = flushed.utteranceID ?? telemetry.allocateVoiceUtteranceID()
+                    let waitedMs = max(0.0, (now - holdStartedAt) * 1000.0)
+                    telemetry.logEvent("continuation.speech_coalesce_hold_ended", fields: [
+                        "outcome": "flushed_steer_coalesce_at_deadline",
+                        "waited_ms": Int(waitedMs.rounded()),
+                        "utterance_id": resolvedUID,
+                    ])
+                    enqueueSteering(flushed.text, uid: resolvedUID)
+                    return
+                }
                 // Expire the currently held UIDs from repeating a second hold on later rounds while
                 // leaving `pendingBargeInUtteranceUIDs` intact so late Finals still steer normally.
                 activeTurnFollowUpSpeechUIDs.removeAll()
@@ -5212,6 +5234,7 @@ public final class DesktopSession {
 
     private func resetSteering(discardSpeech: Bool) {
         pendingAdditiveContinuation = nil
+        cancelSteerCoalesceTimerAndBuffer()
         executionPermit.revoke()
         // A merge or fail-closed abort can race a younger onset. Carry surviving holds and
         // their timers intact when `discardSpeech == false`.
@@ -5287,6 +5310,7 @@ public final class DesktopSession {
     }
 
     private func brakeVoice(uid: String?, holdUID: String? = nil, partial: Bool, itemID: String? = nil) {
+        cancelSteerCoalesceTimerAndBuffer()
         executionPermit.revoke()
         let effectiveHoldUID = holdUID ?? uid
         if let activeChainID = speechChainTracker.activeChain?.chainID {
@@ -6465,15 +6489,31 @@ public final class DesktopSession {
         }
     }
 
+    private func cancelSteerCoalesceTimerAndBuffer() {
+        steerCoalesceTimerID &+= 1
+        steerCoalesceTimerTask?.cancel()
+        steerCoalesceTimerTask = nil
+        steeringCoalescer.cancel()
+    }
+
+    private func takePendingSteerCoalesceWithoutCancelling() -> (text: String, utteranceID: String?)? {
+        steerCoalesceTimerID &+= 1
+        steerCoalesceTimerTask?.cancel()
+        steerCoalesceTimerTask = nil
+        return steeringCoalescer.flush()
+    }
+
     private func routeAdmittedSteering(_ text: String, uid: String) {
         cancelEarlyHandoffVerification()
         switch VoiceBrakeClassifier.classifyBrakeIntent(text) {
         case .brakeOnly:
+            cancelSteerCoalesceTimerAndBuffer()
             brakeVoice(uid: uid, partial: false)
 
         case .brakeAndSteer(let reason, _):
             // Compound brake + correction (e.g. "别发，改成明天下午再发"):
             // Immediately revoke the old plan's commit permit AND route the full replacement goal to steering!
+            cancelSteerCoalesceTimerAndBuffer()
             executionPermit.revoke()
             telemetry.logEvent("voice.brake_and_steer", fields: [
                 "utterance_id": uid,
@@ -6482,7 +6522,53 @@ public final class DesktopSession {
             enqueueSteering(text, uid: uid)
 
         case .none:
-            enqueueSteering(text, uid: uid)
+            let now = monotonicNowProvider()
+            let (bufferedText, shouldFlush) = steeringCoalescer.evaluate(text, utteranceID: uid, now: now)
+            guard !bufferedText.isEmpty else { return }
+            if shouldFlush {
+                steerCoalesceTimerID &+= 1
+                steerCoalesceTimerTask?.cancel()
+                steerCoalesceTimerTask = nil
+                if bufferedText != text {
+                    telemetry.logEvent("voice.steer_coalesced", fields: [
+                        "utterance_id": uid,
+                        "merged_chars": bufferedText.count,
+                    ])
+                }
+                enqueueSteering(bufferedText, uid: uid)
+            } else {
+                let remainingMs = max(10.0, steeringCoalescer.remainingWindowMs(now: now))
+                armSteerCoalesceTimer(epoch: turnEpoch, fallbackUID: uid, delayMs: remainingMs)
+            }
+        }
+    }
+
+    private func armSteerCoalesceTimer(epoch: UInt64, fallbackUID: String, delayMs: Double) {
+        steerCoalesceTimerID &+= 1
+        let timerID = steerCoalesceTimerID
+        steerCoalesceTimerTask?.cancel()
+        let delayNs = UInt64(max(1.0, delayMs) * 1_000_000.0)
+        steerCoalesceTimerTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled, let self else { return }
+            guard self.steerCoalesceTimerID == timerID else { return }
+            self.steerCoalesceTimerTask = nil
+            guard !self.state.isMuted else {
+                self.steeringCoalescer.cancel()
+                return
+            }
+            guard let flushed = self.steeringCoalescer.flush() else { return }
+            let resolvedUID = flushed.utteranceID ?? fallbackUID
+            if self.turnEpoch == epoch && self.hasActiveTurn {
+                self.enqueueSteering(flushed.text, uid: resolvedUID)
+            } else if !self.hasActiveTurn && !self.isPromotingSpeculative {
+                // Never silently drop an admitted user Final if the prior turn finished naturally.
+                self.telemetry.logEvent("voice.steer_coalesce_handoff", fields: [
+                    "utterance_id": resolvedUID,
+                    "source": "timer_after_turn_complete",
+                ])
+                self.submitPrompt(flushed.text, source: "voice", speechOnset: nil, utteranceID: resolvedUID)
+            }
         }
     }
 
@@ -7799,14 +7885,111 @@ public final class DesktopSession {
             return .equivalent
         }
 
-        // Allow bounded non-dictation ASR homophone/word normalization only when `final` neither
-        // appends a new clause connector nor diverges substantially in length from `partial`.
+        // Allow bounded non-dictation ASR homophone normalization only when `final` neither
+        // appends a new clause connector, diverges substantially in length, nor swaps distinct
+        // ASCII entities/apps/contacts or phonetically unrelated CJK words/recipients.
         if !hasAddedClauseConnector(partial: cleanPartial, final: cleanFinal),
-           abs(cleanFinal.count - cleanPartial.count) <= 4 {
+           abs(cleanFinal.count - cleanPartial.count) <= 4,
+           isPhoneticHomophoneCompatible(partial: cleanPartial, final: cleanFinal) {
             return .equivalent
         }
 
         return nil
+    }
+
+    private nonisolated static func isPhoneticHomophoneCompatible(partial: String, final: String) -> Bool {
+        let pASCII = extractASCIIEntityTokens(partial)
+        let fASCII = extractASCIIEntityTokens(final)
+        // If both sides contain ASCII entity/app/contact words, require exact match (blocks Teams->Chrome, Alice->Bob).
+        if !pASCII.isEmpty && !fASCII.isEmpty && pASCII != fASCII {
+            return false
+        }
+        // Cross-script phonetic rewrite (e.g. "打开提姆斯" <-> "打开 Teams") delegates to Gemma.
+        if pASCII.isEmpty != fASCII.isEmpty {
+            return true
+        }
+        // Same-script CJK diff: compare diacritic-free Mandarin syllables and allow only exact or
+        // near-homophone single-edit confusions (e.g. 玉林 lin <-> 玉玲 ling), blocking 张三<->李四, 微信<->日历, 明天<->今天.
+        let pCJK = extractCJKOnly(partial)
+        let fCJK = extractCJKOnly(final)
+        guard !pCJK.isEmpty, !fCJK.isEmpty, pCJK != fCJK else { return true }
+        let pSyllables = mandarinPinyinSyllables(pCJK)
+        let fSyllables = mandarinPinyinSyllables(fCJK)
+        guard !pSyllables.isEmpty, pSyllables.count == fSyllables.count else { return false }
+
+        var diffCount = 0
+        for (lhs, rhs) in zip(pSyllables, fSyllables) where lhs != rhs {
+            diffCount += 1
+            if diffCount > 2 || !areNearHomophoneSyllables(lhs, rhs) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private nonisolated static func extractASCIIEntityTokens(_ text: String) -> [String] {
+        let ignored: Set<String> = ["a", "an", "the", "to", "for", "please", "um", "uh", "erm", "hmm"]
+        return text.lowercased()
+            .components(separatedBy: CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz").inverted)
+            .filter { $0.count >= 2 && !ignored.contains($0) }
+    }
+
+    private nonisolated static func extractCJKOnly(_ text: String) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.filter { scalar in
+            switch scalar.value {
+            case 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF, 0x20000...0x2FA1F:
+                return true
+            default:
+                return false
+            }
+        }))
+    }
+
+    private nonisolated static func mandarinPinyinSyllables(_ cjk: String) -> [String] {
+        guard let latin = cjk.applyingTransform(.mandarinToLatin, reverse: false),
+              let stripped = latin.applyingTransform(.stripDiacritics, reverse: false) else {
+            return []
+        }
+        return stripped.lowercased()
+            .components(separatedBy: CharacterSet.lowercaseLetters.inverted)
+            .filter { !$0.isEmpty }
+    }
+
+    private nonisolated static func areNearHomophoneSyllables(_ lhs: String, _ rhs: String) -> Bool {
+        if lhs == rhs { return true }
+        let a = Array(lhs)
+        let b = Array(rhs)
+        guard abs(a.count - b.count) <= 1 else { return false }
+        // Single-edit Levenshtein distance check (e.g. lin/ling, chen/cheng, zhi/zi, shi/si, lan/nan).
+        var prev = Array(0...b.count)
+        for i in 1...a.count {
+            var curr = [i] + Array(repeating: 0, count: b.count)
+            for j in 1...b.count {
+                let cost = (a[i - 1] == b[j - 1]) ? 0 : 1
+                curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            }
+            prev = curr
+        }
+        guard prev[b.count] == 1 else { return false }
+        if a.first == b.first { return true }
+        let confusionInitials: Set<String> = ["ln", "nl", "fh", "hf"]
+        if let fa = a.first, let fb = b.first, confusionInitials.contains("\(fa)\(fb)") {
+            return true
+        }
+        return false
+    }
+
+    /// Composes the full apples-to-apples spoken text actually dispatched to the planner when
+    /// prepended unacted prior fragments exist alongside the latest speculative/final segment.
+    nonisolated static func composeSpeculativeVerificationText(
+        priorFragments: [String],
+        latestSegment: String
+    ) -> String {
+        let trimmedLatest = latestSegment.trimmingCharacters(in: .whitespacesAndNewlines)
+        let priorJoined = AzureTranscriptionClient.joinContinuationSegments(priorFragments)
+        guard !priorJoined.isEmpty else { return trimmedLatest }
+        guard !trimmedLatest.isEmpty else { return priorJoined }
+        return "\(priorJoined) \(trimmedLatest)"
     }
 
     private nonisolated static func extractDictationPayload(_ text: String) -> String? {
@@ -7953,11 +8136,22 @@ public final class DesktopSession {
                 final: finalPrompt
             )
             // Semantic rescue slow path (~14-28 ms on local Gemma 4 E2B, strictly fail-closed on
-            // timeout/error/<threshold and dictation/number/brake/override violations).
+            // timeout/error/<threshold and dictation/number/entity/brake/override violations).
+            // Compare the EXACT full text sent to the planner (including any prepended unacted
+            // prior fragments) against the full final text that would be submitted.
+            let priorTexts = pending.fragments.entries.map(\.text)
+            let dispatchedFullText = Self.composeSpeculativeVerificationText(
+                priorFragments: priorTexts,
+                latestSegment: pending.partialText
+            )
+            let finalFullText = Self.composeSpeculativeVerificationText(
+                priorFragments: priorTexts,
+                latestSegment: finalPrompt
+            )
             if cloudDecisionSidecar.supportsSemanticHandoffVerification,
                let rescueKind = Self.speculativeSemanticRescueEligibility(
-                   partial: pending.partialText,
-                   final: finalPrompt
+                   partial: dispatchedFullText,
+                   final: finalFullText
                ) {
                 let verifyEpoch = turnEpoch
                 let expectedToken = pending.token
@@ -7972,12 +8166,11 @@ public final class DesktopSession {
                     chainID: finalChainID
                 )
                 let sidecar = cloudDecisionSidecar
-                let partialToVerify = pending.partialText
                 let finalArrivedAtMonotonic = monotonicNowProvider()
                 speculativeSemanticVerifyTask = Task { @MainActor [weak self] in
                     let semantic = await sidecar.verifyEarlyHandoffCompatibility(
-                        dispatchedPartial: partialToVerify,
-                        finalTranscript: finalPrompt,
+                        dispatchedPartial: dispatchedFullText,
+                        finalTranscript: finalFullText,
                         chainID: nil
                     )
                     guard let self,
@@ -9377,6 +9570,7 @@ public final class DesktopSession {
                             routeAdmittedSteering(finalPrompt, uid: resolvedFinalUID ?? normalizedItemID ?? telemetry.allocateVoiceUtteranceID())
                             return
                         case .merge:
+                            cancelSteerCoalesceTimerAndBuffer()
                             break
                         case .ignore(let reason):
                             pendingVoiceAdmissionContext = nil
@@ -11847,6 +12041,9 @@ public final class DesktopSession {
             early.completedAtMonotonic = monotonicNowProvider()
             activeEarlyPlannerTurn = early
         }
+        // Preserve any admitted user Final currently waiting inside the bounded steering coalescer:
+        // natural turn completion must hand it off as the next turn rather than silently dropping it.
+        let pendingCoalescedSteer = takePendingSteerCoalesceWithoutCancelling()
         clearActiveTurnFollowUpSpeech()
         preActionSleepBaselineLock.withLock { $0 = PreActionSleepBaseline() }
         resetSteering(discardSpeech: false)
@@ -11927,6 +12124,17 @@ public final class DesktopSession {
         if activeTurnAwaitingCompletion {
             activeTurnAwaitingCompletion = false
             onTurnCompleted?(reply, nil)
+        }
+
+        if let handoff = pendingCoalescedSteer,
+           !state.isMuted,
+           !hasActiveTurn,
+           !isPromotingSpeculative {
+            telemetry.logEvent("voice.steer_coalesce_handoff", fields: [
+                "utterance_id": handoff.utteranceID ?? "",
+                "source": "turn_completed",
+            ])
+            submitPrompt(handoff.text, source: "voice", speechOnset: nil, utteranceID: handoff.utteranceID)
         }
     }
 
@@ -12057,6 +12265,7 @@ public final class DesktopSession {
         activeTurnRawVoiceUtteranceID = nil
         telemetry.clearActiveLLMRound()
         activeResponseGeneration = realtime.reserveResponseGeneration()
+        cancelSteerCoalesceTimerAndBuffer()
         cancelCloudDecisionEvaluation()
         if let cid = speechChainTracker.activeChain?.chainID {
             let sidecar = cloudDecisionSidecar
