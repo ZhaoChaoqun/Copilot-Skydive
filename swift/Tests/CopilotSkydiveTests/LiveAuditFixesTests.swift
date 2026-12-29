@@ -867,7 +867,22 @@ final class LiveAuditFixesTests: XCTestCase {
         )
         XCTAssertTrue(prompt.contains("default to `ink text1"), "Visual replies must default to ink text1")
         XCTAssertTrue(prompt.contains("fit-content pill"), "Prompt must explain automatic fit-content pill backing")
-        XCTAssertTrue(prompt.contains("use `platter`+`label` only for multi-item cards"))
+        XCTAssertFalse(
+            prompt.localizedCaseInsensitiveContains("multi-item cards"),
+            "Prompt must not push multi-item visual replies/lists onto explicit platter+label"
+        )
+        XCTAssertTrue(
+            prompt.contains("BOTH single-line and multi-line visual answers, lists, and meeting summaries"),
+            "Prompt must unify single-line and multi-line replies under one ink text1 command"
+        )
+        XCTAssertTrue(
+            prompt.contains(#"Tomorrow's schedule:\n10:00 Design sync\n14:30 Project review"#),
+            "Prompt must include a concise 3-line escaped \\n ink text1 example"
+        )
+        XCTAssertTrue(
+            prompt.contains("reserve explicit `platter`+`label` only for diagram/canvas layouts"),
+            "Prompt must reserve explicit platter+label strictly for diagram/canvas layouts"
+        )
         XCTAssertTrue(prompt.contains("run `clear` (or reuse `label id`) before resizing/replacing text"), "Prompt must instruct clearing prior text when resizing/replacing replies")
         XCTAssertFalse(
             prompt.contains("platter 400,120,760,188 tint black radius 16 id reply_bg"),

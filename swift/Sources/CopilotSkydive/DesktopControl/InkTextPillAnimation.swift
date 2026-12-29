@@ -442,11 +442,13 @@ public struct InkTextPillGeometry: Equatable, Sendable {
         singleLinePillHeight: CGFloat,
         interpolatedTextSize: CGSize,
         horizontalPadding: CGFloat,
-        verticalPadding: CGFloat
+        verticalPadding: CGFloat,
+        singleLineTextHeight: CGFloat? = nil
     ) -> InkTextPillGeometry {
         let finalW = max(32.0, settledPillSize.width)
         let finalH = max(28.0, settledPillSize.height)
         let baseH = min(finalH, max(28.0, singleLinePillHeight))
+        let resolvedLineHeight = max(12.0, singleLineTextHeight ?? max(12.0, baseH - verticalPadding * 2.0))
 
         // Proportional scaling anchored to the standard 40pt pill reference:
         // dotRadius = 0.24 * baseH (9.6pt at 40pt), dotGap = 0.165 * baseH (6.6pt at 40pt) → +25.8pt ≈ +26pt overhang.
@@ -463,8 +465,26 @@ public struct InkTextPillGeometry: Equatable, Sendable {
 
         // Internal white dot clearance inside the right end of the pill while streaming
         let streamingDotReserve = dotRadius * 1.9 + max(8.0, baseH * 0.20)
-        // Multi-line corner radius cap (24pt at 40pt pill height, scaling proportionally on large pills)
-        let multiLineMaxCornerRadius = max(24.0, baseH * 0.60)
+        // Multi-line corner radius cap aligned with original Skydive's 20pt rounded card at standard 40pt baseline,
+        // scaling proportionally (0.50 * baseH) on large pills so 1-line capsule -> multi-line card morphs seamlessly.
+        let multiLineMaxCornerRadius = max(20.0, baseH * 0.50)
+
+        func resolvedCornerRadius(forHeight h: CGFloat) -> CGFloat {
+            h <= baseH * 1.3
+                ? min(multiLineMaxCornerRadius, h * 0.5)
+                : min(multiLineMaxCornerRadius, h * 0.36)
+        }
+
+        func trailingDotY(for rect: CGRect, cornerRadius r: CGFloat) -> CGFloat {
+            guard rect.height > baseH * 1.3 else {
+                return rect.midY
+            }
+            let capR = min(r, min(rect.width, rect.height) * 0.5)
+            let rawLastLineY = rect.maxY - verticalPadding - resolvedLineHeight * 0.5
+            let minY = rect.minY + capR
+            let maxY = max(minY, rect.maxY - capR)
+            return min(max(rawLastLineY, minY), maxY)
+        }
 
         let pillRect: CGRect
         let pillCornerRadius: CGFloat
@@ -514,9 +534,10 @@ public struct InkTextPillGeometry: Equatable, Sendable {
             let rawStreamH = interpolatedTextSize.height + verticalPadding * 2.0
             let curH = min(finalH, max(baseH, rawStreamH))
             pillRect = CGRect(x: 0, y: 0, width: curW, height: curH)
-            pillCornerRadius = curH <= baseH * 1.3 ? (curH * 0.5) : min(multiLineMaxCornerRadius, curH * 0.36)
+            pillCornerRadius = resolvedCornerRadius(forHeight: curH)
             let streamingDotInset = min(curH * 0.42, dotRadius + max(9.0, baseH * 0.225))
-            dotCenter = CGPoint(x: pillRect.maxX - streamingDotInset, y: pillRect.midY)
+            let dotY = trailingDotY(for: pillRect, cornerRadius: pillCornerRadius)
+            dotCenter = CGPoint(x: pillRect.maxX - streamingDotInset, y: dotY)
             dotOuterRadius = dotRadius
             dotInnerWhiteRadius = dotRadius * 0.62
             bridgeActive = false
@@ -529,7 +550,7 @@ public struct InkTextPillGeometry: Equatable, Sendable {
             let widthRelax = easeOutCubicCG(min(1.0, p / 0.55))
             let curW = lerp(finalW + streamingDotReserve * 0.55, finalW, widthRelax)
             pillRect = CGRect(x: 0, y: 0, width: curW, height: finalH)
-            pillCornerRadius = finalH <= baseH * 1.3 ? (finalH * 0.5) : min(multiLineMaxCornerRadius, finalH * 0.36)
+            pillCornerRadius = resolvedCornerRadius(forHeight: finalH)
 
             let startDotInset = min(finalH * 0.40, dotRadius + max(8.0, baseH * 0.20))
             let startDotX = pillRect.maxX - startDotInset
@@ -538,7 +559,8 @@ public struct InkTextPillGeometry: Equatable, Sendable {
             let snapAmplitude = max(1.1, baseH * 0.0275)
             let snapOvershoot: CGFloat = p > 0.78 ? sin(((p - 0.78) / 0.22) * .pi) * snapAmplitude : 0.0
             let curDotX = lerp(startDotX, endDotX, moveEase) + snapOvershoot
-            dotCenter = CGPoint(x: curDotX, y: pillRect.midY)
+            let dotY = trailingDotY(for: pillRect, cornerRadius: pillCornerRadius)
+            dotCenter = CGPoint(x: curDotX, y: dotY)
             dotOuterRadius = dotRadius
             dotInnerWhiteRadius = dotRadius * 0.62 * frame.trailingWhiteDotRatio
             // Active liquid metaball neck while pulling out of right cap until crisp snap at p = 0.80
@@ -548,8 +570,9 @@ public struct InkTextPillGeometry: Equatable, Sendable {
 
         case .detachedDotHold, .detachedDotFadeOut, .settled:
             pillRect = CGRect(x: 0, y: 0, width: finalW, height: finalH)
-            pillCornerRadius = finalH <= baseH * 1.3 ? (finalH * 0.5) : min(multiLineMaxCornerRadius, finalH * 0.36)
-            dotCenter = CGPoint(x: finalW + dotGap + dotRadius, y: pillRect.midY)
+            pillCornerRadius = resolvedCornerRadius(forHeight: finalH)
+            let dotY = trailingDotY(for: pillRect, cornerRadius: pillCornerRadius)
+            dotCenter = CGPoint(x: finalW + dotGap + dotRadius, y: dotY)
             dotOuterRadius = dotRadius * max(0.0, frame.detachedDotScale)
             dotInnerWhiteRadius = 0
             bridgeActive = false
@@ -557,7 +580,15 @@ public struct InkTextPillGeometry: Equatable, Sendable {
         }
 
         let rightCapRadius = min(pillCornerRadius, min(pillRect.width, pillRect.height) * 0.5)
-        let rightCapCenter = CGPoint(x: pillRect.maxX - rightCapRadius, y: pillRect.midY)
+        let rightCapCenterY: CGFloat = {
+            switch frame.phase {
+            case .dotToRing, .ringHold, .ringToMiniPill:
+                return pillRect.midY
+            case .streaming, .metaballDetach, .detachedDotHold, .detachedDotFadeOut, .settled:
+                return dotCenter.y
+            }
+        }()
+        let rightCapCenter = CGPoint(x: pillRect.maxX - rightCapRadius, y: rightCapCenterY)
 
         return InkTextPillGeometry(
             pillRect: pillRect,
@@ -891,6 +922,7 @@ internal struct InkTextPillAnimatedView: View {
     let maxTextWidth: CGFloat
     let horizontalPadding: CGFloat
     let verticalPadding: CGFloat
+    let singleLineVerticalPadding: CGFloat?
     let multilineAlignment: TextAlignment
     let isStreaming: Bool
     let wipeExitStartTime: TimeInterval?
@@ -914,6 +946,7 @@ internal struct InkTextPillAnimatedView: View {
         maxTextWidth: CGFloat,
         horizontalPadding: CGFloat,
         verticalPadding: CGFloat,
+        singleLineVerticalPadding: CGFloat? = nil,
         multilineAlignment: TextAlignment,
         isStreaming: Bool = false,
         wipeExitStartTime: TimeInterval? = nil,
@@ -932,6 +965,7 @@ internal struct InkTextPillAnimatedView: View {
         self.maxTextWidth = maxTextWidth
         self.horizontalPadding = horizontalPadding
         self.verticalPadding = verticalPadding
+        self.singleLineVerticalPadding = singleLineVerticalPadding
         self.multilineAlignment = multilineAlignment
         self.isStreaming = isStreaming
         self.wipeExitStartTime = wipeExitStartTime
@@ -1021,7 +1055,8 @@ internal struct InkTextPillAnimatedView: View {
                 .overlay(alignment: .topLeading) {
                     GeometryReader { proxy in
                         let settledSize = proxy.size
-                        let singleLinePillH = metrics.singleLineHeight + verticalPadding * 2.0
+                        let singleLinePadV = singleLineVerticalPadding ?? verticalPadding
+                        let singleLinePillH = metrics.singleLineHeight + singleLinePadV * 2.0
                         let calibratedTextBox = CGSize(
                             width: max(1, settledSize.width - horizontalPadding * 2.0),
                             height: max(1, settledSize.height - verticalPadding * 2.0)
@@ -1036,7 +1071,8 @@ internal struct InkTextPillAnimatedView: View {
                             singleLinePillHeight: singleLinePillH,
                             interpolatedTextSize: interpTextSize,
                             horizontalPadding: horizontalPadding,
-                            verticalPadding: verticalPadding
+                            verticalPadding: verticalPadding,
+                            singleLineTextHeight: metrics.singleLineHeight
                         )
 
                         let totalCanvasW = max(settledSize.width, geom.pillRect.maxX) + geom.extraRightOverhang + 16.0

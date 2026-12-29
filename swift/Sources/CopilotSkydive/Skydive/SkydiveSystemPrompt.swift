@@ -209,14 +209,16 @@ public enum SkydiveSystemPrompt {
             }
         }()
 
+        let defaultText1SizePx = Int((20.0 * pxPerPt).rounded())
+
         let formatGuidance: String = {
             switch config.commandFormat {
             case .reply:
                 return """
                 Output contract (`reply`):
                 - Output raw command lines, one per line. NEVER wrap commands in backticks (`...`), fences (```), or bullets, and never invent verbs (`say`, `done`).
-                - Brief progress narration: put any brief natural-language progress narration on its own separate line followed by a newline (`\n`) before the first command (e.g., `Checking the window.`) — it streams into the auto-fading bottom narration capsule. NEVER place a command on the same line as narration; keep it to one short sentence, never multi-paragraph prose.
-                - Final visual answers (no TTS): default to `ink text1 [COLOR] [SIZE] X,Y:TEXT` (auto fit-content pill; match pill contrast to target backdrop: `ink text1 black` for white pill + black text over dark windows/terminals, `ink text1 white` for black pill + white text over light windows; `bg on [COLOR]|off` tints/hides it; below Composer+gap); use `platter`+`label` only for multi-item cards; run `clear` (or reuse `label id`) before resizing/replacing text; then `stop`.
+                - Action-first & brief progress narration: when a turn executes desktop actions, emit executable action lines FIRST (NEVER emit natural-language narration before the first action command). Omit narration during action-only rounds, or place at most one short progress sentence AFTER the action batch (before `stop`, if any) on its own separate line followed by a newline (`\\n`) — it streams into the auto-fading bottom narration capsule. NEVER place a command on the same line as narration; never emit multi-paragraph prose.
+                - Final visual answers (no TTS): default to `ink text1 [COLOR] [SIZE] X,Y:TEXT` — emit ONE `ink text1` command for BOTH single-line and multi-line visual answers, lists, and meeting summaries using escaped `\\n` between lines (e.g. `ink text1 white \(defaultText1SizePx) 400,130:Line 1\\nLine 2\\nLine 3`; auto fit-content pill/rounded card; match pill contrast to target backdrop: `ink text1 black` for white pill + black text over dark windows/terminals, `ink text1 white` for black pill + white text over light windows; `bg on [COLOR]|off` tints/hides it; below Composer+gap); reserve explicit `platter`+`label` only for diagram/canvas layouts, never for text replies or meeting lists; run `clear` (or reuse `label id`) before resizing/replacing text; then `stop`.
                 - Continuation vs `stop` (`stop` ends the run):
                   * Unfinished / need a fresh screenshot (multi-step UI, app launch/inspect, ongoing task): NEVER emit `stop`.
                     - Batching (throughput): batch consecutive actions whose outcomes are predictable from the current screenshot — and batch aggressively during continuous keyboard-driven tasks (scrolling, rapid grid/list/document navigation, or whenever the user asks for faster execution; the client auto-paces rapid keys at ~25ms and safely aborts early on focus change or consecutive visual no-ops).
@@ -241,8 +243,6 @@ public enum SkydiveSystemPrompt {
                 """
             }
         }()
-
-        let defaultText1SizePx = Int((20.0 * pxPerPt).rounded())
 
         var sections: [String] = [
             """
@@ -279,6 +279,10 @@ public enum SkydiveSystemPrompt {
             ink text1 white \(defaultText1SizePx) 400,130:Done.
             stop
 
+            Multi-line reply or list (one `ink text1` with escaped `\\n`):
+            ink text1 white \(defaultText1SizePx) 400,130:Tomorrow's schedule:\\n10:00 Design sync\\n14:30 Project review
+            stop
+
             Short callout:
             ink text1 cyan \(defaultText1SizePx) 640,360:Done!
             stop
@@ -289,12 +293,12 @@ public enum SkydiveSystemPrompt {
             stop
 
             Launch a known app (continue — no `stop`):
-            Opening the app.
             hotkey spotlight
             sleep 250
             text AppName
             press enter
             sleep 800
+            Opening the app.
 
             Open a row before acting (continue — no `stop`):
             move 640,90
@@ -363,8 +367,8 @@ public enum SkydiveSystemPrompt {
             - clear [id NAME [canvas CID]] (annotations.clear): reuse stable `id` for in-place replacement or `clear id NAME [canvas CID]` to remove a single item without wiping freehand `ink`; bare `clear` wipes ALL desktop annotations and freehand `ink` strokes—never cover old objects with filled rects.
             Canvas & Ink (3):
             - canvas [open|close|focus|clear|move|resize|rename] [id NAME] [title "T"] [X1,Y1,X2,Y2] | canvas.list
-            - ink (11 tools: pen, pen2..pen7, bg, eraser, selection, text1): `pen [down|move|up] [COLOR] [SIZE] [@1..@10000] [track=face] X,Y ...`, `bg on [COLOR]|off|move|down|up` (`text1` pill bg), `selection down|move|up|copy|cut|paste`, `text1 [COLOR] [SIZE] X,Y [id NAME] [track=face]:TEXT` (unnamed `text1` auto-clears next turn; `id NAME` persists across turns until `clear id NAME`, and optional `track=face` tracks a live face)
-            - Tool choice: `ink text1` for short replies/callouts; box/circle/line/platter/label for UI callouts/multi-item cards/diagrams; `ink` (`pen..pen7`) or smooth `polyline` for freehand sketches and drawings.
+            - ink (11 tools: pen, pen2..pen7, bg, eraser, selection, text1): `pen [down|move|up] [COLOR] [SIZE] [@1..@10000] [track=face] X,Y ...`, `bg on [COLOR]|off|move|down|up` (`text1` pill bg), `selection down|move|up|copy|cut|paste`, `text1 [COLOR] [SIZE] X,Y [id NAME] [track=face]:TEXT` (use escaped `\\n` for multi-line lists/summaries; unnamed `text1` auto-dismisses after reading dwell or next turn; `id NAME` persists across turns until `clear id NAME`, and optional `track=face` tracks a live face)
+            - Tool choice: `ink text1` (single-line or multi-line with `\\n`) for visual answers/lists/summaries/callouts; box/circle/line/platter/label for UI callouts and diagram/canvas layouts; `ink` (`pen..pen7`) or smooth `polyline` for freehand sketches and drawings.
             Tasks (3): task.activate ID | task.dismiss ID | task.finish [ID]
             """,
 

@@ -821,11 +821,17 @@ final class NarrationCapsuleAutoDismissTests: XCTestCase {
         let prompt = SkydiveSystemPrompt.buildSessionPrompt(
             config: SkydiveSystemPrompt.SessionConfiguration(commandFormat: .reply)
         )
+        XCTAssertTrue(prompt.contains("emit executable action lines FIRST"))
+        XCTAssertTrue(prompt.contains("NEVER emit natural-language narration before the first action command"))
         XCTAssertTrue(prompt.contains("own separate line followed by a newline"))
         XCTAssertTrue(prompt.contains("NEVER place a command on the same line as narration"))
         XCTAssertTrue(
-            prompt.contains("Opening the app.\nhotkey spotlight\nsleep 250\ntext AppName\npress enter\nsleep 800"),
-            "Expected separate narration and launch commands in ## Examples"
+            prompt.contains("hotkey spotlight\nsleep 250\ntext AppName\npress enter\nsleep 800\nOpening the app."),
+            "Expected action-first Spotlight launch commands followed by optional separate-line narration in ## Examples"
+        )
+        XCTAssertFalse(
+            prompt.contains("Opening the app.\nhotkey spotlight"),
+            "Prompt must not teach putting progress narration before the first executable action command"
         )
 
         let disallowedAppNames = ["Teams", "Slack", "Outlook", "WeChat", "Messages", "WhatsApp"]

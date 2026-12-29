@@ -14,6 +14,7 @@ extension DesktopSession {
             let targetDisplay: CGDirectDisplayID? = displayID != 0 ? displayID : nil
             let drawingTarget: DesktopDrawingOverlay.Target = displayID != 0 ? .display(displayID) : .desktop
             if self.inkLayer.removeText(matchingSyncID: labelID, desktopOnly: true, forDisplay: targetDisplay) {
+                self.cancelEphemeralInkTextDismissTimer(matchingSyncID: labelID)
                 if let active = self.replyState.activeStreamingInkText,
                    "ink_text_\(active.id.uuidString.prefix(8).lowercased())" == labelID.lowercased() {
                     self.replyState.activeStreamingInkText = nil
@@ -192,6 +193,7 @@ extension DesktopSession {
                 guard let self else { return }
                 self.resolvedInkTextContrastByID.removeValue(forKey: dismissedInkText.id)
                 self.inkTextAttachedPIDByID.removeValue(forKey: dismissedInkText.id)
+                self.cancelEphemeralInkTextDismissTimer(for: dismissedInkText.id)
                 if self.replyState.activeStreamingInkText?.id == dismissedInkText.id {
                     self.replyState.activeStreamingInkText = nil
                     self.replyState.dismissedStreamingText1 = true
@@ -315,6 +317,7 @@ extension DesktopSession {
             for id in clearedActiveTextIDs {
                 resolvedInkTextContrastByID.removeValue(forKey: id)
                 inkTextAttachedPIDByID.removeValue(forKey: id)
+                cancelEphemeralInkTextDismissTimer(for: id)
             }
             if let activeStream = replyState.activeStreamingInkText,
                clearedActiveTextIDs.contains(activeStream.id) || clearedActiveTextIDs.isEmpty {
@@ -377,6 +380,7 @@ extension DesktopSession {
         for entry in removedTexts {
             resolvedInkTextContrastByID.removeValue(forKey: entry.id)
             inkTextAttachedPIDByID.removeValue(forKey: entry.id)
+            cancelEphemeralInkTextDismissTimer(for: entry.id)
             if replyState.activeStreamingInkText?.id == entry.id {
                 replyState.activeStreamingInkText = nil
                 replyState.dismissedStreamingText1 = true
@@ -856,6 +860,7 @@ extension DesktopSession {
         for textID in removedTextIDs {
             resolvedInkTextContrastByID.removeValue(forKey: textID)
             inkTextAttachedPIDByID.removeValue(forKey: textID)
+            cancelEphemeralInkTextDismissTimer(for: textID)
             if replyState.activeStreamingInkText?.id == textID {
                 replyState.activeStreamingInkText = nil
             }
@@ -959,6 +964,9 @@ extension DesktopSession {
                 trackFace: ink.trackFace
             )
         }()
+        let priorTextIDs: Set<UUID> = (effectiveInk.tool == .text1 && effectiveInk.gesture == .text)
+            ? Set(inkLayer.texts(forDisplay: activeDisplayID).map(\.id))
+            : []
         defer { syncInkLayerToAppState() }
         let output: String
         if effectiveInk.tool == .text1, let streamingID {
@@ -977,6 +985,26 @@ extension DesktopSession {
                 ownerPID: ownerPID,
                 resolvePasteCanvasID: resolvePasteCanvasID
             )
+        }
+
+        if effectiveInk.tool == .text1 && effectiveInk.gesture == .text {
+            let currentTexts = inkLayer.texts(forDisplay: activeDisplayID)
+            let currentIDs = Set(currentTexts.map(\.id))
+            for displacedID in priorTextIDs where !currentIDs.contains(displacedID) {
+                cancelEphemeralInkTextDismissTimer(for: displacedID)
+            }
+            let committedEntry: InkText? = {
+                if let streamingID {
+                    return currentTexts.first(where: { $0.id == streamingID })
+                }
+                return currentTexts.last(where: { !priorTextIDs.contains($0.id) })
+            }()
+            if let committed = committedEntry,
+               committed.persistence == .turnReply,
+               committed.targetCanvasID == nil,
+               !committed.isStreaming {
+                scheduleEphemeralInkTextAutoDismiss(for: committed)
+            }
         }
 
         // Enforce a single consistent ID namespace per scope (`desktop` vs `canvas CID`) strictly on ink
@@ -1557,6 +1585,80 @@ extension DesktopSession {
         return front.pid
     }
 
+    /// Schedules a content-scaled auto-dismiss timer strictly for unnamed desktop ephemeral
+    /// `.turnReply` `ink text1` pills once finalized (`!isStreaming`). Explicitly named persistent
+    /// pills (`id <NAME>`), canvas-scoped pills, and vector drawings never auto-dismiss.
+    internal func scheduleEphemeralInkTextAutoDismiss(for entry: InkText) {
+        guard entry.persistence == .turnReply,
+              entry.targetCanvasID == nil,
+              !entry.isStreaming else {
+            return
+        }
+        cancelEphemeralInkTextDismissTimer(for: entry.id)
+        ephemeralInkTextDismissTokenCounter &+= 1
+        let token = ephemeralInkTextDismissTokenCounter
+        let dwellSeconds = inkTextAutoDismissPolicy.dwellDuration(for: entry.text)
+        let sleepNs = UInt64(max(1.0, (dwellSeconds * 1_000_000_000.0).rounded()))
+        let entryID = entry.id
+        let task = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: sleepNs)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.expireEphemeralInkText(id: entryID, token: token)
+        }
+        ephemeralInkTextDismissTimersByID[entryID] = EphemeralInkTextDismissTimer(
+            token: token,
+            dwellSeconds: dwellSeconds,
+            task: task
+        )
+    }
+
+    internal func cancelEphemeralInkTextDismissTimer(for entryID: UUID) {
+        guard let existing = ephemeralInkTextDismissTimersByID.removeValue(forKey: entryID) else { return }
+        existing.task.cancel()
+    }
+
+    internal func cancelEphemeralInkTextDismissTimer(matchingSyncID syncID: String) {
+        let normalized = syncID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normalized.hasPrefix("ink_text_") else { return }
+        let matchingIDs = ephemeralInkTextDismissTimersByID.keys.filter {
+            "ink_text_\($0.uuidString.prefix(8).lowercased())" == normalized
+        }
+        for id in matchingIDs {
+            cancelEphemeralInkTextDismissTimer(for: id)
+        }
+    }
+
+    internal func cancelAllEphemeralInkTextDismissTimers() {
+        let timers = ephemeralInkTextDismissTimersByID.values
+        ephemeralInkTextDismissTimersByID.removeAll()
+        for timer in timers {
+            timer.task.cancel()
+        }
+    }
+
+    private func expireEphemeralInkText(id entryID: UUID, token: UInt64) {
+        guard ephemeralInkTextDismissTimersByID[entryID]?.token == token else { return }
+        ephemeralInkTextDismissTimersByID.removeValue(forKey: entryID)
+        let activeCanvasIDs = Set(canvasWindows.listCanvases().map { $0.id.lowercased() })
+        let removed = inkLayer.clearTexts(allDisplays: true) { entry in
+            guard entry.id == entryID else { return true }
+            if entry.persistence == .persistent || entry.isStreaming {
+                return true
+            }
+            if let cid = entry.targetCanvasID?.lowercased(), activeCanvasIDs.contains(cid) {
+                return true
+            }
+            return false
+        }
+        guard !removed.isEmpty else { return }
+        cleanupRemovedInkTextCaches(removed)
+        syncInkLayerToAppState()
+    }
+
     /// Clears stale ephemeral desktop-scoped `ink text1` entries (`.turnReply`) across all displays
     /// while preserving explicitly named persistent pills (`.persistent`), non-text ink strokes, and
     /// `ink text1` entries anchored inside open floating canvases.
@@ -1573,6 +1675,7 @@ extension DesktopSession {
         for entry in removed {
             resolvedInkTextContrastByID.removeValue(forKey: entry.id)
             inkTextAttachedPIDByID.removeValue(forKey: entry.id)
+            cancelEphemeralInkTextDismissTimer(for: entry.id)
         }
         syncInkLayerToAppState()
     }

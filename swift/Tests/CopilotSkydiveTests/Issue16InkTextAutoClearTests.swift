@@ -656,4 +656,206 @@ final class Issue16InkTextAutoClearTests: XCTestCase {
         XCTAssertTrue(synced, "Wide desktop ink text1 near a floating canvas must not remove canvas-scoped ink text1 entries")
         XCTAssertEqual(session.inkLayer.texts.count, 2)
     }
+
+    // MARK: - 7. RT22 Content-Scaled Ephemeral Auto-Dismiss Dwell & Persistent/Drawing Immunity
+
+    func testEphemeralInkTextAutoDismissPolicyScalesByContentAndCapsAtTwentyFourSeconds() {
+        let policy = InkTextAutoDismissPolicy.default
+
+        // Short 1-line replies dwell ~6s.
+        XCTAssertEqual(policy.dwellDuration(for: "Done."), 6.0, accuracy: 0.1)
+        XCTAssertEqual(policy.dwellDuration(for: "已发送 下午好"), 6.0, accuracy: 0.1)
+
+        // 4–5 line list dwells ~12–15s (matching original Skydive auto-s79's ~12.5s).
+        let fiveLineList = """
+        明天有 3 场会议：
+        10:00 设计同步
+        14:30 项目评审
+        16:00 一对一沟通
+        注：下午 3 点有冲突
+        """
+        let fiveLineDwell = policy.dwellDuration(for: fiveLineList)
+        XCTAssertGreaterThanOrEqual(fiveLineDwell, 12.0)
+        XCTAssertLessThanOrEqual(fiveLineDwell, 15.0)
+
+        // Long paragraph caps cleanly at 24s.
+        let longParagraph = Array(repeating: "Detailed review summary item covering timeline, owners, and open action items.", count: 6)
+            .joined(separator: "\n")
+        XCTAssertEqual(policy.dwellDuration(for: longParagraph), 24.0, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testEphemeralDesktopInkTextAutoDismissesWhilePersistentCanvasAndExplicitDrawingsStayImmune() async throws {
+        let state = AppState()
+        // Non-1.0 ptScale fixture (1280x720 -> 2560x1440) + multi-display round-trip verification.
+        let frame = try makeFrame(
+            imageWidth: 1280,
+            imageHeight: 720,
+            screenWidth: 2560,
+            screenHeight: 1440
+        )
+        let cfg = EnvConfig(values: [:])
+        var env = DesktopEnvironment.live
+        env.captureFrame = { _ in frame }
+        env.audioStart = {}
+        env.postActionSleep = { _ in }
+
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: StubTransport(),
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+        session.inkTextAutoDismissPolicy = InkTextAutoDismissPolicy(
+            baseDwellSeconds: 0.06,
+            perCharacterSeconds: 0.001,
+            perExtraLineSeconds: 0.015,
+            minDwellSeconds: 0.06,
+            maxDwellSeconds: 0.16
+        )
+        let display1: CGDirectDisplayID = 101
+        let display2: CGDirectDisplayID = 202
+        session.commandExecutor.updateCoordinateSpace(DisplayCoordinateSpace(geometry: frame.geometry))
+        session.inkLayer.pictureSize = CGSize(width: 1280, height: 720)
+        session.drawingOverlay.pictureSize = CGSize(width: 1280, height: 720)
+        session.inkLayer.setActiveDisplay(display1)
+        session.drawingOverlay.setActiveDisplay(display1)
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 720)
+
+        // Create: (1) canvas + canvas ink text1, (2) persistent named ink text1, (3) explicit platter/label/box, (4) unnamed multiline ephemeral ink text1.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine(#"canvas open id board title "Board" 40,40,320,220"#, pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 12 80,80:Canvas Keep", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 12 420,100 id pinned_note:Persistent Tag", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("platter 720,80,1040,220 id card_keep", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("label 740,100 white id label_keep : Diagram Label", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("box 720,260,960,360 red id box_keep", pictureBounds: bounds)
+        )
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine(
+                #"ink text1 white 12 420,260:Tomorrow's schedule:\n10:00 Design sync\n14:30 Project review"#,
+                pictureBounds: bounds
+            )
+        )
+
+        // Only the single unnamed desktop ephemeral pill should arm a dwell timer.
+        XCTAssertEqual(session.activeEphemeralInkTextDismissCountForTesting, 1)
+        let ephemeralEntry = try XCTUnwrap(
+            session.inkLayer.texts(forDisplay: display1).first(where: { $0.persistence == .turnReply && $0.targetCanvasID == nil })
+        )
+        XCTAssertTrue(ephemeralEntry.text.contains("\n"))
+        XCTAssertNotNil(session.scheduledEphemeralInkTextDwellForTesting(id: ephemeralEntry.id))
+
+        // Wait for the ephemeral pill to auto-dismiss cleanly from BOTH canonical InkLayer and AppState.
+        let expired = await waitUntil(timeout: 1.5) {
+            await MainActor.run {
+                !session.inkLayer.texts(forDisplay: display1).contains(where: { $0.id == ephemeralEntry.id })
+                    && !state.floatingLabels.contains(where: { $0.text.contains("Tomorrow's schedule:") })
+            }
+        }
+        XCTAssertTrue(expired, "Unnamed desktop ephemeral ink text1 must auto-dismiss after dwell duration")
+        XCTAssertEqual(session.activeEphemeralInkTextDismissCountForTesting, 0)
+
+        // Persistent named pill, canvas-scoped pill, and explicit platter/label/box must remain 100% intact.
+        XCTAssertTrue(session.inkLayer.texts(forDisplay: display1).contains(where: { $0.name == "pinned_note" }))
+        XCTAssertTrue(session.inkLayer.texts(forDisplay: display1).contains(where: { $0.text == "Canvas Keep" && $0.targetCanvasID == "board" }))
+        XCTAssertTrue(state.floatingLabels.contains(where: { $0.persistentName == "pinned_note" }))
+        XCTAssertTrue(state.floatingLabels.contains(where: { $0.id == "label_keep" }))
+        XCTAssertTrue(state.glassPlatters.contains(where: { $0.id == "card_keep" }))
+        XCTAssertTrue(state.drawnShapes.contains(where: { $0.shapeID == "box_keep" }))
+
+        // Display 1 -> Display 2 -> Display 1 round-trip must never resurrect the auto-dismissed ephemeral pill.
+        session.inkLayer.setActiveDisplay(display2)
+        session.drawingOverlay.setActiveDisplay(display2)
+        session.syncDrawingOverlayToAppStateForTesting()
+        session.inkLayer.setActiveDisplay(display1)
+        session.drawingOverlay.setActiveDisplay(display1)
+        session.syncDrawingOverlayToAppStateForTesting()
+
+        XCTAssertFalse(
+            state.floatingLabels.contains(where: { $0.text.contains("Tomorrow's schedule:") }),
+            "Auto-dismissed ephemeral ink text1 must never resurrect across Display 1 -> Display 2 -> Display 1"
+        )
+        XCTAssertTrue(state.floatingLabels.contains(where: { $0.persistentName == "pinned_note" }))
+    }
+
+    @MainActor
+    func testClearAndNewTurnCancelPendingEphemeralAutoDismissTimersWithoutRacingNewPills() async throws {
+        let state = AppState()
+        let frame = try makeFrame()
+        let cfg = EnvConfig(values: [:])
+        var env = DesktopEnvironment.live
+        env.captureFrame = { _ in frame }
+        env.audioStart = {}
+        env.postActionSleep = { _ in }
+
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: StubTransport(),
+            audio: AudioCaptureEngine(),
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            actionGate: ActionGate(),
+            environment: env
+        )
+        session.inkTextAutoDismissPolicy = InkTextAutoDismissPolicy(
+            baseDwellSeconds: 0.12,
+            perCharacterSeconds: 0.0,
+            perExtraLineSeconds: 0.0,
+            minDwellSeconds: 0.12,
+            maxDwellSeconds: 0.12
+        )
+        _ = await session.captureLatestFrameForTesting(forceFresh: true)
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 800)
+
+        // 1. Bare `clear` cancels pending timer immediately.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 18 420,240:Before Clear", pictureBounds: bounds)
+        )
+        XCTAssertEqual(session.activeEphemeralInkTextDismissCountForTesting, 1)
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("clear", pictureBounds: bounds)
+        )
+        XCTAssertEqual(session.activeEphemeralInkTextDismissCountForTesting, 0)
+
+        // 2. New turn (`submitTextPrompt`) cancels prior pill's timer and never races a freshly emitted pill.
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 18 420,240:Turn 1 Reply", pictureBounds: bounds)
+        )
+        XCTAssertEqual(session.activeEphemeralInkTextDismissCountForTesting, 1)
+
+        session.submitTextPrompt("Turn 2 question")
+        XCTAssertEqual(session.activeEphemeralInkTextDismissCountForTesting, 0)
+
+        // Switch to default 6s policy before emitting Turn 2's pill, then wait past Turn 1's old 120ms deadline.
+        session.inkTextAutoDismissPolicy = .default
+        _ = try await session.executeCommandForTesting(
+            try DesktopCommandSyntax.parseCommandLine("ink text1 white 18 420,240:Turn 2 Reply", pictureBounds: bounds)
+        )
+        XCTAssertEqual(session.activeEphemeralInkTextDismissCountForTesting, 1)
+        let turn2Entry = try XCTUnwrap(session.inkLayer.texts.first(where: { $0.text == "Turn 2 Reply" }))
+        XCTAssertEqual(session.scheduledEphemeralInkTextDwellForTesting(id: turn2Entry.id) ?? 0, 6.0, accuracy: 0.2)
+
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertTrue(
+            session.inkLayer.texts.contains(where: { $0.text == "Turn 2 Reply" }),
+            "Cancelled Turn 1 timer must never dismiss Turn 2's fresh pill"
+        )
+        session.clearDesktopInkTexts()
+        XCTAssertEqual(session.activeEphemeralInkTextDismissCountForTesting, 0)
+        session.interrupt()
+    }
 }

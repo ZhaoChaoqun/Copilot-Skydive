@@ -331,7 +331,171 @@ final class InkTextPillAnimationTests: XCTestCase {
             // Multi-line large pill keeps rightCapRadius > dotOuterRadius and proportional corner radius
             let multiLineHold = computeFor(baseH: baseH, finalW: finalW, finalH: baseH * 1.85, frame: holdFrame)
             XCTAssertGreaterThan(multiLineHold.rightCapRadius, multiLineHold.dotOuterRadius)
-            XCTAssertEqual(multiLineHold.pillCornerRadius, baseH * 0.60, accuracy: 0.05)
+            XCTAssertEqual(multiLineHold.pillCornerRadius, baseH * 0.50, accuracy: 0.05)
         }
+    }
+
+    func testMultilineInkText1UsesSymmetricPaddingAndTwentyPointCornerRadius() {
+        // 1. Single-line 20pt sleek pill padding stays (16, 7); multiline switches to symmetric (16, 11).
+        let singlePad = FloatingLabelBadgeView.pillPadding(backing: .dark, fontSize: 20, isMultiline: false)
+        let multiPad = FloatingLabelBadgeView.pillPadding(backing: .dark, fontSize: 20, isMultiline: true)
+        XCTAssertEqual(singlePad.horizontal, 16, accuracy: 0.001)
+        XCTAssertEqual(singlePad.vertical, 7, accuracy: 0.001)
+        XCTAssertEqual(multiPad.horizontal, 16, accuracy: 0.001)
+        XCTAssertEqual(multiPad.vertical, 11, accuracy: 0.001)
+
+        // Explicit `\n` and wrapped long single-paragraph text both classify as multiline; short 1-line does not.
+        XCTAssertFalse(
+            FloatingLabelBadgeView.isMultilineRenderedText(
+                "Done.",
+                fontSize: 20,
+                fontName: nil,
+                weight: .regular,
+                maxTextWidth: 500
+            )
+        )
+        XCTAssertTrue(
+            FloatingLabelBadgeView.isMultilineRenderedText(
+                "Tomorrow's schedule:\n10:00 Design sync\n14:30 Project review",
+                fontSize: 20,
+                fontName: nil,
+                weight: .regular,
+                maxTextWidth: 500
+            )
+        )
+        XCTAssertTrue(
+            FloatingLabelBadgeView.isMultilineRenderedText(
+                "A long visual summary sentence that wraps cleanly onto at least two lines within a bounded card width.",
+                fontSize: 20,
+                fontName: nil,
+                weight: .regular,
+                maxTextWidth: 260
+            )
+        )
+
+        // 2. Original Skydive `auto-s79` 5-line card geometry (566x190, 40pt single-line baseline) locks to 20pt corner radius.
+        let timing = InkTextPillTiming.default
+        let charCount = 85
+        let settledFrame = InkTextPillFrameState.settled(characterCount: charCount)
+        let streamMidFrame = timing.evaluate(
+            elapsed: timing.miniPillEnd + timing.streamDuration(characterCount: charCount) * 0.65,
+            characterCount: charCount
+        )
+        let singleLineGeom = InkTextPillGeometry.compute(
+            frame: settledFrame,
+            settledPillSize: CGSize(width: 312, height: 40),
+            singleLinePillHeight: 40,
+            interpolatedTextSize: CGSize(width: 280, height: 26),
+            horizontalPadding: 16,
+            verticalPadding: 7,
+            singleLineTextHeight: 26
+        )
+        let fiveLineSettledGeom = InkTextPillGeometry.compute(
+            frame: settledFrame,
+            settledPillSize: CGSize(width: 566, height: 190),
+            singleLinePillHeight: 40,
+            interpolatedTextSize: CGSize(width: 534, height: 168),
+            horizontalPadding: 16,
+            verticalPadding: 11,
+            singleLineTextHeight: 26
+        )
+        let fiveLineStreamingGeom = InkTextPillGeometry.compute(
+            frame: streamMidFrame,
+            settledPillSize: CGSize(width: 566, height: 190),
+            singleLinePillHeight: 40,
+            interpolatedTextSize: CGSize(width: 534, height: 120),
+            horizontalPadding: 16,
+            verticalPadding: 11,
+            singleLineTextHeight: 26
+        )
+
+        XCTAssertEqual(singleLineGeom.pillCornerRadius, 20.0, accuracy: 0.001, "Single-line 40pt capsule stays r=20pt")
+        XCTAssertEqual(fiveLineSettledGeom.pillCornerRadius, 20.0, accuracy: 0.001, "5-line card must converge to 20pt corner radius")
+        XCTAssertEqual(fiveLineStreamingGeom.pillCornerRadius, 20.0, accuracy: 0.001, "Streaming multiline morph must stay smooth at 20pt")
+    }
+
+    func testMultilineInkText1TrailingDotAndMetaballBridgeAlignToLastLine() throws {
+        let timing = InkTextPillTiming.default
+        let charCount = 85
+        let cardSize = CGSize(width: 566, height: 190)
+        let lineHeight: CGFloat = 26
+        let padV: CGFloat = 11
+        let expectedLastLineY = cardSize.height - padV - lineHeight * 0.5 // 166.0 pt (vs midY = 95.0 pt)
+
+        // 1. Streaming phase on 5-line card: trailing white dot sits on the last line, NOT vertically centered at midY.
+        let streamLateFrame = timing.evaluate(
+            elapsed: timing.miniPillEnd + timing.streamDuration(characterCount: charCount) * 0.95,
+            characterCount: charCount
+        )
+        let streamGeom = InkTextPillGeometry.compute(
+            frame: streamLateFrame,
+            settledPillSize: cardSize,
+            singleLinePillHeight: 40,
+            interpolatedTextSize: CGSize(width: 534, height: cardSize.height - padV * 2.0),
+            horizontalPadding: 16,
+            verticalPadding: padV,
+            singleLineTextHeight: lineHeight
+        )
+        XCTAssertEqual(streamGeom.dotCenter.y, expectedLastLineY, accuracy: 0.5)
+        XCTAssertGreaterThan(streamGeom.dotCenter.y, streamGeom.pillRect.midY + 40.0, "Multiline dot must sit on last line, not pillRect.midY")
+
+        // 2. Metaball detach on 5-line card: bridge pulls horizontally out of right edge aligned to the last line.
+        let detachMidFrame = timing.evaluate(
+            elapsed: timing.streamEnd(characterCount: charCount) + timing.metaballDetachDuration * 0.5,
+            characterCount: charCount
+        )
+        let detachGeom = InkTextPillGeometry.compute(
+            frame: detachMidFrame,
+            settledPillSize: cardSize,
+            singleLinePillHeight: 40,
+            interpolatedTextSize: CGSize(width: 534, height: cardSize.height - padV * 2.0),
+            horizontalPadding: 16,
+            verticalPadding: padV,
+            singleLineTextHeight: lineHeight
+        )
+        XCTAssertTrue(detachGeom.metaballBridgeActive)
+        XCTAssertEqual(detachGeom.dotCenter.y, expectedLastLineY, accuracy: 0.5)
+        XCTAssertEqual(detachGeom.rightCapCenter.y, detachGeom.dotCenter.y, accuracy: 0.001)
+
+        let bridge = try XCTUnwrap(
+            InkTextPillGeometry.metaballBridgePath(
+                leftCenter: detachGeom.rightCapCenter,
+                leftRadius: detachGeom.rightCapRadius,
+                rightCenter: detachGeom.dotCenter,
+                rightRadius: detachGeom.dotOuterRadius,
+                progress: detachGeom.metaballBridgeProgress
+            )
+        )
+        let bridgeBounds = bridge.boundingBoxOfPath
+        XCTAssertEqual(bridgeBounds.midY, expectedLastLineY, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(bridgeBounds.minY, detachGeom.pillRect.minY)
+        XCTAssertLessThanOrEqual(bridgeBounds.maxY, detachGeom.pillRect.maxY)
+
+        // 3. Detached dot hold on 5-line card also aligns to last line, while single-line stays at midY.
+        let holdFrame = timing.evaluate(
+            elapsed: timing.detachEnd(characterCount: charCount) + 0.3,
+            characterCount: charCount
+        )
+        let holdGeom = InkTextPillGeometry.compute(
+            frame: holdFrame,
+            settledPillSize: cardSize,
+            singleLinePillHeight: 40,
+            interpolatedTextSize: CGSize(width: 534, height: cardSize.height - padV * 2.0),
+            horizontalPadding: 16,
+            verticalPadding: padV,
+            singleLineTextHeight: lineHeight
+        )
+        XCTAssertEqual(holdGeom.dotCenter.y, expectedLastLineY, accuracy: 0.5)
+
+        let singleLineHoldGeom = InkTextPillGeometry.compute(
+            frame: holdFrame,
+            settledPillSize: CGSize(width: 312, height: 40),
+            singleLinePillHeight: 40,
+            interpolatedTextSize: CGSize(width: 280, height: 26),
+            horizontalPadding: 16,
+            verticalPadding: 7,
+            singleLineTextHeight: 26
+        )
+        XCTAssertEqual(singleLineHoldGeom.dotCenter.y, 20.0, accuracy: 0.001, "Single-line dot remains centered at pillRect.midY")
     }
 }
