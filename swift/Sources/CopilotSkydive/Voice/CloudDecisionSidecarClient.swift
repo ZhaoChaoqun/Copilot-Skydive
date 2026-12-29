@@ -769,6 +769,7 @@ public actor CloudDecisionSidecarClient {
     public static let keepaliveIdleSeconds: TimeInterval = 120.0
     public static let maxCancelScoreForDispatch: Double = 0.15
     public static let minCancelScoreForCorrection: Double = 0.85
+    public static let gemmaCancelThreshold: Double = 0.32847715446080833
 
     private static let sharedDefaultSessionPair: (session: URLSession, delegate: CloudDecisionSessionDelegate) = {
         let delegate = CloudDecisionSessionDelegate()
@@ -801,6 +802,7 @@ public actor CloudDecisionSidecarClient {
     public let minElapsedMs: Double
     public let cadenceMs: Double
     public let threshold: Double
+    public let gemmaThreshold: Double
     public let timeoutMs: Double
     public let resolvedEndpointURL: URL?
 
@@ -860,6 +862,7 @@ public actor CloudDecisionSidecarClient {
         self.minElapsedMs = config.decisionMinElapsedMs
         self.cadenceMs = config.decisionCadenceMs
         self.threshold = config.decisionThreshold
+        self.gemmaThreshold = config.gemmaDecisionThreshold
         self.timeoutMs = config.decisionTimeoutMs
         self.resolvedEndpointURL = config.decisionBackend == .cloud ? Self.resolveEndpointURL(config: config) : nil
         self.explicitApiKey = config.decisionApiKey
@@ -1449,8 +1452,8 @@ public actor CloudDecisionSidecarClient {
             let latency = max(0, (monotonicNowProvider() - startedAt) * 1000)
             if case .gemmaScores(let start, let cancel) = verdict {
                 guard backend == .gemmaShadow else { return abstain("unexpected_gemma_scores") }
-                let correction = cancel >= 0.32847715446080833
-                return finish(wouldDispatch: !correction && start >= 0.8873804524876341,
+                let correction = cancel >= Self.gemmaCancelThreshold
+                return finish(wouldDispatch: !correction && start >= gemmaThreshold,
                               correction: correction, latencyMs: latency, scores: (start, cancel))
             }
             return finish(wouldDispatch: verdict == .start, correction: verdict == .correction,
