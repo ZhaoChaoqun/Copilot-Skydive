@@ -2410,6 +2410,14 @@ public actor ResponsesClient: RealtimeTransport {
            let oldestKey = visualKVWarmupLastWarmedAt.min(by: { $0.value < $1.value })?.key {
             visualKVWarmupLastWarmedAt.removeValue(forKey: oldestKey)
         }
+        // Only arm flicker cooldown after a visual warmup actually completes — never on cancelled attempts.
+        visualKVWarmupLastAttempt = (
+            scope: VisualKVWarmupScope(
+                prefixKey: key.prefixKey,
+                conversationStateVersion: key.conversationStateVersion
+            ),
+            startedAt: finishedAt
+        )
         // Visual KV warmup also warms Tier-1 instructions and the shared HTTP/2 socket.
         kvWarmupLastWarmedAt[key.prefixKey] = finishedAt
         if kvWarmupLastWarmedAt.count > 16,
@@ -2484,7 +2492,7 @@ public actor ResponsesClient: RealtimeTransport {
             logVisualKVWarmupSkipped("xctest_disabled")
             return .skippedXCTest
         }
-        if isPreparingResponse || activeStreamTask != nil || activeSpeculativeEntry != nil {
+        if isPreparingResponse || activeStreamTask != nil {
             logVisualKVWarmupSkipped("active_turn")
             return .skippedActiveTurn
         }
@@ -2544,7 +2552,6 @@ public actor ResponsesClient: RealtimeTransport {
         let waiterID = UUID()
         visualKVWarmupInFlightKey = visualKey
         visualKVWarmupWaiters = [waiterID]
-        visualKVWarmupLastAttempt = (scope: scope, startedAt: now)
         let task = Task<ResponsesKVWarmupOutcome, Never> {
             await self.performVisualKVWarmup(
                 jpegData: jpegData,
@@ -2582,7 +2589,7 @@ public actor ResponsesClient: RealtimeTransport {
             logVisualKVWarmupSkipped("disconnected", startedAt: startedAt)
             return .disconnected
         }
-        if isPreparingResponse || activeStreamTask != nil || activeSpeculativeEntry != nil {
+        if isPreparingResponse || activeStreamTask != nil {
             logVisualKVWarmupSkipped("active_turn", startedAt: startedAt)
             return .skippedActiveTurn
         }
@@ -2601,7 +2608,7 @@ public actor ResponsesClient: RealtimeTransport {
                 logVisualKVWarmupSkipped("disconnected", startedAt: startedAt)
                 return .disconnected
             }
-            if isPreparingResponse || activeStreamTask != nil || activeSpeculativeEntry != nil {
+            if isPreparingResponse || activeStreamTask != nil {
                 logVisualKVWarmupSkipped("active_turn", startedAt: startedAt)
                 return .skippedActiveTurn
             }
@@ -3085,7 +3092,6 @@ public actor ResponsesClient: RealtimeTransport {
         }
         discardAllUnpromotedSpeculativeResponses()
         cancelKVWarmup()
-        cancelVisualKVWarmupNow()
         cancelPrewarmConnection()
 
         // Take a strictly immutable value-type snapshot of the formal conversation window.

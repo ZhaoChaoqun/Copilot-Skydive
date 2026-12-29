@@ -3896,12 +3896,14 @@ public final class DesktopSession {
         visualKVWarmupTask = nil
     }
 
-    private func invalidatePrewarmedFrames() {
+    private func invalidatePrewarmedFrames(preserveVisualWarmup: Bool = false) {
         prewarmedFrame = nil
         speechOnsetTask?.cancel()
         speechOnsetTask = nil
         speechOnsetSnapshot = nil
-        clearWarmedSpeechStartFrame()
+        if !preserveVisualWarmup {
+            clearWarmedSpeechStartFrame()
+        }
     }
 
     private func recordExternalOSActionExecuted() {
@@ -8255,7 +8257,9 @@ public final class DesktopSession {
                 awaitingVoiceUtteranceFinal = false
                 activeUtteranceID = nil
                 discardPendingSpeculative(reason: "cancelled")
-                invalidatePrewarmedFrames()
+                // Preserve an in-flight or completed static-desktop visual KV warmup across benign
+                // breath pauses / short discards so the next clause still hits the visual KV cache.
+                invalidatePrewarmedFrames(preserveVisualWarmup: true)
                 clearPendingVoiceTranscriptionHUD(cancelAwaitingFinal: false)
                 _ = flushDeferredVoiceFragmentsIfNeeded(reason: "newer_speech_discarded")
             }
@@ -8682,7 +8686,7 @@ public final class DesktopSession {
                         if !newerUtteranceInProgress {
                             cancelSpeechStoppedWatchdog()
                             discardPendingSpeculative(reason: "cancelled")
-                            invalidatePrewarmedFrames()
+                            invalidatePrewarmedFrames(preserveVisualWarmup: true)
                             transcriptBuffer = ""
                             lastSpeechStoppedAt = nil
                             if incomingUID == nil || incomingUID == activeVoiceTelemetryUtteranceID {
@@ -8711,7 +8715,7 @@ public final class DesktopSession {
                     if !newerUtteranceInProgress {
                         cancelSpeechStoppedWatchdog()
                         discardPendingSpeculative(reason: "cancelled")
-                        invalidatePrewarmedFrames()
+                        invalidatePrewarmedFrames(preserveVisualWarmup: true)
                         transcriptBuffer = ""
                         lastSpeechStoppedAt = nil
                         if incomingUID == nil || incomingUID == activeVoiceTelemetryUtteranceID {
@@ -9018,7 +9022,7 @@ public final class DesktopSession {
                     activeUtteranceID = nil
                     activeVoiceTelemetryUtteranceID = nil
                     discardPendingSpeculative(reason: "empty_final")
-                    invalidatePrewarmedFrames()
+                    invalidatePrewarmedFrames(preserveVisualWarmup: true)
                     transcriptBuffer = ""
                     lastSpeechStoppedAt = nil
                     if !hasActiveTurn && flushDeferredVoiceFragmentsIfNeeded(reason: "empty_newer_final") {

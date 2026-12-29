@@ -2355,4 +2355,239 @@ final class ResponsesKVCacheWarmupTests: XCTestCase {
         }
         XCTAssertEqual(turnInputs.first?["reused_warmed_screenshot"] as? Bool, false)
     }
+
+    // MARK: - 12. Field Regression: Breath Pause Between Clauses (`u001` -> `u002`) Must Preserve In-Flight Visual Warmup
+
+    @MainActor
+    func testVisualKVWarmupSurvivesBreathPauseSpeculativeCancelAndFollowUpSpeechStartedForTurn1Reuse() async throws {
+        actor WarmupPauseGate {
+            private var entered = false
+            private var enteredWaiter: CheckedContinuation<Void, Never>?
+            private var releaseWaiter: CheckedContinuation<Void, Error>?
+            private var cancelled = 0
+            private var requests: [URLRequest] = []
+
+            func handle(_ request: URLRequest) async throws -> (data: Data, statusCode: Int) {
+                requests.append(request)
+                entered = true
+                if let w = enteredWaiter { enteredWaiter = nil; w.resume() }
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                        releaseWaiter = cont
+                    }
+                } onCancel: {
+                    Task { await self.markCancelled() }
+                }
+                return (
+                    WarmupRequestProbe.makeSuccessJSON(
+                        responseID: "resp_breath_warm_1",
+                        inputTokens: 5_219,
+                        cachedTokens: 4_057,
+                        outputTokens: 1
+                    ),
+                    200
+                )
+            }
+
+            private func markCancelled() {
+                cancelled += 1
+                if let w = releaseWaiter {
+                    releaseWaiter = nil
+                    w.resume(throwing: CancellationError())
+                }
+            }
+
+            func waitEntered() async {
+                if entered { return }
+                await withCheckedContinuation { enteredWaiter = $0 }
+            }
+
+            func release() {
+                if let w = releaseWaiter {
+                    releaseWaiter = nil
+                    w.resume()
+                }
+            }
+
+            func requestCount() -> Int { requests.count }
+            func cancelCount() -> Int { cancelled }
+            func firstDecodedBody() throws -> [String: Any] {
+                let body = try XCTUnwrap(requests.first?.httpBody)
+                return try XCTUnwrap(JSONSerialization.jsonObject(with: body, options: []) as? [String: Any])
+            }
+        }
+
+        actor StreamRecorder {
+            var bodies: [[String: Any]] = []
+            func record(_ req: URLRequest) throws -> Int {
+                let data = try XCTUnwrap(req.httpBody)
+                let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data, options: []) as? [String: Any])
+                bodies.append(obj)
+                return bodies.count
+            }
+            func snapshot() -> [[String: Any]] { bodies }
+        }
+
+        let eventsURL = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: eventsURL) }
+        let (state, cleanup) = try makeIsolatedAppState()
+        defer { cleanup() }
+
+        // Enable speculative partial ASR to reproduce the exact field sequence:
+        // u001 speech_started -> u001 speech_stopped (launches speculative!) -> 80ms breath -> u002 speech_started (cancels speculative!) -> Turn 1!
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://example-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key",
+            "SKYDIVE_KV_WARMUP": "0",
+            "SKYDIVE_VISUAL_KV_WARMUP": "1",
+            "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1"
+        ])
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: true, eventsFileURL: eventsURL)
+        let warmupGate = WarmupPauseGate()
+        let streamRecorder = StreamRecorder()
+        let clock = WarmupFakeClock(90_000.0)
+
+        let responsesClient = ResponsesClient(
+            config: cfg,
+            model: "gpt-4.1",
+            reasoningEffort: .none,
+            sessionID: "breath-pause-01",
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "mock-key"] },
+            streamExecutorOverride: { req in
+                let idx = try await streamRecorder.record(req)
+                return self.makeRealTurnSSEResponse(responseID: "resp_breath_stream_\(idx)")
+            },
+            kvWarmupExecutorOverride: { req in
+                try await warmupGate.handle(req)
+            },
+            nowProvider: { clock.now() }
+        )
+        let transport = ResponsesVoiceDirectTransport(
+            config: cfg,
+            telemetry: telemetry,
+            transcriptionClient: WarmupMockTranscriptionTransport(),
+            responsesClient: responsesClient
+        )
+        try await transport.connect()
+
+        let jpegStatic = Data("breath-pause-static-desktop-jpeg".utf8)
+        let staticFrame = try makeSyntheticVisualFrame(
+            displayID: 101,
+            lumaFill: 85,
+            jpegBytes: jpegStatic,
+            capturedAt: clock.now()
+        )
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in staticFrame },
+                frontmostAppProvider: { AppIdentity(name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 7001) },
+                postActionSleep: { _ in }
+            )
+        )
+        session.activeDisplayIDProviderForTesting = { 101 }
+        session.frontmostWindowIDProviderForTesting = { _ in 8001 }
+        session.wallClockNowProvider = { clock.now() }
+        session.liveStreamThumbnailSampleProvider = { _ in
+            ScreenCaptureManager.StreamThumbnailSample(
+                sequence: 42,
+                displayID: 101,
+                timestamp: clock.now(),
+                thumbnail: staticFrame.thumbnail
+            )
+        }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+
+        // 1. t=0.00s: u001 speech_started fires visual_kv_warmup (still in flight to Azure!).
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u001")
+        await warmupGate.waitEntered()
+        XCTAssertNotNil(session.inFlightVisualWarmupFrame)
+
+        // 2. t=1.05s: short breath pause -> u001 partial + speech_stopped (triggers speculative attempt!),
+        //    followed by speechDiscarded / empty completion: MUST NOT cancel in-flight visual warmup!
+        clock.advance(by: 1.05)
+        session.dispatchEventForTesting(.userTranscript("帮我打开", isFinal: false), telemetryUtteranceID: "u001")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u001")
+        try? await Task.sleep(nanoseconds: 40_000_000)
+
+        // 3. t=1.13s (+80ms): u002 speech_started cancels u001's speculative turn and captures static desktop:
+        //    MUST coalesce seamlessly onto u001's in-flight visual warmup without cancelling or hitting flicker_cooldown!
+        clock.advance(by: 0.08)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u002")
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let cancelsDuringBreath = await warmupGate.cancelCount()
+        let requestsDuringBreath = await warmupGate.requestCount()
+        XCTAssertEqual(cancelsDuringBreath, 0, "Breath pause + speculative cancel + u002 speech_started must NEVER cancel in-flight visual KV warmup")
+        XCTAssertEqual(requestsDuringBreath, 1, "u002 on static desktop must coalesce onto u001's in-flight visual warmup")
+
+        // 4. t=1.20s: u001's visual KV warmup finishes cleanly and promotes warmedSpeechStartFrame!
+        clock.advance(by: 0.07)
+        await warmupGate.release()
+        let promoted = await waitUntil { session.warmedSpeechStartFrame?.jpegData == jpegStatic }
+        XCTAssertTrue(promoted, "In-flight visual warmup must promote warmedSpeechStartFrame cleanly across u001 -> u002")
+
+        // 5. t=2.50s: u002 finishes and Turn 1 starts -> MUST reuse exact warmed JPEG bytes (`reused_warmed_screenshot: true`)!
+        clock.advance(by: 1.30)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u002")
+        session.dispatchEventForTesting(.userTranscript("帮我打开 Teams 看看消息", isFinal: true), telemetryUtteranceID: "u002")
+        let turn1Done = await waitUntil {
+            guard !session.isCommandRunnerActive && state.phase == .listening else { return false }
+            let bodies = await streamRecorder.snapshot()
+            return bodies.contains { body in
+                let text = (((body["input"] as? [[String: Any]])?.first?["content"] as? [[String: Any]])?.last?["text"] as? String) ?? ""
+                return text.contains("帮我打开 Teams 看看消息")
+            }
+        }
+        XCTAssertTrue(turn1Done)
+
+        let warmedBody = try await warmupGate.firstDecodedBody()
+        let realBodies = await streamRecorder.snapshot()
+        let turn1Body = try XCTUnwrap(realBodies.last { body in
+            let text = (((body["input"] as? [[String: Any]])?.first?["content"] as? [[String: Any]])?.last?["text"] as? String) ?? ""
+            return text.contains("帮我打开 Teams 看看消息")
+        })
+        let warmImg = try XCTUnwrap(((warmedBody["input"] as? [[String: Any]])?.first?["content"] as? [[String: Any]])?.first)
+        let turn1Img = try XCTUnwrap(((turn1Body["input"] as? [[String: Any]])?.first?["content"] as? [[String: Any]])?.first)
+        XCTAssertEqual(try canonicalJSON(warmImg), try canonicalJSON(turn1Img))
+
+        telemetry.flush()
+        let records = try readTelemetryRecords(from: eventsURL)
+        let turnInput = try XCTUnwrap(records.last {
+            ($0["name"] as? String) == "ws.event" && ($0["event_type"] as? String) == "turn.input"
+        })
+        XCTAssertEqual(turnInput["reused_warmed_screenshot"] as? Bool, true)
+        let visualEvents = records.filter { ($0["name"] as? String) == "responses.visual_kv_warmup_done" }
+        XCTAssertFalse(visualEvents.contains { ($0["skipped_reason"] as? String) == "cancelled" })
+        XCTAssertFalse(visualEvents.contains { ($0["skipped_reason"] as? String) == "flicker_cooldown" })
+        XCTAssertTrue(visualEvents.contains { ($0["status_code"] as? Int) == 200 })
+
+        // 6. Cancelled warmup must NEVER arm flicker_cooldown for a subsequent warmup 80ms later.
+        let cancelProbe = WarmupRequestProbe()
+        await cancelProbe.configure(delayNanoseconds: 500_000_000)
+        let cancelClient = ResponsesClient(
+            config: cfg,
+            instructions: "CANCEL_NO_COOLDOWN",
+            telemetry: telemetry,
+            kvWarmupExecutorOverride: { req in try await cancelProbe.handle(req) },
+            nowProvider: { clock.now() }
+        )
+        let cancelledTask = Task {
+            await cancelClient.prewarmVisualKVCache(jpegData: Data("cancelled-frame-1".utf8))
+        }
+        await cancelProbe.waitForStart(expectedCount: 1)
+        await cancelClient.cancelVisualKVWarmup()
+        let cancelledResult = await cancelledTask.value
+        XCTAssertEqual(cancelledResult, .cancelled)
+
+        // 80ms later with a different frame: MUST warm cleanly (NOT skippedFlickerCooldown!).
+        clock.advance(by: 0.08)
+        await cancelProbe.configure(delayNanoseconds: 0)
+        let retryOutcome = await cancelClient.prewarmVisualKVCache(jpegData: Data("retry-frame-2".utf8))
+        XCTAssertEqual(retryOutcome, .warmed, "A cancelled warmup must never arm flicker_cooldown")
+    }
 }
