@@ -787,34 +787,17 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
     }
 
     @MainActor
-    func testLivePartialWhileLockedBlocksLocalPrepAndCloudDecisionSidecar() async throws {
+    func testLivePartialWhileLockedBlocksCloudDecisionSidecar() async throws {
         _ = NSApplication.shared
         let isLocked = SharedLockedBox(true)
-        let prepLaunchCount = SharedLockedBox(0)
         let cloudHeaderCalls = SharedLockedBox(0)
         let frame = makeTaggedFrame(tagByte: 0xBB)
         let transport = HardeningSpeculativeTransport()
         let state = AppState()
         state.isVoiceActive = true
 
-        let syntheticApp = InstalledAppRecord(
-            canonicalName: "Notes",
-            bundleID: "com.apple.Notes",
-            appURL: URL(fileURLWithPath: "/System/Applications/Notes.app"),
-            alternateNames: ["备忘录"]
-        )
-        let catalog = LocalInstalledAppCatalog(installedApps: [syntheticApp])
-        let dispatcher = JevClauseDispatcher(catalog: catalog)
-        let prepExecutor = LocalAppPrepExecutor(
-            launcher: { _ in
-                prepLaunchCount.mutate { $0 += 1 }
-            },
-            frontmostBundleIDProvider: { "com.apple.finder" }
-        )
         let cfg = EnvConfig(values: [
             "SKYDIVE_POINTER_MARKER": "0",
-            "SKYDIVE_JEV_MODE": "active",
-            "SKYDIVE_JEV_PREP_ENABLED": "1",
             "SKYDIVE_CLOUD_DECISION_MODE": "active",
             "SKYDIVE_DECISION_MIN_ELAPSED_MS": "0",
             "AZURE_OPENAI_ENDPOINT": "https://unit-test.openai.azure.com",
@@ -838,8 +821,6 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
                 frontmostAppProvider: { AppIdentity(name: "Finder", bundleID: "com.apple.finder", pid: 903) },
                 postActionSleep: { _ in }
             ),
-            jevDispatcher: dispatcher,
-            localAppPrepExecutor: prepExecutor,
             cloudDecisionSidecar: sidecar
         )
         defer { session.interrupt(playCue: false) }
@@ -863,7 +844,6 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
         )
         try? await Task.sleep(nanoseconds: 80_000_000)
 
-        XCTAssertEqual(prepLaunchCount.value, 0, "Live partials while locked must NEVER trigger Layer-0 local PREP")
         XCTAssertEqual(cloudHeaderCalls.value, 0, "Live partials while locked must NEVER trigger Layer-1 cloud Decision")
     }
 
@@ -1284,7 +1264,6 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
 
         let cfg = EnvConfig(values: [
             "SKYDIVE_POINTER_MARKER": "0",
-            "SKYDIVE_JEV_MODE": "off",
             "SKYDIVE_CLOUD_DECISION_MODE": "active",
             "SKYDIVE_DECISION_MIN_ELAPSED_MS": "0",
             "SKYDIVE_DECISION_ENDPOINT": "https://unit-test.services.ai.azure.com",

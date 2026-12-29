@@ -673,7 +673,7 @@ public enum PartialASRShadowEvaluator {
                 let pLower = strictPromotionKey(partial).lowercased()
                 let fLower = strictPromotionKey(final).lowercased()
                 let appendedTail = String(fLower.dropFirst(pLower.count))
-                return JevClauseDispatcher.containsNegationOrCancel(appendedTail)
+                return VoiceBrakeClassifier.containsNegationOrCancel(appendedTail)
                     ? .lexicalRewrite
                     : .tailAppend
             }
@@ -682,7 +682,7 @@ public enum PartialASRShadowEvaluator {
                 let fCompact = stripScalars(in: .whitespacesAndNewlines, from: strictPromotionKey(final).lowercased())
                 if !pCompact.isEmpty && fCompact.hasPrefix(pCompact) && fCompact.count > pCompact.count {
                     let appendedTail = String(fCompact.dropFirst(pCompact.count))
-                    return JevClauseDispatcher.containsNegationOrCancel(appendedTail)
+                    return VoiceBrakeClassifier.containsNegationOrCancel(appendedTail)
                         ? .lexicalRewrite
                         : .tailAppend
                 }
@@ -690,6 +690,45 @@ public enum PartialASRShadowEvaluator {
             return strict
         }
         return .lexicalRewrite
+    }
+
+    private static let clauseBoundaryTrimSet = CharacterSet.whitespacesAndNewlines
+        .union(CharacterSet(charactersIn: "。.,，!！?？;；:：、…"))
+
+    /// Extracts an actionable leading clause prefix from a continuous mid-utterance partial
+    /// based on explicit ZH/EN multi-clause connectors (used by `voice.partial_clause_timeline`).
+    public static func extractActionableClausePrefix(from text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !VoiceBrakeClassifier.containsNegationOrCancel(trimmed) else { return nil }
+
+        let cnConnectors = ["然后", "并且", "顺便", "接着", "再帮我", "再把", "帮我", "再", "并", "给", "把"]
+        for connector in cnConnectors {
+            if let range = trimmed.range(of: connector) {
+                let prefix = String(trimmed[..<range.lowerBound])
+                    .trimmingCharacters(in: clauseBoundaryTrimSet)
+                let after = String(trimmed[range.upperBound...])
+                    .trimmingCharacters(in: clauseBoundaryTrimSet)
+                if prefix.count >= 4 && (!after.isEmpty || connector.count >= 2) {
+                    return prefix
+                }
+            }
+        }
+
+        let lower = trimmed.lowercased()
+        let enConnectors = [" and then ", " then ", " and "]
+        for connector in enConnectors {
+            if let range = lower.range(of: connector) {
+                let prefixLen = lower.distance(from: lower.startIndex, to: range.lowerBound)
+                if let prefixEnd = trimmed.index(trimmed.startIndex, offsetBy: prefixLen, limitedBy: trimmed.endIndex) {
+                    let prefix = String(trimmed[..<prefixEnd])
+                        .trimmingCharacters(in: clauseBoundaryTrimSet)
+                    if prefix.split(whereSeparator: \.isWhitespace).count >= 2 {
+                        return prefix
+                    }
+                }
+            }
+        }
+        return nil
     }
 
     /// Evaluates Phase 0A continuous mid-utterance partial timeline metrics without requiring trailing silence.
@@ -1173,7 +1212,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             }
             if extractClausePrefix,
                firstActionableClauseAt == nil,
-               let clausePrefix = JevClauseDispatcher.extractActionableClausePrefix(from: trimmed) {
+               let clausePrefix = PartialASRShadowEvaluator.extractActionableClausePrefix(from: trimmed) {
                 firstActionableClauseAt = now
                 clausePrefixCandidate = clausePrefix
             }
@@ -2574,7 +2613,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                             itemID: itemID,
                             at: now,
                             trailingSilenceMs: currentTrailingSilenceMsForShadow(at: now),
-                            extractClausePrefix: config.jevMode != .off
+                            extractClausePrefix: true
                         )
                     }
                     emitEvent(
@@ -2611,7 +2650,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                             itemID: itemID,
                             at: now,
                             trailingSilenceMs: currentTrailingSilenceMsForShadow(at: now),
-                            extractClausePrefix: config.jevMode != .off
+                            extractClausePrefix: true
                         )
                     }
                     emitEvent(

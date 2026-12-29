@@ -33,7 +33,6 @@ public struct SpeechChainTracker: Sendable, Equatable {
         public var lastDeferredActivityAtMonotonic: TimeInterval?
         public var livePartialText: String
         public var lastSegmentEndedAtMonotonic: TimeInterval?
-        public var claimedLocalPrepBundleIDs: Set<String>
         public var earlyPlannerDispatched: Bool
         public var dispatchedPartialText: String?
         public var braked: Bool
@@ -46,7 +45,6 @@ public struct SpeechChainTracker: Sendable, Equatable {
             lastDeferredActivityAtMonotonic: TimeInterval? = nil,
             livePartialText: String = "",
             lastSegmentEndedAtMonotonic: TimeInterval? = nil,
-            claimedLocalPrepBundleIDs: Set<String> = [],
             earlyPlannerDispatched: Bool = false,
             dispatchedPartialText: String? = nil,
             braked: Bool = false
@@ -58,7 +56,6 @@ public struct SpeechChainTracker: Sendable, Equatable {
             self.lastDeferredActivityAtMonotonic = lastDeferredActivityAtMonotonic
             self.livePartialText = livePartialText
             self.lastSegmentEndedAtMonotonic = lastSegmentEndedAtMonotonic
-            self.claimedLocalPrepBundleIDs = claimedLocalPrepBundleIDs
             self.earlyPlannerDispatched = earlyPlannerDispatched
             self.dispatchedPartialText = dispatchedPartialText
             self.braked = braked
@@ -69,7 +66,6 @@ public struct SpeechChainTracker: Sendable, Equatable {
         }
 
         public var hasDeferredBoundary: Bool { !deferredEntries.isEmpty }
-        public var isClaimedByLocalPrep: Bool { !claimedLocalPrepBundleIDs.isEmpty }
 
         public var joinedDeferredPrefix: String {
             AzureTranscriptionClient.joinContinuationSegments(deferredFragments)
@@ -403,20 +399,6 @@ public struct SpeechChainTracker: Sendable, Equatable {
         return chain
     }
 
-    /// Marks `(chainID, bundleID)` as `CLAIMED_BY_LOCAL_PREP`, short-circuiting Layer-1 cloud Decision.
-    public mutating func markLocalPrepClaimed(chainID: String, bundleID: String) {
-        guard var chain = activeChain, chain.chainID == chainID else { return }
-        chain.claimedLocalPrepBundleIDs.insert(bundleID.lowercased())
-        activeChain = chain
-    }
-
-    /// Releases a tentative `CLAIMED_BY_LOCAL_PREP` claim when `LocalAppPrepExecutor` returned `.blocked` or `.failed`.
-    public mutating func releaseLocalPrepClaim(chainID: String, bundleID: String) {
-        guard var chain = activeChain, chain.chainID == chainID else { return }
-        chain.claimedLocalPrepBundleIDs.remove(bundleID.lowercased())
-        activeChain = chain
-    }
-
     /// Records that the single allowed early planner turn has been dispatched for `chainID`.
     public mutating func markEarlyPlannerDispatched(chainID: String, partialText: String) {
         guard var chain = activeChain, chain.chainID == chainID else { return }
@@ -552,7 +534,7 @@ public enum EarlyTurnFinalClassification: Equatable, Sendable {
         }
 
         // 2. Directive negation / compound brake+correction.
-        switch JevClauseDispatcher.classifyBrakeIntent(trimmedFinal) {
+        switch VoiceBrakeClassifier.classifyBrakeIntent(trimmedFinal) {
         case .brakeOnly(let reason):
             return .contradictionOrCancel(reason: reason, isPureCancel: true)
         case .brakeAndSteer(let reason, _):
@@ -586,7 +568,7 @@ public enum EarlyTurnFinalClassification: Equatable, Sendable {
             && CloudDecisionSidecarClient.hasBoundaryAlignedPrefix(trimmedFinal, prefix: trimmedPartial)
             && trimmedFinal.count > trimmedPartial.count {
             let tail = String(trimmedFinal.dropFirst(trimmedPartial.count))
-            return JevClauseDispatcher.containsNegationOrCancel(tail)
+            return VoiceBrakeClassifier.containsNegationOrCancel(tail)
                 ? .contradictionOrCancel(reason: "tail_negation", isPureCancel: false)
                 : .additiveContinuation
         }
@@ -602,7 +584,7 @@ public enum EarlyTurnFinalClassification: Equatable, Sendable {
             && CloudDecisionSidecarClient.hasBoundaryAlignedPrefix(compactFinal, prefix: compactPartial)
             && compactFinal.count > compactPartial.count {
             let tail = String(compactFinal.dropFirst(compactPartial.count))
-            return JevClauseDispatcher.containsNegationOrCancel(tail)
+            return VoiceBrakeClassifier.containsNegationOrCancel(tail)
                 ? .contradictionOrCancel(reason: "tail_negation", isPureCancel: false)
                 : .additiveContinuation
         }

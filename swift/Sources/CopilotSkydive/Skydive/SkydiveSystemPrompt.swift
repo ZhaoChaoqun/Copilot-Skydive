@@ -99,7 +99,6 @@ public enum SkydiveSystemPrompt {
         public let interruptedActionsSummary: String?
         public let userInputInterruptionNotice: String?
         public var memoryUpdateNotices: [String]
-        public var prepExecutionNotices: [String]
         public var earlyPartialNotice: String?
         public var voiceAdmissionHeader: String?
         public let activeCanvasesSummary: String?
@@ -131,7 +130,6 @@ public enum SkydiveSystemPrompt {
             interruptedActionsSummary: String? = nil,
             userInputInterruptionNotice: String? = nil,
             memoryUpdateNotices: [String] = [],
-            prepExecutionNotices: [String] = [],
             earlyPartialNotice: String? = nil,
             voiceAdmissionHeader: String? = nil,
             activeCanvasesSummary: String? = nil
@@ -162,7 +160,6 @@ public enum SkydiveSystemPrompt {
             self.interruptedActionsSummary = interruptedActionsSummary
             self.userInputInterruptionNotice = userInputInterruptionNotice
             self.memoryUpdateNotices = memoryUpdateNotices
-            self.prepExecutionNotices = prepExecutionNotices
             self.earlyPartialNotice = earlyPartialNotice
             self.voiceAdmissionHeader = voiceAdmissionHeader
             self.activeCanvasesSummary = activeCanvasesSummary
@@ -508,13 +505,6 @@ public enum SkydiveSystemPrompt {
             let trimmed = notice.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 lines.append("[Memory updated] \(trimmed)")
-            }
-        }
-
-        for prepNotice in state.prepExecutionNotices {
-            let trimmed = prepNotice.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                lines.append(trimmed)
             }
         }
 

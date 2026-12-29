@@ -185,14 +185,6 @@ private final class DecisionFakeClock: @unchecked Sendable {
     func advance(ms: Double) { lock.withLock { current += ms / 1000.0 } }
 }
 
-private final class DecisionAppLaunchRecorder: @unchecked Sendable {
-    private let lock = NSLock()
-    private var launches: [LocalPrepAppTarget] = []
-    func record(_ target: LocalPrepAppTarget) { lock.withLock { launches.append(target) } }
-    var targets: [LocalPrepAppTarget] { lock.withLock { launches } }
-    var count: Int { lock.withLock { launches.count } }
-}
-
 private actor DecisionControlledSSEHandle {
     private var continuation: AsyncThrowingStream<Data, Error>.Continuation?
     private var terminated = false
@@ -263,26 +255,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
     private static let holdResponseJSON = """
     {"model":"microsoft-decision-1.1","answers":{"can_start_now":{"type":"noul","noul":0.42},"is_cancel_or_correction":{"type":"noul","noul":0.01}},"usage":{"input_tokens":250,"output_tokens":2}}
     """
-
-    private static func makeInstalledCatalog() -> LocalInstalledAppCatalog {
-        LocalInstalledAppCatalog(installedApps: [
-            InstalledAppRecord(
-                canonicalName: "Microsoft Teams",
-                bundleID: "com.microsoft.teams2",
-                appURL: URL(fileURLWithPath: "/Applications/Microsoft Teams.app")
-            ),
-            InstalledAppRecord(
-                canonicalName: "Safari",
-                bundleID: "com.apple.Safari",
-                appURL: URL(fileURLWithPath: "/Applications/Safari.app")
-            ),
-            InstalledAppRecord(
-                canonicalName: "Google Chrome",
-                bundleID: "com.google.Chrome",
-                appURL: URL(fileURLWithPath: "/Applications/Google Chrome.app")
-            ),
-        ])
-    }
 
     @MainActor
     private func makeIsolatedState() throws -> (state: AppState, cleanup: () -> Void) {
@@ -377,7 +349,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
         localModel: (any LocalDecisionPredicting)? = nil,
         handoffTimeoutSeconds: TimeInterval = CloudDecisionSidecarClient.handoffRequestTimeoutSeconds,
         clock: DecisionFakeClock,
-        launchRecorder: DecisionAppLaunchRecorder = DecisionAppLaunchRecorder(),
         telemetryURL: URL? = nil,
         responsesRecorder: DecisionResponsesRecorder
     ) throws -> (session: DesktopSession, state: AppState, cleanup: () -> Void) {
@@ -390,8 +361,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
             "SKYDIVE_KV_WARMUP": "0",
             "SKYDIVE_TELEMETRY": telemetryURL == nil ? "0" : "1",
             "SKYDIVE_TELEMETRY_SCREENSHOTS": "0",
-            "SKYDIVE_JEV_MODE": "active",
-            "SKYDIVE_JEV_PREP_ENABLED": "1",
             "SKYDIVE_CLOUD_DECISION_MODE": "active",
             "SKYDIVE_DECISION_DEPLOYMENT": "ms-decision-1-1",
             "SKYDIVE_DECISION_API_KEY": "test-decision-key",
@@ -433,11 +402,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
             protocolClasses: [MockDecisionHTTPProtocol.self],
             monotonicNowProvider: { clock.now }
         )
-        let prepExecutor = LocalAppPrepExecutor(
-            launcher: { target in launchRecorder.record(target) },
-            frontmostBundleIDProvider: { "com.apple.finder" },
-            monotonicNowProvider: { clock.now }
-        )
         let session = DesktopSession(
             state: state,
             config: cfg,
@@ -448,8 +412,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
                 frontmostAppProvider: { AppIdentity(name: "Finder", bundleID: "com.apple.finder", pid: 801) },
                 postActionSleep: { _ in }
             ),
-            jevDispatcher: JevClauseDispatcher(catalog: Self.makeInstalledCatalog()),
-            localAppPrepExecutor: prepExecutor,
             cloudDecisionSidecar: sidecar
         )
         session.monotonicNowProvider = { clock.now }
@@ -1218,7 +1180,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let url = makeTelemetryFile()
         defer { try? FileManager.default.removeItem(at: url) }
         let (session, state, cleanup) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_JEV_PREP_ENABLED": "0"],
+            envExtra: ["SKYDIVE_DECISION_BACKEND": "local"],
             clock: clock,
             telemetryURL: url,
             responsesRecorder: recorder
@@ -1298,7 +1260,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let release = AsyncStream<Void>.makeStream()
         defer { release.continuation.finish() }
         let (session, state, cleanup) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_DECISION_BACKEND": backend.rawValue, "SKYDIVE_JEV_PREP_ENABLED": "0"],
+            envExtra: ["SKYDIVE_DECISION_BACKEND": backend.rawValue],
             localModel: FakeLocalDecision { snapshot in
                 if snapshot.combinedText == "Search Alice" {
                     entered.withLock { $0 = true }
@@ -1404,7 +1366,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let url = makeTelemetryFile()
         defer { try? FileManager.default.removeItem(at: url) }
         let (session, state, cleanup) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_DECISION_BACKEND": backend, "SKYDIVE_JEV_PREP_ENABLED": "0"],
+            envExtra: ["SKYDIVE_DECISION_BACKEND": backend],
             clock: clock, telemetryURL: url, responsesRecorder: recorder
         )
         defer { cleanup() }
@@ -1453,8 +1415,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertEqual(empty.decisionCadenceMs, 400.0, accuracy: 1e-6)
         XCTAssertEqual(empty.decisionThreshold, 0.85, accuracy: 1e-6)
         XCTAssertEqual(empty.decisionTimeoutMs, 850.0, accuracy: 1e-6)
-        XCTAssertEqual(empty.jevMode, .active)
-        XCTAssertTrue(empty.jevPrepEnabled)
 
         let withDeployment = EnvConfig(values: ["SKYDIVE_DECISION_DEPLOYMENT": "ms-decision-1-1"])
         XCTAssertEqual(withDeployment.cloudDecisionMode, .active, "Configured deployment without explicit mode defaults to active")
@@ -1792,19 +1752,17 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 3, "At most 1 early dispatch per chain; polling must stop immediately")
     }
 
-    // MARK: - 6. Cross-UID `u024` + `u025` SpeechChainTracker: Layer-0 Prep Short-Circuits Layer-1 Cloud
+    // MARK: - 6. Cross-UID `u024` + `u025` SpeechChainTracker: Continuous Chain Dispatches Directly to Layer-1 Decision
 
     @MainActor
-    func testCrossUIDU024ToU025TriggersLocalAppPrepOnceAndShortCircuitsCloudDecision() async throws {
+    func testCrossUIDU024ToU025InheritsSpeechChainAndDispatchesViaDecisionSidecarWithoutShortCircuit() async throws {
         MockDecisionHTTPProtocol.reset { _ in
             .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
         }
         let clock = DecisionFakeClock(start: 100.0)
-        let launches = DecisionAppLaunchRecorder()
         let responsesRecorder = DecisionResponsesRecorder()
         let (session, state, cleanup) = try makeSessionFixture(
             clock: clock,
-            launchRecorder: launches,
             responsesRecorder: responsesRecorder
         )
         defer { cleanup() }
@@ -1812,7 +1770,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         state.isVoiceActive = true
         state.phase = .listening
 
-        // u024: "打开 Teams" (0.0s .. 0.80s) -> single clause, no prep yet, 0 cloud calls (<1.2s).
+        // u024: "打开 Teams" (0.0s .. 0.80s) -> single clause, 0 Decision calls (<1.2s).
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u024")
         let initialChainID = try XCTUnwrap(session.speechChainTracker.activeChain?.chainID)
         let initialStartedAt = try XCTUnwrap(session.speechChainTracker.activeChain?.startedAtMonotonic)
@@ -1820,10 +1778,9 @@ final class CloudDecisionSidecarTests: XCTestCase {
         session.dispatchEventForTesting(.userTranscript("打开 Teams", isFinal: false), telemetryUtteranceID: "u024")
         clock.advance(ms: 400)
         session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u024")
-        XCTAssertEqual(launches.count, 0)
         XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 0)
 
-        // 91ms pause -> u025 starts! Must inherit SAME chainID and SAME startedAtMonotonic clock!
+        // 91ms breath pause -> u025 starts! Must inherit SAME chainID and SAME startedAtMonotonic clock!
         clock.advance(ms: 91)
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u025")
         XCTAssertEqual(session.speechChainTracker.activeChain?.chainID, initialChainID, "u025 within <=1200ms must inherit u024 speechChainID")
@@ -1838,32 +1795,38 @@ final class CloudDecisionSidecarTests: XCTestCase {
         clock.advance(ms: 60)
         session.dispatchEventForTesting(.userTranscript("打开 Teams", isFinal: true), telemetryUtteranceID: "u024")
 
-        // u025 live partial at t+1250ms (>= 1200ms!): Layer-0 MUST trigger NSWorkspace Teams ONCE
-        // AND short-circuit Layer-1 cloud Decision (0 cloud POST calls!).
+        // u025 live partial at t+1251ms (>= 1200ms!): Decision sidecar MUST NOT be short-circuited
+        // and directly dispatches the early planner turn with combined u024+u025 text!
         clock.advance(ms: 300) // total elapsed = 1251ms >= 1200ms
         session.dispatchEventForTesting(.userTranscript("给我自己发一条消息", isFinal: false), telemetryUtteranceID: "u025")
-        let launched = await waitUntil { launches.count == 1 }
-        XCTAssertTrue(launched, "Cross-UID u024+u025 must trigger Layer-0 LocalAppPrepExecutor for Teams")
-        XCTAssertEqual(launches.targets.first?.bundleID, "com.microsoft.teams2")
-        XCTAssertEqual(session.speechChainTracker.activeChain?.isClaimedByLocalPrep, true)
+        let dispatched = await waitUntil { await responsesRecorder.requestCount() == 1 }
+        XCTAssertTrue(dispatched, "Cross-UID u024+u025 must dispatch directly via Decision sidecar without any local short-circuit")
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 1)
+        let earlyBody = try await responsesRecorder.userMessageText(at: 0)
+        XCTAssertTrue(earlyBody.contains(DesktopSession.livePartialTier2Header))
+        XCTAssertTrue(earlyBody.contains("打开 Teams"))
+        XCTAssertTrue(earlyBody.contains("给我自己发一条消息"))
 
-        // Further u025 partial at t+1800ms must NOT open Teams twice and must keep cloud calls at 0.
+        // Further u025 partial on the same chain must NOT trigger a duplicate Decision call.
         clock.advance(ms: 550)
         session.dispatchEventForTesting(.userTranscript("给我自己发一条消息说明天早一点来", isFinal: false), telemetryUtteranceID: "u025")
-        try? await Task.sleep(nanoseconds: 80_000_000)
-        XCTAssertEqual(launches.count, 1, "Teams must NEVER be opened twice")
-        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 0, "CLAIMED_BY_LOCAL_PREP must short-circuit Layer-1 cloud Decision (0 cloud calls)")
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 1)
 
-        // u025 Final submits with coalesced u024+u025 AND Tier-2 `[Prep executed: Opened Microsoft Teams locally ...]`.
+        // u025 additive Final queues Branch 2 continuation onto the running early turn.
+        let rawH1 = await responsesRecorder.handle(at: 0)
+        let h1 = try XCTUnwrap(rawH1)
         clock.advance(ms: 200)
         session.dispatchEventForTesting(.userTranscript("给我自己发一条消息说明天早一点来", isFinal: true), telemetryUtteranceID: "u025")
-        let submitted = await waitUntil { await responsesRecorder.requestCount() == 1 }
-        XCTAssertTrue(submitted)
-        let reqBody = await responsesRecorder.rawBodyText(at: 0)
-        XCTAssertTrue(reqBody.contains("[Prep executed: Opened Microsoft Teams locally"), "Final turn must carry Tier-2 local prep receipt")
+        await h1.yieldSSE(sseCompletedPayload(responseID: "resp_u024_u025_1", deltas: ["stop\n"]))
+        await h1.finish()
+        let continued = await waitUntil { await responsesRecorder.requestCount() == 2 }
+        XCTAssertTrue(continued)
+        let req2Text = try await responsesRecorder.userMessageText(at: 1)
+        XCTAssertTrue(req2Text.contains("明天早一点来"))
     }
 
-    // MARK: - 7. General Non-App Compound Utterance & Pure-Cloud (`SKYDIVE_JEV_PREP_ENABLED=false`) Early Dispatch
+    // MARK: - 7. General Compound Utterance & Decision Sidecar Early Dispatch
 
     @MainActor
     func testComposedSpeculationConsumesOnceAndContinuesOnlyOnAdditiveFinal() async throws {
@@ -1872,7 +1835,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
             let recorder = DecisionResponsesRecorder()
             let url = makeTelemetryFile()
             let (session, state, cleanup) = try makeSessionFixture(
-                envExtra: ["SKYDIVE_JEV_MODE": "off", "SKYDIVE_CLOUD_DECISION_MODE": "off",
+                envExtra: ["SKYDIVE_CLOUD_DECISION_MODE": "off",
                            "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1"],
                 clock: clock, telemetryURL: url, responsesRecorder: recorder
             )
@@ -1888,14 +1851,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
             session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "first")
             session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "last")
             session.dispatchEventForTesting(.userTranscript("打开日历", isFinal: true), telemetryUtteranceID: "first")
-            // The fixture's launcher records calls only. The receipt belongs to the older UID, not the chain ID.
-            let target = LocalPrepAppTarget(
-                canonicalName: "CalendarFixture", bundleID: "test.calendar",
-                appURL: URL(fileURLWithPath: "CalendarFixture.app"), matchedAlias: "日历"
-            )
-            await session.localAppPrepExecutor.executePrep(
-                target: target, utteranceID: "first", clauseText: "打开日历", safety: PrepSafetyContext()
-            )
             let partial = "切到明天"
             let final = additive ? "切到明天，然后查看下午的安排" : partial
             session.dispatchEventForTesting(.userTranscript(partial, isFinal: false), telemetryUtteranceID: "last")
@@ -1907,8 +1862,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
             XCTAssertEqual(session.unactedVoiceBuffer, original)
             let prefix = try await recorder.userMessageText(at: 0)
             XCTAssertTrue(prefix.contains("[Earlier unexecuted voice]: 打开日历\n[Latest voice]: \(partial)"))
-            XCTAssertEqual(prefix.components(separatedBy: "[Prep executed: Opened CalendarFixture").count, 2)
-            XCTAssertEqual(session.localAppPrepExecutor.peekCompletedPreps(forUtteranceID: "first").count, 1)
             // A late admitted Partial refreshes the inactivity anchor, not the speculative prompt.
             clock.advance(ms: 250)
             session.dispatchEventForTesting(.stablePartialTranscript(partial), telemetryUtteranceID: "last")
@@ -1919,7 +1872,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
             session.dispatchEventForTesting(.userTranscript(final, isFinal: true), telemetryUtteranceID: "last")
             let adopted = await waitUntil { session.unactedVoiceBuffer.isEmpty && !session.hasPendingSpeculativeTurnForTesting }
             XCTAssertTrue(adopted)
-            XCTAssertTrue(session.localAppPrepExecutor.peekCompletedPreps(forUtteranceID: "first").isEmpty)
             let countBeforeDone = await recorder.requestCount()
             XCTAssertEqual(countBeforeDone, 1)
             await first.yieldSSE(sseCompletedPayload(responseID: "resp_prefix", deltas: ["stop\n"]))
@@ -1960,7 +1912,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let recorder = DecisionResponsesRecorder()
         let url = makeTelemetryFile()
         let (session, state, cleanup) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_JEV_MODE": "off", "SKYDIVE_CLOUD_DECISION_MODE": "off",
+            envExtra: ["SKYDIVE_CLOUD_DECISION_MODE": "off",
                        "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1"],
             clock: DecisionFakeClock(start: 100), telemetryURL: url, responsesRecorder: recorder
         )
@@ -2019,7 +1971,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
             let recorder = DecisionResponsesRecorder()
             let url = makeTelemetryFile()
             let (session, state, cleanup) = try makeSessionFixture(
-                envExtra: ["SKYDIVE_JEV_MODE": "off", "SKYDIVE_SPECULATIVE_PARTIAL_ASR": speculate ? "1" : "0"],
+                envExtra: ["SKYDIVE_SPECULATIVE_PARTIAL_ASR": speculate ? "1" : "0"],
                 clock: clock, telemetryURL: url, responsesRecorder: recorder
             )
             defer {
@@ -2076,7 +2028,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
             let recorder = DecisionResponsesRecorder()
             let url = makeTelemetryFile()
             let (session, state, cleanup) = try makeSessionFixture(
-                envExtra: ["SKYDIVE_JEV_MODE": "off"], clock: clock, telemetryURL: url, responsesRecorder: recorder
+                clock: clock, telemetryURL: url, responsesRecorder: recorder
             )
             defer {
                 session.interrupt(playCue: false)
@@ -2159,7 +2111,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let recorder = DecisionResponsesRecorder()
         let url = makeTelemetryFile()
         let (session, state, cleanup) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_JEV_MODE": "off"], clock: clock, telemetryURL: url, responsesRecorder: recorder
+            clock: clock, telemetryURL: url, responsesRecorder: recorder
         )
         defer {
             session.interrupt(playCue: false)
@@ -2195,15 +2147,12 @@ final class CloudDecisionSidecarTests: XCTestCase {
             .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
         }
         let clock = DecisionFakeClock(start: 300.0)
-        let launches = DecisionAppLaunchRecorder()
         let responsesRecorder = DecisionResponsesRecorder()
         let telemetryURL = makeTelemetryFile()
         defer { try? FileManager.default.removeItem(at: telemetryURL) }
 
         let (session, state, cleanup) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "0"],
             clock: clock,
-            launchRecorder: launches,
             telemetryURL: telemetryURL,
             responsesRecorder: responsesRecorder
         )
@@ -2221,7 +2170,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
 
         let earlyDispatched = await waitUntil { await responsesRecorder.requestCount() == 1 }
         XCTAssertTrue(earlyDispatched, "Cloud Decision active verdict must directly dispatch early planner turn")
-        XCTAssertEqual(launches.count, 0, "With SKYDIVE_JEV_PREP_ENABLED=0, local NSWorkspace prep must not run")
         XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 1)
 
         let bodyObj = try await responsesRecorder.decodedBody(at: 0)
@@ -2242,18 +2190,14 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let tickJSON = try String(decoding: JSONSerialization.data(withJSONObject: tick), as: UTF8.self)
         XCTAssertFalse(tickJSON.contains("Safari"), "voice.cloud_decision_tick must never log raw transcript text")
 
-        // Part B: With `SKYDIVE_JEV_PREP_ENABLED=1` (default), a general non-app compound utterance
-        // still routes through Layer-1 CloudDecisionSidecarClient and dispatches an early turn.
+        // Part B: A general non-app compound utterance also routes through Layer-1 Decision and dispatches an early turn.
         MockDecisionHTTPProtocol.reset { _ in
             .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
         }
         let clockB = DecisionFakeClock(start: 350.0)
         let recorderB = DecisionResponsesRecorder()
-        let launchesB = DecisionAppLaunchRecorder()
         let (sessionB, stateB, cleanupB) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "1"],
             clock: clockB,
-            launchRecorder: launchesB,
             responsesRecorder: recorderB
         )
         defer { cleanupB() }
@@ -2268,8 +2212,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
             telemetryUtteranceID: "u_non_app_1"
         )
         let nonAppDispatched = await waitUntil { await recorderB.requestCount() == 1 }
-        XCTAssertTrue(nonAppDispatched, "General non-app compound utterance must trigger Cloud Decision early dispatch even with local prep enabled")
-        XCTAssertEqual(launchesB.count, 0)
+        XCTAssertTrue(nonAppDispatched, "General non-app compound utterance must trigger Decision early dispatch")
         let userTextB = try await recorderB.userMessageText(at: 0)
         XCTAssertTrue(userTextB.contains(DesktopSession.livePartialTier2Header))
     }
@@ -2284,7 +2227,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let clock = DecisionFakeClock(start: 400.0)
         let responsesRecorder = DecisionResponsesRecorder()
         let (session, state, cleanup) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "0"],
             clock: clock,
             responsesRecorder: responsesRecorder
         )
@@ -2345,7 +2287,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let clock = DecisionFakeClock(start: 500.0)
         let responsesRecorder = DecisionResponsesRecorder()
         let (session, state, cleanup) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "0"],
             clock: clock,
             responsesRecorder: responsesRecorder
         )
@@ -2428,7 +2369,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let clock = DecisionFakeClock(start: 600.0)
         let responsesRecorder = DecisionResponsesRecorder()
         let (session, state, cleanup) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "0"],
             clock: clock,
             responsesRecorder: responsesRecorder
         )
@@ -2543,8 +2483,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
             "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0",
             "SKYDIVE_KV_WARMUP": "0",
             "SKYDIVE_TELEMETRY": "0",
-            "SKYDIVE_JEV_MODE": "active",
-            "SKYDIVE_JEV_PREP_ENABLED": "0",
             "SKYDIVE_CLOUD_DECISION_MODE": "active",
             "SKYDIVE_DECISION_DEPLOYMENT": "ms-decision-1-1",
             "SKYDIVE_DECISION_CADENCE_MS": "220",
@@ -2582,7 +2520,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
                 frontmostAppProvider: { AppIdentity(name: "Finder", bundleID: "com.apple.finder", pid: 801) },
                 postActionSleep: { _ in }
             ),
-            jevDispatcher: JevClauseDispatcher(catalog: Self.makeInstalledCatalog()),
             cloudDecisionSidecar: sidecar
         )
         let syntheticStartOffset = realNow() - 1.35
@@ -2620,7 +2557,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let clock = DecisionFakeClock(start: 800.0)
         let responsesRecorder = DecisionResponsesRecorder()
         let (session, state, cleanup) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "0"],
             clock: clock,
             responsesRecorder: responsesRecorder
         )
@@ -2676,7 +2612,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let clock = DecisionFakeClock(start: 900.0)
         let responsesRecorder = DecisionResponsesRecorder()
         let (session, state, cleanup) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "0"],
             clock: clock,
             responsesRecorder: responsesRecorder
         )
@@ -2736,7 +2671,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let clock = DecisionFakeClock(start: 1000.0)
         let responsesRecorder = DecisionResponsesRecorder()
         let (session, state, cleanup) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "0"],
             clock: clock,
             responsesRecorder: responsesRecorder
         )
@@ -2766,18 +2700,15 @@ final class CloudDecisionSidecarTests: XCTestCase {
     }
 
     @MainActor
-    func testP1_5EarlyPlannerDispatchedBlocksSubsequentLayer0LocalPrepOnSameChain() async throws {
+    func testP1_5EarlyPlannerDispatchedBlocksDuplicateDecisionAndSpeculativeOnSameChain() async throws {
         MockDecisionHTTPProtocol.reset { _ in
             .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
         }
         let clock = DecisionFakeClock(start: 1100.0)
-        let launches = DecisionAppLaunchRecorder()
         let responsesRecorder = DecisionResponsesRecorder()
-        // Both Layer-0 (`SKYDIVE_JEV_PREP_ENABLED=1`) and Layer-1 (`active`) enabled!
         let (session, state, cleanup) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "1"],
+            envExtra: ["SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1"],
             clock: clock,
-            launchRecorder: launches,
             responsesRecorder: responsesRecorder
         )
         defer { cleanup() }
@@ -2785,7 +2716,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         state.isVoiceActive = true
         state.phase = .listening
 
-        // 1. Non-app leading partial triggers Layer-1 Cloud Decision early planner dispatch.
+        // 1. Leading partial triggers Decision early planner dispatch.
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_p1_mutex")
         clock.advance(ms: 1300)
         session.dispatchEventForTesting(.userTranscript("查一下明天天气，然后", isFinal: false), telemetryUtteranceID: "u_p1_mutex")
@@ -2801,16 +2732,18 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let earlyFinished = await waitUntil { !session.isEarlyPlannerTurnRunningForTesting && session.hasActiveEarlyPlannerTurnForTesting }
         XCTAssertTrue(earlyFinished)
 
-        // 3. Subsequent partials on the SAME chain now match an installed app open ("打开 Teams 然后发消息")
-        // across 2 frames spanning >=250ms -> MUST NOT trigger Layer-0 LocalAppPrepExecutor!
+        // 3. Subsequent partials AND speechStopped on the SAME chain MUST NOT trigger a second Decision
+        // call OR a Speculative Partial ASR launch (strict atomic mutual exclusion per chain).
         clock.advance(ms: 100)
-        session.dispatchEventForTesting(.userTranscript("打开 Teams 然后发消息", isFinal: false), telemetryUtteranceID: "u_p1_mutex")
+        session.dispatchEventForTesting(.userTranscript("查一下明天天气，然后发消息给张三", isFinal: false), telemetryUtteranceID: "u_p1_mutex")
         clock.advance(ms: 300)
-        session.dispatchEventForTesting(.userTranscript("打开 Teams 然后发消息给张三", isFinal: false), telemetryUtteranceID: "u_p1_mutex")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_p1_mutex")
         try? await Task.sleep(nanoseconds: 80_000_000)
 
-        XCTAssertEqual(launches.count, 0, "Once earlyPlannerDispatched == true, later partials on the same chain must NEVER run Layer-0 local prep")
-        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 1, "No second cloud Decision call either")
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 1, "No second Decision call on same chain")
+        XCTAssertFalse(session.hasPendingSpeculativeTurnForTesting, "Speculative Partial ASR must NEVER launch after earlyPlannerDispatched")
+        let countAfterStop = await responsesRecorder.requestCount()
+        XCTAssertEqual(countAfterStop, 1, "Zero double dispatch before Final arrives")
     }
 
     func testP1_6ImplicitEndpointDerivationRejectsNonAzureAndInsecureHTTPEndpoints() async {
@@ -3044,21 +2977,16 @@ final class CloudDecisionSidecarTests: XCTestCase {
     }
 
     @MainActor
-    func testStaleRevokedPermitFromInterruptedTurnDoesNotBlockNextIdleLayer0OrLayer1PreDispatch() async throws {
-        // Reproduces live recording `copilot-auto-6a170e41-20261228-214316` (`u014`):
+    func testStaleRevokedPermitFromInterruptedTurnDoesNotBlockNextIdleEarlyPlannerDispatch() async throws {
         // After an earlier turn ends interrupted (`executionPermit.revoke()`), starting a brand-new idle
-        // utterance must cleanly allow BOTH Layer-0 `LocalAppPrepExecutor` AND Layer-1 `CloudDecisionSidecarClient`
-        // without `execution_permit_blocked`, and a blocked prep must never burn its dispatch slot!
+        // utterance must cleanly allow Layer-1 Decision early dispatch without `execution_permit_blocked`.
         MockDecisionHTTPProtocol.reset { _ in
             .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
         }
         let clock = DecisionFakeClock(start: 4000.0)
-        let launches = DecisionAppLaunchRecorder()
         let responsesRecorder = DecisionResponsesRecorder()
         let (session, state, cleanup) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "1"],
             clock: clock,
-            launchRecorder: launches,
             responsesRecorder: responsesRecorder
         )
         defer { cleanup() }
@@ -3073,41 +3001,19 @@ final class CloudDecisionSidecarTests: XCTestCase {
         session.interrupt(playCue: false)
         XCTAssertTrue(session.executionPermit.isRevoked, "Interrupt revokes the interrupted turn's permit")
 
-        // 2. Brand-new idle utterance `u014` matches Layer-0 Teams prep across 2 frames / >=250ms:
-        // MUST execute cleanly (NOT blocked by `execution_permit_blocked`)!
+        // 2. Composing still blocks early dispatch while active, and clears cleanly once composing ends.
         clock.advance(ms: 1000)
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u014")
         XCTAssertFalse(session.executionPermit.isRevoked, "New idle speechStarted must clear stale revoked permit")
-        clock.advance(ms: 300)
-        session.dispatchEventForTesting(.userTranscript("打开 Teams 给玉玲", isFinal: false), telemetryUtteranceID: "u014")
-        clock.advance(ms: 300)
-        session.dispatchEventForTesting(.userTranscript("打开 Teams 给玉玲发一条消息说晚上好", isFinal: false), telemetryUtteranceID: "u014")
-
-        let teamsLaunched = await waitUntil { launches.count == 1 }
-        XCTAssertTrue(teamsLaunched, "Layer-0 LocalAppPrepExecutor must not be blocked by stale revoked permit from prior turn")
-        XCTAssertEqual(launches.targets.first?.bundleID, "com.microsoft.teams2")
-
-        // 3. Verify blocked prep rolls back its dispatch slot cleanly (e.g. temporary text composing -> unblocked later).
-        clock.advance(ms: 2000)
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u015_rollback")
         state.isTextComposing = true
-        clock.advance(ms: 300)
-        session.dispatchEventForTesting(.userTranscript("打开 Safari 然后", isFinal: false), telemetryUtteranceID: "u015_rollback")
-        clock.advance(ms: 300)
-        session.dispatchEventForTesting(.userTranscript("打开 Safari 然后搜天气", isFinal: false), telemetryUtteranceID: "u015_rollback")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("打开 Teams 给玉玲发一条消息", isFinal: false), telemetryUtteranceID: "u014")
         try? await Task.sleep(nanoseconds: 60_000_000)
-        XCTAssertEqual(launches.count, 1, "Composing must still block prep")
-
-        // Once composing clears, the rolled-back slot allows retry on the next partial!
+        let countWhileComposing = await responsesRecorder.requestCount()
+        XCTAssertEqual(countWhileComposing, 1, "Composing must still block early dispatch")
         state.isTextComposing = false
-        clock.advance(ms: 300)
-        session.dispatchEventForTesting(.userTranscript("打开 Safari 然后搜明天天气", isFinal: false), telemetryUtteranceID: "u015_rollback")
-        let safariLaunchedAfterUnblock = await waitUntil { launches.count == 2 }
-        XCTAssertTrue(safariLaunchedAfterUnblock, "Blocked prep must release its dispatch slot so subsequent unblocked partial succeeds")
-        XCTAssertEqual(launches.targets.last?.bundleID, "com.apple.Safari")
 
-        // 4. Revoke permit again while idle (without calling speechStarted first, testing buildPrepSafetyContext directly)
-        // and verify Layer-1 Cloud Decision early dispatch also succeeds cleanly on a new non-app utterance!
+        // 3. Revoke permit again while idle and verify Decision early dispatch succeeds cleanly on a new utterance!
         session.interrupt(playCue: false)
         XCTAssertTrue(session.executionPermit.isRevoked)
         clock.advance(ms: 2000)
@@ -3115,7 +3021,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         clock.advance(ms: 1300)
         session.dispatchEventForTesting(.userTranscript("查一下明天东京天气，然后总结一下", isFinal: false), telemetryUtteranceID: "u016_cloud")
         let cloudDispatched = await waitUntil { await responsesRecorder.requestCount() == 2 }
-        XCTAssertTrue(cloudDispatched, "Layer-1 Cloud Decision early dispatch must not be blocked by stale revoked permit from prior turn")
+        XCTAssertTrue(cloudDispatched, "Layer-1 Decision early dispatch must not be blocked by stale revoked permit from prior turn")
     }
 
     // MARK: - 12. Issue #153: Aligned Fragment TTL, Early-Planner Telemetry Stage & UID Lineage, and Ordered Verdicts
@@ -3186,7 +3092,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let responsesRecorder = DecisionResponsesRecorder()
         let (session, state, cleanup) = try makeSessionFixture(
             envExtra: [
-                "SKYDIVE_JEV_MODE": "off",
                 "SKYDIVE_CLOUD_DECISION_MODE": "active",
             ],
             clock: clock,
@@ -3280,7 +3185,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: telemetryURL) }
 
         let (session, state, cleanup) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "0"],
             clock: clock,
             telemetryURL: telemetryURL,
             responsesRecorder: responsesRecorder
@@ -3628,7 +3532,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
 
         let (session, state, cleanup) = try makeSessionFixture(
             envExtra: [
-                "SKYDIVE_JEV_MODE": "off",
                 "SKYDIVE_CLOUD_DECISION_MODE": "active",
                 "SKYDIVE_DECISION_CADENCE_MS": "400",
             ],
@@ -3707,7 +3610,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: telemetryURL) }
 
         let (session, state, cleanup) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "0"],
             clock: clock,
             telemetryURL: telemetryURL,
             responsesRecorder: responsesRecorder
@@ -3917,7 +3819,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let responsesRecorder = DecisionResponsesRecorder()
         let (session, state, cleanup) = try makeSessionFixture(
             envExtra: [
-                "SKYDIVE_JEV_MODE": "off",
                 "SKYDIVE_CLOUD_DECISION_MODE": "active",
             ],
             clock: monoClock,
@@ -3996,7 +3897,6 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let clock = DecisionFakeClock(start: 11_000.0)
         let responsesRecorder = DecisionResponsesRecorder()
         let (session, state, cleanup) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_JEV_PREP_ENABLED": "0"],
             clock: clock,
             responsesRecorder: responsesRecorder
         )
@@ -4387,7 +4287,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let telemetryURL = makeTelemetryFile()
         defer { try? FileManager.default.removeItem(at: telemetryURL) }
         let (session, state, cleanup) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_JEV_PREP_ENABLED": "0"],
+            envExtra: ["SKYDIVE_DECISION_BACKEND": "local"],
             clock: clock,
             telemetryURL: telemetryURL,
             responsesRecorder: recorder
@@ -4491,7 +4391,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let telemetryURLC = makeTelemetryFile()
         defer { try? FileManager.default.removeItem(at: telemetryURLC) }
         let (sessionC, stateC, cleanupC) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_JEV_PREP_ENABLED": "0"],
+            envExtra: ["SKYDIVE_DECISION_BACKEND": "local"],
             localModel: FakeLocalDecision(
                 predict: { _ in .scores(start: 0.95, cancel: 0.01) },
                 verify: { _, _ in
@@ -4648,7 +4548,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let telemetryURL = makeTelemetryFile()
         defer { try? FileManager.default.removeItem(at: telemetryURL) }
         let (session, state, cleanup) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_JEV_PREP_ENABLED": "0"],
+            envExtra: ["SKYDIVE_DECISION_BACKEND": "local"],
             handoffTimeoutSeconds: 0.08,
             clock: clock,
             telemetryURL: telemetryURL,
@@ -4771,7 +4671,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let telemetryURLD = makeTelemetryFile()
         defer { try? FileManager.default.removeItem(at: telemetryURLD) }
         let (sessionD, stateD, cleanupD) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_JEV_PREP_ENABLED": "0"],
+            envExtra: ["SKYDIVE_DECISION_BACKEND": "local"],
             localModel: FakeLocalDecision(
                 predict: { _ in .scores(start: 0.95, cancel: 0.01) },
                 verify: { early, _ in
@@ -4885,7 +4785,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let telemetryURLF = makeTelemetryFile()
         defer { try? FileManager.default.removeItem(at: telemetryURLF) }
         let (sessionF, stateF, cleanupF) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_JEV_PREP_ENABLED": "0"],
+            envExtra: ["SKYDIVE_DECISION_BACKEND": "local"],
             localModel: FakeLocalDecision(
                 predict: { _ in .scores(start: 0.95, cancel: 0.01) },
                 verify: { _, _ in
@@ -4951,7 +4851,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let telemetryURLG = makeTelemetryFile()
         defer { try? FileManager.default.removeItem(at: telemetryURLG) }
         let (sessionG, stateG, cleanupG) = try makeSessionFixture(
-            envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_JEV_PREP_ENABLED": "0"],
+            envExtra: ["SKYDIVE_DECISION_BACKEND": "local"],
             localModel: FakeLocalDecision(
                 predict: { _ in .scores(start: 0.95, cancel: 0.01) },
                 verify: { _, _ in
@@ -5007,5 +4907,465 @@ final class CloudDecisionSidecarTests: XCTestCase {
         await hG2.finish()
         let gDone = await waitUntil { stateG.phase == .listening && !sessionG.isCommandRunnerActive }
         XCTAssertTrue(gDone)
+    }
+
+    // MARK: - 15. RT23: Speculative Partial ASR Local Gemma Semantic Rescue, Dictation-Safety & Cancellation
+
+    @MainActor
+    func testSpeculativeLexicalRewriteRescuedByLocalGemmaPromotesWithoutMismatchStrike() async throws {
+        // Part A: Equivalent leading-filler rewrite ("嗯，打开 teams" -> "打开 teams") promotes existing
+        // speculative response directly without fallback and without incrementing speculativeMismatchStreak!
+        MockDecisionHTTPProtocol.reset { req in
+            Self.gemmaReplyWithHandoff(req, start: 0.10, cancel: 1e-8, handoff: 0.96)
+        }
+        let clock = DecisionFakeClock(start: 6000.0)
+        let recorder = DecisionResponsesRecorder()
+        let telemetryURL = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: telemetryURL) }
+
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: [
+                "SKYDIVE_DECISION_BACKEND": "local",
+                "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1",
+            ],
+            clock: clock,
+            telemetryURL: telemetryURL,
+            responsesRecorder: recorder
+        )
+        defer { cleanup() }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_spec_sem_eq")
+        clock.advance(ms: 400)
+        session.dispatchEventForTesting(.userTranscript("嗯，打开 teams", isFinal: false), telemetryUtteranceID: "u_spec_sem_eq")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_spec_sem_eq")
+        let specDispatched = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(specDispatched)
+        let rawH1 = await recorder.handle(at: 0)
+        let h1 = try XCTUnwrap(rawH1)
+
+        // Final trims leading filler ("嗯，") -> rescued by local Gemma semantic verifier -> promoted directly!
+        session.dispatchEventForTesting(.userTranscript("打开 teams", isFinal: true), telemetryUtteranceID: "u_spec_sem_eq")
+        await session.awaitSpeculativeSemanticVerificationForTesting()
+        let promoted = await waitUntil { !session.hasPendingSpeculativeTurnForTesting && state.phase == .thinking }
+        XCTAssertTrue(promoted, "Filler-removal lexical_rewrite must promote speculative response via Gemma")
+        XCTAssertEqual(session.speculativeMismatchStreak, 0, "Rescued speculative match must NEVER increment mismatch streak")
+        let h1Cancelled = await h1.isTerminated
+        XCTAssertFalse(h1Cancelled, "Rescued speculative HTTP stream must stay alive and be promoted")
+        let countAfterPromote = await recorder.requestCount()
+        XCTAssertEqual(countAfterPromote, 1, "Equivalent semantic rescue must NOT send a fallback or redundant Round 2")
+
+        await h1.yieldSSE(sseCompletedPayload(responseID: "resp_spec_sem_eq_1", deltas: ["stop\n"]))
+        await h1.finish()
+        let doneA = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+        XCTAssertTrue(doneA)
+        let totalA = await recorder.requestCount()
+        XCTAssertEqual(totalA, 1)
+
+        session.telemetry.flush()
+        let outcomeA = try XCTUnwrap(readTelemetryRecords(at: telemetryURL).first {
+            ($0["name"] as? String) == "speculative.outcome"
+        })
+        XCTAssertEqual(outcomeA["hit"] as? Bool, true)
+        XCTAssertEqual(outcomeA["promotion_kind"] as? String, "semantic_equivalent")
+        XCTAssertEqual(outcomeA["semantic_verifier_used"] as? Bool, true)
+        XCTAssertEqual(outcomeA["semantic_outcome"] as? String, "compatible")
+        XCTAssertEqual(try XCTUnwrap(outcomeA["semantic_same_prob"] as? Double), 0.96, accuracy: 1e-4)
+
+        // Part B: Filler-cleaned prefix + safe additive tail ("嗯，打开 teams" ->
+        // "打开 teams，然后给我发一条消息说明天早点来") promotes Step 1 AND continues on previous_response_id!
+        clock.advance(ms: 2000)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_spec_sem_add")
+        clock.advance(ms: 400)
+        session.dispatchEventForTesting(.userTranscript("嗯，打开 teams", isFinal: false), telemetryUtteranceID: "u_spec_sem_add")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_spec_sem_add")
+        let specAddDispatched = await waitUntil { await recorder.requestCount() == 2 }
+        XCTAssertTrue(specAddDispatched)
+        let rawH2 = await recorder.handle(at: 1)
+        let h2 = try XCTUnwrap(rawH2)
+
+        let additiveFinal = "打开 teams，然后给我发一条消息说明天早点来"
+        session.dispatchEventForTesting(.userTranscript(additiveFinal, isFinal: true), telemetryUtteranceID: "u_spec_sem_add")
+        await session.awaitSpeculativeSemanticVerificationForTesting()
+        let promotedAdd = await waitUntil { !session.hasPendingSpeculativeTurnForTesting && state.phase == .thinking }
+        XCTAssertTrue(promotedAdd)
+        XCTAssertEqual(session.speculativeMismatchStreak, 0)
+
+        await h2.yieldSSE(sseCompletedPayload(responseID: "resp_spec_sem_add_1", deltas: ["stop\n"]))
+        await h2.finish()
+        let continuedAdd = await waitUntil { await recorder.requestCount() == 3 }
+        XCTAssertTrue(continuedAdd, "Additive semantic rescue must fire continuation with full Final")
+        let req3Obj = try await recorder.decodedBody(at: 2)
+        let req3Text = try await recorder.userMessageText(at: 2)
+        XCTAssertEqual(req3Obj["previous_response_id"] as? String, "resp_spec_sem_add_1")
+        XCTAssertTrue(req3Text.contains(additiveFinal))
+        let rawH3 = await recorder.handle(at: 2)
+        let h3 = try XCTUnwrap(rawH3)
+        await h3.yieldSSE(sseCompletedPayload(responseID: "resp_spec_sem_add_2", deltas: ["stop\n"]))
+        await h3.finish()
+        let doneB = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+        XCTAssertTrue(doneB)
+    }
+
+    @MainActor
+    func testSpeculativeSemanticRescueFailClosedOnIncompatibleTimeoutErrorDictationAndCloudMode() async throws {
+        // 1. Target swap ("打开 Teams" -> "打开 Chrome") -> Gemma returns .incompatible -> discards & falls back.
+        do {
+            let clock = DecisionFakeClock(start: 7000.0)
+            let recorder = DecisionResponsesRecorder()
+            let (session, state, cleanup) = try makeSessionFixture(
+                envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1"],
+                localModel: FakeLocalDecision(
+                    predict: { _ in .scores(start: 0.1, cancel: 0.0) },
+                    verify: { _, _ in .incompatible(probability: 0.04) }
+                ),
+                clock: clock,
+                responsesRecorder: recorder
+            )
+            defer { cleanup() }
+            await session.wireRealtimeEventsForTesting()
+            state.isVoiceActive = true
+            state.phase = .listening
+
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_swap")
+            clock.advance(ms: 300)
+            session.dispatchEventForTesting(.userTranscript("打开 Teams", isFinal: false), telemetryUtteranceID: "u_swap")
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_swap")
+            let sent1 = await waitUntil { await recorder.requestCount() == 1 }
+            XCTAssertTrue(sent1)
+            let rawH1 = await recorder.handle(at: 0)
+            let h1 = try XCTUnwrap(rawH1)
+
+            session.dispatchEventForTesting(.userTranscript("打开 Chrome", isFinal: true), telemetryUtteranceID: "u_swap")
+            await session.awaitSpeculativeSemanticVerificationForTesting()
+            let term1 = await waitUntil { await h1.isTerminated }
+            XCTAssertTrue(term1, "Target swap must discard speculative response")
+            let sent2 = await waitUntil { await recorder.requestCount() == 2 }
+            XCTAssertTrue(sent2, "Target swap must submit fresh fallback")
+            XCTAssertEqual(session.speculativeMismatchStreak, 1)
+            let req2Text = try await recorder.userMessageText(at: 1)
+            XCTAssertTrue(req2Text.contains("打开 Chrome"))
+            session.interrupt(playCue: false)
+        }
+
+        // 2. Verifier timeout -> Fail-Closed discard & fallback.
+        do {
+            let clock = DecisionFakeClock(start: 7100.0)
+            let recorder = DecisionResponsesRecorder()
+            let (session, state, cleanup) = try makeSessionFixture(
+                envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1"],
+                localModel: FakeLocalDecision(
+                    predict: { _ in .scores(start: 0.1, cancel: 0.0) },
+                    verify: { _, _ in
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                        return .compatible(probability: 0.99)
+                    }
+                ),
+                handoffTimeoutSeconds: 0.05,
+                clock: clock,
+                responsesRecorder: recorder
+            )
+            defer { cleanup() }
+            await session.wireRealtimeEventsForTesting()
+            state.isVoiceActive = true
+            state.phase = .listening
+
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_timeout")
+            clock.advance(ms: 300)
+            session.dispatchEventForTesting(.userTranscript("嗯，打开 teams", isFinal: false), telemetryUtteranceID: "u_timeout")
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_timeout")
+            let sent1 = await waitUntil { await recorder.requestCount() == 1 }
+            XCTAssertTrue(sent1)
+            let rawH1 = await recorder.handle(at: 0)
+            let h1 = try XCTUnwrap(rawH1)
+
+            session.dispatchEventForTesting(.userTranscript("打开 teams", isFinal: true), telemetryUtteranceID: "u_timeout")
+            await session.awaitSpeculativeSemanticVerificationForTesting()
+            let term1 = await waitUntil { await h1.isTerminated }
+            XCTAssertTrue(term1, "Timed-out semantic verifier must fail closed")
+            let sent2 = await waitUntil { await recorder.requestCount() == 2 }
+            XCTAssertTrue(sent2)
+            XCTAssertEqual(session.speculativeMismatchStreak, 1)
+            session.interrupt(playCue: false)
+        }
+
+        // 3. Verifier error (.abstain) -> Fail-Closed discard & fallback.
+        do {
+            let clock = DecisionFakeClock(start: 7200.0)
+            let recorder = DecisionResponsesRecorder()
+            let (session, state, cleanup) = try makeSessionFixture(
+                envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1"],
+                localModel: FakeLocalDecision(
+                    predict: { _ in .scores(start: 0.1, cancel: 0.0) },
+                    verify: { _, _ in .abstain("local_server_unreachable") }
+                ),
+                clock: clock,
+                responsesRecorder: recorder
+            )
+            defer { cleanup() }
+            await session.wireRealtimeEventsForTesting()
+            state.isVoiceActive = true
+            state.phase = .listening
+
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_err")
+            clock.advance(ms: 300)
+            session.dispatchEventForTesting(.userTranscript("嗯，打开 teams", isFinal: false), telemetryUtteranceID: "u_err")
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_err")
+            let sent1 = await waitUntil { await recorder.requestCount() == 1 }
+            XCTAssertTrue(sent1)
+            let rawH1 = await recorder.handle(at: 0)
+            let h1 = try XCTUnwrap(rawH1)
+
+            session.dispatchEventForTesting(.userTranscript("打开 teams", isFinal: true), telemetryUtteranceID: "u_err")
+            await session.awaitSpeculativeSemanticVerificationForTesting()
+            let term1 = await waitUntil { await h1.isTerminated }
+            XCTAssertTrue(term1, "Errored semantic verifier must fail closed")
+            let sent2 = await waitUntil { await recorder.requestCount() == 2 }
+            XCTAssertTrue(sent2)
+            session.interrupt(playCue: false)
+        }
+
+        // 4. Literal dictation payload alteration ("发消息说，呃，明天早点来吧" -> "发消息说明天早点来吧")
+        //    must fail closed deterministically with ZERO Gemma verifier calls!
+        do {
+            let verifyCalls = OSAllocatedUnfairLock(initialState: 0)
+            let clock = DecisionFakeClock(start: 7300.0)
+            let recorder = DecisionResponsesRecorder()
+            let (session, state, cleanup) = try makeSessionFixture(
+                envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1"],
+                localModel: FakeLocalDecision(
+                    predict: { _ in .scores(start: 0.1, cancel: 0.0) },
+                    verify: { _, _ in
+                        verifyCalls.withLock { $0 += 1 }
+                        return .compatible(probability: 0.99)
+                    }
+                ),
+                clock: clock,
+                responsesRecorder: recorder
+            )
+            defer { cleanup() }
+            await session.wireRealtimeEventsForTesting()
+            state.isVoiceActive = true
+            state.phase = .listening
+
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_dict")
+            clock.advance(ms: 300)
+            session.dispatchEventForTesting(
+                .userTranscript("给我发一条消息说，呃，明天早点来吧", isFinal: false),
+                telemetryUtteranceID: "u_dict"
+            )
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_dict")
+            let sent1 = await waitUntil { await recorder.requestCount() == 1 }
+            XCTAssertTrue(sent1)
+            let rawH1 = await recorder.handle(at: 0)
+            let h1 = try XCTUnwrap(rawH1)
+
+            session.dispatchEventForTesting(
+                .userTranscript("给我发一条消息说明天早点来吧", isFinal: true),
+                telemetryUtteranceID: "u_dict"
+            )
+            let term1 = await waitUntil { await h1.isTerminated }
+            XCTAssertTrue(term1, "Altered dictation payload must fail closed immediately")
+            let sent2 = await waitUntil { await recorder.requestCount() == 2 }
+            XCTAssertTrue(sent2)
+            XCTAssertEqual(verifyCalls.withLock { $0 }, 0, "Dictation payload mismatch must be rejected BEFORE calling Gemma")
+            let req2Text = try await recorder.userMessageText(at: 1)
+            XCTAssertTrue(req2Text.contains("给我发一条消息说明天早点来吧"))
+            session.interrupt(playCue: false)
+        }
+
+        // 5. Cloud backend (no local Gemma): keeps strict mismatch with zero semantic rescue.
+        do {
+            let clock = DecisionFakeClock(start: 7400.0)
+            let recorder = DecisionResponsesRecorder()
+            let (session, state, cleanup) = try makeSessionFixture(
+                envExtra: ["SKYDIVE_DECISION_BACKEND": "cloud", "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1"],
+                clock: clock,
+                responsesRecorder: recorder
+            )
+            defer { cleanup() }
+            await session.wireRealtimeEventsForTesting()
+            state.isVoiceActive = true
+            state.phase = .listening
+
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_cloud_strict")
+            clock.advance(ms: 300)
+            session.dispatchEventForTesting(.userTranscript("嗯，打开 teams", isFinal: false), telemetryUtteranceID: "u_cloud_strict")
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_cloud_strict")
+            let sent1 = await waitUntil { await recorder.requestCount() == 1 }
+            XCTAssertTrue(sent1)
+            let rawH1 = await recorder.handle(at: 0)
+            let h1 = try XCTUnwrap(rawH1)
+
+            session.dispatchEventForTesting(.userTranscript("打开 teams", isFinal: true), telemetryUtteranceID: "u_cloud_strict")
+            let term1 = await waitUntil { await h1.isTerminated }
+            XCTAssertTrue(term1, "Cloud mode without local Gemma must keep strict match")
+            let sent2 = await waitUntil { await recorder.requestCount() == 2 }
+            XCTAssertTrue(sent2)
+            XCTAssertEqual(session.speculativeMismatchStreak, 1)
+            session.interrupt(playCue: false)
+        }
+    }
+
+    @MainActor
+    func testStaleSpeculativeSemanticVerificationCancelledOnSpeechStartedMuteAndReset() async throws {
+        // 1. New `speechStarted` arrives mid-await -> cancels stale speculative verification, discards u001
+        //    speculative stream (zero stale promotion), AND preserves u001 in continuous chain for u002!
+        do {
+            let verifyEntered = OSAllocatedUnfairLock(initialState: false)
+            let releaseVerify = AsyncStream<Void>.makeStream()
+            defer { releaseVerify.continuation.finish() }
+            let clock = DecisionFakeClock(start: 8000.0)
+            let recorder = DecisionResponsesRecorder()
+            let (session, state, cleanup) = try makeSessionFixture(
+                envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1"],
+                localModel: FakeLocalDecision(
+                    predict: { _ in .scores(start: 0.1, cancel: 0.0) },
+                    verify: { _, _ in
+                        verifyEntered.withLock { $0 = true }
+                        for await _ in releaseVerify.stream { break }
+                        return .compatible(probability: 0.97)
+                    }
+                ),
+                handoffTimeoutSeconds: 2.0,
+                clock: clock,
+                responsesRecorder: recorder
+            )
+            defer { cleanup() }
+            await session.wireRealtimeEventsForTesting()
+            state.isVoiceActive = true
+            state.phase = .listening
+
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_stale_1")
+            let chain1 = try XCTUnwrap(session.speechChainTracker.activeChain?.chainID)
+            clock.advance(ms: 300)
+            session.dispatchEventForTesting(.userTranscript("嗯，打开 teams", isFinal: false), telemetryUtteranceID: "u_stale_1")
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_stale_1")
+            let sent1 = await waitUntil { await recorder.requestCount() == 1 }
+            XCTAssertTrue(sent1)
+            let rawH1 = await recorder.handle(at: 0)
+            let h1 = try XCTUnwrap(rawH1)
+
+            session.dispatchEventForTesting(.userTranscript("打开 teams", isFinal: true), telemetryUtteranceID: "u_stale_1")
+            let entered = await waitUntil { verifyEntered.withLock { $0 } }
+            XCTAssertTrue(entered)
+
+            // Breath pause ends: u_stale_2 starts mid-await!
+            clock.advance(ms: 80)
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_stale_2")
+            let term1 = await waitUntil { await h1.isTerminated }
+            XCTAssertTrue(term1, "New speechStarted must discard pending speculative handle")
+            XCTAssertEqual(session.speechChainTracker.activeChain?.chainID, chain1, "u_stale_2 must inherit same continuous chain")
+            XCTAssertEqual(session.unactedVoiceBuffer.entries.map(\.text), ["打开 teams"], "u_stale_1 Final must be preserved across breath boundary")
+
+            // Late verifier completion MUST NOT promote or start a stale fallback turn!
+            releaseVerify.continuation.finish()
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            let reqCount = await recorder.requestCount()
+            XCTAssertEqual(reqCount, 1, "Cancelled semantic verification must NEVER dispatch stale fallback or promotion")
+            XCTAssertEqual(state.phase, .listening)
+            XCTAssertEqual(session.speculativeMismatchStreak, 0)
+            session.interrupt(playCue: false)
+        }
+
+        // 2. Mute arrives mid-await -> cancels stale speculative verification with zero promotion or fallback.
+        do {
+            let verifyEntered = OSAllocatedUnfairLock(initialState: false)
+            let releaseVerify = AsyncStream<Void>.makeStream()
+            defer { releaseVerify.continuation.finish() }
+            let clock = DecisionFakeClock(start: 8200.0)
+            let recorder = DecisionResponsesRecorder()
+            let (session, state, cleanup) = try makeSessionFixture(
+                envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1"],
+                localModel: FakeLocalDecision(
+                    predict: { _ in .scores(start: 0.1, cancel: 0.0) },
+                    verify: { _, _ in
+                        verifyEntered.withLock { $0 = true }
+                        for await _ in releaseVerify.stream { break }
+                        return .compatible(probability: 0.97)
+                    }
+                ),
+                handoffTimeoutSeconds: 2.0,
+                clock: clock,
+                responsesRecorder: recorder
+            )
+            defer { cleanup() }
+            await session.wireRealtimeEventsForTesting()
+            state.isVoiceActive = true
+            state.phase = .listening
+
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_mute_1")
+            clock.advance(ms: 300)
+            session.dispatchEventForTesting(.userTranscript("嗯，打开 teams", isFinal: false), telemetryUtteranceID: "u_mute_1")
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_mute_1")
+            let sent1 = await waitUntil { await recorder.requestCount() == 1 }
+            XCTAssertTrue(sent1)
+            let rawH1 = await recorder.handle(at: 0)
+            let h1 = try XCTUnwrap(rawH1)
+
+            session.dispatchEventForTesting(.userTranscript("打开 teams", isFinal: true), telemetryUtteranceID: "u_mute_1")
+            let entered = await waitUntil { verifyEntered.withLock { $0 } }
+            XCTAssertTrue(entered)
+
+            session.toggleMute()
+            let term1 = await waitUntil { await h1.isTerminated }
+            XCTAssertTrue(term1, "Mute mid-await must discard speculative stream")
+            releaseVerify.continuation.finish()
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            let reqCount = await recorder.requestCount()
+            XCTAssertEqual(reqCount, 1, "Muted session must NEVER promote or dispatch fallback")
+            XCTAssertEqual(state.phase, .muted)
+        }
+
+        // 3. `resetForNextEvalCase()` arrives mid-await -> cancels stale verification with zero promotion or fallback.
+        do {
+            let verifyEntered = OSAllocatedUnfairLock(initialState: false)
+            let releaseVerify = AsyncStream<Void>.makeStream()
+            defer { releaseVerify.continuation.finish() }
+            let clock = DecisionFakeClock(start: 8400.0)
+            let recorder = DecisionResponsesRecorder()
+            let (session, state, cleanup) = try makeSessionFixture(
+                envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1"],
+                localModel: FakeLocalDecision(
+                    predict: { _ in .scores(start: 0.1, cancel: 0.0) },
+                    verify: { _, _ in
+                        verifyEntered.withLock { $0 = true }
+                        for await _ in releaseVerify.stream { break }
+                        return .compatible(probability: 0.97)
+                    }
+                ),
+                handoffTimeoutSeconds: 2.0,
+                clock: clock,
+                responsesRecorder: recorder
+            )
+            defer { cleanup() }
+            await session.wireRealtimeEventsForTesting()
+            state.isVoiceActive = true
+            state.phase = .listening
+
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_reset_1")
+            clock.advance(ms: 300)
+            session.dispatchEventForTesting(.userTranscript("嗯，打开 teams", isFinal: false), telemetryUtteranceID: "u_reset_1")
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_reset_1")
+            let sent1 = await waitUntil { await recorder.requestCount() == 1 }
+            XCTAssertTrue(sent1)
+            let rawH1 = await recorder.handle(at: 0)
+            let h1 = try XCTUnwrap(rawH1)
+
+            session.dispatchEventForTesting(.userTranscript("打开 teams", isFinal: true), telemetryUtteranceID: "u_reset_1")
+            let entered = await waitUntil { verifyEntered.withLock { $0 } }
+            XCTAssertTrue(entered)
+
+            await session.resetForNextEvalCase()
+            let term1 = await waitUntil { await h1.isTerminated }
+            XCTAssertTrue(term1, "Reset mid-await must discard speculative stream")
+            releaseVerify.continuation.finish()
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            let reqCount = await recorder.requestCount()
+            XCTAssertEqual(reqCount, 1, "Reset session must NEVER promote or dispatch fallback")
+            XCTAssertFalse(session.hasPendingSpeculativeTurnForTesting)
+        }
     }
 }

@@ -655,7 +655,7 @@ final class AdaptiveWaitAndSpeechCoalesceTests: XCTestCase {
             XCTAssertLessThan(elapsedMs, 400.0, "Rapid keyboard gameplay continuation must never stall on speech hold")
         }
 
-        // --- Subcase C: Incomplete steering fragment held in STEER_COALESCE merges into ONE Round 2 ---
+        // --- Subcase C: Compound brake+steer during continuation hold revokes old commit & steers Round 2 ---
         do {
             let transport = SharedMockRealtimeTransport()
             let activeApp = SharedLockedBox<AppIdentity>(
@@ -667,7 +667,6 @@ final class AdaptiveWaitAndSpeechCoalesceTests: XCTestCase {
                 state: state,
                 config: EnvConfig(values: [
                     "SKYDIVE_POINTER_MARKER": "0",
-                    "SKYDIVE_JEV_MODE": "active",
                 ]),
                 realtime: transport,
                 telemetry: TelemetryLogger(enabledOverride: false),
@@ -695,28 +694,16 @@ final class AdaptiveWaitAndSpeechCoalesceTests: XCTestCase {
             let scHolding = await waitUntil { session.isHoldingContinuationForActiveSpeechForTesting }
             XCTAssertTrue(scHolding)
 
-            // Incomplete fragment gets buffered in STEER_COALESCE; hold must NOT fire an unsteered Round 2.
+            // Compound brake + replacement instruction routes directly into ONE steering Round 2.
             session.dispatchEventForTesting(
-                .userTranscript("send a message to...", isFinal: true, utteranceMetrics: nearFieldMetrics()),
+                .userTranscript("别发，改成发消息给我自己明天早点来。", isFinal: true, utteranceMetrics: nearFieldMetrics()),
                 telemetryUtteranceID: "u_sc_frag1"
-            )
-            XCTAssertTrue(session.isSteerCoalesceTimerArmedForTesting)
-            try? await Task.sleep(nanoseconds: 50_000_000)
-            let countMidCoalesce = await transport.userTexts.count
-            XCTAssertEqual(countMidCoalesce, 1, "Hold must keep waiting while STEER_COALESCE buffers incomplete fragment")
-
-            // Completing clause arrives -> flushes merged text into ONE single steering Round 2.
-            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_sc_frag2")
-            session.dispatchEventForTesting(
-                .userTranscript("myself, leave early.", isFinal: true, utteranceMetrics: nearFieldMetrics()),
-                telemetryUtteranceID: "u_sc_frag2"
             )
             let sc2Sent = await waitUntil { await transport.userTexts.count == 2 }
             XCTAssertTrue(sc2Sent)
             let requests = await transport.userTexts
             XCTAssertEqual(requests.count, 2)
-            XCTAssertTrue(requests[1].text.contains("send a message to"), requests[1].text)
-            XCTAssertTrue(requests[1].text.contains("myself, leave early."), requests[1].text)
+            XCTAssertTrue(requests[1].text.contains("改成发消息给我自己明天早点来"), requests[1].text)
         }
 
         // --- Subcase D (Negative control): Active `hold left` (drag in progress) skips continuation speech hold ---

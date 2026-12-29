@@ -514,16 +514,13 @@ public protocol VoiceAddresseeClassifier: Sendable {
 /// 3. Non-owner / ignored speech enters ONLY the 15s volatile RAM-only `RecentAmbientBuffer`
 ///    and is NEVER executed or saved to `VFSMemoryStore`.
 public final class VoiceAdmissionPolicy: @unchecked Sendable {
-    public let catalog: LocalInstalledAppCatalog
     public let ambientTTLSeconds: TimeInterval
     private let addresseeClassifier: (any VoiceAddresseeClassifier)?
 
     public init(
-        catalog: LocalInstalledAppCatalog = .live,
         ambientTTLSeconds: TimeInterval = RecentAmbientBuffer.defaultTTLSeconds,
         addresseeClassifier: (any VoiceAddresseeClassifier)? = nil
     ) {
-        self.catalog = catalog
         self.ambientTTLSeconds = (ambientTTLSeconds.isFinite && ambientTTLSeconds > 0)
             ? ambientTTLSeconds
             : RecentAmbientBuffer.defaultTTLSeconds
@@ -579,7 +576,7 @@ public final class VoiceAdmissionPolicy: @unchecked Sendable {
         let speakerTag = match?.speakerLabel.displayTag ?? "unknown"
         let proximity = match?.proximity.proximity ?? .unknown
         let hasWakeWord = Self.containsWakeWord(trimmed)
-        let hasDesktopDirective = Self.hasDesktopCommandIntent(trimmed, catalog: catalog)
+        let hasDesktopDirective = Self.hasDesktopCommandIntent(trimmed)
 
         // Mode: Meeting Assist (requires explicit wake word OR high-confidence explicit Owner desktop directive).
         if mode == .meetingAssist {
@@ -786,7 +783,7 @@ public final class VoiceAdmissionPolicy: @unchecked Sendable {
         if ActiveTurnBargeInGuard.isStandaloneBrake(segments) {
             return true
         }
-        return JevClauseDispatcher.classifyBrakeIntent(trimmed) != .none
+        return VoiceBrakeClassifier.classifyBrakeIntent(trimmed) != .none
     }
 
     /// Returns `true` when `transcript` explicitly addresses Skydive via wake word.
@@ -814,34 +811,14 @@ public final class VoiceAdmissionPolicy: @unchecked Sendable {
     }
 
     /// Returns `true` when `transcript` carries a clear desktop / screen / app command intent.
-    /// Integrates `JevClauseDispatcher` open/clause helpers so known app directives never false-suppress.
-    public static func hasDesktopCommandIntent(
-        _ transcript: String,
-        catalog: LocalInstalledAppCatalog = .live
-    ) -> Bool {
+    public static func hasDesktopCommandIntent(_ transcript: String) -> Bool {
         let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         let lower = trimmed.lowercased()
 
-        // 1. Explicit open-app directive targeting a verified installed macOS app in Jev's catalog.
-        let cnOpenPrefixes = ["打开", "启动", "切到", "切换到", "开启"]
-        for prefix in cnOpenPrefixes where trimmed.hasPrefix(prefix) {
-            let after = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if catalog.matchLeadingApp(in: after) != nil {
-                return true
-            }
-        }
-        let enOpenPrefixes = ["open ", "launch ", "switch to ", "start ", "focus "]
-        for prefix in enOpenPrefixes where lower.hasPrefix(prefix) {
-            let after = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if catalog.matchLeadingApp(in: after) != nil {
-                return true
-            }
-        }
-
-        // 2. Bilingual desktop action verbs & UI/editing manipulation keywords.
+        // 1. Bilingual desktop action verbs & UI/editing manipulation keywords.
         let cnDesktopMarkers = [
-            "打开", "启动", "切到", "切换", "关掉", "关闭", "退出", "最小化", "最大化",
+            "打开", "开启", "启动", "切到", "切换", "关掉", "关闭", "退出", "最小化", "最大化",
             "点击", "点一下", "点这个", "点那个", "双击", "右键", "拖到", "拖动",
             "发消息", "发个消息", "发邮件", "发送", "回复", "输入", "打字", "写一下", "填一下",
             "搜索", "搜一下", "查一下", "查下", "查询", "查找", "看看", "看一下", "看下", "查看", "读一下", "总结", "翻译",
