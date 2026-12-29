@@ -834,6 +834,9 @@ public final class DesktopSession {
     internal var isSteerCoalesceTimerArmedForTesting: Bool { steerCoalesceTimerTask != nil }
     internal var hasActiveEarlyPlannerTurnForTesting: Bool { activeEarlyPlannerTurn != nil }
     internal var isEarlyPlannerTurnRunningForTesting: Bool { activeEarlyPlannerTurn?.isRunning == true }
+    internal var isEarlyHandoffVerificationBlockingForTesting: Bool {
+        executionPermit.hasBlocker(.earlyHandoffVerification)
+    }
     internal func awaitCloudDecisionEvaluationForTesting() async {
         await cloudDecisionEvalTask?.value
         drainEnqueuedCloudDecisionResults()
@@ -4764,6 +4767,7 @@ public final class DesktopSession {
         earlyHandoffVerifyGeneration &+= 1
         earlyHandoffVerifyTask?.cancel()
         earlyHandoffVerifyTask = nil
+        executionPermit.removeBlocker(.earlyHandoffVerification)
     }
 
     private func resetEarlyPlanner() {
@@ -5895,6 +5899,11 @@ public final class DesktopSession {
                 if case .contradictionOrCancel(let reason, _) = classification { return reason }
                 return nil
             }()
+            // Pause interactive external OS actions on the running early turn until semantic
+            // compatibility is confirmed or the contradicted turn is revoked (bounded <= 350 ms).
+            if hasActiveTurn && turnEpoch == early.turnEpoch {
+                executionPermit.addBlocker(.earlyHandoffVerification)
+            }
             earlyHandoffVerifyTask = Task { @MainActor [weak self] in
                 let semantic = await sidecar.verifyEarlyHandoffCompatibility(
                     dispatchedPartial: early.dispatchedPartialText,
@@ -5905,7 +5914,11 @@ public final class DesktopSession {
                     return
                 }
                 self.earlyHandoffVerifyTask = nil
-                guard !self.state.isMuted, self.turnEpoch == early.turnEpoch else {
+                guard !self.state.isMuted,
+                      self.turnEpoch == early.turnEpoch,
+                      self.activeEarlyPlannerTurn?.speechChainID == chainID,
+                      self.activeEarlyPlannerTurn?.turnEpoch == early.turnEpoch else {
+                    self.executionPermit.removeBlocker(.earlyHandoffVerification)
                     if self.activeEarlyPlannerTurn?.speechChainID == chainID {
                         self.activeEarlyPlannerTurn = nil
                     }
@@ -6015,6 +6028,7 @@ public final class DesktopSession {
                 if earlyIsRunning || hasActiveTurn {
                     brakeVoice(uid: utteranceID, partial: false)
                 } else {
+                    executionPermit.removeBlocker(.earlyHandoffVerification)
                     state.transcriptFeedback.clear()
                     state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
                     state.statusText = state.isVoiceActive
@@ -6022,6 +6036,9 @@ public final class DesktopSession {
                         : "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
                 }
             } else {
+                // Revoke before releasing so any command parked on `.earlyHandoffVerification`
+                // aborts without executing the contradicted early step.
+                executionPermit.revoke()
                 if earlyIsRunning || hasActiveTurn {
                     scheduleTransportCancellation()
                 }
@@ -6043,6 +6060,7 @@ public final class DesktopSession {
                 // Branch 1: Early turn already completed cleanly -> continue directly on its committed
                 // `previous_response_id` with full Final + fresh screenshot + Tier-2 continuation notice.
                 activeEarlyPlannerTurn = nil
+                executionPermit.removeBlocker(.earlyHandoffVerification)
                 pendingEarlyPartialHeaderNotice = Self.earlyTurnCompletedContinuationHeader(
                     earlierPartial: early.dispatchedPartialText
                 )
@@ -6066,8 +6084,8 @@ public final class DesktopSession {
                 )
             } else {
                 // Branch 2: Early turn still running / awaiting TTFT and Final is additive ->
-                // NEVER cancel the good in-progress first step; queue continuation to fire seamlessly
-                // at the next `sendContinuationTurn` or upon `completeActiveTurn`.
+                // NEVER cancel the good in-progress first step; queue continuation BEFORE releasing
+                // `.earlyHandoffVerification` so a parked runner immediately sees the queued tail.
                 activeEarlyPlannerTurn = nil
                 pendingVoiceAdmissionContext = nil
                 pendingAdditiveContinuation = AdditiveContinuation(
@@ -6075,6 +6093,7 @@ public final class DesktopSession {
                     dispatchedPartial: early.dispatchedPartialText, finalText: fullChainFinal,
                     utteranceID: utteranceID, utteranceIDs: chainUtteranceIDs, prompt: fullChainFinal
                 )
+                executionPermit.removeBlocker(.earlyHandoffVerification)
                 var handoffFields: [String: Any] = [
                     "chain_id": chainID,
                     "branch": "branch2_queued_continuation",
@@ -7914,6 +7933,7 @@ public final class DesktopSession {
                 executionPermit = ExecutionPermit()
             }
             if !inheritedChain {
+                cancelEarlyHandoffVerification()
                 activeEarlyPlannerTurn = nil
                 pendingEarlyPartialHeaderNotice = nil
                 jevDispatcher.resetUtterance(chain.chainID)
@@ -10227,6 +10247,10 @@ public final class DesktopSession {
             if let runner = self.commandRunnerTask {
                 await runner.value
             }
+            if let verify = self.earlyHandoffVerifyTask,
+               self.activeEarlyPlannerTurn?.turnEpoch == epoch {
+                await verify.value
+            }
             if !self.pendingVFSPatchTasks.isEmpty {
                 let patchTasks = Array(self.pendingVFSPatchTasks.values)
                 for task in patchTasks {
@@ -10872,6 +10896,10 @@ public final class DesktopSession {
     private func completeActiveTurn(epoch: UInt64, statusOverride: String? = nil) async {
         if hasActiveTurn && eligibleAdditiveContinuation(epoch: epoch) == nil {
             await realtime.compactAfterCompletedTurn()
+            guard !Task.isCancelled, epoch == turnEpoch else { return }
+        }
+        if let verify = earlyHandoffVerifyTask, activeEarlyPlannerTurn?.turnEpoch == epoch {
+            await verify.value
             guard !Task.isCancelled, epoch == turnEpoch else { return }
         }
         // A stop/prose-only response completes the prefix, not the full request. Continue

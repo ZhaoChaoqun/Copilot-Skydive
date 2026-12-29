@@ -4479,7 +4479,10 @@ final class CloudDecisionSidecarTests: XCTestCase {
         await h4.finish()
         _ = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
 
-        // Part C: Early turn finishes DURING the async semantic verification window -> smoothly takes Branch 1!
+        // Part C: Early turn streams `stop` + `response.completed` DURING the async semantic verification window ->
+        // 1) `.earlyHandoffVerification` blocks interactive external actions while awaiting,
+        // 2) `finalizeResponseTask` waits for verification instead of prematurely completing to `.listening`,
+        // 3) once `.compatible` arrives, Branch 2 hands off in-epoch via `branch2_post_completion_continue` with ZERO duplicate dispatch!
         let verifyEntered = OSAllocatedUnfairLock(initialState: false)
         let releaseVerify = AsyncStream<Void>.makeStream()
         defer { releaseVerify.continuation.finish() }
@@ -4520,31 +4523,79 @@ final class CloudDecisionSidecarTests: XCTestCase {
         sessionC.dispatchEventForTesting(.userTranscript("打开 teams ，然后给我自己发消息", isFinal: true), telemetryUtteranceID: "u_sem_race")
         let entered = await waitUntil { verifyEntered.withLock { $0 } }
         XCTAssertTrue(entered)
+        XCTAssertTrue(
+            sessionC.isEarlyHandoffVerificationBlockingForTesting,
+            "Running early turn must pause interactive external actions while semantic verification is in flight"
+        )
 
-        // Complete the early turn while semantic verification is still awaiting!
+        // Stream response completion while semantic verification is still suspended -> must NOT prematurely finish!
         await hC1.yieldSSE(sseCompletedPayload(responseID: "resp_sem_race_1", deltas: ["stop\n"]))
         await hC1.finish()
-        let earlyFinished = await waitUntil { !sessionC.isEarlyPlannerTurnRunningForTesting && stateC.phase == .listening }
-        XCTAssertTrue(earlyFinished)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(
+            sessionC.isEarlyPlannerTurnRunningForTesting,
+            "finalizeResponseTask must await semantic verification instead of prematurely completing the early turn"
+        )
+        XCTAssertNotEqual(stateC.phase, .listening, "Active early turn must not prematurely transition to .listening while verifying")
 
-        // Release verifier -> must automatically take Branch 1 on committed previous_response_id!
+        // Release verifier -> queues Branch 2 and immediately triggers single in-epoch continuation on previous_response_id!
         releaseVerify.continuation.finish()
         await sessionC.awaitEarlyHandoffVerificationForTesting()
+        XCTAssertFalse(sessionC.isEarlyHandoffVerificationBlockingForTesting)
         let reqC2Sent = await waitUntil { await recorderC.requestCount() == 2 }
         XCTAssertTrue(reqC2Sent)
         let reqC2Obj = try await recorderC.decodedBody(at: 1)
         XCTAssertEqual(reqC2Obj["previous_response_id"] as? String, "resp_sem_race_1")
         sessionC.telemetry.flush()
-        let handoffC = try XCTUnwrap(readTelemetryRecords(at: telemetryURLC).first {
+        let handoffsC = try readTelemetryRecords(at: telemetryURLC).filter {
             ($0["name"] as? String) == "voice.early_turn_final_handoff"
-        })
-        XCTAssertEqual(handoffC["branch"] as? String, "branch1_completed_continue")
-        XCTAssertEqual(handoffC["semantic_verifier_used"] as? Bool, true)
-        XCTAssertEqual(handoffC["semantic_outcome"] as? String, "compatible")
+        }
+        let queuedHandoffC = try XCTUnwrap(handoffsC.first { ($0["branch"] as? String) == "branch2_queued_continuation" })
+        XCTAssertEqual(queuedHandoffC["semantic_verifier_used"] as? Bool, true)
+        XCTAssertEqual(queuedHandoffC["semantic_outcome"] as? String, "compatible")
+        XCTAssertTrue(
+            handoffsC.contains { ($0["branch"] as? String) == "branch2_post_completion_continue" },
+            "Awaited finalizeResponseTask must hand off seamlessly via branch2_post_completion_continue"
+        )
         let rawHC2 = await recorderC.handle(at: 1)
         let hC2 = try XCTUnwrap(rawHC2)
         await hC2.yieldSSE(sseCompletedPayload(responseID: "resp_sem_race_2", deltas: ["stop\n"]))
         await hC2.finish()
+        _ = await waitUntil { stateC.phase == .listening && !sessionC.isCommandRunnerActive }
+
+        // Part D: Early turn already completed BEFORE lexical-rewrite Final arrives -> takes Branch 1 cleanly!
+        clockC.advance(ms: 2000)
+        sessionC.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_sem_b1")
+        clockC.advance(ms: 1300)
+        sessionC.dispatchEventForTesting(.userTranscript("嗯，打开日历，然后", isFinal: false), telemetryUtteranceID: "u_sem_b1")
+        let reqC3Sent = await waitUntil { await recorderC.requestCount() == 3 }
+        XCTAssertTrue(reqC3Sent)
+        let rawHC3 = await recorderC.handle(at: 2)
+        let hC3 = try XCTUnwrap(rawHC3)
+        await hC3.yieldSSE(sseCompletedPayload(responseID: "resp_sem_b1_1", deltas: ["stop\n"]))
+        await hC3.finish()
+        let b1EarlyDone = await waitUntil { !sessionC.isEarlyPlannerTurnRunningForTesting && sessionC.hasActiveEarlyPlannerTurnForTesting }
+        XCTAssertTrue(b1EarlyDone)
+
+        clockC.advance(ms: 200)
+        sessionC.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_sem_b1")
+        sessionC.dispatchEventForTesting(.userTranscript("打开日历，然后查明天会议", isFinal: true), telemetryUtteranceID: "u_sem_b1")
+        await sessionC.awaitEarlyHandoffVerificationForTesting()
+        let reqC4Sent = await waitUntil { await recorderC.requestCount() == 4 }
+        XCTAssertTrue(reqC4Sent)
+        let reqC4Obj = try await recorderC.decodedBody(at: 3)
+        XCTAssertEqual(reqC4Obj["previous_response_id"] as? String, "resp_sem_b1_1")
+        sessionC.telemetry.flush()
+        let b1Handoff = try XCTUnwrap(readTelemetryRecords(at: telemetryURLC).last {
+            ($0["name"] as? String) == "voice.early_turn_final_handoff"
+        })
+        XCTAssertEqual(b1Handoff["branch"] as? String, "branch1_completed_continue")
+        XCTAssertEqual(b1Handoff["semantic_verifier_used"] as? Bool, true)
+        XCTAssertEqual(b1Handoff["semantic_outcome"] as? String, "compatible")
+        let rawHC4 = await recorderC.handle(at: 3)
+        let hC4 = try XCTUnwrap(rawHC4)
+        await hC4.yieldSSE(sseCompletedPayload(responseID: "resp_sem_b1_2", deltas: ["stop\n"]))
+        await hC4.finish()
     }
 
     @MainActor
@@ -4792,5 +4843,169 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let countAfterInterrupt = await recorderD.requestCount()
         XCTAssertEqual(countAfterInterrupt, countBeforeInterruptTest + 1, "Interrupted semantic verification must never fire a stale continuation or replan")
         XCTAssertFalse(sessionD.hasActiveEarlyPlannerTurnForTesting)
+        XCTAssertFalse(sessionD.isEarlyHandoffVerificationBlockingForTesting)
+
+        // Part E: Explicit target-swap override ("打开 Teams" -> "别开 Teams，打开 Chrome") NEVER invokes
+        // semantic rescue even when mock verifier returns p=1.0!
+        let verifyCallsBeforeSwap = verifyCalls.withLock { $0 }
+        let countBeforeSwap = await recorderD.requestCount()
+        clockD.advance(ms: 2000)
+        sessionD.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_neg_swap")
+        clockD.advance(ms: 1300)
+        sessionD.dispatchEventForTesting(.userTranscript("打开 Teams", isFinal: false), telemetryUtteranceID: "u_neg_swap")
+        let reqSwap1 = await waitUntil { await recorderD.requestCount() == countBeforeSwap + 1 }
+        XCTAssertTrue(reqSwap1)
+        let rawHSwap1 = await recorderD.handle(at: countBeforeSwap)
+        let hSwap1 = try XCTUnwrap(rawHSwap1)
+
+        clockD.advance(ms: 300)
+        sessionD.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_neg_swap")
+        sessionD.dispatchEventForTesting(.userTranscript("别开 Teams，打开 Chrome", isFinal: true), telemetryUtteranceID: "u_neg_swap")
+        let hSwap1Cancelled = await waitUntil { await hSwap1.isTerminated }
+        XCTAssertTrue(hSwap1Cancelled, "Explicit target-swap override must cancel in-flight early turn immediately")
+        XCTAssertEqual(
+            verifyCalls.withLock { $0 },
+            verifyCallsBeforeSwap,
+            "Explicit override target swap ('别开 Teams，打开 Chrome') must NEVER invoke semantic verifier"
+        )
+        if let hSwap2 = await recorderD.handle(at: countBeforeSwap + 1) {
+            await hSwap2.yieldSSE(sseCompletedPayload(responseID: "resp_neg_swap_2", deltas: ["stop\n"]))
+            await hSwap2.finish()
+            _ = await waitUntil { stateD.phase == .listening && !sessionD.isCommandRunnerActive }
+        }
+
+        // Part F: New non-inherited `.speechStarted` arriving while semantic verification is awaiting
+        // (after early turn already finished) cancels & discards the stale verification so it can NEVER
+        // replay onto the newer voice chain!
+        let newChainVerifyEntered = OSAllocatedUnfairLock(initialState: false)
+        let releaseNewChainVerify = AsyncStream<Void>.makeStream()
+        defer { releaseNewChainVerify.continuation.finish() }
+        let clockF = DecisionFakeClock(start: 6000.0)
+        let recorderF = DecisionResponsesRecorder()
+        let telemetryURLF = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: telemetryURLF) }
+        let (sessionF, stateF, cleanupF) = try makeSessionFixture(
+            envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_JEV_PREP_ENABLED": "0"],
+            localModel: FakeLocalDecision(
+                predict: { _ in .scores(start: 0.95, cancel: 0.01) },
+                verify: { _, _ in
+                    newChainVerifyEntered.withLock { $0 = true }
+                    for await _ in releaseNewChainVerify.stream { break }
+                    return .compatible(probability: 1.0)
+                }
+            ),
+            handoffTimeoutSeconds: 2.0,
+            clock: clockF,
+            telemetryURL: telemetryURLF,
+            responsesRecorder: recorderF
+        )
+        defer { cleanupF() }
+        await sessionF.wireRealtimeEventsForTesting()
+        stateF.isVoiceActive = true
+        stateF.phase = .listening
+
+        sessionF.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_old_chain")
+        clockF.advance(ms: 1300)
+        sessionF.dispatchEventForTesting(.userTranscript("嗯，打开日历", isFinal: false), telemetryUtteranceID: "u_old_chain")
+        let reqF1 = await waitUntil { await recorderF.requestCount() == 1 }
+        XCTAssertTrue(reqF1)
+        let rawHF1 = await recorderF.handle(at: 0)
+        let hF1 = try XCTUnwrap(rawHF1)
+        await hF1.yieldSSE(sseCompletedPayload(responseID: "resp_old_chain_1", deltas: ["stop\n"]))
+        await hF1.finish()
+        let f1Done = await waitUntil { !sessionF.isEarlyPlannerTurnRunningForTesting && stateF.phase == .listening }
+        XCTAssertTrue(f1Done)
+
+        // Old chain Final enters semantic verification while idle -> suspends.
+        clockF.advance(ms: 200)
+        sessionF.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_old_chain")
+        sessionF.dispatchEventForTesting(.userTranscript("打开日历查一下明天", isFinal: true), telemetryUtteranceID: "u_old_chain")
+        let fEntered = await waitUntil { newChainVerifyEntered.withLock { $0 } }
+        XCTAssertTrue(fEntered)
+
+        // User starts a brand-new non-inherited voice chain (> 1200ms gap, no unacted prior) BEFORE old verify resolves!
+        clockF.advance(ms: 2000)
+        sessionF.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_new_chain")
+        XCTAssertFalse(sessionF.hasActiveEarlyPlannerTurnForTesting)
+
+        // Release old verify with p=1.0 -> MUST be discarded and NEVER dispatch onto the new chain!
+        releaseNewChainVerify.continuation.finish()
+        await sessionF.awaitEarlyHandoffVerificationForTesting()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let countAfterNewChain = await recorderF.requestCount()
+        XCTAssertEqual(countAfterNewChain, 1, "Stale semantic verification from ended chain must NEVER dispatch after a new non-inherited speechStarted")
+        sessionF.telemetry.flush()
+        let staleHandoffs = try readTelemetryRecords(at: telemetryURLF).filter {
+            ($0["name"] as? String) == "voice.early_turn_final_handoff"
+        }
+        XCTAssertTrue(staleHandoffs.isEmpty, "Cancelled stale verification must not emit a handoff event")
+
+        // Part G: Mid-verify response completion when verifier returns `.incompatible` ->
+        // finalizeResponseTask waits for verification, Branch 3 revokes executionPermit & replans cleanly
+        // with ZERO out-of-order completion race!
+        let incompatEntered = OSAllocatedUnfairLock(initialState: false)
+        let releaseIncompat = AsyncStream<Void>.makeStream()
+        defer { releaseIncompat.continuation.finish() }
+        let clockG = DecisionFakeClock(start: 7000.0)
+        let recorderG = DecisionResponsesRecorder()
+        let telemetryURLG = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: telemetryURLG) }
+        let (sessionG, stateG, cleanupG) = try makeSessionFixture(
+            envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_JEV_PREP_ENABLED": "0"],
+            localModel: FakeLocalDecision(
+                predict: { _ in .scores(start: 0.95, cancel: 0.01) },
+                verify: { _, _ in
+                    incompatEntered.withLock { $0 = true }
+                    for await _ in releaseIncompat.stream { break }
+                    return .incompatible(probability: 0.01)
+                }
+            ),
+            handoffTimeoutSeconds: 2.0,
+            clock: clockG,
+            telemetryURL: telemetryURLG,
+            responsesRecorder: recorderG
+        )
+        defer { cleanupG() }
+        await sessionG.wireRealtimeEventsForTesting()
+        stateG.isVoiceActive = true
+        stateG.phase = .listening
+
+        sessionG.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_incompat_race")
+        clockG.advance(ms: 1300)
+        sessionG.dispatchEventForTesting(.userTranscript("打开 Teams", isFinal: false), telemetryUtteranceID: "u_incompat_race")
+        let reqG1 = await waitUntil { await recorderG.requestCount() == 1 }
+        XCTAssertTrue(reqG1)
+        let rawHG1 = await recorderG.handle(at: 0)
+        let hG1 = try XCTUnwrap(rawHG1)
+
+        clockG.advance(ms: 300)
+        sessionG.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_incompat_race")
+        sessionG.dispatchEventForTesting(.userTranscript("打开 Chrome", isFinal: true), telemetryUtteranceID: "u_incompat_race")
+        let gEntered = await waitUntil { incompatEntered.withLock { $0 } }
+        XCTAssertTrue(gEntered)
+        XCTAssertTrue(sessionG.isEarlyHandoffVerificationBlockingForTesting)
+
+        // Early turn finishes streaming while incompatible verification is pending -> must stay parked, not complete!
+        await hG1.yieldSSE(sseCompletedPayload(responseID: "resp_incompat_race_1", deltas: ["stop\n"]))
+        await hG1.finish()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(sessionG.isEarlyPlannerTurnRunningForTesting)
+        XCTAssertNotEqual(stateG.phase, .listening)
+
+        // Release incompatible verdict -> Branch 3 replans "打开 Chrome" cleanly without out-of-order completeActiveTurn!
+        releaseIncompat.continuation.finish()
+        await sessionG.awaitEarlyHandoffVerificationForTesting()
+        let reqG2 = await waitUntil { await recorderG.requestCount() == 2 }
+        XCTAssertTrue(reqG2)
+        let reqG2Text = try await recorderG.userMessageText(at: 1)
+        XCTAssertTrue(reqG2Text.contains("打开 Chrome"))
+        XCTAssertFalse(reqG2Text.contains("[User finished speaking; earlier partial"))
+        XCTAssertEqual(stateG.phase, .thinking, "Old epoch finalizeResponseTask must not overwrite Branch 3 replan phase")
+        let rawHG2 = await recorderG.handle(at: 1)
+        let hG2 = try XCTUnwrap(rawHG2)
+        await hG2.yieldSSE(sseCompletedPayload(responseID: "resp_incompat_race_2", deltas: ["stop\n"]))
+        await hG2.finish()
+        let gDone = await waitUntil { stateG.phase == .listening && !sessionG.isCommandRunnerActive }
+        XCTAssertTrue(gDone)
     }
 }
