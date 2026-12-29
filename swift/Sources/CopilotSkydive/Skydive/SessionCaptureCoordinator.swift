@@ -2152,6 +2152,10 @@ extension DesktopSession {
             inkLayer.setActiveDisplay(capturedDisplayID)
             canvasWindows.setActiveDisplay(capturedDisplayID)
             if displayChanged {
+                if (warmedSpeechStartFrame != nil && warmedSpeechStartFrame?.displayID != capturedDisplayID)
+                    || (inFlightVisualWarmupFrame != nil && inFlightVisualWarmupFrame?.displayID != capturedDisplayID) {
+                    clearWarmedSpeechStartFrame()
+                }
                 // Reconcile AppState arrays BEFORE publishing `activeCapturedDisplayID` so synchronous
                 // `$activeCapturedDisplayID` observers see fresh geometry/contrast/overlays for the new
                 // display, while deferring `overlayDidChange` and `syncFaceTrackingAnchors()` until

@@ -1,8 +1,125 @@
 import AppKit
 import Combine
 import CoreGraphics
+import CryptoKit
 import Foundation
 import os
+
+/// Short-lived static desktop screenshot captured on `voice.speech_started` (0 ms) and warmed
+/// through out-of-band visual KV cache warmup (`store: false`). Reused verbatim on `turn.start`
+/// (`dispatch_early`, speculative partial ASR, or ASR Final) ONLY when the live screen is
+/// confirmed unchanged within TTL on the same display so the exact JPEG bytes / visual tokens
+/// hit Azure's prefix cache without ever risking acting on a stale screen.
+public struct WarmedSpeechStartFrame: Sendable {
+    public static let defaultTTLSeconds: TimeInterval = 8.0
+    public static let staticFrameMaxBlockMADThreshold: Double = 2.0
+
+    public let jpegData: Data
+    public let dataURL: String
+    public let pictureSize: CGSize
+    public let displayID: CGDirectDisplayID
+    public let onsetActiveDisplayID: CGDirectDisplayID?
+    public let capturedAt: CFAbsoluteTime
+    public let frameHash: String
+    public let thumbnail: [UInt8]
+    public let geometry: DisplayGeometry
+    public let onsetFrontmostPID: pid_t
+    public let onsetFrontmostWindowID: CGWindowID?
+    public let activeAppPID: pid_t?
+    public let activeWindowID: CGWindowID?
+    public let windowFrame: CGRect?
+    public let streamSequence: UInt64?
+    public let frame: CapturedFrame
+
+    public init(
+        frame: CapturedFrame,
+        onsetActiveDisplayID: CGDirectDisplayID?,
+        onsetFrontmostPID: pid_t,
+        onsetFrontmostWindowID: CGWindowID?,
+        streamSequence: UInt64? = nil,
+        capturedAt: CFAbsoluteTime? = nil
+    ) {
+        self.frame = frame
+        self.jpegData = frame.jpegData
+        self.dataURL = "data:image/jpeg;base64,\(frame.jpegData.base64EncodedString())"
+        self.pictureSize = CGSize(width: frame.geometry.imageWidth, height: frame.geometry.imageHeight)
+        self.displayID = frame.geometry.displayID
+        self.onsetActiveDisplayID = onsetActiveDisplayID
+        self.capturedAt = capturedAt ?? frame.capturedAt
+        self.frameHash = Self.sha256Hex(frame.jpegData)
+        self.thumbnail = frame.thumbnail
+        self.geometry = frame.geometry
+        self.onsetFrontmostPID = onsetFrontmostPID
+        self.onsetFrontmostWindowID = onsetFrontmostWindowID
+        self.activeAppPID = frame.activeAppPID
+        self.activeWindowID = frame.activeWindowID
+        self.windowFrame = frame.windowFrame
+        self.streamSequence = streamSequence
+    }
+
+    public nonisolated static func sha256Hex(_ data: Data) -> String {
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public func isWithinTTL(
+        now: CFAbsoluteTime,
+        ttl: TimeInterval = WarmedSpeechStartFrame.defaultTTLSeconds
+    ) -> Bool {
+        let age = now - capturedAt
+        return age >= 0 && age <= ttl
+    }
+
+    /// Evaluates whether a freshly captured `CapturedFrame` represents the exact same static screen
+    /// as this warmed frame (same display, geometry, encoded dimensions, app/window metadata, and
+    /// either identical JPEG SHA-256 hash or single-display 32x20 luma max-block MAD < 2.0).
+    public func matchesUnchangedFrame(_ candidate: CapturedFrame) -> Bool {
+        guard !jpegData.isEmpty, !candidate.jpegData.isEmpty else { return false }
+        guard displayID == candidate.geometry.displayID,
+              geometry.screenRect == candidate.geometry.screenRect,
+              geometry.backingScaleFactor == candidate.geometry.backingScaleFactor,
+              geometry.imageWidth == candidate.geometry.imageWidth,
+              geometry.imageHeight == candidate.geometry.imageHeight,
+              frame.cgImage.width == candidate.cgImage.width,
+              frame.cgImage.height == candidate.cgImage.height,
+              activeAppPID == candidate.activeAppPID,
+              activeWindowID == candidate.activeWindowID,
+              windowFrame == candidate.windowFrame else {
+            return false
+        }
+        if Self.sha256Hex(candidate.jpegData) == frameHash {
+            return true
+        }
+        // Only fall back to primary-display luma thumbnail comparison when no multi-display strip
+        // is composed below the primary image, so secondary-display changes are never masked.
+        guard frame.cgImage.height <= geometry.imageHeight,
+              candidate.cgImage.height <= candidate.geometry.imageHeight,
+              !thumbnail.isEmpty,
+              thumbnail.count == candidate.thumbnail.count else {
+            return false
+        }
+        return ScreenCaptureManager.thumbnailMaxBlockMAD(thumbnail, candidate.thumbnail)
+            < Self.staticFrameMaxBlockMADThreshold
+    }
+
+    /// Returns a `CapturedFrame` carrying `candidate`'s fresh timestamps/metadata while substituting
+    /// this warmed frame's exact `jpegData` bytes so zero re-encode drift occurs on Azure KV cache.
+    public func substitutingExactWarmedJPEG(into candidate: CapturedFrame) -> CapturedFrame {
+        CapturedFrame(
+            cgImage: candidate.cgImage,
+            jpegData: jpegData,
+            geometry: candidate.geometry,
+            thumbnail: candidate.thumbnail,
+            capturedAt: candidate.capturedAt,
+            capturedAtMonotonic: candidate.capturedAtMonotonic,
+            frameGeneration: candidate.frameGeneration,
+            activeWindowID: candidate.activeWindowID,
+            activeAppPID: candidate.activeAppPID,
+            windowFrame: candidate.windowFrame,
+            backdropCGImage: candidate.backdropCGImage ?? frame.backdropCGImage
+        )
+    }
+}
 
 /// Captures the exact application identity & prewarmed frame at the moment speech starts
 /// (`speechStarted`), preventing target context drift if the user moves their mouse while speaking.
@@ -448,6 +565,8 @@ public final class DesktopSession {
         ephemeralInkTextDismissTimersByID[id]?.dwellSeconds
     }
     internal private(set) var prewarmedFrame: CapturedFrame?
+    internal private(set) var warmedSpeechStartFrame: WarmedSpeechStartFrame?
+    internal var inFlightVisualWarmupFrame: WarmedSpeechStartFrame?
     internal private(set) var lastExternalActionAt: CFAbsoluteTime = 0
     // A visual edit survives a response rollback but does not invalidate the external app snapshot.
     private var activeTurnVisualProgress = VisualProgress()
@@ -613,6 +732,7 @@ public final class DesktopSession {
     private var activeTurnTask: Task<Void, Never>?
     private var activeTurnTaskID: UInt64 = 0
     internal private(set) var speechOnsetTask: Task<CapturedFrame?, Never>?
+    internal var visualKVWarmupTask: Task<Void, Never>?
     private var commandRunnerTask: Task<Void, Never>?
     private var commandRunnerTaskID: UInt64 = 0
     private var finalizeResponseTask: Task<Void, Never>?
@@ -742,6 +862,7 @@ public final class DesktopSession {
         let launchedAtMonotonic: TimeInterval
         let launchedAtWall: CFAbsoluteTime
         var frame: CapturedFrame?
+        var reusedWarmedScreenshot: Bool = false
         var peekedDisplayNoticeCount: Int
         var peekedIncludedDisplayRecovery: Bool
         var peekedMemoryNoticeCount: Int
@@ -865,6 +986,9 @@ public final class DesktopSession {
     private var deferredPostPromoteEvents: [(event: RealtimeEvent, responseGeneration: UInt64?)] = []
     internal var activeDisplayIDProviderForTesting: (() -> CGDirectDisplayID)?
     internal var frontmostWindowIDProviderForTesting: ((pid_t) -> CGWindowID?)?
+    internal var wallClockNowProvider: () -> CFAbsoluteTime = { CFAbsoluteTimeGetCurrent() }
+    internal var liveStreamThumbnailSampleProvider: ((CGDirectDisplayID?) -> ScreenCaptureManager.StreamThumbnailSample?)?
+    internal var recentStreamThumbnailsProvider: ((CGDirectDisplayID?) -> [ScreenCaptureManager.StreamThumbnailSample])?
 
     internal var hasPendingSpeculativeTurnForTesting: Bool {
         pendingSpeculativeTurn != nil
@@ -3066,6 +3190,7 @@ public final class DesktopSession {
         }
         discardPendingSpeculative(reason: "cancelled")
         cancelSpeculativePromotionInFlight()
+        clearWarmedSpeechStartFrame()
         let previousStopTask = stopVoiceTranscriptionTask
         let transport = realtime
         stopVoiceTranscriptionTask = Task {
@@ -3562,7 +3687,10 @@ public final class DesktopSession {
         let prewarmed = invalidatedPrewarmedFrame
             ? nil
             : (speechOnset?.prewarmedFrame ?? (source == "voice" ? prewarmedFrame : nil))
-        // Consume-once: clear speechOnsetSnapshot & prewarmedFrame immediately upon turn consumption (Issue #73).
+        let warmedCandidate: WarmedSpeechStartFrame? = (source == "voice" && !invalidatedPrewarmedFrame)
+            ? warmedSpeechStartFrame
+            : nil
+        // Consume-once: clear speechOnsetSnapshot, prewarmedFrame & warmedSpeechStartFrame immediately upon turn consumption (Issue #73).
         invalidatePrewarmedFrames()
         activeTurnTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -3572,7 +3700,8 @@ public final class DesktopSession {
                 epoch: epoch,
                 taskID: taskID,
                 responseGeneration: responseGeneration,
-                prewarmedFrame: prewarmed
+                prewarmedFrame: prewarmed,
+                warmedSpeechStartFrame: warmedCandidate
             )
         }
     }
@@ -3609,7 +3738,7 @@ public final class DesktopSession {
         resolvedInkTextContrastByID.removeAll()
         inkTextAttachedPIDByID.removeAll()
         cancelAllEphemeralInkTextDismissTimers()
-        prewarmedFrame = nil
+        invalidatePrewarmedFrames()
         lastExternalActionAt = 0
         effectLedger = EffectLedger()
         pendingPartialBrakes.removeAll()
@@ -3737,11 +3866,19 @@ public final class DesktopSession {
 
     // MARK: - Turn Execution Pipeline
 
+    internal func clearWarmedSpeechStartFrame() {
+        warmedSpeechStartFrame = nil
+        inFlightVisualWarmupFrame = nil
+        visualKVWarmupTask?.cancel()
+        visualKVWarmupTask = nil
+    }
+
     private func invalidatePrewarmedFrames() {
         prewarmedFrame = nil
         speechOnsetTask?.cancel()
         speechOnsetTask = nil
         speechOnsetSnapshot = nil
+        clearWarmedSpeechStartFrame()
     }
 
     private func recordExternalOSActionExecuted() {
@@ -6300,7 +6437,8 @@ public final class DesktopSession {
         epoch: UInt64,
         taskID: UInt64,
         responseGeneration: UInt64?,
-        prewarmedFrame: CapturedFrame? = nil
+        prewarmedFrame: CapturedFrame? = nil,
+        warmedSpeechStartFrame warmedCandidate: WarmedSpeechStartFrame? = nil
     ) async {
         defer {
             if activeTurnTaskID == taskID {
@@ -6329,8 +6467,39 @@ public final class DesktopSession {
             }
 
             let turnInvalidationGeneration = frameInvalidationGeneration
+            var reusedWarmedScreenshot = false
             let frame: CapturedFrame?
-            if let prewarmedFrame, prewarmedFrame.capturedAt >= lastExternalActionAt {
+            if let warmed = warmedCandidate {
+                switch evaluateWarmedSpeechStartFrameForDirectReuse(warmed, hasPrewarmedFrame: prewarmedFrame != nil) {
+                case .reuseDirectly(let reusableFrame):
+                    setLatestFrame(reusableFrame)
+                    frame = reusableFrame
+                    reusedWarmedScreenshot = true
+                case .verifyWithFreshCapture:
+                    if let fresh = await captureLatestFrame(forceFresh: true) {
+                        if warmed.isWithinTTL(now: wallClockNowProvider()),
+                           warmed.frame.capturedAt >= lastExternalActionAt,
+                           warmed.matchesUnchangedFrame(fresh) {
+                            let reused = warmed.substitutingExactWarmedJPEG(into: fresh)
+                            setLatestFrame(reused)
+                            frame = reused
+                            reusedWarmedScreenshot = true
+                        } else {
+                            frame = fresh
+                            reusedWarmedScreenshot = false
+                        }
+                    } else {
+                        frame = nil
+                    }
+                case .discardStale:
+                    self.prewarmedFrame = nil
+                    self.speechOnsetSnapshot = nil
+                    frame = await captureLatestFrame(forceFresh: true)
+                    reusedWarmedScreenshot = false
+                }
+            } else if let prewarmedFrame,
+                      prewarmedFrame.capturedAt >= lastExternalActionAt,
+                      isPrewarmedFrameStillStaticIfObservable(prewarmedFrame) {
                 setLatestFrame(prewarmedFrame)
                 frame = prewarmedFrame
             } else {
@@ -6394,6 +6563,7 @@ public final class DesktopSession {
             var wsFields: [String: Any] = [
                 "chars": combinedUserMessage.count,
                 "trigger": "initial",
+                "reused_warmed_screenshot": reusedWarmedScreenshot,
             ]
             if let f = frame {
                 wsFields["picture_w"] = f.geometry.imageWidth
@@ -6835,13 +7005,15 @@ public final class DesktopSession {
         // require valid non-zero displayID match and verified window/app identity to reuse prewarmed frames;
         // otherwise fail closed with a fresh read-only capture.
         let resolvedFrame: CapturedFrame?
+        var reusedWarmedScreenshot = false
+        let candidatePrewarmed: CapturedFrame?
         if let onset = reusableOnset,
            let prewarmed = onset.prewarmedFrame,
            prewarmed.capturedAt >= lastExternalActionAt,
            let expectedDisplay = targetDisplayID,
            expectedDisplay != 0,
            prewarmed.geometry.displayID == expectedDisplay {
-            resolvedFrame = prewarmed
+            candidatePrewarmed = prewarmed
         } else if reusableOnset != nil,
                   let onsetTask = speechOnsetTask,
                   let awaitedFrame = await onsetTask.value,
@@ -6850,11 +7022,43 @@ public final class DesktopSession {
                   expectedDisplay != 0,
                   awaitedFrame.geometry.displayID == expectedDisplay {
             guard isStillValid() else { return }
-            resolvedFrame = awaitedFrame
+            candidatePrewarmed = awaitedFrame
         } else {
-            let effectiveTargetDisplayID: CGDirectDisplayID? = state.singleDisplayMode
-                ? (state.selectedDisplayID ?? targetDisplayID)
-                : targetDisplayID
+            candidatePrewarmed = nil
+        }
+
+        let warmedCandidate = warmedSpeechStartFrame
+        let effectiveTargetDisplayID: CGDirectDisplayID? = state.singleDisplayMode
+            ? (state.selectedDisplayID ?? targetDisplayID)
+            : targetDisplayID
+        if let warmed = warmedCandidate,
+           let expectedDisplay = targetDisplayID,
+           expectedDisplay != 0,
+           warmed.displayID == expectedDisplay {
+            switch evaluateWarmedSpeechStartFrameForDirectReuse(warmed, hasPrewarmedFrame: candidatePrewarmed != nil) {
+            case .reuseDirectly(let reusableFrame):
+                resolvedFrame = reusableFrame
+                reusedWarmedScreenshot = true
+            case .verifyWithFreshCapture:
+                if let fresh = await captureReadOnlySpeculativeFrame(targetDisplayID: effectiveTargetDisplayID) {
+                    if warmed.isWithinTTL(now: wallClockNowProvider()),
+                       warmed.frame.capturedAt >= lastExternalActionAt,
+                       warmed.matchesUnchangedFrame(fresh) {
+                        resolvedFrame = warmed.substitutingExactWarmedJPEG(into: fresh)
+                        reusedWarmedScreenshot = true
+                    } else {
+                        resolvedFrame = fresh
+                    }
+                } else {
+                    resolvedFrame = nil
+                }
+            case .discardStale:
+                resolvedFrame = await captureReadOnlySpeculativeFrame(targetDisplayID: effectiveTargetDisplayID)
+            }
+        } else if let candidatePrewarmed,
+                  isPrewarmedFrameStillStaticIfObservable(candidatePrewarmed) {
+            resolvedFrame = candidatePrewarmed
+        } else {
             resolvedFrame = await captureReadOnlySpeculativeFrame(targetDisplayID: effectiveTargetDisplayID)
         }
         guard isStillValid() else { return }
@@ -6923,6 +7127,7 @@ public final class DesktopSession {
 
         guard isStillValid() else { return }
         pendingSpeculativeTurn?.frame = resolvedFrame
+        pendingSpeculativeTurn?.reusedWarmedScreenshot = reusedWarmedScreenshot
         pendingSpeculativeTurn?.peekedDisplayNoticeCount = peekedDisplay.pendingCount
         pendingSpeculativeTurn?.peekedIncludedDisplayRecovery = peekedDisplay.includedRecovery
         pendingSpeculativeTurn?.peekedMemoryNoticeCount = peekedMemory.count
@@ -6992,6 +7197,294 @@ public final class DesktopSession {
         return nil
     }
 
+    private enum WarmedFrameDirectReuseDecision {
+        case reuseDirectly(CapturedFrame)
+        case verifyWithFreshCapture
+        case discardStale
+    }
+
+    private func liveStreamThumbnailSample(
+        for displayID: CGDirectDisplayID?
+    ) -> ScreenCaptureManager.StreamThumbnailSample? {
+        if let provider = liveStreamThumbnailSampleProvider {
+            return provider(displayID)
+        }
+        let hasTestCaptureOverride = (env.captureFrame != nil || env.captureFrameWithWidth != nil)
+        guard !hasTestCaptureOverride else { return nil }
+        return ScreenCaptureManager.shared.latestStreamThumbnailSample(
+            for: displayID,
+            maxAgeSeconds: 2.0
+        )
+    }
+
+    private func recentStreamThumbnails(
+        for displayID: CGDirectDisplayID?
+    ) -> [ScreenCaptureManager.StreamThumbnailSample] {
+        if let provider = recentStreamThumbnailsProvider {
+            return provider(displayID)
+        }
+        let hasTestCaptureOverride = (env.captureFrame != nil || env.captureFrameWithWidth != nil)
+        guard !hasTestCaptureOverride else { return [] }
+        return ScreenCaptureManager.shared.recentStreamThumbnails(
+            for: displayID,
+            maxAgeSeconds: 0.6
+        )
+    }
+
+    internal nonisolated static func isDesktopStaticFromRecentThumbnails(
+        _ samples: [ScreenCaptureManager.StreamThumbnailSample],
+        now: CFAbsoluteTime,
+        motionWindowSeconds: TimeInterval = 0.45,
+        maxBlockMADThreshold: Double = WarmedSpeechStartFrame.staticFrameMaxBlockMADThreshold
+    ) -> Bool {
+        guard samples.count >= 2 else { return true }
+        let recent = samples.filter { (now - $0.timestamp) <= motionWindowSeconds }
+        guard recent.count >= 2 else { return true }
+        for idx in 1..<recent.count {
+            let prev = recent[idx - 1]
+            let curr = recent[idx]
+            guard prev.thumbnail.count == curr.thumbnail.count, !prev.thumbnail.isEmpty else {
+                continue
+            }
+            if ScreenCaptureManager.thumbnailMaxBlockMAD(prev.thumbnail, curr.thumbnail) >= maxBlockMADThreshold {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func isPrewarmedFrameStillStaticIfObservable(_ prewarmed: CapturedFrame) -> Bool {
+        guard let liveSample = liveStreamThumbnailSample(for: prewarmed.geometry.displayID) else {
+            return true
+        }
+        guard !prewarmed.thumbnail.isEmpty,
+              liveSample.thumbnail.count == prewarmed.thumbnail.count else {
+            return true
+        }
+        return ScreenCaptureManager.thumbnailMaxBlockMAD(prewarmed.thumbnail, liveSample.thumbnail)
+            < WarmedSpeechStartFrame.staticFrameMaxBlockMADThreshold
+    }
+
+    private func evaluateWarmedSpeechStartFrameForDirectReuse(
+        _ warmed: WarmedSpeechStartFrame,
+        hasPrewarmedFrame: Bool
+    ) -> WarmedFrameDirectReuseDecision {
+        let now = wallClockNowProvider()
+        guard warmed.isWithinTTL(now: now) else {
+            return .discardStale
+        }
+        guard warmed.frame.capturedAt >= lastExternalActionAt else {
+            return .discardStale
+        }
+        if let onsetActive = warmed.onsetActiveDisplayID,
+           let liveActive = currentActiveDisplayID(),
+           onsetActive != 0, liveActive != 0,
+           onsetActive != liveActive {
+            return .discardStale
+        }
+        if let physicalProvider = physicalCursorDisplayProvider {
+            let livePhysical = physicalProvider()
+            if livePhysical != 0, warmed.displayID != 0, livePhysical != warmed.displayID {
+                return .discardStale
+            }
+        }
+        if state.activeCapturedDisplayID != kCGNullDirectDisplay,
+           warmed.displayID != kCGNullDirectDisplay,
+           state.activeCapturedDisplayID != warmed.displayID {
+            return .discardStale
+        }
+        let liveFront = currentFrontmostIdentity()
+        if liveFront.pid != warmed.onsetFrontmostPID {
+            return .discardStale
+        }
+        if currentFrontmostWindowID(forPID: liveFront.pid) != warmed.onsetFrontmostWindowID {
+            return .discardStale
+        }
+
+        let hasTestCaptureOverride = (env.captureFrame != nil || env.captureFrameWithWidth != nil)
+        if let liveSample = liveStreamThumbnailSample(for: warmed.displayID) {
+            if let warmedSeq = warmed.streamSequence, liveSample.sequence == warmedSeq {
+                return .reuseDirectly(warmed.frame)
+            }
+            guard !warmed.thumbnail.isEmpty,
+                  liveSample.thumbnail.count == warmed.thumbnail.count else {
+                return .verifyWithFreshCapture
+            }
+            let mad = ScreenCaptureManager.thumbnailMaxBlockMAD(warmed.thumbnail, liveSample.thumbnail)
+            return mad < WarmedSpeechStartFrame.staticFrameMaxBlockMADThreshold
+                ? .reuseDirectly(warmed.frame)
+                : .discardStale
+        }
+
+        if !hasTestCaptureOverride {
+            return .verifyWithFreshCapture
+        }
+        if hasPrewarmedFrame && liveStreamThumbnailSampleProvider == nil {
+            return .reuseDirectly(warmed.frame)
+        }
+        return .verifyWithFreshCapture
+    }
+
+    private func logSessionVisualKVWarmupSkipped(_ reason: String) {
+        telemetry.logEvent("responses.visual_kv_warmup_done", fields: [
+            "status_code": 0,
+            "elapsed_ms": 0,
+            "input_tokens": 0,
+            "cached_tokens": 0,
+            "output_tokens": 0,
+            "skipped_reason": reason
+        ])
+    }
+
+    private func maybeLaunchSpeechStartVisualKVWarmup(
+        frame: CapturedFrame,
+        onsetActiveDisplayID: CGDirectDisplayID?,
+        onsetFrontmostPID: pid_t,
+        onsetFrontmostWindowID: CGWindowID?,
+        onsetEpoch: UInt64,
+        onsetInvalidationGeneration: UInt64
+    ) async {
+        guard config.visualKVWarmupEnabled else {
+            clearWarmedSpeechStartFrame()
+            logSessionVisualKVWarmupSkipped("disabled")
+            return
+        }
+        guard !frame.jpegData.isEmpty else { return }
+        guard voiceUtteranceActive,
+              !awaitingVoiceUtteranceFinal,
+              pendingSpeculativeTurn == nil,
+              !hasActiveTurn,
+              !isPromotingSpeculative,
+              turnEpoch == onsetEpoch else {
+            if hasActiveTurn || isPromotingSpeculative {
+                logSessionVisualKVWarmupSkipped("active_turn")
+            }
+            return
+        }
+
+        let nowWall = wallClockNowProvider()
+        let recentSamples = recentStreamThumbnails(for: frame.geometry.displayID)
+        guard Self.isDesktopStaticFromRecentThumbnails(recentSamples, now: nowWall) else {
+            clearWarmedSpeechStartFrame()
+            logSessionVisualKVWarmupSkipped("screen_moving")
+            return
+        }
+
+        // Preserve an already-warmed (or currently warming) static speech-start screenshot across
+        // rapid VAD flickers so minor non-visual drift (e.g. menu bar clock tick) neither spams
+        // duplicate warmup calls nor breaks the exact warmed JPEG byte identity.
+        if let existing = warmedSpeechStartFrame,
+           existing.isWithinTTL(now: nowWall),
+           existing.frame.capturedAt >= lastExternalActionAt,
+           existing.onsetActiveDisplayID == onsetActiveDisplayID,
+           existing.onsetFrontmostPID == onsetFrontmostPID,
+           existing.onsetFrontmostWindowID == onsetFrontmostWindowID,
+           existing.matchesUnchangedFrame(frame) {
+            let preservedFrame = existing.substitutingExactWarmedJPEG(into: frame)
+            self.prewarmedFrame = preservedFrame
+            if let snap = self.speechOnsetSnapshot,
+               snap.onsetAppPID == onsetFrontmostPID, snap.onsetWindowID == onsetFrontmostWindowID {
+                self.speechOnsetSnapshot = snap.withPrewarmedFrame(preservedFrame)
+            }
+            logSessionVisualKVWarmupSkipped("already_warm")
+            return
+        }
+        if let inFlight = inFlightVisualWarmupFrame,
+           visualKVWarmupTask != nil,
+           inFlight.isWithinTTL(now: nowWall),
+           inFlight.frame.capturedAt >= lastExternalActionAt,
+           inFlight.onsetActiveDisplayID == onsetActiveDisplayID,
+           inFlight.onsetFrontmostPID == onsetFrontmostPID,
+           inFlight.onsetFrontmostWindowID == onsetFrontmostWindowID,
+           inFlight.matchesUnchangedFrame(frame) {
+            let preservedFrame = inFlight.substitutingExactWarmedJPEG(into: frame)
+            self.prewarmedFrame = preservedFrame
+            if let snap = self.speechOnsetSnapshot,
+               snap.onsetAppPID == onsetFrontmostPID, snap.onsetWindowID == onsetFrontmostWindowID {
+                self.speechOnsetSnapshot = snap.withPrewarmedFrame(preservedFrame)
+            }
+            logSessionVisualKVWarmupSkipped("in_flight")
+            return
+        }
+
+        // Before Turn 1 has synced geometry, synchronize once so visual warmup and `t001-r01` share
+        // byte-for-byte identical Tier-1 instructions. After Turn 1, keep geometry checks strictly
+        // read-only so an uncommitted speech onset never mutates instructions or resets the server chain.
+        if lastSyncedPictureWidth == nil {
+            await syncTransportPictureGeometryIfNeeded(from: frame)
+        } else {
+            let compatible = await isPictureGeometryCompatibleForSpeculation(frame)
+            if !compatible {
+                clearWarmedSpeechStartFrame()
+                logSessionVisualKVWarmupSkipped("geometry_changed")
+                return
+            }
+        }
+        guard !Task.isCancelled,
+              !isScreenLockedNow(),
+              frameInvalidationGeneration == onsetInvalidationGeneration,
+              turnEpoch == onsetEpoch,
+              voiceUtteranceActive,
+              !awaitingVoiceUtteranceFinal,
+              pendingSpeculativeTurn == nil,
+              !hasActiveTurn,
+              !isPromotingSpeculative else {
+            return
+        }
+
+        let streamSequence = liveStreamThumbnailSample(for: frame.geometry.displayID)?.sequence
+        let warmed = WarmedSpeechStartFrame(
+            frame: frame,
+            onsetActiveDisplayID: onsetActiveDisplayID,
+            onsetFrontmostPID: onsetFrontmostPID,
+            onsetFrontmostWindowID: onsetFrontmostWindowID,
+            streamSequence: streamSequence,
+            capturedAt: wallClockNowProvider()
+        )
+        // Screen changed relative to any earlier warmed screenshot; clear stale warmed state before
+        // starting the new out-of-band warmup and promote only once the warmup succeeds.
+        warmedSpeechStartFrame = nil
+        inFlightVisualWarmupFrame = warmed
+        visualKVWarmupTask?.cancel()
+        let transport = realtime
+        let jpegData = warmed.jpegData
+        let frameHash = warmed.frameHash
+        visualKVWarmupTask = Task { @MainActor [weak self] in
+            guard let self,
+                  !Task.isCancelled,
+                  self.turnEpoch == onsetEpoch,
+                  self.voiceUtteranceActive,
+                  !self.awaitingVoiceUtteranceFinal,
+                  self.pendingSpeculativeTurn == nil,
+                  !self.hasActiveTurn,
+                  !self.isPromotingSpeculative else {
+                return
+            }
+            let outcome = await transport.prewarmVisualKVCache(jpegData: jpegData, frameHash: frameHash)
+            guard !Task.isCancelled,
+                  self.inFlightVisualWarmupFrame?.frameHash == frameHash else {
+                return
+            }
+            self.inFlightVisualWarmupFrame = nil
+            self.visualKVWarmupTask = nil
+            guard !self.isScreenLockedNow(),
+                  self.frameInvalidationGeneration == onsetInvalidationGeneration,
+                  self.turnEpoch == onsetEpoch,
+                  !self.hasActiveTurn,
+                  !self.isPromotingSpeculative else {
+                return
+            }
+            switch outcome {
+            case .warmed, .skippedCooldown, .coalescedInFlight:
+                self.warmedSpeechStartFrame = warmed
+            case .skippedDisabled, .skippedXCTest, .skippedFlickerCooldown,
+                 .skippedRealTurnCompleted, .skippedActiveTurn, .rateLimited,
+                 .cancelled, .disconnected, .failed:
+                break
+            }
+        }
+    }
+
     private func startSpeechOnsetPrewarm(overwriteSnapshot: Bool) {
         guard !isScreenLockedNow() else {
             invalidateCachedFramesForScreenLock()
@@ -7008,6 +7501,7 @@ public final class DesktopSession {
         }
         let startedAt = CFAbsoluteTimeGetCurrent()
         let onsetInvalidationGeneration = frameInvalidationGeneration
+        let onsetEpoch = turnEpoch
         speechOnsetTask?.cancel()
         speechOnsetTask = Task { @MainActor [weak self] in
             guard let self else { return nil }
@@ -7015,6 +7509,9 @@ public final class DesktopSession {
             guard !Task.isCancelled,
                   !self.isScreenLockedNow(),
                   self.frameInvalidationGeneration == onsetInvalidationGeneration,
+                  self.turnEpoch == onsetEpoch,
+                  !self.hasActiveTurn,
+                  !self.isPromotingSpeculative,
                   startedAt >= self.lastExternalActionAt else { return nil }
             let liveFront = self.currentFrontmostIdentity()
             guard liveFront.pid == front.pid,
@@ -7026,6 +7523,16 @@ public final class DesktopSession {
             if let snap = self.speechOnsetSnapshot,
                snap.onsetAppPID == front.pid, snap.onsetWindowID == frontWindowID {
                 self.speechOnsetSnapshot = snap.withPrewarmedFrame(frame)
+            }
+            if let frame {
+                await self.maybeLaunchSpeechStartVisualKVWarmup(
+                    frame: frame,
+                    onsetActiveDisplayID: onsetDisplayID,
+                    onsetFrontmostPID: front.pid,
+                    onsetFrontmostWindowID: frontWindowID,
+                    onsetEpoch: onsetEpoch,
+                    onsetInvalidationGeneration: onsetInvalidationGeneration
+                )
             }
             return frame
         }
@@ -7446,6 +7953,7 @@ public final class DesktopSession {
         var wsFields: [String: Any] = [
             "speculative": true,
             "trigger": "speculative_promoted",
+            "reused_warmed_screenshot": resolved.reusedWarmedScreenshot,
         ]
         if let f = resolved.frame {
             wsFields["picture_w"] = f.geometry.imageWidth
