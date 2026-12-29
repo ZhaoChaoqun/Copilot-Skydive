@@ -815,6 +815,8 @@ public final class DesktopSession {
 
     internal private(set) var speechChainTracker = SpeechChainTracker()
     private var activeEarlyPlannerTurn: EarlyPlannerTurnState? = nil
+    private var earlyHandoffVerifyTask: Task<Void, Never>? = nil
+    private var earlyHandoffVerifyGeneration: UInt64 = 0
     private var pendingEarlyPartialHeaderNotice: String? = nil
     private var cloudDecisionEvalTask: Task<Void, Never>? = nil
     private var cloudDecisionCancelGeneration: UInt64 = 0
@@ -835,6 +837,9 @@ public final class DesktopSession {
     internal func awaitCloudDecisionEvaluationForTesting() async {
         await cloudDecisionEvalTask?.value
         drainEnqueuedCloudDecisionResults()
+    }
+    internal func awaitEarlyHandoffVerificationForTesting() async {
+        await earlyHandoffVerifyTask?.value
     }
     internal func deliverCloudDecisionForTesting(_ result: CloudDecisionResult) {
         handleCloudDecisionResult(result, expectedEpoch: turnEpoch)
@@ -3309,6 +3314,7 @@ public final class DesktopSession {
         let isEarlyPlannerDispatch = (earlyDecision != nil)
 
         hasAnonymousPartialBrake = false
+        cancelEarlyHandoffVerification()
         // A post-stop early dispatch owns the prefix, not the outstanding ASR Final.
         if !isEarlyPlannerDispatch { cancelSpeechStoppedWatchdog() }
         discardPendingSpeculative(reason: "cancelled")
@@ -4754,7 +4760,14 @@ public final class DesktopSession {
         executionPermit.release()
     }
 
+    private func cancelEarlyHandoffVerification() {
+        earlyHandoffVerifyGeneration &+= 1
+        earlyHandoffVerifyTask?.cancel()
+        earlyHandoffVerifyTask = nil
+    }
+
     private func resetEarlyPlanner() {
+        cancelEarlyHandoffVerification()
         activeEarlyPlannerTurn = nil
         pendingAdditiveContinuation = nil
         pendingEarlyPartialHeaderNotice = nil
@@ -5826,6 +5839,7 @@ public final class DesktopSession {
         utteranceID: String?,
         early: EarlyPlannerTurnState
     ) {
+        cancelEarlyHandoffVerification()
         let chainID = early.speechChainID
         // Capture full ordered UID lineage and committed deferred entries BEFORE ending the chain.
         var chainUtteranceIDs = early.utteranceIDs
@@ -5847,7 +5861,6 @@ public final class DesktopSession {
         )
         speechChainTracker.endChain(chainID)
         let sidecar = cloudDecisionSidecar
-        Task { await sidecar.endChain(chainID) }
         finalizePartialClauseTimeline(
             finalText: fullChainFinal,
             utteranceID: utteranceID,
@@ -5868,23 +5881,120 @@ public final class DesktopSession {
             supersededUIDs.insert(entry.utteranceID)
         }
 
+        // Semantic slow path (~30 ms on local Gemma 4 E2B, fail-closed on timeout/error/<0.80):
+        // ONLY when fast path fell through to a non-cancel lexical/structural mismatch.
+        if sidecar.supportsSemanticHandoffVerification
+            && classification.isSemanticRescueEligible(
+                dispatchedPartial: early.dispatchedPartialText,
+                fullFinal: fullChainFinal
+            ) {
+            let capturedAdmissionContext = pendingVoiceAdmissionContext
+            pendingVoiceAdmissionContext = nil
+            let verifyGen = earlyHandoffVerifyGeneration
+            let originalReason: String? = {
+                if case .contradictionOrCancel(let reason, _) = classification { return reason }
+                return nil
+            }()
+            earlyHandoffVerifyTask = Task { @MainActor [weak self] in
+                let semantic = await sidecar.verifyEarlyHandoffCompatibility(
+                    dispatchedPartial: early.dispatchedPartialText,
+                    finalTranscript: fullChainFinal,
+                    chainID: chainID
+                )
+                guard let self, !Task.isCancelled, self.earlyHandoffVerifyGeneration == verifyGen else {
+                    return
+                }
+                self.earlyHandoffVerifyTask = nil
+                guard !self.state.isMuted, self.turnEpoch == early.turnEpoch else {
+                    if self.activeEarlyPlannerTurn?.speechChainID == chainID {
+                        self.activeEarlyPlannerTurn = nil
+                    }
+                    return
+                }
+                let resolvedClassification: EarlyTurnFinalClassification = semantic.isCompatible
+                    ? .additiveContinuation
+                    : classification
+                let earlyStillRunning = self.hasActiveTurn && self.turnEpoch == early.turnEpoch
+                self.applyEarlyPlannerFinalClassification(
+                    resolvedClassification,
+                    originalReason: originalReason,
+                    semanticResult: semantic,
+                    capturedAdmissionContext: capturedAdmissionContext,
+                    early: early,
+                    earlyIsRunning: earlyStillRunning,
+                    fullChainFinal: fullChainFinal,
+                    utteranceID: utteranceID,
+                    chainUtteranceIDs: chainUtteranceIDs,
+                    supersededUIDs: supersededUIDs
+                )
+            }
+            return
+        }
+
+        Task { await sidecar.endChain(chainID) }
+        applyEarlyPlannerFinalClassification(
+            classification,
+            originalReason: nil,
+            semanticResult: nil,
+            capturedAdmissionContext: pendingVoiceAdmissionContext,
+            early: early,
+            earlyIsRunning: early.isRunning,
+            fullChainFinal: fullChainFinal,
+            utteranceID: utteranceID,
+            chainUtteranceIDs: chainUtteranceIDs,
+            supersededUIDs: supersededUIDs
+        )
+    }
+
+    private func applyEarlyPlannerFinalClassification(
+        _ classification: EarlyTurnFinalClassification,
+        originalReason: String?,
+        semanticResult: SemanticHandoffVerificationResult?,
+        capturedAdmissionContext: PendingVoiceAdmissionContext?,
+        early: EarlyPlannerTurnState,
+        earlyIsRunning: Bool,
+        fullChainFinal: String,
+        utteranceID: String?,
+        chainUtteranceIDs: [String],
+        supersededUIDs: Set<String>
+    ) {
+        let chainID = early.speechChainID
+        func attachSemanticTelemetry(to fields: inout [String: Any]) {
+            if let semanticResult {
+                fields["semantic_verifier_used"] = true
+                fields["semantic_latency_ms"] = (semanticResult.latencyMs * 10.0).rounded() / 10.0
+                fields["semantic_outcome"] = semanticResult.outcomeLabel
+                if let prob = semanticResult.sameProbability {
+                    fields["semantic_same_prob"] = (prob * 10000.0).rounded() / 10000.0
+                }
+                if semanticResult.isCompatible, let originalReason {
+                    fields["semantic_rescued_reason"] = originalReason
+                }
+            } else {
+                fields["semantic_verifier_used"] = false
+            }
+        }
+
         switch classification {
         case .identical:
             activeEarlyPlannerTurn = nil
             pendingEarlyPartialHeaderNotice = nil
+            pendingVoiceAdmissionContext = nil
             removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs: supersededUIDs)
             var handoffFields: [String: Any] = [
                 "chain_id": chainID,
                 "branch": "identical_noop",
-                "early_running": early.isRunning,
+                "early_running": earlyIsRunning,
             ]
             if !chainUtteranceIDs.isEmpty { handoffFields["utterance_ids"] = chainUtteranceIDs }
+            attachSemanticTelemetry(to: &handoffFields)
             telemetry.logEvent("voice.early_turn_final_handoff", fields: handoffFields)
 
         case .contradictionOrCancel(let reason, let isPureCancel):
             activeEarlyPlannerTurn = nil
             pendingEarlyPartialHeaderNotice = nil
             if isPureCancel {
+                pendingVoiceAdmissionContext = nil
                 clearDeferredPreemptedVoiceState(clearBuffer: true)
             } else {
                 removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs: supersededUIDs)
@@ -5896,12 +6006,13 @@ public final class DesktopSession {
                 "branch": "branch3_cancel_replan",
                 "reason": reason,
                 "pure_cancel": isPureCancel,
-                "early_running": early.isRunning,
+                "early_running": earlyIsRunning,
             ]
             if !chainUtteranceIDs.isEmpty { handoffFields["utterance_ids"] = chainUtteranceIDs }
+            attachSemanticTelemetry(to: &handoffFields)
             telemetry.logEvent("voice.early_turn_final_handoff", fields: handoffFields)
             if isPureCancel {
-                if early.isRunning || hasActiveTurn {
+                if earlyIsRunning || hasActiveTurn {
                     brakeVoice(uid: utteranceID, partial: false)
                 } else {
                     state.transcriptFeedback.clear()
@@ -5911,9 +6022,10 @@ public final class DesktopSession {
                         : "就绪 · \(config.voiceHotkeyDisplayLabel) 唤醒"
                 }
             } else {
-                if early.isRunning || hasActiveTurn {
+                if earlyIsRunning || hasActiveTurn {
                     scheduleTransportCancellation()
                 }
+                pendingVoiceAdmissionContext = capturedAdmissionContext
                 submitPrompt(
                     fullChainFinal,
                     source: "voice",
@@ -5927,7 +6039,7 @@ public final class DesktopSession {
 
         case .additiveContinuation:
             removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs: supersededUIDs)
-            if !early.isRunning || !hasActiveTurn {
+            if !earlyIsRunning || !hasActiveTurn {
                 // Branch 1: Early turn already completed cleanly -> continue directly on its committed
                 // `previous_response_id` with full Final + fresh screenshot + Tier-2 continuation notice.
                 activeEarlyPlannerTurn = nil
@@ -5940,7 +6052,9 @@ public final class DesktopSession {
                     "early_running": false,
                 ]
                 if !chainUtteranceIDs.isEmpty { handoffFields["utterance_ids"] = chainUtteranceIDs }
+                attachSemanticTelemetry(to: &handoffFields)
                 telemetry.logEvent("voice.early_turn_final_handoff", fields: handoffFields)
+                pendingVoiceAdmissionContext = capturedAdmissionContext
                 submitPrompt(
                     fullChainFinal,
                     source: "voice",
@@ -5955,6 +6069,7 @@ public final class DesktopSession {
                 // NEVER cancel the good in-progress first step; queue continuation to fire seamlessly
                 // at the next `sendContinuationTurn` or upon `completeActiveTurn`.
                 activeEarlyPlannerTurn = nil
+                pendingVoiceAdmissionContext = nil
                 pendingAdditiveContinuation = AdditiveContinuation(
                     turnEpoch: early.turnEpoch,
                     dispatchedPartial: early.dispatchedPartialText, finalText: fullChainFinal,
@@ -5966,6 +6081,7 @@ public final class DesktopSession {
                     "early_running": true,
                 ]
                 if !chainUtteranceIDs.isEmpty { handoffFields["utterance_ids"] = chainUtteranceIDs }
+                attachSemanticTelemetry(to: &handoffFields)
                 telemetry.logEvent("voice.early_turn_final_handoff", fields: handoffFields)
             }
         }
@@ -6151,6 +6267,7 @@ public final class DesktopSession {
     }
 
     private func routeAdmittedSteering(_ text: String, uid: String) {
+        cancelEarlyHandoffVerification()
         let mode = config.jevMode
         guard mode != .off else {
             enqueueSteering(text, uid: uid)
