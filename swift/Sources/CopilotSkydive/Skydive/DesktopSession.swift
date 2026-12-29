@@ -13,6 +13,21 @@ import os
 public struct WarmedSpeechStartFrame: Sendable {
     public static let defaultTTLSeconds: TimeInterval = 8.0
     public static let staticFrameMaxBlockMADThreshold: Double = 2.0
+    /// Tolerates 1px menu-bar recording indicator / clock / cursor micro-flicker advancing
+    /// `SCStream.sequence` during capture while still rejecting real scrolling or window motion.
+    public static let microFlickerMaxGlobalMAD: Double = 1.5
+    public static let microFlickerMaxBlockMAD: Double = 4.0
+
+    public nonisolated static func isMicroFlickerStatic(
+        _ lhs: [UInt8],
+        _ rhs: [UInt8],
+        maxGlobalMAD: Double = microFlickerMaxGlobalMAD,
+        maxBlockMAD: Double = microFlickerMaxBlockMAD
+    ) -> Bool {
+        guard !lhs.isEmpty, lhs.count == rhs.count else { return false }
+        return ScreenCaptureManager.thumbnailMAD(lhs, rhs) <= maxGlobalMAD
+            && ScreenCaptureManager.thumbnailMaxBlockMAD(lhs, rhs) <= maxBlockMAD
+    }
 
     public let jpegData: Data
     public let dataURL: String
@@ -433,19 +448,27 @@ public final class DesktopSession {
         /// Editing a focused query does not imply we created the overlay or may dismiss it.
         let dismissalTarget: SpotlightDismissalTarget?
         var requiresHotReuseRefreshOnNextText: Bool
+        /// True once non-empty `text <query>` succeeded into this verified Spotlight window in this turn.
+        var deliveredQueryText: Bool
+        /// Focus generation captured when Spotlight was verified `.queryReady` / received `text`.
+        var verifiedFocusGeneration: UInt64
 
         init(
             turnEpoch: UInt64,
             verifiedFocus: SpotlightWindowSnapshot.QueryFocus,
             underlyingAppPID: pid_t?,
             dismissalTarget: SpotlightDismissalTarget? = nil,
-            requiresHotReuseRefreshOnNextText: Bool = false
+            requiresHotReuseRefreshOnNextText: Bool = false,
+            deliveredQueryText: Bool = false,
+            verifiedFocusGeneration: UInt64 = ExternalAppTracker.shared.currentFocusGeneration
         ) {
             self.turnEpoch = turnEpoch
             self.verifiedFocus = verifiedFocus
             self.underlyingAppPID = underlyingAppPID
             self.dismissalTarget = dismissalTarget
             self.requiresHotReuseRefreshOnNextText = requiresHotReuseRefreshOnNextText
+            self.deliveredQueryText = deliveredQueryText
+            self.verifiedFocusGeneration = verifiedFocusGeneration
         }
     }
 
@@ -476,6 +499,11 @@ public final class DesktopSession {
     /// Spotlight overlay opened by `hotkey spotlight` in the active turn; cleared automatically when
     /// Spotlight closes/swaps, the underlying target app changes, or the turn ends.
     internal var spotlightOpenedByCurrentTurn: TurnOpenedSpotlightState?
+    /// Turn-owned Spotlight window retained across a `.spotlightNotQueryReady` lease revocation when
+    /// fail-clean did not dismiss it, enabling cross-round self-healing ONLY for submit/selection keys
+    /// (`press enter`/`up`/`down`/`tab`) once that exact search panel is freshly verified `.resultReady`
+    /// or `.queryReady` with zero focus drift and zero external editable focus.
+    internal var revokedSpotlightRecoveryCandidate: TurnOpenedSpotlightState?
     /// Client-side monotonic Spotlight hot-reuse query revision counter.
     internal var spotlightQueryRevisionCounter: UInt64 = 0
     /// Wall-clock provider (kept strictly separate from monotonic fragment/chain TTL clocks).
@@ -1200,7 +1228,9 @@ public final class DesktopSession {
         var spotlightLaunchUnderlyingAppPID: pid_t? = nil
         var activeKeyboardTransaction: KeyboardInputTransaction? = nil
         var spotlightHotReuseState: SpotlightHotReuseState? = nil
+        var lastVerifiedSpotlightState: SpotlightOverlayState? = nil
         var lastVerifiedSpotlightQueryFocus: SpotlightWindowSnapshot.QueryFocus? = nil
+        var lastVerifiedSpotlightResultReadyWindowID: Int? = nil
         var lastVerifiedSpotlightWindowIDs: Set<Int>? = nil
         var rapidPressBurstWatchdog = RapidPressBurstWatchdog()
         var consecutiveRapidPressCount: Int = 0
@@ -1266,7 +1296,9 @@ public final class DesktopSession {
                 activeKeyboardTransaction = nil
                 spotlightHotReuseState = nil
             }
+            lastVerifiedSpotlightState = nil
             lastVerifiedSpotlightQueryFocus = nil
+            lastVerifiedSpotlightResultReadyWindowID = nil
             lastVerifiedSpotlightWindowIDs = nil
             rapidPressBurstWatchdog.reset()
             consecutiveRapidPressCount = 0
@@ -3426,6 +3458,7 @@ public final class DesktopSession {
         replyState.activeKeyboardTransaction = nil
         replyState.spotlightHotReuseState = nil
         spotlightOpenedByCurrentTurn = nil
+        revokedSpotlightRecoveryCandidate = nil
         expectedKeyboardTarget = nil
         if wasActive {
             recordActiveTurnTrajectoryIfNonEmpty(interrupted: true)
@@ -3726,6 +3759,7 @@ public final class DesktopSession {
         latestAssistantReply = ""
         replyState.reset()
         spotlightOpenedByCurrentTurn = nil
+        revokedSpotlightRecoveryCandidate = nil
         resetTurnLatencyMilestones(origin: monotonicNowProvider())
         pendingPhysicalYieldFence = nil
         physicalMonitor.reset()
@@ -3880,6 +3914,7 @@ public final class DesktopSession {
         replyState.activeKeyboardTransaction = nil
         replyState.spotlightHotReuseState = nil
         spotlightOpenedByCurrentTurn = nil
+        revokedSpotlightRecoveryCandidate = nil
         expectedKeyboardTarget = nil
         cancelMemoryConsolidation(clearBufferedTrajectories: true)
         lastCapturedGeometry = nil
@@ -5673,13 +5708,14 @@ public final class DesktopSession {
     private func beginPhysicalYieldContinuation(
         fence: PhysicalYieldFence,
         immediateTriggerCommand: SkydiveAppEvent.Command?,
-        calledFromCommandRunner: Bool
+        calledFromCommandRunner: Bool,
+        reason: String? = nil
     ) {
         guard hasActiveTurn, !yieldingToSteering else { return }
         let alreadyYielding = yieldingToPhysicalInput
         // Always register/merge into the monitor's canonical `_activeFence` (including modifier-hold
         // conflicts) so recovery and `satisfyFenceIfFresh` never split across two fence representations.
-        let canonicalFence = physicalMonitor.ensureActiveFence(from: fence)
+        let canonicalFence = physicalMonitor.ensureActiveFence(from: fence, reason: reason)
         pendingPhysicalYieldFence = canonicalFence
 
         // 1. Synchronously activate `.physicalYield` and yield the active permit plan.
@@ -5710,12 +5746,14 @@ public final class DesktopSession {
         state.blossomStatus.setTaskTitle("You're in control")
         state.statusText = "Paused · Waiting for you"
 
+        let resolvedReason = reason ?? physicalMonitor.currentConflictReason ?? ""
         telemetry.logEvent(
             "input.physical_yield",
             fields: [
                 "scope": canonicalFence.scope.rawValue,
                 "revision": canonicalFence.revision,
-                "cancelled_tail": cancelledCommands.count
+                "cancelled_tail": cancelledCommands.count,
+                "reason": resolvedReason
             ]
         )
 
@@ -7730,7 +7768,14 @@ public final class DesktopSession {
             guard prev.thumbnail.count == curr.thumbnail.count, !prev.thumbnail.isEmpty else {
                 continue
             }
-            if ScreenCaptureManager.thumbnailMaxBlockMAD(prev.thumbnail, curr.thumbnail) >= maxBlockMADThreshold {
+            let blockMAD = ScreenCaptureManager.thumbnailMaxBlockMAD(prev.thumbnail, curr.thumbnail)
+            if blockMAD >= maxBlockMADThreshold {
+                // Allow 1px menu-bar/cursor micro-flicker under the default static threshold while
+                // still skipping on genuine scrolling, typing, spinners, or window transitions.
+                if maxBlockMADThreshold == WarmedSpeechStartFrame.staticFrameMaxBlockMADThreshold,
+                   WarmedSpeechStartFrame.isMicroFlickerStatic(prev.thumbnail, curr.thumbnail) {
+                    continue
+                }
                 return false
             }
         }
@@ -7919,18 +7964,26 @@ public final class DesktopSession {
 
         // Bind a stream sequence ONLY if the pre-capture sequence on this exact display remained
         // unchanged through capture and geometry sync — never bind an older frame to a newer sequence.
+        // If `SCStream.sequence` advanced due to tiny menu-bar/clock/cursor micro-flicker while the
+        // desktop itself remained visually static (`globalMAD <= 1.5` and `maxBlockMAD <= 4.0`),
+        // STILL warm the frame with `streamSequence: nil` so reuse goes through `.verifyWithFreshCapture`
+        // + exact full-resolution `pixelHashHex` / JPEG SHA-256 verification (0% stale-frame risk).
         let postCaptureStreamSample = liveStreamThumbnailSample(for: frame.geometry.displayID)
         let boundStreamSequence: UInt64?
         if let pre = preCaptureStreamSample,
            let post = postCaptureStreamSample,
            pre.displayID == frame.geometry.displayID,
            post.displayID == frame.geometry.displayID {
-            guard pre.sequence == post.sequence else {
+            if pre.sequence == post.sequence {
+                boundStreamSequence = pre.sequence
+            } else if post.sequence > pre.sequence,
+                      WarmedSpeechStartFrame.isMicroFlickerStatic(pre.thumbnail, post.thumbnail) {
+                boundStreamSequence = nil
+            } else {
                 clearWarmedSpeechStartFrame()
                 logSessionVisualKVWarmupSkipped("screen_moving")
                 return
             }
-            boundStreamSequence = pre.sequence
         } else {
             boundStreamSequence = nil
         }
@@ -8384,6 +8437,7 @@ public final class DesktopSession {
         latestAssistantReply = ""
         replyState.reset()
         spotlightOpenedByCurrentTurn = nil
+        revokedSpotlightRecoveryCandidate = nil
         resetTurnLatencyMilestones(origin: monotonicNowProvider())
         pendingPhysicalYieldFence = nil
         physicalMonitor.reset()
@@ -10184,7 +10238,8 @@ public final class DesktopSession {
                         beginPhysicalYieldContinuation(
                             fence: conflict.fence,
                             immediateTriggerCommand: cmd,
-                            calledFromCommandRunner: true
+                            calledFromCommandRunner: true,
+                            reason: conflict.reason
                         )
                     } else if epoch == turnEpoch && yieldingToSteering {
                         recordCancelledCommands([cmd])
@@ -10714,11 +10769,15 @@ public final class DesktopSession {
                         return nil
                     }()
                     replyState.spotlightLaunchUnderlyingAppPID = underlyingPID
+                    revokedSpotlightRecoveryCandidate = nil
                     if let focus = spotlight?.queryFocus {
+                        let currentGen = keyboardTargetGuardProbes?.focusGeneration()
+                            ?? ExternalAppTracker.shared.currentFocusGeneration
                         spotlightOpenedByCurrentTurn = TurnOpenedSpotlightState(
                             turnEpoch: epoch,
                             verifiedFocus: focus,
-                            underlyingAppPID: underlyingPID
+                            underlyingAppPID: underlyingPID,
+                            verifiedFocusGeneration: currentGen
                         )
                     } else {
                         // Never leave an unbound `verifiedFocus == nil` ownership record that could
@@ -10749,6 +10808,7 @@ public final class DesktopSession {
                 }
             } else if cmd.kind == .hotkey {
                 spotlightOpenedByCurrentTurn = nil
+                revokedSpotlightRecoveryCandidate = nil
                 replyState.spotlightHotReuseState = nil
             } else if cmd.kind == .text {
                 if var tx = replyState.activeKeyboardTransaction {
@@ -10757,6 +10817,14 @@ public final class DesktopSession {
                     tx.deliveredUTF16Units = utf16Count
                     tx.deliveryState = endedWithReturn ? .submitted : .fullyDelivered
                     replyState.activeKeyboardTransaction = endedWithReturn ? nil : tx
+                }
+                if expectedKeyboardTarget?.isSpotlight == true,
+                   spotlightOpenedByCurrentTurn?.turnEpoch == epoch,
+                   let text = cmd.text,
+                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    spotlightOpenedByCurrentTurn?.deliveredQueryText = true
+                    spotlightOpenedByCurrentTurn?.verifiedFocusGeneration = keyboardTargetGuardProbes?.focusGeneration()
+                        ?? ExternalAppTracker.shared.currentFocusGeneration
                 }
                 if replyState.spotlightHotReuseState != nil {
                     replyState.spotlightHotReuseState?.expectedQueryText = cmd.text
@@ -10767,6 +10835,7 @@ public final class DesktopSession {
                     expectedKeyboardTarget = nil
                     replyState.awaitingSpotlightVerification = false
                     replyState.preHotkeySpotlightSnapshot = nil
+                    revokedSpotlightRecoveryCandidate = nil
                 }
                 replyState.activeKeyboardTransaction = nil
                 replyState.spotlightHotReuseState = nil
@@ -10774,6 +10843,7 @@ public final class DesktopSession {
                       let rawKey = cmd.keyToken?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                       rawKey == "esc" || rawKey == "escape" {
                 spotlightOpenedByCurrentTurn = nil
+                revokedSpotlightRecoveryCandidate = nil
                 replyState.spotlightHotReuseState = nil
                 if expectedKeyboardTarget?.isSpotlight == true {
                     expectedKeyboardTarget = nil
@@ -10782,6 +10852,7 @@ public final class DesktopSession {
             } else if cmd.kind == .click,
                       completed.telemetryNote != "thumbnail_pointer", completed.telemetryNote != "thumbnail_peek" {
                 spotlightOpenedByCurrentTurn = nil
+                revokedSpotlightRecoveryCandidate = nil
                 // Keep the previous application baseline if the click yields PID 0 or a
                 // transient overlay: Gate 1 must still re-verify it before allowing input.
                 if expectedKeyboardTarget?.isSpotlight == true { expectedKeyboardTarget = nil }
@@ -10790,18 +10861,23 @@ public final class DesktopSession {
                 }
                 replyState.spotlightHotReuseState = nil
             } else if let pressIntent = SpotlightInputPolicy.targetIntentForPress(cmd) {
-                spotlightOpenedByCurrentTurn = nil
-                if expectedKeyboardTarget?.isSpotlight == true {
-                    expectedKeyboardTarget = nil
+                let isSpotlightTabNavigation = expectedKeyboardTarget?.isSpotlight == true
+                    && SpotlightInputPolicy.isSpotlightSelectionOnlyKey(cmd, activeModifierFlags: activeModFlags)
+                if !isSpotlightTabNavigation {
+                    spotlightOpenedByCurrentTurn = nil
+                    revokedSpotlightRecoveryCandidate = nil
+                    if expectedKeyboardTarget?.isSpotlight == true {
+                        expectedKeyboardTarget = nil
+                    }
+                    if shortcut == "l", case let .app(process, windowID, _) = expectedKeyboardTarget {
+                        // Selecting the location field cannot authorize a different window or
+                        // a modal that gained focus while the shortcut was being delivered.
+                        expectedKeyboardTarget = .app(process: process, windowID: windowID, intent: pressIntent)
+                    } else {
+                        establishExpectedKeyboardTarget(intent: pressIntent)
+                    }
+                    replyState.spotlightHotReuseState = nil
                 }
-                if shortcut == "l", case let .app(process, windowID, _) = expectedKeyboardTarget {
-                    // Selecting the location field cannot authorize a different window or
-                    // a modal that gained focus while the shortcut was being delivered.
-                    expectedKeyboardTarget = .app(process: process, windowID: windowID, intent: pressIntent)
-                } else {
-                    establishExpectedKeyboardTarget(intent: pressIntent)
-                }
-                replyState.spotlightHotReuseState = nil
             }
             let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
             replyState.lastExecutedCommand = cmd
@@ -10864,6 +10940,7 @@ public final class DesktopSession {
                 pendingCommands.removeAll()
                 expectedKeyboardTarget = nil
                 spotlightOpenedByCurrentTurn = nil
+                revokedSpotlightRecoveryCandidate = nil
                 requireFreshObservation()
             }
             guard let postCapture = await captureMidBatchPostStepScreenshotIfNeeded(
@@ -11922,6 +11999,7 @@ public final class DesktopSession {
         replyState.activeKeyboardTransaction = nil
         replyState.spotlightHotReuseState = nil
         spotlightOpenedByCurrentTurn = nil
+        revokedSpotlightRecoveryCandidate = nil
         expectedKeyboardTarget = nil
         replyState.activeStreamingInkText = nil
         replyState.dismissedStreamingText1 = false
@@ -12125,6 +12203,7 @@ public final class DesktopSession {
         replyState.activeKeyboardTransaction = nil
         replyState.spotlightHotReuseState = nil
         spotlightOpenedByCurrentTurn = nil
+        revokedSpotlightRecoveryCandidate = nil
         expectedKeyboardTarget = nil
         state.isStreamingAnswer = false
         state.blossomStatus.clearTaskTitle()

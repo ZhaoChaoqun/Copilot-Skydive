@@ -713,7 +713,8 @@ public struct EnvConfig: Sendable {
     /// compound execution; `<40ms` partial Fast Brake, Confirm Gate, Physical Input Yield, and
     /// Double-Escape remain unconditionally active.
     public var voiceHoldEnabled: Bool { bool("SKYDIVE_VOICE_HOLD_ENABLED", default: false) }
-    /// Bounded hold window (`SKYDIVE_CONTINUATION_SPEECH_HOLD_MS`, default `1800` ms; `0` disables)
+    public static let defaultContinuationSpeechHoldMs: Double = 2800.0
+    /// Bounded hold window (`SKYDIVE_CONTINUATION_SPEECH_HOLD_MS`, default `2800` ms; `0` disables)
     /// at the continuation boundary after an app switch or short prep step when the user is actively
     /// speaking a follow-up voice utterance, coalescing the arriving Final into the next round instead
     /// of firing a wasted `stop`-only cloud request.
@@ -722,7 +723,7 @@ public struct EnvConfig: Sendable {
               !raw.isEmpty,
               let parsed = Double(raw),
               parsed.isFinite else {
-            return 1800.0
+            return Self.defaultContinuationSpeechHoldMs
         }
         return min(max(parsed, 0.0), 5000.0)
     }

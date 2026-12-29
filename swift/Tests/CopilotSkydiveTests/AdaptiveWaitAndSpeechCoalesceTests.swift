@@ -760,7 +760,8 @@ final class AdaptiveWaitAndSpeechCoalesceTests: XCTestCase {
     }
 
     func testContinuationSpeechHoldConfigParsesDefaultZeroAndClampedBounds() {
-        XCTAssertEqual(EnvConfig(values: [:]).continuationSpeechHoldMs, 1800.0)
+        XCTAssertEqual(EnvConfig.defaultContinuationSpeechHoldMs, 2800.0)
+        XCTAssertEqual(EnvConfig(values: [:]).continuationSpeechHoldMs, 2800.0)
         XCTAssertEqual(EnvConfig(values: ["SKYDIVE_CONTINUATION_SPEECH_HOLD_MS": "0"]).continuationSpeechHoldMs, 0.0)
         XCTAssertEqual(EnvConfig(values: ["SKYDIVE_CONTINUATION_SPEECH_HOLD_MS": "1500"]).continuationSpeechHoldMs, 1500.0)
         XCTAssertEqual(EnvConfig(values: ["SKYDIVE_CONTINUATION_SPEECH_HOLD_MS": "99999"]).continuationSpeechHoldMs, 5000.0)

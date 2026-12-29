@@ -458,13 +458,13 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         public static let live = HardwareHoldProbe(
             isMouseButtonDown: { btn in
                 guard let cgButton = CGMouseButton(rawValue: UInt32(max(0, btn))) else { return false }
-                return CGEventSource.buttonState(.combinedSessionState, button: cgButton)
+                return CGEventSource.buttonState(.hidSystemState, button: cgButton)
             },
             isKeyDown: { code in
-                CGEventSource.keyState(.combinedSessionState, key: code)
+                CGEventSource.keyState(.hidSystemState, key: code)
             },
             modifierFlags: {
-                CGEventSource.flagsState(.combinedSessionState)
+                CGEventSource.flagsState(.hidSystemState)
             },
             initialModifierFlags: {
                 CGEventSource.flagsState(.hidSystemState)
@@ -579,6 +579,8 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
                 activePhysicalMouseButtons.removeAll()
                 ownWindowDraggedMouseButtons.removeAll()
                 activePhysicalKeyCodes.removeAll()
+                _activePhysicalModifiers = []
+                lastModifierChangedAt = 0
             } else if !prev {
                 reconcileInitialHardwareModifiersLocked(at: Self.currentMonotonicTime())
             }
@@ -1057,7 +1059,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     /// Ensures `fence` (e.g. a modifier-hold conflict fence) is registered as the canonical
     /// `_activeFence` so recovery loops and `satisfyFenceIfFresh` share a single authoritative fence.
     @discardableResult
-    public func ensureActiveFence(from fence: PhysicalYieldFence) -> PhysicalYieldFence {
+    public func ensureActiveFence(from fence: PhysicalYieldFence, reason: String? = nil) -> PhysicalYieldFence {
         lock.withLock {
             if var existing = _activeFence {
                 existing.scope = existing.scope.merged(with: fence.scope)
@@ -1066,6 +1068,9 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
                 existing.resumeAfterMonotonic = max(existing.resumeAfterMonotonic, fence.resumeAfterMonotonic)
                 existing.activePhysicalModifiers = _activePhysicalModifiers
                 _activeFence = existing
+                if conflictReason == nil, let reason, !reason.isEmpty {
+                    conflictReason = reason
+                }
                 physicalTakeover = true
                 return existing
             }
@@ -1075,7 +1080,13 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
             adopted.activePhysicalModifiers = _activePhysicalModifiers
             _activeFence = adopted
             if conflictReason == nil {
-                conflictReason = "User input yield (scope=\(adopted.scope.rawValue))"
+                if let reason, !reason.isEmpty {
+                    conflictReason = reason
+                } else if !adopted.activePhysicalModifiers.isEmpty {
+                    conflictReason = "modifier_hold"
+                } else {
+                    conflictReason = "User input yield (scope=\(adopted.scope.rawValue))"
+                }
             }
             physicalTakeover = true
             return adopted
