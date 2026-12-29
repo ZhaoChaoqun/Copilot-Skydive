@@ -5,6 +5,7 @@ import FoundationModels
 
 public enum LocalDecision: Sendable, Equatable {
     case start, hold, correction
+    case gemmaScores(start: Double, cancel: Double)
     case abstain(String)
 }
 

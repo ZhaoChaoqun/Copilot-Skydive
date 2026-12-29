@@ -5525,7 +5525,7 @@ public final class DesktopSession {
     private func handleCloudDecisionResult(_ result: CloudDecisionResult, expectedEpoch: UInt64) {
         telemetry.logEvent("voice.cloud_decision_tick", fields: result.telemetryFields)
 
-        guard config.cloudDecisionMode == .active else { return }
+        guard config.cloudDecisionMode == .active, result.backend != .gemmaShadow else { return }
         if var early = activeEarlyPlannerTurn,
            early.speechChainID == result.speechChainID,
            result.elapsedMs > early.decisionElapsedMs {

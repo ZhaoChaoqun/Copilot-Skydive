@@ -393,7 +393,7 @@ public enum CloudDecisionOutcome: String, Sendable, Equatable {
     case abstain = "abstain"
 }
 
-/// Layer-1 verdict. Only the cloud backend supplies calibrated scores.
+/// Layer-1 verdict. Apple Foundation Models supplies discrete labels without scores.
 public struct CloudDecisionResult: Sendable, Equatable {
     public let backend: EnvConfig.DecisionBackend
     public let speechChainID: String
@@ -424,12 +424,12 @@ public struct CloudDecisionResult: Sendable, Equatable {
             "outcome": outcome.rawValue,
             "would_dispatch": wouldDispatch,
         ]
-        if let canStartNow {
-            fields["can_start_now"] = (canStartNow * 10000.0).rounded() / 10000.0
+        // Keep the full calibrated distribution for offline Gemma threshold sweeps.
+        func loggedScore(_ score: Double) -> Double {
+            backend == .gemmaShadow ? score : (score * 10000.0).rounded() / 10000.0
         }
-        if let isCancelOrCorrection {
-            fields["is_cancel_or_correction"] = (isCancelOrCorrection * 10000.0).rounded() / 10000.0
-        }
+        if let canStartNow { fields["can_start_now"] = loggedScore(canStartNow) }
+        if let isCancelOrCorrection { fields["is_cancel_or_correction"] = loggedScore(isCancelOrCorrection) }
         if let abstainReason, !abstainReason.isEmpty {
             fields["abstain_reason"] = abstainReason
         }
@@ -584,7 +584,11 @@ public actor CloudDecisionSidecarClient {
     ) {
         self.mode = config.cloudDecisionMode
         self.backend = config.decisionBackend
-        self.localModel = localModel ?? makeLocalDecisionSidecar()
+        if config.decisionBackend == .gemmaShadow {
+            self.localModel = localModel ?? LlamaGemmaDecisionSidecar(config: config, protocolClasses: protocolClasses)
+        } else {
+            self.localModel = localModel ?? makeLocalDecisionSidecar()
+        }
         self.localHardTimeoutSeconds = localHardTimeoutSeconds
         self.deployment = config.decisionDeployment
         self.minElapsedMs = config.decisionMinElapsedMs
@@ -706,7 +710,7 @@ public actor CloudDecisionSidecarClient {
         guard mode != .off else { return }
         switch backend {
         case .invalid: return
-        case .local:
+        case .local, .gemmaShadow:
             guard localFlight == nil else { return }
             await localModel.warmUp()
             return
@@ -1080,7 +1084,7 @@ public actor CloudDecisionSidecarClient {
         case .invalid:
             releasePhysicalSlot()
             return abstain("invalid_backend")
-        case .local:
+        case .local, .gemmaShadow:
             lastRequestStartedAtByChain[chainID] = startedAt
             lastScoredTextByChain[chainID] = snapshot.combinedText
             let verdict = await classifyLocally(snapshot, token: flightToken)
@@ -1093,8 +1097,15 @@ public actor CloudDecisionSidecarClient {
                 return abstain("chain_cancelled")
             }
             if case .abstain(let reason) = verdict { return abstain(reason) }
+            let latency = max(0, (monotonicNowProvider() - startedAt) * 1000)
+            if case .gemmaScores(let start, let cancel) = verdict {
+                guard backend == .gemmaShadow else { return abstain("unexpected_gemma_scores") }
+                let correction = cancel >= 0.32847715446080833
+                return finish(wouldDispatch: !correction && start >= 0.8873804524876341,
+                              correction: correction, latencyMs: latency, scores: (start, cancel))
+            }
             return finish(wouldDispatch: verdict == .start, correction: verdict == .correction,
-                          latencyMs: max(0, (monotonicNowProvider() - startedAt) * 1000))
+                          latencyMs: latency)
         case .cloud: break
         }
 

@@ -813,6 +813,7 @@ public struct EnvConfig: Sendable {
 
     public enum DecisionBackend: String, Sendable {
         case cloud, local, invalid
+        case gemmaShadow = "gemma_shadow"
     }
 
     public var decisionBackend: DecisionBackend {
@@ -821,15 +822,32 @@ public struct EnvConfig: Sendable {
         return DecisionBackend(rawValue: raw.lowercased()) ?? .invalid
     }
 
-    /// Both backends use the original mode switch. Explicit local selection opts into shadow by default.
+    public var decisionLocalURL: URL? {
+        let raw = self["SKYDIVE_DECISION_LOCAL_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? "http://127.0.0.1:8088"
+        guard var parts = URLComponents(string: raw),
+              parts.scheme?.lowercased() == "http",
+              let host = parts.percentEncodedHost?.lowercased(),
+              ["127.0.0.1", "localhost", "[::1]"].contains(host),
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+              parts.path.isEmpty || parts.path == "/",
+              (1...65535).contains(parts.port ?? 80) else { return nil }
+        // Pin localhost to loopback rather than resolving a hostname at request time.
+        parts.host = host == "localhost" ? "127.0.0.1" : host
+        return parts.url
+    }
+
+    /// Gemma can be disabled, but never promoted to active.
     public var cloudDecisionMode: CloudDecisionMode {
         let deploymentConfigured = (self["SKYDIVE_DECISION_DEPLOYMENT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .isEmpty == false)
-        return CloudDecisionMode.parse(
+        let backend = decisionBackend
+        let mode = CloudDecisionMode.parse(
             self["SKYDIVE_CLOUD_DECISION_MODE"],
-            deploymentConfigured: decisionBackend == .local || deploymentConfigured
+            deploymentConfigured: backend == .local || backend == .gemmaShadow || deploymentConfigured
         )
+        return backend == .gemmaShadow && mode == .active ? .shadow : mode
     }
 
     /// Optional explicit Foundry endpoint override (`SKYDIVE_DECISION_ENDPOINT`). When unset, derived from
