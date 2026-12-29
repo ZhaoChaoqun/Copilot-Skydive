@@ -46,12 +46,11 @@ public enum JevMode: String, CaseIterable, Sendable, Equatable {
     }
 }
 
-/// Runtime mode for the Azure `Microsoft-Decision-1.1` ~2.5 Hz cloud pre-dispatch sidecar (`SKYDIVE_CLOUD_DECISION_MODE`).
-/// - `off`: disabled completely (default when `SKYDIVE_DECISION_DEPLOYMENT` is unconfigured).
+/// Shared Layer-1 mode (`SKYDIVE_CLOUD_DECISION_MODE`).
+/// - `off`: disabled completely (default for cloud without an explicit deployment).
 /// - `shadow`: evaluates partials and emits `voice.cloud_decision_tick` without launching early planner turns
-///   (default when `SKYDIVE_DECISION_DEPLOYMENT` is configured).
-/// - `active`: dispatches early `gpt-6.1-terra` planner turns when `can_start_now >= threshold` and
-///   `is_cancel_or_correction <= 0.15`.
+///   (default for local or a configured cloud deployment).
+/// - `active`: permits early planner dispatch on local start or qualifying cloud scores.
 public enum CloudDecisionMode: String, CaseIterable, Sendable, Equatable {
     case off = "off"
     case shadow = "shadow"
@@ -812,16 +811,23 @@ public struct EnvConfig: Sendable {
     public static let defaultDecisionThreshold: Double = 0.85
     public static let defaultDecisionTimeoutMs: Double = 850.0
 
-    /// Runtime mode for the Azure `Microsoft-Decision-1.1` cloud sidecar (`SKYDIVE_CLOUD_DECISION_MODE`:
-    /// `off` | `shadow` | `active`). Defaults to `.shadow` when `SKYDIVE_DECISION_DEPLOYMENT` is explicitly
-    /// configured, or `.off` when unconfigured.
+    public enum DecisionBackend: String, Sendable {
+        case cloud, local, invalid
+    }
+
+    public var decisionBackend: DecisionBackend {
+        guard let raw = values["SKYDIVE_DECISION_BACKEND"] else { return .cloud }
+        return DecisionBackend(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .invalid
+    }
+
+    /// Both backends use the original mode switch. Explicit local selection opts into shadow by default.
     public var cloudDecisionMode: CloudDecisionMode {
         let deploymentConfigured = (self["SKYDIVE_DECISION_DEPLOYMENT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .isEmpty == false)
         return CloudDecisionMode.parse(
             self["SKYDIVE_CLOUD_DECISION_MODE"],
-            deploymentConfigured: deploymentConfigured
+            deploymentConfigured: decisionBackend != .cloud || deploymentConfigured
         )
     }
 

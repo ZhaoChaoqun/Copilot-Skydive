@@ -5,6 +5,14 @@ import os
 import XCTest
 @testable import CopilotSkydive
 
+private struct FakeLocalDecision: LocalDecisionPredicting {
+    var prewarm: @Sendable () -> Void = {}
+    let predict: @Sendable (CloudDecisionSnapshot) async -> LocalDecision
+
+    func warmUp() async { prewarm() }
+    func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { await predict(snapshot) }
+}
+
 // MARK: - Deterministic Mock HTTP URLProtocol for Microsoft-Decision-1.1
 
 private final class MockDecisionHTTPProtocol: URLProtocol, @unchecked Sendable {
@@ -348,6 +356,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
     @MainActor
     private func makeSessionFixture(
         envExtra: [String: String] = [:],
+        localModel: (any LocalDecisionPredicting)? = nil,
         clock: DecisionFakeClock,
         launchRecorder: DecisionAppLaunchRecorder = DecisionAppLaunchRecorder(),
         telemetryURL: URL? = nil,
@@ -400,6 +409,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         )
         let sidecar = CloudDecisionSidecarClient(
             config: cfg,
+            localModel: localModel,
             protocolClasses: [MockDecisionHTTPProtocol.self],
             monotonicNowProvider: { clock.now }
         )
@@ -425,6 +435,247 @@ final class CloudDecisionSidecarTests: XCTestCase {
         session.monotonicNowProvider = { clock.now }
         session.nowProvider = { clock.now }
         return (session, state, cleanup)
+    }
+
+    private func partial(_ text: String, chain: String = "local") -> CloudDecisionSnapshot {
+        .init(speechChainID: chain, combinedText: text, chainStartedAtMonotonic: 0,
+              timestampMonotonic: 1.3, frontmostApp: "Finder")
+    }
+
+    func testLocalModesAndInvalidBackendNeverUseCloud() async {
+        MockDecisionHTTPProtocol.reset()
+        let cases: [(String, String?, LocalDecision, CloudDecisionOutcome?)] = [
+            ("local", "off", .start, nil),
+            ("local", nil, .start, .shadowWouldDispatch),
+            ("local", "active", .start, .dispatchEarly),
+            ("local", "active", .correction, .cancelOrCorrection),
+            ("local", "active", .abstain("device_not_eligible"), .abstain),
+            ("typo", "active", .start, .abstain),
+            ("", "active", .start, .abstain),
+        ]
+        for (backend, mode, prediction, outcome) in cases {
+            var values = ["SKYDIVE_DECISION_BACKEND": backend, "SKYDIVE_DECISION_ENDPOINT": "https://unit.test"]
+            values["SKYDIVE_CLOUD_DECISION_MODE"] = mode
+            let calls = OSAllocatedUnfairLock(initialState: [String]())
+            let model = FakeLocalDecision(prewarm: { calls.withLock { $0.append("warm") } }) { _ in
+                calls.withLock { $0.append("predict") }
+                return prediction
+            }
+            let client = CloudDecisionSidecarClient(
+                config: EnvConfig(values: values), localModel: model,
+                protocolClasses: [MockDecisionHTTPProtocol.self],
+                headersProviderOverride: { XCTFail("Unexpected cloud auth"); return [:] }
+            )
+            await client.warmUp()
+            let result = await client.evaluate(snapshot: partial("Search private phrase"))
+            XCTAssertEqual(result?.outcome, outcome)
+            XCTAssertEqual(calls.withLock { $0 }, backend == "local" && mode != "off" ? ["warm", "predict"] : [])
+            guard let result else { continue }
+            XCTAssertEqual(result.telemetryFields["backend"] as? String, backend == "local" ? "local" : "invalid")
+            XCTAssertFalse(String(describing: result.telemetryFields).contains("private phrase"))
+            XCTAssertNil(result.canStartNow)
+            XCTAssertNil(result.isCancelOrCorrection)
+            if outcome == .abstain {
+                XCTAssertEqual(result.abstainReason, backend == "local" ? "device_not_eligible" : "invalid_backend")
+            }
+        }
+        XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, 0)
+    }
+
+    @MainActor
+    func testFastLocalCompletionRetriesOnlyLatestPartialAndHonorsEnd() async throws {
+        let seen = OSAllocatedUnfairLock(initialState: [String]())
+        let client = CloudDecisionSidecarClient(config: EnvConfig(values: [
+            "SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_DECISION_CADENCE_MS": "100",
+        ]), localModel: FakeLocalDecision { snapshot in
+            seen.withLock { $0.append(snapshot.combinedText) }
+            return .hold
+        })
+        let followUps = OSAllocatedUnfairLock(initialState: [String]())
+        _ = await client.evaluate(snapshot: partial("Search"))
+        _ = await client.evaluate(snapshot: partial("Search Alice"))
+        _ = await client.evaluate(snapshot: partial("Search Bob")) { result in
+            followUps.withLock { $0.append(result.evaluatedText) }
+        }
+        XCTAssertEqual(seen.withLock { $0 }, ["Search"])
+        let retried = await waitUntil { followUps.withLock { $0 == ["Search Bob"] } }
+        XCTAssertTrue(retried)
+        _ = await client.evaluate(snapshot: partial("Search Carol"))
+        await client.endChain("local")
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(seen.withLock { $0 }, ["Search", "Search Bob"])
+    }
+
+    @MainActor
+    func testLateLocalStartCannotDispatchAfterCancelOrTimeout() async {
+        for cancel in [true, false] {
+            let gate = AsyncStream<Void>.makeStream()
+            let client = CloudDecisionSidecarClient(config: EnvConfig(values: [
+                "SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_CLOUD_DECISION_MODE": "active",
+                "SKYDIVE_DECISION_TIMEOUT_MS": cancel ? "850" : "60",
+            ]), localModel: FakeLocalDecision { _ in
+                for await _ in gate.stream { break }
+                return .start
+            })
+            let task = Task { await client.evaluate(snapshot: partial("Search Bob")) }
+            let started = await waitUntil { await client.isPhysicalInFlightForTesting }
+            XCTAssertTrue(started)
+            if cancel { await client.cancelChain("local") }
+            let result = await task.value
+            gate.continuation.finish()
+            XCTAssertEqual(result?.outcome, .abstain)
+            XCTAssertEqual(result?.abstainReason, cancel ? "chain_cancelled" : "timeout")
+            let drained = await waitUntil { await !client.isPhysicalInFlightForTesting }
+            XCTAssertTrue(drained)
+        }
+    }
+
+    @MainActor
+    func testLocalEarlyDispatchHasNoSyntheticScoreAndCorrectionOverridesIdenticalFinal() async throws {
+        MockDecisionHTTPProtocol.reset()
+        let clock = DecisionFakeClock(start: 300)
+        let recorder = DecisionResponsesRecorder()
+        let url = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_JEV_PREP_ENABLED": "0"],
+            localModel: FakeLocalDecision { _ in .start }, clock: clock,
+            telemetryURL: url, responsesRecorder: recorder
+        )
+        defer { cleanup() }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_local")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("Search Bob", isFinal: false), telemetryUtteranceID: "u_local")
+        let dispatched = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(dispatched)
+        XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, 0)
+        session.telemetry.flush()
+        let event = try XCTUnwrap(readTelemetryRecords(at: url).first {
+            $0["name"] as? String == "voice.early_turn_dispatched"
+        })
+        XCTAssertEqual(event["backend"] as? String, "local")
+        XCTAssertNil(event["can_start_now"])
+        XCTAssertEqual(
+            EarlyTurnFinalClassification.classify(
+                dispatchedPartial: "Search Bob", fullFinal: "Search Bob", localCorrection: true
+            ),
+            .contradictionOrCancel(reason: "local_cancel_or_correction", isPureCancel: false)
+        )
+    }
+
+    @MainActor
+    func testOlderLocalCorrectionCannotUndoNewerEarlyDispatchOnIdenticalFinal() async throws {
+        MockDecisionHTTPProtocol.reset()
+        let clock = DecisionFakeClock(start: 300)
+        let recorder = DecisionResponsesRecorder()
+        let url = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let entered = OSAllocatedUnfairLock(initialState: false)
+        let release = AsyncStream<Void>.makeStream()
+        defer { release.continuation.finish() }
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_JEV_PREP_ENABLED": "0"],
+            localModel: FakeLocalDecision { snapshot in
+                if snapshot.combinedText == "Search Alice" {
+                    entered.withLock { $0 = true }
+                    for await _ in release.stream { break }
+                    return .correction
+                }
+                return .start
+            }, clock: clock, telemetryURL: url, responsesRecorder: recorder
+        )
+        defer { cleanup() }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+        let uid = "u_local_revised"
+        let revised = "Search Bob"
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: uid)
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("Search Alice", isFinal: false), telemetryUtteranceID: uid)
+        let evaluatingFirst = await waitUntil { entered.withLock { $0 } }
+        XCTAssertTrue(evaluatingFirst)
+        clock.advance(ms: 450)
+        session.dispatchEventForTesting(.userTranscript(revised, isFinal: false), telemetryUtteranceID: uid)
+        await session.awaitCloudDecisionEvaluationForTesting()
+        release.continuation.finish()
+        let delivered = await waitUntil {
+            session.telemetry.flush()
+            let ticks = try? self.readTelemetryRecords(at: url).filter { $0["name"] as? String == "voice.cloud_decision_tick" }
+            return ticks?.count == 2
+        }
+        XCTAssertTrue(delivered)
+        let ticks = try readTelemetryRecords(at: url).filter { $0["name"] as? String == "voice.cloud_decision_tick" }
+        XCTAssertEqual(ticks.compactMap { $0["outcome"] as? String }, ["dispatch_early", "cancel_or_correction"])
+        let requested = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(requested)
+        let earlyText = try await recorder.userMessageText(at: 0)
+        XCTAssertTrue(earlyText.contains(revised))
+        let first = await recorder.handle(at: 0)
+        let stream = try XCTUnwrap(first)
+
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: uid)
+        session.dispatchEventForTesting(.userTranscript(revised, isFinal: true), telemetryUtteranceID: uid)
+        session.telemetry.flush()
+        let handoff = try readTelemetryRecords(at: url).first { $0["name"] as? String == "voice.early_turn_final_handoff" }
+        XCTAssertEqual(handoff?["branch"] as? String, "identical_noop")
+        await stream.yieldSSE(sseCompletedPayload(responseID: "resp_local_revised", deltas: ["stop\n"]))
+        await stream.finish()
+        let finished = await waitUntil { state.phase == .listening }
+        XCTAssertTrue(finished)
+        let count = await recorder.requestCount()
+        XCTAssertEqual(count, 1)
+    }
+
+    @MainActor
+    func testIneligibleLocalDecisionFallsBackToExactlyOneFinalPlannerRequest() async throws {
+        MockDecisionHTTPProtocol.reset()
+        let clock = DecisionFakeClock(start: 300)
+        let recorder = DecisionResponsesRecorder()
+        let url = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: ["SKYDIVE_DECISION_BACKEND": "local", "SKYDIVE_JEV_PREP_ENABLED": "0"],
+            localModel: FakeLocalDecision { _ in .abstain("device_not_eligible") },
+            clock: clock, telemetryURL: url, responsesRecorder: recorder
+        )
+        defer { cleanup() }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+        let uid = "u_local_ineligible"
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: uid)
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("Search Bob", isFinal: false), telemetryUtteranceID: uid)
+        await session.awaitCloudDecisionEvaluationForTesting()
+        session.telemetry.flush()
+        let tick = try XCTUnwrap(readTelemetryRecords(at: url).first { $0["name"] as? String == "voice.cloud_decision_tick" })
+        XCTAssertEqual(tick["backend"] as? String, "local")
+        XCTAssertEqual(tick["outcome"] as? String, "abstain")
+        XCTAssertEqual(tick["abstain_reason"] as? String, "device_not_eligible")
+        let countBeforeFinal = await recorder.requestCount()
+        XCTAssertEqual(countBeforeFinal, 0)
+
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: uid)
+        session.dispatchEventForTesting(.userTranscript("Search Bob in Contacts", isFinal: true), telemetryUtteranceID: uid)
+        let requested = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(requested)
+        let text = try await recorder.userMessageText(at: 0)
+        XCTAssertTrue(text.contains("Search Bob in Contacts"))
+        XCTAssertFalse(text.contains(DesktopSession.livePartialTier2Header))
+        let first = await recorder.handle(at: 0)
+        let stream = try XCTUnwrap(first)
+        await stream.yieldSSE(sseCompletedPayload(responseID: "resp_local_ineligible", deltas: ["stop\n"]))
+        await stream.finish()
+        let finished = await waitUntil { state.phase == .listening }
+        XCTAssertTrue(finished)
+        let count = await recorder.requestCount()
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, 0)
     }
 
     // MARK: - 1. EnvConfig Defaults & Endpoint Derivation

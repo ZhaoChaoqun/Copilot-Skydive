@@ -754,10 +754,12 @@ public final class DesktopSession {
     private struct EarlyPlannerTurnState {
         let speechChainID: String
         let dispatchedPartialText: String
+        let decisionElapsedMs: Double
         let turnEpoch: UInt64
         var isRunning: Bool
         var completedAtMonotonic: TimeInterval?
-        var lastCloudCancelScore: Double
+        var lastCloudCancelScore: Double?
+        var localCorrection = false
     }
 
     // Both early paths converge here *after* Final. This is a one-shot continuation of
@@ -801,6 +803,9 @@ public final class DesktopSession {
     internal var isSteerCoalesceTimerArmedForTesting: Bool { steerCoalesceTimerTask != nil }
     internal var hasActiveEarlyPlannerTurnForTesting: Bool { activeEarlyPlannerTurn != nil }
     internal var isEarlyPlannerTurnRunningForTesting: Bool { activeEarlyPlannerTurn?.isRunning == true }
+    internal func awaitCloudDecisionEvaluationForTesting() async {
+        await cloudDecisionEvalTask?.value
+    }
 
     private var pendingSpeculativeTurn: PendingSpeculativeTurn?
     private var voiceUtteranceLedger = VoiceUtteranceLedger()
@@ -3211,7 +3216,7 @@ public final class DesktopSession {
         source: String,
         speechOnset: SpeechOnsetSnapshot?,
         utteranceID: String? = nil,
-        earlyChainID: String? = nil,
+        earlyDecision: CloudDecisionResult? = nil,
         prepChainID: String? = nil
     ) {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3219,7 +3224,7 @@ public final class DesktopSession {
         if source == "voice", blockVoiceTurnIfScreenLocked(stage: "submit_prompt", utteranceID: utteranceID) {
             return
         }
-        let isEarlyPlannerDispatch = (earlyChainID != nil)
+        let isEarlyPlannerDispatch = (earlyDecision != nil)
 
         hasAnonymousPartialBrake = false
         // A post-stop early dispatch owns the prefix, not the outstanding ASR Final.
@@ -3307,7 +3312,7 @@ public final class DesktopSession {
         if source == "voice" {
             var prepUIDCandidates = turnUtteranceIDs
             if let uid = utteranceID, !uid.isEmpty { prepUIDCandidates.append(uid) }
-            if let cid = prepChainID ?? earlyChainID ?? speechChainTracker.activeChain?.chainID, !cid.isEmpty {
+            if let cid = prepChainID ?? earlyDecision?.speechChainID ?? speechChainTracker.activeChain?.chainID, !cid.isEmpty {
                 prepUIDCandidates.append(cid)
             }
             let prepUIDs = Array(Set(prepUIDCandidates))
@@ -3322,14 +3327,15 @@ public final class DesktopSession {
             pendingPrepExecutionNotices.removeAll()
             pendingVoiceAdmissionContext = nil
         }
-        if let earlyChainID {
+        if let earlyDecision {
             activeEarlyPlannerTurn = EarlyPlannerTurnState(
-                speechChainID: earlyChainID,
+                speechChainID: earlyDecision.speechChainID,
                 dispatchedPartialText: trimmed,
+                decisionElapsedMs: earlyDecision.elapsedMs,
                 turnEpoch: epoch,
                 isRunning: true,
                 completedAtMonotonic: nil,
-                lastCloudCancelScore: 0.0
+                lastCloudCancelScore: nil
             )
             pendingEarlyPartialHeaderNotice = Self.livePartialTier2Header
         }
@@ -5516,14 +5522,19 @@ public final class DesktopSession {
     private func handleCloudDecisionResult(_ result: CloudDecisionResult, expectedEpoch: UInt64) {
         telemetry.logEvent("voice.cloud_decision_tick", fields: result.telemetryFields)
 
-        if let cancelScore = result.isCancelOrCorrection,
-           var early = activeEarlyPlannerTurn,
+        guard config.cloudDecisionMode == .active else { return }
+        if var early = activeEarlyPlannerTurn,
            early.speechChainID == result.speechChainID {
-            early.lastCloudCancelScore = max(early.lastCloudCancelScore, cancelScore)
+            if let score = result.isCancelOrCorrection {
+                early.lastCloudCancelScore = max(early.lastCloudCancelScore ?? score, score)
+            } else if result.backend == .local,
+                      result.outcome == .cancelOrCorrection,
+                      result.elapsedMs > early.decisionElapsedMs {
+                early.localCorrection = true
+            }
             activeEarlyPlannerTurn = early
         }
 
-        guard config.cloudDecisionMode == .active else { return }
         guard result.outcome == .dispatchEarly else { return }
         if isScreenLockedNow() {
             quarantineVoiceUtteranceWhileLocked(uid: activeVoiceTelemetryUtteranceID)
@@ -5612,20 +5623,23 @@ public final class DesktopSession {
             chainID: result.speechChainID,
             partialText: result.evaluatedText
         )
-        telemetry.logEvent("voice.early_turn_dispatched", fields: [
+        var dispatchFields: [String: Any] = [
+            "backend": result.backend.rawValue,
             "chain_id": result.speechChainID,
             "elapsed_ms": (result.elapsedMs * 10.0).rounded() / 10.0,
             "latency_ms": (result.latencyMs * 10.0).rounded() / 10.0,
-            "can_start_now": ((result.canStartNow ?? 0.0) * 10000.0).rounded() / 10000.0,
             "partial_chars": result.evaluatedText.count,
-        ])
+        ]
+        if let score = result.canStartNow {
+            dispatchFields["can_start_now"] = (score * 10000.0).rounded() / 10000.0
+        }
+        telemetry.logEvent("voice.early_turn_dispatched", fields: dispatchFields)
         submitPrompt(
             result.evaluatedText,
             source: "voice",
             speechOnset: speechOnsetSnapshot,
             utteranceID: activeVoiceTelemetryUtteranceID,
-            earlyChainID: result.speechChainID,
-            prepChainID: result.speechChainID
+            earlyDecision: result
         )
         // Track the initial early-planner utterance UID(s) immediately so Double-Escape / interrupt()
         // arriving before the first `speechStopped` still marks them `.resolved`.
@@ -5666,7 +5680,8 @@ public final class DesktopSession {
         let classification = EarlyTurnFinalClassification.classify(
             dispatchedPartial: early.dispatchedPartialText,
             fullFinal: fullChainFinal,
-            lastCloudCancelScore: early.lastCloudCancelScore
+            lastCloudCancelScore: early.lastCloudCancelScore,
+            localCorrection: early.localCorrection
         )
 
         switch classification {
