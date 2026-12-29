@@ -504,15 +504,18 @@ public struct KeyboardTargetGuard: Sendable {
 
         switch expected {
         case .spotlight:
+            // Red line FIRST: if systemWide AX explicitly reports an editable focused element
+            // belonging to another app (e.g. WeChat / Notes AXTextArea), NEVER let a stale or
+            // pre-populated `.queryReady` or `.resultReady` snapshot override it.
+            if Self.hasExternalEditableAXFocus(observed.axContext) {
+                return .mismatch(.spotlightNotQueryReady)
+            }
             let effectiveSpotlightState = observed.spotlightState ?? probes.spotlightState?() ?? .closed
             switch effectiveSpotlightState {
             case .queryReady:
                 return .verified
             case .resultReady:
                 guard spotlightRequirement == .queryOrResultReady else {
-                    return .mismatch(.spotlightNotQueryReady)
-                }
-                if Self.hasExternalEditableAXFocus(observed.axContext) {
                     return .mismatch(.spotlightNotQueryReady)
                 }
                 return .verified
@@ -746,7 +749,7 @@ public struct KeyboardTargetGuard: Sendable {
             var liveFocus = observed.spotlightFocus
             var liveResultReadyWID = observed.spotlightResultReadyWindowID
             var liveVisibleIDs = observed.spotlightVisibleWindowIDs
-            var externalEditableFocus = false
+            var externalEditableFocus = Self.hasExternalEditableAXFocus(observed.axContext)
 
             var stateOK = !externalEditableFocus && spotlightRequirement.isSatisfied(by: liveState)
             var focusOK = !externalEditableFocus && matchesExpectedSpotlightCommitFocus(
@@ -771,8 +774,9 @@ public struct KeyboardTargetGuard: Sendable {
                     return (.mismatch(.focusGenerationDrifted), freshObserved)
                 }
 
+                externalEditableFocus = Self.hasExternalEditableAXFocus(freshObserved.axContext)
                 let freshObsState = freshObserved.spotlightState
-                let freshObsSatisfied = freshObsState.map {
+                let freshObsSatisfied = !externalEditableFocus && (freshObsState.map {
                     spotlightRequirement.isSatisfied(by: $0)
                         && matchesExpectedSpotlightCommitFocus(
                             expectedFocus: transaction.baselineSpotlightFocus,
@@ -781,7 +785,7 @@ public struct KeyboardTargetGuard: Sendable {
                             resultReadyWindowID: freshObserved.spotlightResultReadyWindowID,
                             visibleWindowIDs: freshObserved.spotlightVisibleWindowIDs
                         )
-                } ?? false
+                } ?? false)
 
                 if freshObsSatisfied, let freshObsState {
                     observed = freshObserved
@@ -791,7 +795,7 @@ public struct KeyboardTargetGuard: Sendable {
                     liveVisibleIDs = freshObserved.spotlightVisibleWindowIDs
                 } else if let snapProbe = probes.spotlightSnapshot {
                     let freshSnap = snapProbe()
-                    externalEditableFocus = freshSnap?.externalEditableFocusDetected == true
+                    externalEditableFocus = externalEditableFocus || (freshSnap?.externalEditableFocusDetected == true)
                     liveState = SpotlightInputPolicy.classify(freshSnap)
                     liveFocus = freshSnap?.queryFocus
                     liveResultReadyWID = freshSnap?.resultReadyWindowID

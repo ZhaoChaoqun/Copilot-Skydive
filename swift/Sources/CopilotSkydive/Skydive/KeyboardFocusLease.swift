@@ -96,12 +96,17 @@ extension DesktopSession {
             guard epoch == turnEpoch else { return }
         }
         if reason == .spotlightNotQueryReady,
+           delivery != .partiallyDelivered,
+           delivery != .submissionUncertain,
+           delivery != .submitted,
            !dismissedSpotlight,
            let priorSpotlight,
-           priorSpotlight.turnEpoch == epoch {
+           priorSpotlight.turnEpoch == epoch,
+           priorSpotlight.deliveredQueryText {
             // Retain the turn-owned Spotlight window identity for cross-round `.resultReady`
-            // self-healing on a subsequent `press enter`/`up`/`down`/`tab` (never for `text`,
-            // never if fail-clean dismissed it, never if focus drifted or another app owns input).
+            // self-healing on a subsequent `press enter`/`up`/`down`/`tab` ONLY when a complete
+            // query was delivered (never on `.partiallyDelivered` / `.submissionUncertain` / `.submitted`,
+            // never for `text`, never if fail-clean dismissed it, never if focus drifted).
             revokedSpotlightRecoveryCandidate = priorSpotlight
         } else {
             revokedSpotlightRecoveryCandidate = nil

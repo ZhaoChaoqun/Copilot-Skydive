@@ -1805,10 +1805,15 @@ extension DesktopSession {
     ) -> CrossRoundSpotlightSelfHealResult? {
         guard let loss = keyboardFocusLoss,
               loss.reason == .spotlightNotQueryReady,
+              loss.delivery != .partiallyDelivered,
+              loss.delivery != .submissionUncertain,
+              loss.delivery != .submitted,
               SpotlightInputPolicy.isSpotlightSubmitOrSelectionKey(cmd, activeModifierFlags: modifiers),
               replyState.spotlightHotReuseState == nil,
               let candidate = revokedSpotlightRecoveryCandidate,
               candidate.turnEpoch == epoch,
+              candidate.deliveredQueryText,
+              (loss.delivery == .fullyDelivered || loss.delivery == .notStarted),
               isUnderlyingAppUnchangedForSpotlight(candidate.underlyingAppPID) else {
             return nil
         }

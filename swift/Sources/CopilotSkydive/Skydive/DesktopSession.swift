@@ -169,6 +169,7 @@ public struct SpeechOnsetSnapshot: Sendable {
     public let onsetDisplayID: CGDirectDisplayID?
     public let capturedAt: CFAbsoluteTime
     public let prewarmedFrame: CapturedFrame?
+    public let prewarmedFrameStreamSequence: UInt64?
 
     public init(
         onsetAppPID: pid_t,
@@ -177,7 +178,8 @@ public struct SpeechOnsetSnapshot: Sendable {
         onsetWindowID: CGWindowID? = nil,
         onsetDisplayID: CGDirectDisplayID? = nil,
         capturedAt: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(),
-        prewarmedFrame: CapturedFrame? = nil
+        prewarmedFrame: CapturedFrame? = nil,
+        prewarmedFrameStreamSequence: UInt64? = nil
     ) {
         self.onsetAppPID = onsetAppPID
         self.onsetAppName = onsetAppName
@@ -186,13 +188,17 @@ public struct SpeechOnsetSnapshot: Sendable {
         self.onsetDisplayID = onsetDisplayID
         self.capturedAt = capturedAt
         self.prewarmedFrame = prewarmedFrame
+        self.prewarmedFrameStreamSequence = prewarmedFrameStreamSequence
     }
 
     public var appIdentity: AppIdentity {
         AppIdentity(name: onsetAppName, bundleID: onsetBundleID, pid: onsetAppPID)
     }
 
-    public func withPrewarmedFrame(_ frame: CapturedFrame?) -> SpeechOnsetSnapshot {
+    public func withPrewarmedFrame(
+        _ frame: CapturedFrame?,
+        streamSequence: UInt64? = nil
+    ) -> SpeechOnsetSnapshot {
         SpeechOnsetSnapshot(
             onsetAppPID: onsetAppPID,
             onsetAppName: onsetAppName,
@@ -200,7 +206,8 @@ public struct SpeechOnsetSnapshot: Sendable {
             onsetWindowID: onsetWindowID,
             onsetDisplayID: onsetDisplayID,
             capturedAt: capturedAt,
-            prewarmedFrame: frame
+            prewarmedFrame: frame,
+            prewarmedFrameStreamSequence: streamSequence
         )
     }
 }
@@ -616,6 +623,7 @@ public final class DesktopSession {
         ephemeralInkTextDismissTimersByID[id]?.dwellSeconds
     }
     internal private(set) var prewarmedFrame: CapturedFrame?
+    private var prewarmedFrameStreamSequence: UInt64?
     internal private(set) var warmedSpeechStartFrame: WarmedSpeechStartFrame?
     internal var inFlightVisualWarmupFrame: WarmedSpeechStartFrame?
     internal private(set) var lastExternalActionAt: CFAbsoluteTime = 0
@@ -1731,6 +1739,7 @@ public final class DesktopSession {
     internal func invalidateCachedFramesForScreenLock() {
         frameInvalidationGeneration &+= 1
         prewarmedFrame = nil
+        prewarmedFrameStreamSequence = nil
         latestFrame = nil
         latestBackdropImage = nil
         lastCapturedGeometry = nil
@@ -3158,6 +3167,7 @@ public final class DesktopSession {
             speechOnsetTask = nil
             speechOnsetSnapshot = nil
             prewarmedFrame = nil
+            prewarmedFrameStreamSequence = nil
         }
     }
 
@@ -3808,6 +3818,11 @@ public final class DesktopSession {
         let prewarmed = invalidatedPrewarmedFrame
             ? nil
             : (speechOnset?.prewarmedFrame ?? (source == "voice" ? prewarmedFrame : nil))
+        let prewarmedStreamSequence: UInt64? = invalidatedPrewarmedFrame
+            ? nil
+            : (speechOnset?.prewarmedFrame != nil
+                ? speechOnset?.prewarmedFrameStreamSequence
+                : (source == "voice" ? prewarmedFrameStreamSequence : nil))
         let warmedCandidate: WarmedSpeechStartFrame? = (source == "voice" && !invalidatedPrewarmedFrame)
             ? warmedSpeechStartFrame
             : nil
@@ -3822,6 +3837,7 @@ public final class DesktopSession {
                 taskID: taskID,
                 responseGeneration: responseGeneration,
                 prewarmedFrame: prewarmed,
+                prewarmedFrameStreamSequence: prewarmedStreamSequence,
                 warmedSpeechStartFrame: warmedCandidate
             )
         }
@@ -3999,6 +4015,7 @@ public final class DesktopSession {
 
     private func invalidatePrewarmedFrames(preserveVisualWarmup: Bool = false) {
         prewarmedFrame = nil
+        prewarmedFrameStreamSequence = nil
         speechOnsetTask?.cancel()
         speechOnsetTask = nil
         speechOnsetSnapshot = nil
@@ -6961,6 +6978,7 @@ public final class DesktopSession {
         taskID: UInt64,
         responseGeneration: UInt64?,
         prewarmedFrame: CapturedFrame? = nil,
+        prewarmedFrameStreamSequence: UInt64? = nil,
         warmedSpeechStartFrame warmedCandidate: WarmedSpeechStartFrame? = nil
     ) async {
         defer {
@@ -7021,12 +7039,13 @@ public final class DesktopSession {
                     reusedWarmedScreenshot = false
                 }
             } else if let prewarmedFrame,
-                      isPrewarmedFrameReusable(prewarmedFrame) {
+                      isPrewarmedFrameReusable(prewarmedFrame, streamSequence: prewarmedFrameStreamSequence) {
                 setLatestFrame(prewarmedFrame)
                 frame = prewarmedFrame
             } else {
                 if prewarmedFrame != nil {
                     self.prewarmedFrame = nil
+                    self.prewarmedFrameStreamSequence = nil
                     self.speechOnsetSnapshot = nil
                 }
                 frame = await captureLatestFrame(forceFresh: true)
@@ -7529,6 +7548,7 @@ public final class DesktopSession {
         let resolvedFrame: CapturedFrame?
         var reusedWarmedScreenshot = false
         let candidatePrewarmed: CapturedFrame?
+        let candidatePrewarmedSequence: UInt64?
         if let onset = reusableOnset,
            let prewarmed = onset.prewarmedFrame,
            prewarmed.capturedAt >= lastExternalActionAt,
@@ -7536,6 +7556,7 @@ public final class DesktopSession {
            expectedDisplay != 0,
            prewarmed.geometry.displayID == expectedDisplay {
             candidatePrewarmed = prewarmed
+            candidatePrewarmedSequence = onset.prewarmedFrameStreamSequence
         } else if reusableOnset != nil,
                   let onsetTask = speechOnsetTask,
                   let awaitedFrame = await onsetTask.value,
@@ -7545,8 +7566,10 @@ public final class DesktopSession {
                   awaitedFrame.geometry.displayID == expectedDisplay {
             guard isStillValid() else { return }
             candidatePrewarmed = awaitedFrame
+            candidatePrewarmedSequence = self.speechOnsetSnapshot?.prewarmedFrameStreamSequence ?? self.prewarmedFrameStreamSequence
         } else {
             candidatePrewarmed = nil
+            candidatePrewarmedSequence = nil
         }
 
         let warmedCandidate = warmedSpeechStartFrame
@@ -7578,7 +7601,7 @@ public final class DesktopSession {
                 resolvedFrame = await captureReadOnlySpeculativeFrame(targetDisplayID: effectiveTargetDisplayID)
             }
         } else if let candidatePrewarmed,
-                  isPrewarmedFrameReusable(candidatePrewarmed) {
+                  isPrewarmedFrameReusable(candidatePrewarmed, streamSequence: candidatePrewarmedSequence) {
             resolvedFrame = candidatePrewarmed
         } else {
             resolvedFrame = await captureReadOnlySpeculativeFrame(targetDisplayID: effectiveTargetDisplayID)
@@ -7782,7 +7805,10 @@ public final class DesktopSession {
         return true
     }
 
-    private func isPrewarmedFrameReusable(_ prewarmed: CapturedFrame) -> Bool {
+    private func isPrewarmedFrameReusable(
+        _ prewarmed: CapturedFrame,
+        streamSequence: UInt64?
+    ) -> Bool {
         let now = wallClockNowProvider()
         let age = now - prewarmed.capturedAt
         guard age >= 0 && age <= WarmedSpeechStartFrame.defaultTTLSeconds else {
@@ -7798,11 +7824,15 @@ public final class DesktopSession {
             // that do not install a stream sample provider.
             return hasTestCaptureOverride && liveStreamThumbnailSampleProvider == nil
         }
-        guard !prewarmed.thumbnail.isEmpty,
-              liveSample.thumbnail.count == prewarmed.thumbnail.count else {
+        // Strictly require exact zero-damage SCStream sequence equality whenever a live stream
+        // sample exists — NEVER fall back to coarse thumbnail MAD when `streamSequence` is nil
+        // (e.g. micro-flicker visual KV warmup in-flight or cold-start capture) or advanced.
+        guard let boundSequence = streamSequence,
+              liveSample.displayID == prewarmed.geometry.displayID,
+              liveSample.sequence == boundSequence else {
             return false
         }
-        return ScreenCaptureManager.thumbnailMaxBlockMAD(prewarmed.thumbnail, liveSample.thumbnail) == 0.0
+        return true
     }
 
     private func evaluateWarmedSpeechStartFrameForDirectReuse(
@@ -7912,9 +7942,10 @@ public final class DesktopSession {
            existing.matchesUnchangedFrame(frame) {
             let preservedFrame = existing.substitutingExactWarmedJPEG(into: frame)
             self.prewarmedFrame = preservedFrame
+            self.prewarmedFrameStreamSequence = existing.streamSequence
             if let snap = self.speechOnsetSnapshot,
                snap.onsetAppPID == onsetFrontmostPID, snap.onsetWindowID == onsetFrontmostWindowID {
-                self.speechOnsetSnapshot = snap.withPrewarmedFrame(preservedFrame)
+                self.speechOnsetSnapshot = snap.withPrewarmedFrame(preservedFrame, streamSequence: existing.streamSequence)
             }
             logSessionVisualKVWarmupSkipped("already_warm")
             return
@@ -7929,9 +7960,10 @@ public final class DesktopSession {
            inFlight.matchesUnchangedFrame(frame) {
             let preservedFrame = inFlight.substitutingExactWarmedJPEG(into: frame)
             self.prewarmedFrame = preservedFrame
+            self.prewarmedFrameStreamSequence = inFlight.streamSequence
             if let snap = self.speechOnsetSnapshot,
                snap.onsetAppPID == onsetFrontmostPID, snap.onsetWindowID == onsetFrontmostWindowID {
-                self.speechOnsetSnapshot = snap.withPrewarmedFrame(preservedFrame)
+                self.speechOnsetSnapshot = snap.withPrewarmedFrame(preservedFrame, streamSequence: inFlight.streamSequence)
             }
             logSessionVisualKVWarmupSkipped("in_flight")
             return
@@ -8076,10 +8108,23 @@ public final class DesktopSession {
                   (onsetDisplayID == nil || self.currentActiveDisplayID() == onsetDisplayID) else {
                 return nil
             }
+            let postCaptureStreamSample = frame.flatMap { self.liveStreamThumbnailSample(for: $0.geometry.displayID) }
+            let prewarmedSeq: UInt64? = {
+                guard let frame,
+                      let pre = preCaptureStreamSample,
+                      let post = postCaptureStreamSample,
+                      pre.displayID == frame.geometry.displayID,
+                      post.displayID == frame.geometry.displayID,
+                      pre.sequence == post.sequence else {
+                    return nil
+                }
+                return pre.sequence
+            }()
             self.prewarmedFrame = frame
+            self.prewarmedFrameStreamSequence = prewarmedSeq
             if let snap = self.speechOnsetSnapshot,
                snap.onsetAppPID == front.pid, snap.onsetWindowID == frontWindowID {
-                self.speechOnsetSnapshot = snap.withPrewarmedFrame(frame)
+                self.speechOnsetSnapshot = snap.withPrewarmedFrame(frame, streamSequence: prewarmedSeq)
             }
             if let frame {
                 await self.maybeLaunchSpeechStartVisualKVWarmup(
