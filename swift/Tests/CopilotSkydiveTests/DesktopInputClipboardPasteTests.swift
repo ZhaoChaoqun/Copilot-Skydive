@@ -26,18 +26,24 @@ final class DesktopInputClipboardPasteTests: XCTestCase {
         private var _snapshotCount = 0
         private var _writeCount = 0
         private var _restoreCount = 0
-        private var _onSnapshot: (@Sendable () -> Void)?
+        private var _onSnapshot: (@Sendable (MockClipboardStore) -> Void)?
+        private var _onAfterWrite: (@Sendable (MockClipboardStore) -> Void)?
         private var _onWaitAfterPaste: (@Sendable (MockClipboardStore) -> Void)?
+        private var _restoreShouldSucceed: Bool
 
         init(
             initialItems: [DesktopInput.ClipboardSnapshot.Item] = [],
             initialChangeCount: Int = 10,
-            onSnapshot: (@Sendable () -> Void)? = nil,
+            restoreShouldSucceed: Bool = true,
+            onSnapshot: (@Sendable (MockClipboardStore) -> Void)? = nil,
+            onAfterWrite: (@Sendable (MockClipboardStore) -> Void)? = nil,
             onWaitAfterPaste: (@Sendable (MockClipboardStore) -> Void)? = nil
         ) {
             self._items = initialItems
             self._changeCount = initialChangeCount
+            self._restoreShouldSucceed = restoreShouldSucceed
             self._onSnapshot = onSnapshot
+            self._onAfterWrite = onAfterWrite
             self._onWaitAfterPaste = onWaitAfterPaste
         }
 
@@ -86,11 +92,14 @@ final class DesktopInputClipboardPasteTests: XCTestCase {
                         return DesktopInput.ClipboardSnapshot(changeCount: _changeCount, items: _items)
                     }
                     let hook = lock.withLock { _onSnapshot }
-                    hook?()
+                    hook?(self)
                     return snap
                 },
-                writePlainText: { [self] text in
-                    lock.withLock {
+                writePlainText: { [self] text, fallbackSnapshot in
+                    let result = lock.withLock { () -> DesktopInput.ClipboardWriteResult in
+                        guard _changeCount == fallbackSnapshot.changeCount else {
+                            return .concurrentChange
+                        }
                         _writeCount += 1
                         _changeCount += 1
                         _items = [
@@ -102,8 +111,13 @@ final class DesktopInputClipboardPasteTests: XCTestCase {
                             ]),
                         ]
                         _events.append(.writePlainText(text))
-                        return _changeCount
+                        return .written(changeCount: _changeCount)
                     }
+                    if case .written = result {
+                        let hook = lock.withLock { _onAfterWrite }
+                        hook?(self)
+                    }
+                    return result
                 },
                 changeCount: { [self] in
                     lock.withLock { _changeCount }
@@ -111,9 +125,11 @@ final class DesktopInputClipboardPasteTests: XCTestCase {
                 restore: { [self] snapshot in
                     lock.withLock {
                         _restoreCount += 1
+                        _events.append(.restore(snapshot))
+                        guard _restoreShouldSucceed else { return false }
                         _changeCount += 1
                         _items = snapshot.items
-                        _events.append(.restore(snapshot))
+                        return true
                     }
                 },
                 waitAfterPaste: { [self] delayUs in
@@ -316,13 +332,13 @@ final class DesktopInputClipboardPasteTests: XCTestCase {
         XCTAssertEqual(store.changeCount, 30)
     }
 
-    func testInFlightDriftDuringClipboardSnapshotRestoresImmediatelyWithoutPostingCmdV() async throws {
+    func testInFlightDriftDuringClipboardSnapshotAbortsBeforeWritingClipboard() async throws {
         let originalItems = makeRichClipboardItems()
         let drifted = SharedLockedBox(false)
         let store = MockClipboardStore(
             initialItems: originalItems,
             initialChangeCount: 40,
-            onSnapshot: {
+            onSnapshot: { _ in
                 drifted.value = true
             }
         )
@@ -346,7 +362,51 @@ final class DesktopInputClipboardPasteTests: XCTestCase {
 
         do {
             _ = try await executor.execute(SkydiveAppEvent.Command(kind: .text, text: "sheng"))
-            XCTFail("Expected post-snapshot drift to abort before Cmd+V")
+            XCTFail("Expected post-snapshot drift to abort before clipboard write")
+        } catch let err as DesktopControlError {
+            guard case .keyboardTargetBlocked(let deliveryState, let reason, _) = err else {
+                return XCTFail("Expected keyboardTargetBlocked, got \(err)")
+            }
+            XCTAssertEqual(deliveryState, .notStarted)
+            XCTAssertEqual(reason, .focusGenerationDrifted)
+        }
+
+        XCTAssertEqual(store.items, originalItems)
+        XCTAssertEqual(store.writeCount, 0, "Post-snapshot drift must abort before mutating the clipboard")
+        XCTAssertEqual(store.events, [.snapshot])
+    }
+
+    func testInFlightDriftAfterClipboardWriteRestoresImmediatelyWithoutPostingCmdV() async throws {
+        let originalItems = makeRichClipboardItems()
+        let drifted = SharedLockedBox(false)
+        let store = MockClipboardStore(
+            initialItems: originalItems,
+            initialChangeCount: 44,
+            onAfterWrite: { _ in
+                drifted.value = true
+            }
+        )
+
+        var delegates = CommandExecutor.Delegates()
+        delegates.frontmostBundleID = { "com.apple.ScreenContinuity" }
+        delegates.clipboardBackend = store.makeBackend()
+        delegates.checkKeyboardInFlight = {
+            drifted.value ? .focusGenerationDrifted : nil
+        }
+        delegates.onTextKeyPosted = { code, down, flags in
+            store.recordKey(keyCode: code, down: down, flags: flags)
+        }
+
+        let executor = CommandExecutor(
+            settings: DesktopInput.Settings(postEvents: false),
+            physicalMonitor: PhysicalInputMonitor(),
+            periodGuard: makePeriodGuardProbe(initiallyEnabled: false).guardObj,
+            delegates: delegates
+        )
+
+        do {
+            _ = try await executor.execute(SkydiveAppEvent.Command(kind: .text, text: "sheng"))
+            XCTFail("Expected post-write drift to abort before Cmd+V")
         } catch let err as DesktopControlError {
             guard case .keyboardTargetBlocked(let deliveryState, let reason, _) = err else {
                 return XCTFail("Expected keyboardTargetBlocked, got \(err)")
@@ -359,7 +419,7 @@ final class DesktopInputClipboardPasteTests: XCTestCase {
         XCTAssertEqual(store.events, [
             .snapshot,
             .writePlainText("sheng"),
-            .restore(DesktopInput.ClipboardSnapshot(changeCount: 40, items: originalItems)),
+            .restore(DesktopInput.ClipboardSnapshot(changeCount: 44, items: originalItems)),
         ], "Must skip Cmd+V and post-paste commit wait when aborted before keyDown")
     }
 
@@ -622,13 +682,33 @@ final class DesktopInputClipboardPasteTests: XCTestCase {
         }
     }
 
-    // MARK: - 7. Real AppKit NSPasteboard Round-Trip (Isolated Unique Pasteboard, Never Touches .general)
+    // MARK: - 7. Real AppKit NSPasteboard Round-Trip, Main-Thread Dispatch & Transient/AutoGenerated Markers
 
-    func testPasteboardBackendPreservesMultiItemMultiTypeAndEmptyPasteboardWithoutTouchingGeneral() throws {
+    func testPasteboardBackendPreservesMultiItemMultiTypeTransientMarkersAndMainThreadDispatch() async throws {
         let uniquePB = NSPasteboard.withUniqueName()
         defer { uniquePB.releaseGlobally() }
 
-        let backend = DesktopInput.ClipboardBackend.makePasteboardBackend(pasteboardName: uniquePB.name.rawValue)
+        let mainThreadAudit = SharedLockedBox<[(String, Bool)]>([])
+        let sawTransientMarker = SharedLockedBox(false)
+        let sawAutoGeneratedMarker = SharedLockedBox(false)
+        let sawPastedText = SharedLockedBox<String?>(nil)
+        let pbName = uniquePB.name.rawValue
+
+        var backend = DesktopInput.ClipboardBackend.makePasteboardBackend(
+            pasteboardName: pbName,
+            onMainThreadOperation: { op, isMain in
+                mainThreadAudit.mutate { $0.append((op, isMain)) }
+            }
+        )
+        backend.waitAfterPaste = { _ in
+            VirtualInput.runOnMainSync {
+                let pb = NSPasteboard(name: NSPasteboard.Name(pbName))
+                let item = pb.pasteboardItems?.first
+                sawPastedText.value = item?.string(forType: .string)
+                sawTransientMarker.value = (item?.data(forType: DesktopInput.transientPasteboardType) == Data())
+                sawAutoGeneratedMarker.value = (item?.data(forType: DesktopInput.autoGeneratedPasteboardType) == Data())
+            }
+        }
 
         // 7a. Seed multi-item, multi-type data onto isolated pasteboard.
         let rtfData = Data("{\\rtf1\\ansi Hello \\b Bold\\b0}".utf8)
@@ -643,15 +723,34 @@ final class DesktopInputClipboardPasteTests: XCTestCase {
         _ = uniquePB.clearContents()
         XCTAssertTrue(uniquePB.writeObjects([item1, item2]))
 
-        let snap = backend.snapshot()
-        XCTAssertEqual(snap.items.count, 2)
+        // Drive through real `CommandExecutor.executeText` (runs off-main on `VirtualInput.inputQueue`).
+        var delegates = CommandExecutor.Delegates()
+        delegates.frontmostBundleID = { "com.apple.ScreenContinuity" }
+        delegates.clipboardBackend = backend
+        let executor = CommandExecutor(
+            settings: DesktopInput.Settings(postEvents: false),
+            physicalMonitor: PhysicalInputMonitor(),
+            periodGuard: makePeriodGuardProbe(initiallyEnabled: false).guardObj,
+            delegates: delegates
+        )
 
-        let writtenCount = try XCTUnwrap(backend.writePlainText("圣"))
-        XCTAssertEqual(backend.changeCount(), writtenCount)
-        XCTAssertEqual(uniquePB.string(forType: .string), "圣")
-        XCTAssertEqual(uniquePB.pasteboardItems?.count, 1)
+        let result = try await executor.execute(SkydiveAppEvent.Command(kind: .text, text: "圣"))
+        XCTAssertEqual(result.telemetryNote, "clipboard_paste")
+        XCTAssertEqual(sawPastedText.value, "圣")
+        XCTAssertTrue(sawTransientMarker.value, "Temporary paste item must carry org.nspasteboard.TransientType empty Data")
+        XCTAssertTrue(sawAutoGeneratedMarker.value, "Temporary paste item must carry org.nspasteboard.AutoGeneratedType empty Data")
 
-        backend.restore(snap)
+        // Every single NSPasteboard operation called from off-main `inputQueue` MUST have executed on the main thread.
+        let audit = mainThreadAudit.value
+        XCTAssertFalse(audit.isEmpty)
+        for (op, isMain) in audit {
+            XCTAssertTrue(isMain, "NSPasteboard operation '\(op)' must execute strictly on the main thread")
+        }
+        XCTAssertTrue(audit.contains(where: { $0.0 == "snapshot" }))
+        XCTAssertTrue(audit.contains(where: { $0.0 == "writePlainText" }))
+        XCTAssertTrue(audit.contains(where: { $0.0 == "changeCount" }))
+        XCTAssertTrue(audit.contains(where: { $0.0 == "restore" }))
+
         let restoredItems = try XCTUnwrap(uniquePB.pasteboardItems)
         XCTAssertEqual(restoredItems.count, 2)
         XCTAssertEqual(restoredItems[0].string(forType: .string), "Prior text")
@@ -663,11 +762,259 @@ final class DesktopInputClipboardPasteTests: XCTestCase {
         let emptySnap = backend.snapshot()
         XCTAssertTrue(emptySnap.items.isEmpty)
 
-        _ = try XCTUnwrap(backend.writePlainText("sheng"))
+        guard case .written = backend.writePlainText("sheng", emptySnap) else {
+            return XCTFail("Expected .written on empty pasteboard")
+        }
         XCTAssertEqual(uniquePB.string(forType: .string), "sheng")
 
-        backend.restore(emptySnap)
+        XCTAssertTrue(backend.restore(emptySnap))
         XCTAssertTrue((uniquePB.pasteboardItems ?? []).isEmpty)
+    }
+
+    // MARK: - 9. Round-1 P1/P2 Negative Controls (Write Failure Restore, Pre-Cmd+V Ownership, Restore Failure, KeyUp Failure, Synthetic Tag)
+
+    func testWritePlainTextFailureAfterClearImmediatelyRestoresOriginalPasteboard() async throws {
+        let uniquePB = NSPasteboard.withUniqueName()
+        defer { uniquePB.releaseGlobally() }
+
+        let rtfData = Data("{\\rtf1\\ansi Important RTF}".utf8)
+        let origItem = NSPasteboardItem()
+        XCTAssertTrue(origItem.setString("Must not be lost", forType: .string))
+        XCTAssertTrue(origItem.setData(rtfData, forType: .rtf))
+        _ = uniquePB.clearContents()
+        XCTAssertTrue(uniquePB.writeObjects([origItem]))
+
+        // Simulate `pb.clearContents()` succeeding and `pb.writeObjects([item])` failing.
+        let backend = DesktopInput.ClipboardBackend.makePasteboardBackend(
+            pasteboardName: uniquePB.name.rawValue,
+            writeObjectsOverride: { _, _ in false }
+        )
+        let postedKeys = SharedLockedBox<[(CGKeyCode, Bool)]>([])
+
+        var delegates = CommandExecutor.Delegates()
+        delegates.frontmostBundleID = { "com.apple.ScreenContinuity" }
+        delegates.clipboardBackend = backend
+        delegates.onTextKeyPosted = { code, down, _ in
+            postedKeys.mutate { $0.append((code, down)) }
+        }
+
+        let executor = CommandExecutor(
+            settings: DesktopInput.Settings(postEvents: false),
+            physicalMonitor: PhysicalInputMonitor(),
+            periodGuard: makePeriodGuardProbe(initiallyEnabled: false).guardObj,
+            delegates: delegates
+        )
+
+        do {
+            _ = try await executor.execute(SkydiveAppEvent.Command(kind: .text, text: "圣"))
+            XCTFail("Expected executionFailed on clipboard write failure")
+        } catch let err as DesktopControlError {
+            guard case .executionFailed(let msg) = err else {
+                return XCTFail("Expected executionFailed, got \(err)")
+            }
+            XCTAssertTrue(msg.contains("Failed to write text segment to clipboard"))
+        }
+
+        XCTAssertTrue(postedKeys.value.isEmpty, "Must never post Cmd+V when clipboard write fails")
+        let restored = try XCTUnwrap(uniquePB.pasteboardItems)
+        XCTAssertEqual(restored.count, 1, "Original clipboard item must be immediately restored after failed write")
+        XCTAssertEqual(restored[0].string(forType: .string), "Must not be lost")
+        XCTAssertEqual(restored[0].data(forType: .rtf), rtfData)
+    }
+
+    func testRestoreFailureSurfacesObservableTelemetryNoteInsteadOfSilentSwallow() async throws {
+        let originalItems = makeRichClipboardItems()
+        let store = MockClipboardStore(
+            initialItems: originalItems,
+            initialChangeCount: 110,
+            restoreShouldSucceed: false
+        )
+
+        var delegates = CommandExecutor.Delegates()
+        delegates.frontmostBundleID = { "com.apple.ScreenContinuity" }
+        delegates.clipboardBackend = store.makeBackend()
+
+        let executor = CommandExecutor(
+            settings: DesktopInput.Settings(postEvents: false),
+            physicalMonitor: PhysicalInputMonitor(),
+            periodGuard: makePeriodGuardProbe(initiallyEnabled: false).guardObj,
+            delegates: delegates
+        )
+
+        let result = try await executor.execute(SkydiveAppEvent.Command(kind: .text, text: "圣"))
+        XCTAssertEqual(store.restoreCount, 1)
+        XCTAssertEqual(result.telemetryNote, "clipboard_paste_restore_failed")
+    }
+
+    func testConcurrentClipboardChangeBetweenSnapshotAndWriteAbortsWithoutOverwritingUserCopy() async throws {
+        let originalItems = makeRichClipboardItems()
+        let store = MockClipboardStore(
+            initialItems: originalItems,
+            initialChangeCount: 120,
+            onSnapshot: { mockStore in
+                mockStore.simulateExternalCopy(text: "User copy during snapshot")
+            }
+        )
+
+        var delegates = CommandExecutor.Delegates()
+        delegates.frontmostBundleID = { "com.apple.ScreenContinuity" }
+        delegates.clipboardBackend = store.makeBackend()
+        delegates.onTextKeyPosted = { code, down, flags in
+            store.recordKey(keyCode: code, down: down, flags: flags)
+        }
+
+        let executor = CommandExecutor(
+            settings: DesktopInput.Settings(postEvents: false),
+            physicalMonitor: PhysicalInputMonitor(),
+            periodGuard: makePeriodGuardProbe(initiallyEnabled: false).guardObj,
+            delegates: delegates
+        )
+
+        do {
+            _ = try await executor.execute(SkydiveAppEvent.Command(kind: .text, text: "圣"))
+            XCTFail("Expected userInputConflict when clipboard changed between snapshot and write")
+        } catch let err as DesktopControlError {
+            guard case .userInputConflict = err else {
+                return XCTFail("Expected userInputConflict, got \(err)")
+            }
+        }
+
+        XCTAssertEqual(store.writeCount, 0, "Must never overwrite clipboard after concurrent change during snapshot")
+        XCTAssertEqual(store.restoreCount, 0)
+        XCTAssertEqual(store.events, [.snapshot])
+        XCTAssertEqual(store.items.first?.entries.first?.data, Data("User copy during snapshot".utf8))
+    }
+
+    func testConcurrentClipboardChangeBetweenWriteAndCmdVAbortsWithoutPastingOrClobberingUserCopy() async throws {
+        let originalItems = makeRichClipboardItems()
+        let store = MockClipboardStore(
+            initialItems: originalItems,
+            initialChangeCount: 130,
+            onAfterWrite: { mockStore in
+                // User concurrently copies sensitive text after writePlainText and right before Cmd+V keyDown!
+                mockStore.simulateExternalCopy(text: "User sensitive secret")
+            }
+        )
+
+        var delegates = CommandExecutor.Delegates()
+        delegates.frontmostBundleID = { "com.apple.ScreenContinuity" }
+        delegates.clipboardBackend = store.makeBackend()
+        delegates.onTextKeyPosted = { code, down, flags in
+            store.recordKey(keyCode: code, down: down, flags: flags)
+        }
+
+        let executor = CommandExecutor(
+            settings: DesktopInput.Settings(postEvents: false),
+            physicalMonitor: PhysicalInputMonitor(),
+            periodGuard: makePeriodGuardProbe(initiallyEnabled: false).guardObj,
+            delegates: delegates
+        )
+
+        do {
+            _ = try await executor.execute(SkydiveAppEvent.Command(kind: .text, text: "圣"))
+            XCTFail("Expected userInputConflict when clipboard mutated before Cmd+V")
+        } catch let err as DesktopControlError {
+            guard case .userInputConflict = err else {
+                return XCTFail("Expected userInputConflict, got \(err)")
+            }
+        }
+
+        XCTAssertEqual(store.writeCount, 1)
+        XCTAssertEqual(store.restoreCount, 0, "Must NEVER overwrite user's new clipboard in defer")
+        XCTAssertEqual(store.events, [
+            .snapshot,
+            .writePlainText("圣"),
+        ], "Must NEVER post Cmd+V or waitAfterPaste when clipboard ownership was lost before keyDown")
+        XCTAssertEqual(store.items.first?.entries.first?.data, Data("User sensitive secret".utf8))
+    }
+
+    func testCmdVKeyUpFailureConvertsToPartiallyDispatchedOutcomeUnknownAndStillRestoresClipboard() async throws {
+        let originalItems = makeRichClipboardItems()
+        let store = MockClipboardStore(initialItems: originalItems, initialChangeCount: 140)
+
+        var delegates = CommandExecutor.Delegates()
+        delegates.frontmostBundleID = { "com.apple.ScreenContinuity" }
+        delegates.clipboardBackend = store.makeBackend()
+        delegates.postTextKeyOverride = { keyCode, down, _, _ in
+            if keyCode == DesktopInput.clipboardPasteKeyCode && !down {
+                throw DesktopControlError.cannotCreateKeyboardEvent
+            }
+        }
+        delegates.onTextKeyPosted = { code, down, flags in
+            store.recordKey(keyCode: code, down: down, flags: flags)
+        }
+
+        let executor = CommandExecutor(
+            settings: DesktopInput.Settings(postEvents: false),
+            physicalMonitor: PhysicalInputMonitor(),
+            periodGuard: makePeriodGuardProbe(initiallyEnabled: false).guardObj,
+            delegates: delegates
+        )
+
+        do {
+            _ = try await executor.execute(SkydiveAppEvent.Command(kind: .text, text: "圣"))
+            XCTFail("Expected partiallyDispatchedOutcomeUnknown when Cmd+V keyUp throws after keyDown")
+        } catch let err as DesktopControlError {
+            guard case .partiallyDispatchedOutcomeUnknown(let detail) = err else {
+                return XCTFail("Expected partiallyDispatchedOutcomeUnknown, got \(err)")
+            }
+            XCTAssertTrue(detail.contains("keyUp"))
+        }
+
+        let cmdRaw = CGEventFlags.maskCommand.rawValue
+        XCTAssertEqual(store.items, originalItems, "Original clipboard must still be restored via defer after keyUp failure")
+        XCTAssertEqual(store.events, [
+            .snapshot,
+            .writePlainText("圣"),
+            .keyDown(CGKeyCode(kVK_ANSI_V), cmdRaw),
+            .waitAfterPaste(DesktopInput.clipboardPasteCommitDelayUs),
+            .restore(DesktopInput.ClipboardSnapshot(changeCount: 140, items: originalItems)),
+        ])
+    }
+
+    @MainActor
+    func testSyntheticCmdVKeyEventsCarryUserDataAndTriggerZeroFalseYieldsInPhysicalInputMonitor() throws {
+        let monitor = PhysicalInputMonitor(quietPeriods: .zero)
+        monitor.setObservationActive(true)
+        let yieldCount = SharedLockedBox(0)
+        monitor.setOnPhysicalYield { _ in yieldCount.mutate { $0 += 1 } }
+
+        let manager = GlobalHotKeyManager(
+            bindings: [],
+            hotKeySignature: 0x5053_5445,
+            physicalMonitor: monitor,
+            onTrigger: { _ in }
+        )
+        manager.start()
+        defer { manager.stop() }
+
+        let syntheticDown = try XCTUnwrap(
+            VirtualInput.makeKeyEvent(keyCode: DesktopInput.clipboardPasteKeyCode, down: true, flags: .maskCommand)
+        )
+        let syntheticUp = try XCTUnwrap(
+            VirtualInput.makeKeyEvent(keyCode: DesktopInput.clipboardPasteKeyCode, down: false, flags: .maskCommand)
+        )
+
+        XCTAssertEqual(syntheticDown.getIntegerValueField(.eventSourceUserData), VirtualInput.syntheticEventUserData)
+        XCTAssertEqual(syntheticUp.getIntegerValueField(.eventSourceUserData), VirtualInput.syntheticEventUserData)
+        XCTAssertEqual(syntheticDown.getIntegerValueField(.keyboardEventKeycode), Int64(kVK_ANSI_V))
+        XCTAssertTrue(syntheticDown.flags.contains(.maskCommand))
+
+        XCTAssertFalse(manager.handleTapCGEvent(type: .keyDown, event: syntheticDown, timestampMonotonic: 700.0))
+        XCTAssertFalse(manager.handleTapCGEvent(type: .keyUp, event: syntheticUp, timestampMonotonic: 700.018))
+        XCTAssertEqual(yieldCount.value, 0, "Synthetic Cmd+V key events must never trigger PhysicalInputMonitor false yields")
+        XCTAssertNil(monitor.activeYieldFence)
+        XCTAssertFalse(monitor.isInterrupted())
+
+        // Negative control: untagged physical Cmd+V keyDown MUST trigger `.keyboard` yield.
+        let rawDown = try XCTUnwrap(
+            CGEvent(keyboardEventSource: nil, virtualKey: DesktopInput.clipboardPasteKeyCode, keyDown: true)
+        )
+        rawDown.flags = .maskCommand
+        XCTAssertNotEqual(rawDown.getIntegerValueField(.eventSourceUserData), VirtualInput.syntheticEventUserData)
+        XCTAssertFalse(manager.handleTapCGEvent(type: .keyDown, event: rawDown, timestampMonotonic: 700.1))
+        XCTAssertEqual(yieldCount.value, 1)
+        XCTAssertEqual(monitor.activeYieldFence?.scope, .keyboard)
     }
 
     // MARK: - 8. DesktopSession End-to-End Wiring (iPhone Mirroring vs Spotlight Overlay Over iPhone Mirroring)
