@@ -1042,6 +1042,7 @@ final class ResponsesKVCacheWarmupTests: XCTestCase {
         screenHeight: Double = 1440,
         backingScale: Double = 2.0,
         lumaFill: UInt8,
+        badgeRect: CGRect? = nil,
         jpegBytes: Data,
         activeAppPID: pid_t? = 7001,
         activeWindowID: CGWindowID? = 8001,
@@ -1060,6 +1061,10 @@ final class ResponsesKVCacheWarmupTests: XCTestCase {
         let norm = CGFloat(lumaFill) / 255.0
         ctx.setFillColor(red: norm, green: norm, blue: norm, alpha: 1.0)
         ctx.fill(CGRect(x: 0, y: 0, width: pictureWidth, height: pictureHeight))
+        if let badgeRect {
+            ctx.setFillColor(red: 1.0, green: 0.1, blue: 0.1, alpha: 1.0)
+            ctx.fill(badgeRect)
+        }
         let cgImage = try XCTUnwrap(ctx.makeImage())
         let geometry = DisplayGeometry(
             displayID: displayID,
@@ -1412,7 +1417,7 @@ final class ResponsesKVCacheWarmupTests: XCTestCase {
         XCTAssertEqual(try canonicalJSON(warmImgA), try canonicalJSON(realImgA))
 
         // Subcase B: Fresh-capture verification path (SCStream sample unavailable -> nil) where fresh
-        // capture re-encodes slightly different JPEG bytes for the SAME static screen (luma MAD < 2.0):
+        // capture renders pixel-for-pixel identical CGImage pixels with minor JPEG re-encode drift:
         // DesktopSession MUST substitute exact warmed JPEG bytes so zero re-encode drift breaks KV cache!
         clock.advance(by: 5.0)
         let jpegWarmB = Data("warmed-exact-jpeg-bytes-turn-2".utf8)
@@ -1427,7 +1432,7 @@ final class ResponsesKVCacheWarmupTests: XCTestCase {
         )
         let frameFreshStaticB = try makeSyntheticVisualFrame(
             displayID: 101,
-            lumaFill: 91, // maxBlockMAD = 1.0 < 2.0 -> static screen with minor re-encode drift
+            lumaFill: 90, // pixel-identical CGImage; only JPEG container bytes drifted on re-encode
             jpegBytes: jpegFreshReencodedB,
             capturedAt: clock.now() + 1.15
         )
@@ -1859,5 +1864,495 @@ final class ResponsesKVCacheWarmupTests: XCTestCase {
             ($0["name"] as? String) == "ws.event" && ($0["event_type"] as? String) == "turn.input"
         }
         XCTAssertEqual(textTurnInputs.last?["reused_warmed_screenshot"] as? Bool, false)
+    }
+
+    // MARK: - 11. Negative Controls for PR #168 Adversarial Review P1 Edge Cases
+
+    @MainActor
+    func testVisualKVWarmupNeverBindsOlderFrameToNewerStreamSequence() async throws {
+        final class LockedBox<T>: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: T
+            init(_ value: T) { self.storage = value }
+            var value: T {
+                get { lock.lock(); defer { lock.unlock() }; return storage }
+                set { lock.lock(); storage = newValue; lock.unlock() }
+            }
+        }
+
+        actor WireBodyCapture {
+            var bodies: [[String: Any]] = []
+            func append(_ req: URLRequest) throws {
+                let data = try XCTUnwrap(req.httpBody)
+                let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data, options: []) as? [String: Any])
+                bodies.append(obj)
+            }
+            func snapshot() -> [[String: Any]] { bodies }
+        }
+
+        let eventsURL = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: eventsURL) }
+        let (state, cleanup) = try makeIsolatedAppState()
+        defer { cleanup() }
+
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://example-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key",
+            "SKYDIVE_KV_WARMUP": "0",
+            "SKYDIVE_VISUAL_KV_WARMUP": "1",
+            "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0"
+        ])
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: true, eventsFileURL: eventsURL)
+        let warmupProbe = WarmupRequestProbe()
+        let realWire = WireBodyCapture()
+        let clock = WarmupFakeClock(60_000.0)
+
+        let responsesClient = ResponsesClient(
+            config: cfg,
+            model: "gpt-4.1",
+            reasoningEffort: .none,
+            sessionID: "neg-seq-bind",
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "mock-key"] },
+            streamExecutorOverride: { req in
+                try await realWire.append(req)
+                return self.makeRealTurnSSEResponse(responseID: "resp_neg_seq_\(await realWire.snapshot().count)")
+            },
+            kvWarmupExecutorOverride: { req in
+                try await warmupProbe.handle(req)
+            },
+            nowProvider: { clock.now() }
+        )
+        let transport = ResponsesVoiceDirectTransport(
+            config: cfg,
+            telemetry: telemetry,
+            transcriptionClient: WarmupMockTranscriptionTransport(),
+            responsesClient: responsesClient
+        )
+        try await transport.connect()
+
+        let jpegOldSeq10 = Data("older-frame-captured-at-seq-10".utf8)
+        let jpegNewSeq11 = Data("newer-frame-captured-at-seq-11".utf8)
+        let frameOld10 = try makeSyntheticVisualFrame(displayID: 101, lumaFill: 50, jpegBytes: jpegOldSeq10, capturedAt: clock.now())
+        let frameNew11 = try makeSyntheticVisualFrame(displayID: 101, lumaFill: 180, jpegBytes: jpegNewSeq11, capturedAt: clock.now())
+
+        let liveSample = LockedBox<ScreenCaptureManager.StreamThumbnailSample?>(
+            ScreenCaptureManager.StreamThumbnailSample(sequence: 10, displayID: 101, timestamp: clock.now(), thumbnail: frameOld10.thumbnail)
+        )
+        let captureStep = LockedBox(0)
+
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in
+                    let step = captureStep.value
+                    captureStep.value = step + 1
+                    if step == 0 {
+                        // Simulate a newer SCStream frame (seq 11) arriving WHILE captureFrame returns the older seq-10 image.
+                        liveSample.value = ScreenCaptureManager.StreamThumbnailSample(
+                            sequence: 11,
+                            displayID: 101,
+                            timestamp: clock.now(),
+                            thumbnail: frameNew11.thumbnail
+                        )
+                        return frameOld10
+                    }
+                    if step == 2 {
+                        // Subcase B (cold start): pre-capture sample was nil, seq 20 appears mid-capture.
+                        liveSample.value = ScreenCaptureManager.StreamThumbnailSample(
+                            sequence: 20,
+                            displayID: 101,
+                            timestamp: clock.now(),
+                            thumbnail: frameOld10.thumbnail
+                        )
+                        return frameOld10
+                    }
+                    return frameNew11
+                },
+                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 7001) },
+                postActionSleep: { _ in }
+            )
+        )
+        session.activeDisplayIDProviderForTesting = { 101 }
+        session.frontmostWindowIDProviderForTesting = { _ in 8001 }
+        session.wallClockNowProvider = { clock.now() }
+        session.liveStreamThumbnailSampleProvider = { _ in liveSample.value }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+
+        // Subcase A: Sequence advanced mid-capture (10 -> 11) -> older frame MUST NOT be bound to seq 11!
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_seq_race")
+        let onsetDone = await waitUntil { session.prewarmedFrame != nil }
+        XCTAssertTrue(onsetDone)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertNil(session.warmedSpeechStartFrame, "Mid-capture sequence advance must refuse binding older frame to newer sequence")
+        let warmupsAfterSeqRace = await warmupProbe.count()
+        XCTAssertEqual(warmupsAfterSeqRace, 0)
+
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_seq_race")
+        session.dispatchEventForTesting(.userTranscript("点发送", isFinal: true), telemetryUtteranceID: "u_seq_race")
+        let t1Done = await waitUntil { await realWire.snapshot().count == 1 && !session.isCommandRunnerActive && state.phase == .listening }
+        XCTAssertTrue(t1Done)
+        let bodies1 = await realWire.snapshot()
+        let img1 = try XCTUnwrap(((bodies1[0]["input"] as? [[String: Any]])?.first?["content"] as? [[String: Any]])?.first)
+        XCTAssertEqual(img1["image_url"] as? String, "data:image/jpeg;base64,\(jpegNewSeq11.base64EncodedString())")
+
+        // Subcase B: Cold start (pre-capture sample == nil, post-capture seq 20 appears during capture):
+        // warmedSpeechStartFrame.streamSequence MUST remain nil so turn.start forces fresh verification
+        // instead of treating post-capture seq 20 as proof of stasis!
+        clock.advance(by: 5.0)
+        liveSample.value = nil
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_seq_cold")
+        let coldWarmed = await waitUntil { await warmupProbe.count() == 1 && session.warmedSpeechStartFrame != nil }
+        XCTAssertTrue(coldWarmed)
+        XCTAssertNil(session.warmedSpeechStartFrame?.streamSequence, "Post-capture sequence must never bind when pre-capture sample was nil")
+
+        // Even though liveSample still reads seq 20, turn.start must capture fresh (frameNew11) and reject stale frameOld10!
+        clock.advance(by: 0.5)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_seq_cold")
+        session.dispatchEventForTesting(.userTranscript("确认内容", isFinal: true), telemetryUtteranceID: "u_seq_cold")
+        let t2Done = await waitUntil { await realWire.snapshot().count == 2 && !session.isCommandRunnerActive && state.phase == .listening }
+        XCTAssertTrue(t2Done)
+        let bodies2 = await realWire.snapshot()
+        let img2 = try XCTUnwrap(((bodies2[1]["input"] as? [[String: Any]])?.first?["content"] as? [[String: Any]])?.first)
+        XCTAssertEqual(img2["image_url"] as? String, "data:image/jpeg;base64,\(jpegNewSeq11.base64EncodedString())")
+    }
+
+    @MainActor
+    func testVisualKVWarmupRejectsSmallUIChangeBelowThumbnailMADThreshold() async throws {
+        final class LockedBox<T>: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: T
+            init(_ value: T) { self.storage = value }
+            var value: T {
+                get { lock.lock(); defer { lock.unlock() }; return storage }
+                set { lock.lock(); storage = newValue; lock.unlock() }
+            }
+        }
+
+        actor WireBodyCapture {
+            var bodies: [[String: Any]] = []
+            func append(_ req: URLRequest) throws {
+                let data = try XCTUnwrap(req.httpBody)
+                let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data, options: []) as? [String: Any])
+                bodies.append(obj)
+            }
+            func snapshot() -> [[String: Any]] { bodies }
+        }
+
+        let eventsURL = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: eventsURL) }
+        let (state, cleanup) = try makeIsolatedAppState()
+        defer { cleanup() }
+
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://example-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key",
+            "SKYDIVE_KV_WARMUP": "0",
+            "SKYDIVE_VISUAL_KV_WARMUP": "1",
+            "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0"
+        ])
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: true, eventsFileURL: eventsURL)
+        let warmupProbe = WarmupRequestProbe()
+        let realWire = WireBodyCapture()
+        let clock = WarmupFakeClock(70_000.0)
+
+        let responsesClient = ResponsesClient(
+            config: cfg,
+            model: "gpt-4.1",
+            reasoningEffort: .none,
+            sessionID: "neg-small-ui-diff",
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "mock-key"] },
+            streamExecutorOverride: { req in
+                try await realWire.append(req)
+                return self.makeRealTurnSSEResponse(responseID: "resp_neg_badge_\(await realWire.snapshot().count)")
+            },
+            kvWarmupExecutorOverride: { req in
+                try await warmupProbe.handle(req)
+            },
+            nowProvider: { clock.now() }
+        )
+        let transport = ResponsesVoiceDirectTransport(
+            config: cfg,
+            telemetry: telemetry,
+            transcriptionClient: WarmupMockTranscriptionTransport(),
+            responsesClient: responsesClient
+        )
+        try await transport.connect()
+
+        let jpegBase = Data("base-screen-without-badge".utf8)
+        let jpegWithSmallBadge = Data("fresh-screen-with-12x12-badge".utf8)
+        let frameBase = try makeSyntheticVisualFrame(
+            displayID: 101,
+            lumaFill: 90,
+            badgeRect: nil,
+            jpegBytes: jpegBase,
+            capturedAt: clock.now()
+        )
+        // Small 12x12 badge painted on the 1280x720 CGImage while keeping coarse 32x20 luma MAD == 0.0 (< 2.0)!
+        let frameSmallBadge = try makeSyntheticVisualFrame(
+            displayID: 101,
+            lumaFill: 90,
+            badgeRect: CGRect(x: 420, y: 240, width: 12, height: 12),
+            jpegBytes: jpegWithSmallBadge,
+            capturedAt: clock.now() + 0.8
+        )
+        XCTAssertLessThan(
+            ScreenCaptureManager.thumbnailMaxBlockMAD(frameBase.thumbnail, frameSmallBadge.thumbnail),
+            WarmedSpeechStartFrame.staticFrameMaxBlockMADThreshold
+        )
+        let warmedUnit = WarmedSpeechStartFrame(
+            frame: frameBase,
+            onsetActiveDisplayID: 101,
+            onsetFrontmostPID: 7001,
+            onsetFrontmostWindowID: 8001,
+            streamSequence: 10,
+            capturedAt: clock.now()
+        )
+        XCTAssertFalse(
+            warmedUnit.matchesUnchangedFrame(frameSmallBadge),
+            "Small UI edit (12x12 badge) below coarse thumbnail MAD threshold MUST fail pixel equality"
+        )
+
+        let activeFrame = LockedBox(frameBase)
+        let liveSample = LockedBox<ScreenCaptureManager.StreamThumbnailSample?>(
+            ScreenCaptureManager.StreamThumbnailSample(sequence: 10, displayID: 101, timestamp: clock.now(), thumbnail: frameBase.thumbnail)
+        )
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in activeFrame.value },
+                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 7001) },
+                postActionSleep: { _ in }
+            )
+        )
+        session.activeDisplayIDProviderForTesting = { 101 }
+        session.frontmostWindowIDProviderForTesting = { _ in 8001 }
+        session.wallClockNowProvider = { clock.now() }
+        session.liveStreamThumbnailSampleProvider = { _ in liveSample.value }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_badge")
+        let warmed = await waitUntil { await warmupProbe.count() == 1 && session.warmedSpeechStartFrame != nil }
+        XCTAssertTrue(warmed)
+
+        // WindowServer emits sequence 11 with a tiny 12x12 badge whose coarse 32x20 luma MAD is still 0.0 < 2.0.
+        clock.advance(by: 0.8)
+        activeFrame.value = frameSmallBadge
+        liveSample.value = ScreenCaptureManager.StreamThumbnailSample(
+            sequence: 11,
+            displayID: 101,
+            timestamp: clock.now(),
+            thumbnail: frameSmallBadge.thumbnail
+        )
+
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_badge")
+        session.dispatchEventForTesting(.userTranscript("点红点", isFinal: true), telemetryUtteranceID: "u_badge")
+        let done = await waitUntil { await realWire.snapshot().count == 1 && !session.isCommandRunnerActive && state.phase == .listening }
+        XCTAssertTrue(done)
+
+        let bodies = await realWire.snapshot()
+        let img = try XCTUnwrap(((bodies[0]["input"] as? [[String: Any]])?.first?["content"] as? [[String: Any]])?.first)
+        XCTAssertEqual(
+            img["image_url"] as? String,
+            "data:image/jpeg;base64,\(jpegWithSmallBadge.base64EncodedString())",
+            "Stale warmed JPEG must NEVER overwrite a fresh screenshot with a small UI change"
+        )
+
+        telemetry.flush()
+        let records = try readTelemetryRecords(from: eventsURL)
+        let turnInput = try XCTUnwrap(records.first {
+            ($0["name"] as? String) == "ws.event" && ($0["event_type"] as? String) == "turn.input"
+        })
+        XCTAssertEqual(turnInput["reused_warmed_screenshot"] as? Bool, false)
+    }
+
+    @MainActor
+    func testVisualKVWarmupAndPrewarmedFallbackNeverBypassTTLOrFreshCaptureWhenStreamSampleNil() async throws {
+        final class LockedBox<T>: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: T
+            init(_ value: T) { self.storage = value }
+            var value: T {
+                get { lock.lock(); defer { lock.unlock() }; return storage }
+                set { lock.lock(); storage = newValue; lock.unlock() }
+            }
+        }
+
+        actor WireBodyCapture {
+            var bodies: [[String: Any]] = []
+            func append(_ req: URLRequest) throws {
+                let data = try XCTUnwrap(req.httpBody)
+                let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data, options: []) as? [String: Any])
+                bodies.append(obj)
+            }
+            func snapshot() -> [[String: Any]] { bodies }
+        }
+
+        let eventsURL = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: eventsURL) }
+        let (state, cleanup) = try makeIsolatedAppState()
+        defer { cleanup() }
+
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://example-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key",
+            "SKYDIVE_KV_WARMUP": "0",
+            "SKYDIVE_VISUAL_KV_WARMUP": "1",
+            "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0"
+        ])
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: true, eventsFileURL: eventsURL)
+        let warmupProbe = WarmupRequestProbe()
+        let realWire = WireBodyCapture()
+        let clock = WarmupFakeClock(80_000.0)
+
+        let responsesClient = ResponsesClient(
+            config: cfg,
+            model: "gpt-4.1",
+            reasoningEffort: .none,
+            sessionID: "neg-nil-stream-ttl",
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "mock-key"] },
+            streamExecutorOverride: { req in
+                try await realWire.append(req)
+                return self.makeRealTurnSSEResponse(responseID: "resp_neg_nil_\(await realWire.snapshot().count)")
+            },
+            kvWarmupExecutorOverride: { req in
+                try await warmupProbe.handle(req)
+            },
+            nowProvider: { clock.now() }
+        )
+        let transport = ResponsesVoiceDirectTransport(
+            config: cfg,
+            telemetry: telemetry,
+            transcriptionClient: WarmupMockTranscriptionTransport(),
+            responsesClient: responsesClient
+        )
+        try await transport.connect()
+
+        let jpegWarm = Data("warmed-no-stream-frame".utf8)
+        let jpegChanged = Data("fresh-changed-no-stream-frame".utf8)
+        let jpegExpiredIdentical = Data("fresh-after-ttl-identical-pixels".utf8)
+        let frameWarm = try makeSyntheticVisualFrame(displayID: 101, lumaFill: 70, jpegBytes: jpegWarm, capturedAt: clock.now())
+        let activeFrame = LockedBox(frameWarm)
+        let captureCount = LockedBox(0)
+
+        // Intentionally do NOT install liveStreamThumbnailSampleProvider (streamSample == nil).
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in
+                    captureCount.value += 1
+                    return activeFrame.value
+                },
+                frontmostAppProvider: { AppIdentity(name: "Safari", bundleID: "com.apple.Safari", pid: 7001) },
+                postActionSleep: { _ in }
+            )
+        )
+        session.activeDisplayIDProviderForTesting = { 101 }
+        session.frontmostWindowIDProviderForTesting = { _ in 8001 }
+        session.wallClockNowProvider = { clock.now() }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+
+        // Subcase A: streamSample == nil within TTL -> MUST still perform fresh capture and reject changed pixels!
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_nil_1")
+        let warmed1 = await waitUntil { await warmupProbe.count() == 1 && session.warmedSpeechStartFrame != nil }
+        XCTAssertTrue(warmed1)
+        XCTAssertEqual(captureCount.value, 1)
+
+        clock.advance(by: 1.0)
+        activeFrame.value = try makeSyntheticVisualFrame(displayID: 101, lumaFill: 70, badgeRect: CGRect(x: 10, y: 10, width: 20, height: 20), jpegBytes: jpegChanged, capturedAt: clock.now())
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_nil_1")
+        session.dispatchEventForTesting(.userTranscript("打开页面", isFinal: true), telemetryUtteranceID: "u_nil_1")
+        let t1Done = await waitUntil { await realWire.snapshot().count == 1 && !session.isCommandRunnerActive && state.phase == .listening }
+        XCTAssertTrue(t1Done)
+        XCTAssertEqual(captureCount.value, 2, "streamSample == nil MUST trigger fresh capture verification rather than blind direct reuse")
+        let bodies1 = await realWire.snapshot()
+        let img1 = try XCTUnwrap(((bodies1[0]["input"] as? [[String: Any]])?.first?["content"] as? [[String: Any]])?.first)
+        XCTAssertEqual(img1["image_url"] as? String, "data:image/jpeg;base64,\(jpegChanged.base64EncodedString())")
+
+        // Subcase B: prewarmedFrame fallback (visual warmup disabled / nil) with streamSample == nil and expired TTL (> 8s):
+        // MUST enforce TTL and capture fresh instead of reusing expired prewarmedFrame!
+        let (state2, cleanup2) = try makeIsolatedAppState()
+        defer { cleanup2() }
+        let disabledCfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://example-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "mock-key",
+            "SKYDIVE_KV_WARMUP": "0",
+            "SKYDIVE_VISUAL_KV_WARMUP": "0",
+            "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0"
+        ])
+        let wire2 = WireBodyCapture()
+        let client2 = ResponsesClient(
+            config: disabledCfg,
+            model: "gpt-4.1",
+            reasoningEffort: .none,
+            sessionID: "neg-prewarmed-ttl",
+            telemetry: TelemetryLogger(config: disabledCfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "mock-key"] },
+            streamExecutorOverride: { req in
+                try await wire2.append(req)
+                return self.makeRealTurnSSEResponse(responseID: "resp_neg_fb_1")
+            }
+        )
+        let frameOldFallback = try makeSyntheticVisualFrame(displayID: 101, lumaFill: 70, jpegBytes: jpegWarm, capturedAt: clock.now())
+        let fallbackBox = LockedBox(frameOldFallback)
+        let fallbackCaptures = LockedBox(0)
+        let session2 = DesktopSession(
+            state: state2,
+            config: disabledCfg,
+            realtime: client2,
+            telemetry: TelemetryLogger(config: disabledCfg, enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in
+                    fallbackCaptures.value += 1
+                    return fallbackBox.value
+                },
+                frontmostAppProvider: { AppIdentity(name: "Safari", bundleID: "com.apple.Safari", pid: 7001) },
+                postActionSleep: { _ in }
+            )
+        )
+        session2.activeDisplayIDProviderForTesting = { 101 }
+        session2.frontmostWindowIDProviderForTesting = { _ in 8001 }
+        session2.wallClockNowProvider = { clock.now() }
+        await session2.wireRealtimeEventsForTesting()
+        state2.isVoiceActive = true
+
+        session2.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_fb_ttl")
+        let fbOnset = await waitUntil { session2.prewarmedFrame != nil }
+        XCTAssertTrue(fbOnset)
+        XCTAssertNil(session2.warmedSpeechStartFrame)
+        XCTAssertEqual(fallbackCaptures.value, 1)
+
+        // Advance past 8s TTL with streamSample == nil; fallback MUST NOT bypass TTL!
+        clock.advance(by: 9.0)
+        fallbackBox.value = try makeSyntheticVisualFrame(displayID: 101, lumaFill: 70, jpegBytes: jpegExpiredIdentical, capturedAt: clock.now())
+        session2.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_fb_ttl")
+        session2.dispatchEventForTesting(.userTranscript("刷新", isFinal: true), telemetryUtteranceID: "u_fb_ttl")
+        let t2Done = await waitUntil { await wire2.snapshot().count == 1 && !session2.isCommandRunnerActive && state2.phase == .listening }
+        XCTAssertTrue(t2Done)
+        XCTAssertEqual(fallbackCaptures.value, 2, "Expired prewarmedFrame fallback must enforce TTL and capture fresh even when streamSample == nil")
+        let bodies2 = await wire2.snapshot()
+        let img2 = try XCTUnwrap(((bodies2[0]["input"] as? [[String: Any]])?.first?["content"] as? [[String: Any]])?.first)
+        XCTAssertEqual(img2["image_url"] as? String, "data:image/jpeg;base64,\(jpegExpiredIdentical.base64EncodedString())")
+
+        telemetry.flush()
+        let records = try readTelemetryRecords(from: eventsURL)
+        let turnInputs = records.filter {
+            ($0["name"] as? String) == "ws.event" && ($0["event_type"] as? String) == "turn.input"
+        }
+        XCTAssertEqual(turnInputs.first?["reused_warmed_screenshot"] as? Bool, false)
     }
 }

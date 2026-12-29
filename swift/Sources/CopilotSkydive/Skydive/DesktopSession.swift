@@ -21,6 +21,7 @@ public struct WarmedSpeechStartFrame: Sendable {
     public let onsetActiveDisplayID: CGDirectDisplayID?
     public let capturedAt: CFAbsoluteTime
     public let frameHash: String
+    public let pixelHash: String?
     public let thumbnail: [UInt8]
     public let geometry: DisplayGeometry
     public let onsetFrontmostPID: pid_t
@@ -47,6 +48,7 @@ public struct WarmedSpeechStartFrame: Sendable {
         self.onsetActiveDisplayID = onsetActiveDisplayID
         self.capturedAt = capturedAt ?? frame.capturedAt
         self.frameHash = Self.sha256Hex(frame.jpegData)
+        self.pixelHash = Self.pixelHashHex(for: frame.cgImage)
         self.thumbnail = frame.thumbnail
         self.geometry = frame.geometry
         self.onsetFrontmostPID = onsetFrontmostPID
@@ -62,6 +64,31 @@ public struct WarmedSpeechStartFrame: Sendable {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Computes a deterministic SHA-256 digest over the full-resolution `CGImage` backing pixel
+    /// buffer and pixel format layout so even single-pixel UI changes (cursor, focus ring, badge,
+    /// typed characters) invalidate reuse immediately while identical re-encoded frames still match.
+    public nonisolated static func pixelHashHex(for cgImage: CGImage) -> String? {
+        guard let provider = cgImage.dataProvider,
+              let cfData = provider.data else {
+            return nil
+        }
+        let bytes = cfData as Data
+        guard !bytes.isEmpty else { return nil }
+        var hasher = SHA256()
+        let header: [UInt64] = [
+            UInt64(cgImage.width),
+            UInt64(cgImage.height),
+            UInt64(cgImage.bytesPerRow),
+            UInt64(cgImage.bitsPerPixel),
+            UInt64(cgImage.bitsPerComponent),
+            UInt64(cgImage.bitmapInfo.rawValue)
+        ]
+        header.withUnsafeBytes { hasher.update(bufferPointer: $0) }
+        hasher.update(data: bytes)
+        let digest = hasher.finalize()
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     public func isWithinTTL(
         now: CFAbsoluteTime,
         ttl: TimeInterval = WarmedSpeechStartFrame.defaultTTLSeconds
@@ -70,9 +97,10 @@ public struct WarmedSpeechStartFrame: Sendable {
         return age >= 0 && age <= ttl
     }
 
-    /// Evaluates whether a freshly captured `CapturedFrame` represents the exact same static screen
-    /// as this warmed frame (same display, geometry, encoded dimensions, app/window metadata, and
-    /// either identical JPEG SHA-256 hash or single-display 32x20 luma max-block MAD < 2.0).
+    /// Evaluates whether a freshly captured `CapturedFrame` is pixel-identical to this warmed frame
+    /// (same display, geometry, encoded dimensions, app/window metadata, AND exact JPEG SHA-256
+    /// match or exact full-resolution `CGImage` pixel SHA-256 match). Never falls back to coarse
+    /// thumbnail MAD so small UI changes cannot be masked by stale warmed JPEG bytes.
     public func matchesUnchangedFrame(_ candidate: CapturedFrame) -> Bool {
         guard !jpegData.isEmpty, !candidate.jpegData.isEmpty else { return false }
         guard displayID == candidate.geometry.displayID,
@@ -90,16 +118,11 @@ public struct WarmedSpeechStartFrame: Sendable {
         if Self.sha256Hex(candidate.jpegData) == frameHash {
             return true
         }
-        // Only fall back to primary-display luma thumbnail comparison when no multi-display strip
-        // is composed below the primary image, so secondary-display changes are never masked.
-        guard frame.cgImage.height <= geometry.imageHeight,
-              candidate.cgImage.height <= candidate.geometry.imageHeight,
-              !thumbnail.isEmpty,
-              thumbnail.count == candidate.thumbnail.count else {
+        guard let expectedPixelHash = pixelHash,
+              let candidatePixelHash = Self.pixelHashHex(for: candidate.cgImage) else {
             return false
         }
-        return ScreenCaptureManager.thumbnailMaxBlockMAD(thumbnail, candidate.thumbnail)
-            < Self.staticFrameMaxBlockMADThreshold
+        return candidatePixelHash == expectedPixelHash
     }
 
     /// Returns a `CapturedFrame` carrying `candidate`'s fresh timestamps/metadata while substituting
@@ -6470,7 +6493,7 @@ public final class DesktopSession {
             var reusedWarmedScreenshot = false
             let frame: CapturedFrame?
             if let warmed = warmedCandidate {
-                switch evaluateWarmedSpeechStartFrameForDirectReuse(warmed, hasPrewarmedFrame: prewarmedFrame != nil) {
+                switch evaluateWarmedSpeechStartFrameForDirectReuse(warmed) {
                 case .reuseDirectly(let reusableFrame):
                     setLatestFrame(reusableFrame)
                     frame = reusableFrame
@@ -6498,8 +6521,7 @@ public final class DesktopSession {
                     reusedWarmedScreenshot = false
                 }
             } else if let prewarmedFrame,
-                      prewarmedFrame.capturedAt >= lastExternalActionAt,
-                      isPrewarmedFrameStillStaticIfObservable(prewarmedFrame) {
+                      isPrewarmedFrameReusable(prewarmedFrame) {
                 setLatestFrame(prewarmedFrame)
                 frame = prewarmedFrame
             } else {
@@ -7035,7 +7057,7 @@ public final class DesktopSession {
            let expectedDisplay = targetDisplayID,
            expectedDisplay != 0,
            warmed.displayID == expectedDisplay {
-            switch evaluateWarmedSpeechStartFrameForDirectReuse(warmed, hasPrewarmedFrame: candidatePrewarmed != nil) {
+            switch evaluateWarmedSpeechStartFrameForDirectReuse(warmed) {
             case .reuseDirectly(let reusableFrame):
                 resolvedFrame = reusableFrame
                 reusedWarmedScreenshot = true
@@ -7056,7 +7078,7 @@ public final class DesktopSession {
                 resolvedFrame = await captureReadOnlySpeculativeFrame(targetDisplayID: effectiveTargetDisplayID)
             }
         } else if let candidatePrewarmed,
-                  isPrewarmedFrameStillStaticIfObservable(candidatePrewarmed) {
+                  isPrewarmedFrameReusable(candidatePrewarmed) {
             resolvedFrame = candidatePrewarmed
         } else {
             resolvedFrame = await captureReadOnlySpeculativeFrame(targetDisplayID: effectiveTargetDisplayID)
@@ -7253,21 +7275,31 @@ public final class DesktopSession {
         return true
     }
 
-    private func isPrewarmedFrameStillStaticIfObservable(_ prewarmed: CapturedFrame) -> Bool {
+    private func isPrewarmedFrameReusable(_ prewarmed: CapturedFrame) -> Bool {
+        let now = wallClockNowProvider()
+        let age = now - prewarmed.capturedAt
+        guard age >= 0 && age <= WarmedSpeechStartFrame.defaultTTLSeconds else {
+            return false
+        }
+        guard prewarmed.capturedAt >= lastExternalActionAt else {
+            return false
+        }
+        let hasTestCaptureOverride = (env.captureFrame != nil || env.captureFrameWithWidth != nil)
         guard let liveSample = liveStreamThumbnailSample(for: prewarmed.geometry.displayID) else {
-            return true
+            // In production without a live SCStream sample, fail closed and capture fresh.
+            // Keep TTL-validated single-capture reuse only for synthetic test capture hooks
+            // that do not install a stream sample provider.
+            return hasTestCaptureOverride && liveStreamThumbnailSampleProvider == nil
         }
         guard !prewarmed.thumbnail.isEmpty,
               liveSample.thumbnail.count == prewarmed.thumbnail.count else {
-            return true
+            return false
         }
-        return ScreenCaptureManager.thumbnailMaxBlockMAD(prewarmed.thumbnail, liveSample.thumbnail)
-            < WarmedSpeechStartFrame.staticFrameMaxBlockMADThreshold
+        return ScreenCaptureManager.thumbnailMaxBlockMAD(prewarmed.thumbnail, liveSample.thumbnail) == 0.0
     }
 
     private func evaluateWarmedSpeechStartFrameForDirectReuse(
-        _ warmed: WarmedSpeechStartFrame,
-        hasPrewarmedFrame: Bool
+        _ warmed: WarmedSpeechStartFrame
     ) -> WarmedFrameDirectReuseDecision {
         let now = wallClockNowProvider()
         guard warmed.isWithinTTL(now: now) else {
@@ -7301,25 +7333,14 @@ public final class DesktopSession {
             return .discardStale
         }
 
-        let hasTestCaptureOverride = (env.captureFrame != nil || env.captureFrameWithWidth != nil)
-        if let liveSample = liveStreamThumbnailSample(for: warmed.displayID) {
-            if let warmedSeq = warmed.streamSequence, liveSample.sequence == warmedSeq {
-                return .reuseDirectly(warmed.frame)
-            }
-            guard !warmed.thumbnail.isEmpty,
-                  liveSample.thumbnail.count == warmed.thumbnail.count else {
-                return .verifyWithFreshCapture
-            }
-            let mad = ScreenCaptureManager.thumbnailMaxBlockMAD(warmed.thumbnail, liveSample.thumbnail)
-            return mad < WarmedSpeechStartFrame.staticFrameMaxBlockMADThreshold
-                ? .reuseDirectly(warmed.frame)
-                : .discardStale
-        }
-
-        if !hasTestCaptureOverride {
-            return .verifyWithFreshCapture
-        }
-        if hasPrewarmedFrame && liveStreamThumbnailSampleProvider == nil {
+        // Direct reuse without a fresh capture is permitted ONLY when a live SCStream sample on the
+        // exact same display proves zero WindowServer damage frames arrived since BEFORE capture.
+        // Whenever the stream sample is unavailable or sequence advanced, fail closed and verify
+        // exact full-resolution pixel identity against a fresh capture.
+        if let liveSample = liveStreamThumbnailSample(for: warmed.displayID),
+           let warmedSeq = warmed.streamSequence,
+           liveSample.displayID == warmed.displayID,
+           liveSample.sequence == warmedSeq {
             return .reuseDirectly(warmed.frame)
         }
         return .verifyWithFreshCapture
@@ -7338,6 +7359,8 @@ public final class DesktopSession {
 
     private func maybeLaunchSpeechStartVisualKVWarmup(
         frame: CapturedFrame,
+        captureStartedWall: CFAbsoluteTime,
+        preCaptureStreamSample: ScreenCaptureManager.StreamThumbnailSample?,
         onsetActiveDisplayID: CGDirectDisplayID?,
         onsetFrontmostPID: pid_t,
         onsetFrontmostWindowID: CGWindowID?,
@@ -7371,8 +7394,8 @@ public final class DesktopSession {
         }
 
         // Preserve an already-warmed (or currently warming) static speech-start screenshot across
-        // rapid VAD flickers so minor non-visual drift (e.g. menu bar clock tick) neither spams
-        // duplicate warmup calls nor breaks the exact warmed JPEG byte identity.
+        // rapid VAD flickers ONLY when the full-resolution pixels are exact matches within TTL,
+        // without ever advancing the original capturedAt or streamSequence.
         if let existing = warmedSpeechStartFrame,
            existing.isWithinTTL(now: nowWall),
            existing.frame.capturedAt >= lastExternalActionAt,
@@ -7432,14 +7455,31 @@ public final class DesktopSession {
             return
         }
 
-        let streamSequence = liveStreamThumbnailSample(for: frame.geometry.displayID)?.sequence
+        // Bind a stream sequence ONLY if the pre-capture sequence on this exact display remained
+        // unchanged through capture and geometry sync — never bind an older frame to a newer sequence.
+        let postCaptureStreamSample = liveStreamThumbnailSample(for: frame.geometry.displayID)
+        let boundStreamSequence: UInt64?
+        if let pre = preCaptureStreamSample,
+           let post = postCaptureStreamSample,
+           pre.displayID == frame.geometry.displayID,
+           post.displayID == frame.geometry.displayID {
+            guard pre.sequence == post.sequence else {
+                clearWarmedSpeechStartFrame()
+                logSessionVisualKVWarmupSkipped("screen_moving")
+                return
+            }
+            boundStreamSequence = pre.sequence
+        } else {
+            boundStreamSequence = nil
+        }
+
         let warmed = WarmedSpeechStartFrame(
             frame: frame,
             onsetActiveDisplayID: onsetActiveDisplayID,
             onsetFrontmostPID: onsetFrontmostPID,
             onsetFrontmostWindowID: onsetFrontmostWindowID,
-            streamSequence: streamSequence,
-            capturedAt: wallClockNowProvider()
+            streamSequence: boundStreamSequence,
+            capturedAt: captureStartedWall
         )
         // Screen changed relative to any earlier warmed screenshot; clear stale warmed state before
         // starting the new out-of-band warmup and promote only once the warmup succeeds.
@@ -7500,6 +7540,8 @@ public final class DesktopSession {
             )
         }
         let startedAt = CFAbsoluteTimeGetCurrent()
+        let captureStartedWall = wallClockNowProvider()
+        let preCaptureStreamSample = liveStreamThumbnailSample(for: onsetDisplayID ?? currentTargetDisplayIDForStream())
         let onsetInvalidationGeneration = frameInvalidationGeneration
         let onsetEpoch = turnEpoch
         speechOnsetTask?.cancel()
@@ -7527,6 +7569,8 @@ public final class DesktopSession {
             if let frame {
                 await self.maybeLaunchSpeechStartVisualKVWarmup(
                     frame: frame,
+                    captureStartedWall: captureStartedWall,
+                    preCaptureStreamSample: preCaptureStreamSample,
                     onsetActiveDisplayID: onsetDisplayID,
                     onsetFrontmostPID: front.pid,
                     onsetFrontmostWindowID: frontWindowID,
