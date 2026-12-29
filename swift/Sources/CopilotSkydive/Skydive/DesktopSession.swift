@@ -459,6 +459,26 @@ public final class DesktopSession {
 
     private var voiceHolds: [String: Task<Void, Never>] = [:]
     private var pendingBargeInUtteranceUIDs: Set<String> = []
+    /// Active follow-up speech utterance UIDs observed while a turn is running (or promoting)
+    /// that have not yet finalized, been discarded, or timed out at a continuation hold.
+    private var activeTurnFollowUpSpeechUIDs: Set<String> = []
+    private enum ContinuationSpeechHoldWakeReason {
+        case signalled
+        case timeout
+        case cancelled
+    }
+    private var continuationSpeechHoldWaiter: (id: UUID, continuation: CheckedContinuation<ContinuationSpeechHoldWakeReason, Never>)? = nil
+    private var continuationSpeechHoldTimedOutEarlyChainID: String? = nil
+    internal var continuationSpeechHoldTimeoutMsForTesting: Double? = nil
+    internal var isHoldingContinuationForActiveSpeechForTesting: Bool {
+        continuationSpeechHoldWaiter != nil
+    }
+    private struct PreActionSleepBaseline: Sendable {
+        var sample: ScreenCaptureManager.StreamThumbnailSample?
+        var pid: pid_t?
+        var displayID: CGDirectDisplayID?
+    }
+    private nonisolated let preActionSleepBaselineLock = OSAllocatedUnfairLock(initialState: PreActionSleepBaseline())
     internal var activeVoiceHoldCountForTesting: Int { voiceHolds.count }
     private var pendingPartialBrakes: [PendingPartialBrake] = []
     private var hasAnonymousPartialBrake = false
@@ -1001,6 +1021,8 @@ public final class DesktopSession {
         var lastExecutedCommandAt: CFAbsoluteTime? = nil
         var lastPointerAction: (kind: SkydiveAppEvent.Command.Kind, screenPoint: CGPoint)? = nil
         var hadPointerCommandInBatch: Bool { lastPointerAction != nil }
+        var batchInitialFrontmostPID: pid_t = 0
+        var observedForegroundAppSwitch = false
         var abortedBatchOnError = false
         var requiresFreshObservation = false
         var awaitingSpotlightVerification = false
@@ -1060,6 +1082,8 @@ public final class DesktopSession {
             lastExecutedCommand = nil
             lastExecutedCommandAt = nil
             lastPointerAction = nil
+            batchInitialFrontmostPID = 0
+            observedForegroundAppSwitch = false
             abortedBatchOnError = false
             requiresFreshObservation = false
             awaitingSpotlightVerification = savedAwaitingSpotlight
@@ -1600,6 +1624,7 @@ public final class DesktopSession {
 
     private func resetVoiceStateForScreenLock() {
         cancelSpeechStoppedWatchdog()
+        clearActiveTurnFollowUpSpeech()
         awaitingVoiceUtteranceFinal = false
         voiceUtteranceActive = false
         activeUtteranceID = nil
@@ -2493,6 +2518,7 @@ public final class DesktopSession {
             let streamThumbOverride = env.streamThumbnail
             let frontmostProviderOverride = env.frontmostAppProvider
             let frontmostOverride = env.frontmostApp
+            let sleepBaselineLock = self.preActionSleepBaselineLock
             delegates.sleepAsync = { nanoseconds in
                 let expectedEpoch = coordinator.currentEpoch
                 _ = await Self.performAdaptiveSleep(
@@ -2504,6 +2530,16 @@ public final class DesktopSession {
             }
             delegates.sleepWithModeAsync = { [weak self] nanoseconds, hard in
                 let expectedEpoch = coordinator.currentEpoch
+                let requestedMs = Double(nanoseconds) / 1_000_000.0
+                let effectiveHard = hard || requestedMs < EarlyExitWaitDetector.activationThresholdMs
+                // Consume pre-action baseline once per sleep so a subsequent standalone sleep
+                // starts from a clean baseline, and never pass baselines to hard/micro sleeps.
+                let consumedBaseline: PreActionSleepBaseline = sleepBaselineLock.withLock { state in
+                    let snapshot = state
+                    state.sample = nil
+                    state.pid = nil
+                    return snapshot
+                }
                 let pidProvider: (@Sendable () async -> pid_t?)?
                 if let f = frontmostProviderOverride {
                     pidProvider = { f().pid }
@@ -2512,13 +2548,25 @@ public final class DesktopSession {
                 } else {
                     pidProvider = nil
                 }
+                let sampleProvider: (@Sendable () -> ScreenCaptureManager.StreamThumbnailSample?)?
+                if !effectiveHard && streamThumbOverride == nil {
+                    let targetDisplayID = consumedBaseline.displayID
+                    sampleProvider = {
+                        ScreenCaptureManager.shared.latestStreamThumbnailSample(for: targetDisplayID)
+                    }
+                } else {
+                    sampleProvider = nil
+                }
                 let outcome = await Self.performAdaptiveSleep(
                     nanoseconds: nanoseconds,
                     hard: hard,
                     expectedEpoch: expectedEpoch,
                     coordinator: coordinator,
                     frontmostPIDProvider: pidProvider,
-                    streamThumbnailProvider: streamThumbOverride
+                    streamThumbnailProvider: streamThumbOverride,
+                    streamSampleProvider: sampleProvider,
+                    preActionBaselinePID: (!effectiveHard && streamThumbOverride == nil) ? consumedBaseline.pid : nil,
+                    preActionBaselineSample: (!effectiveHard && streamThumbOverride == nil) ? consumedBaseline.sample : nil
                 )
                 let logger = self?.currentTelemetry() ?? initialTelemetry
                 logger.logEvent("sleep.executed", fields: outcome.telemetryFields)
@@ -2794,6 +2842,7 @@ public final class DesktopSession {
         awaitingVoiceUtteranceFinal = false
         activeUtteranceID = nil
         activeVoiceTelemetryUtteranceID = nil
+        clearActiveTurnFollowUpSpeech()
         transcriptBuffer = ""
         lastSpeechStoppedAt = nil
         guard !hasActiveTurn else { return }
@@ -2858,6 +2907,7 @@ public final class DesktopSession {
         if let uid = normalizedUID {
             pendingBargeInUtteranceUIDs.remove(uid)
             voiceUtteranceLedger.insert(uid, .resolved)
+            resolveActiveTurnFollowUpSpeech(uid)
         }
         _ = matchPartialBrake(uid: normalizedUID, itemID: itemID, consume: true)
         if let uid = normalizedUID, voiceHolds[uid] != nil {
@@ -3211,6 +3261,8 @@ public final class DesktopSession {
         }
         let interruptedGeneration = epochCoordinator.currentEpoch
         _ = handleInterruptedExternalActionsIfNeeded()
+        clearActiveTurnFollowUpSpeech()
+        preActionSleepBaselineLock.withLock { $0 = PreActionSleepBaseline() }
         resetSteering(discardSpeech: discardSpeechHolds)
         bumpTurnEpoch()
         activeTurnTask?.cancel()
@@ -3475,7 +3527,10 @@ public final class DesktopSession {
             awaitingVoiceUtteranceFinal = false
             voiceUtteranceActive = false
             transcriptBuffer = ""
+            clearActiveTurnFollowUpSpeech()
         }
+        continuationSpeechHoldTimedOutEarlyChainID = nil
+        preActionSleepBaselineLock.withLock { $0 = PreActionSleepBaseline() }
         state.liveTranscript = trimmed
         state.transcriptFeedback.showAcknowledged(trimmed, source: source)
         state.blossomStatus.clearTaskTitle()
@@ -3612,6 +3667,8 @@ public final class DesktopSession {
         cancelSpeechStoppedWatchdog()
         awaitingVoiceUtteranceFinal = false
         voiceUtteranceActive = false
+        clearActiveTurnFollowUpSpeech()
+        preActionSleepBaselineLock.withLock { $0 = PreActionSleepBaseline() }
         resetCancelledUtteranceTracking()
         activePromotedSpeculativeID = nil
         discardPendingSpeculative(reason: nil)
@@ -4720,6 +4777,7 @@ public final class DesktopSession {
     private func releaseVoiceHold(_ uid: String?) {
         guard let uid else { return }
         pendingBargeInUtteranceUIDs.remove(uid)
+        resolveActiveTurnFollowUpSpeech(uid)
         voiceHolds.removeValue(forKey: uid)?.cancel()
         if voiceHolds.isEmpty {
             if let baseline = holdFocusBaseline {
@@ -4747,6 +4805,7 @@ public final class DesktopSession {
             }
         }
         pendingBargeInUtteranceUIDs.removeAll()
+        clearActiveTurnFollowUpSpeech()
         holdFocusBaseline = nil
         if !hasActiveTurn {
             focusDriftedDuringVoiceHold = false
@@ -4758,6 +4817,259 @@ public final class DesktopSession {
         activeEarlyPlannerTurn = nil
         pendingAdditiveContinuation = nil
         pendingEarlyPartialHeaderNotice = nil
+        continuationSpeechHoldTimedOutEarlyChainID = nil
+    }
+
+    private func recordActiveTurnFollowUpSpeech(_ uid: String?) {
+        guard let uid, !uid.isEmpty else { return }
+        if activeEarlyPlannerTurn == nil && uid == activeTurnRawVoiceUtteranceID {
+            return
+        }
+        activeTurnFollowUpSpeechUIDs.insert(uid)
+    }
+
+    private func resolveActiveTurnFollowUpSpeech(_ uid: String?) {
+        if let uid, !uid.isEmpty {
+            activeTurnFollowUpSpeechUIDs.remove(uid)
+        }
+        wakeContinuationSpeechHoldWaiter()
+    }
+
+    private func clearActiveTurnFollowUpSpeech() {
+        activeTurnFollowUpSpeechUIDs.removeAll()
+        continuationSpeechHoldTimedOutEarlyChainID = nil
+        wakeContinuationSpeechHoldWaiter()
+    }
+
+    private func wakeContinuationSpeechHoldWaiter(reason: ContinuationSpeechHoldWakeReason = .signalled) {
+        if let waiter = continuationSpeechHoldWaiter {
+            continuationSpeechHoldWaiter = nil
+            waiter.continuation.resume(returning: reason)
+        }
+    }
+
+    private func resumeContinuationSpeechHoldWaiter(
+        id: UUID,
+        reason: ContinuationSpeechHoldWakeReason = .signalled
+    ) {
+        guard let waiter = continuationSpeechHoldWaiter, waiter.id == id else { return }
+        continuationSpeechHoldWaiter = nil
+        waiter.continuation.resume(returning: reason)
+    }
+
+    private func hasPendingFollowUpSpeechForContinuationHold() -> Bool {
+        if !activeTurnFollowUpSpeechUIDs.isEmpty {
+            return true
+        }
+        if steerCoalesceTimerTask != nil {
+            return true
+        }
+        if let early = activeEarlyPlannerTurn,
+           early.isRunning,
+           early.speechChainID != continuationSpeechHoldTimedOutEarlyChainID,
+           (voiceUtteranceActive || awaitingVoiceUtteranceFinal) {
+            return true
+        }
+        return false
+    }
+
+    /// Pure eligibility gate deciding whether a continuation boundary should briefly hold for
+    /// active in-progress follow-up voice speech before dispatching the next cloud round.
+    /// Returns `true` ONLY after a foreground app switch, Spotlight launch, or short opening-round
+    /// single-intent prep step (excluding error recovery and rapid unmodified keyboard bursts).
+    public nonisolated static func isEligibleForSpeechCoalesceContinuationHold(
+        completedModelTurns: Int,
+        executedCommands: [SkydiveAppEvent.Command],
+        activeModifierFlags: CGEventFlags = [],
+        foregroundAppSwitched: Bool,
+        abortedBatchOnError: Bool,
+        hasErrorDiagnostics: Bool
+    ) -> Bool {
+        guard !abortedBatchOnError, !hasErrorDiagnostics else { return false }
+        guard !executedCommands.isEmpty else { return false }
+        if isRapidKeyboardContinuation(
+            executedCommands: executedCommands,
+            activeModifierFlags: activeModifierFlags
+        ) {
+            return false
+        }
+        if foregroundAppSwitched {
+            return true
+        }
+        let launchedSpotlight = executedCommands.contains {
+            $0.kind == .hotkey && $0.hotkeyName.flatMap(SymbolicHotKey.parse) == .spotlight
+        }
+        if launchedSpotlight {
+            return true
+        }
+        guard completedModelTurns == 1 else { return false }
+        let nonSleepExternalCount = executedCommands.reduce(0) { count, cmd in
+            count + (externalOSActionCommands.contains(cmd.kind) ? 1 : 0)
+        }
+        return nonSleepExternalCount >= 1 && nonSleepExternalCount <= 4
+    }
+
+    private func didCurrentBatchSwitchForegroundApp() -> Bool {
+        if replyState.observedForegroundAppSwitch {
+            return true
+        }
+        let initialPID: pid_t
+        if replyState.batchInitialFrontmostPID > 0 {
+            initialPID = replyState.batchInitialFrontmostPID
+        } else if completedModelTurns == 1, let turnPID = turnDefaultTargetApp?.pid, turnPID > 0 {
+            initialPID = turnPID
+        } else {
+            return false
+        }
+        let live = currentFrontmostIdentity()
+        guard live.pid > 0, live.pid != initialPID else { return false }
+        if FocusDisposition.isPassiveOverlayCandidate(bundleID: live.bundleID, name: live.name)
+            || ExternalAppTracker.shared.isSelfApp(pid: live.pid, bundleID: live.bundleID, name: live.name) {
+            return false
+        }
+        return true
+    }
+
+    /// Bounded continuation-boundary hold when the user is actively speaking a follow-up utterance
+    /// right as a foreground app switch or short single-intent prep step finishes settling:
+    /// - If the follow-up Final arrives during the hold window, `enqueueSteering` cancels this
+    ///   continuation task immediately and sends ONE coalesced steering round with ONE fresh frame,
+    ///   eliminating the wasted `stop`-only cloud round.
+    /// - If speech is discarded/ignored or the bounded timeout expires, immediately resumes normal
+    ///   continuation with zero hang/deadlock risk.
+    private func waitForActiveFollowUpSpeechBeforeContinuation(
+        epoch: UInt64,
+        recheck: TransitionRecheck?,
+        stopErrorSelfHeal: Bool
+    ) async {
+        let timeoutMs = continuationSpeechHoldTimeoutMsForTesting ?? config.continuationSpeechHoldMs
+        guard timeoutMs > 0 else { return }
+        guard recheck == nil,
+              !stopErrorSelfHeal,
+              hasActiveTurn,
+              state.isVoiceActive,
+              !state.isMuted,
+              !yieldingToSteering,
+              !yieldingToPhysicalInput,
+              steeringInbox.isEmpty,
+              eligibleAdditiveContinuation(epoch: epoch) == nil,
+              hasPendingFollowUpSpeechForContinuationHold() else {
+            return
+        }
+
+        let foregroundAppSwitched = didCurrentBatchSwitchForegroundApp()
+        guard Self.isEligibleForSpeechCoalesceContinuationHold(
+            completedModelTurns: completedModelTurns,
+            executedCommands: replyState.executedCommandEntries,
+            activeModifierFlags: commandExecutor.state.activeModifierFlags,
+            foregroundAppSwitched: foregroundAppSwitched,
+            abortedBatchOnError: replyState.abortedBatchOnError,
+            hasErrorDiagnostics: !replyState.errorDiagnostics.isEmpty
+        ) else {
+            return
+        }
+
+        let holdStartedAt = monotonicNowProvider()
+        let deadline = holdStartedAt + (timeoutMs / 1000.0)
+        telemetry.logEvent("continuation.speech_coalesce_hold_started", fields: [
+            "utterance_ids": Array(activeTurnFollowUpSpeechUIDs).sorted(),
+            "timeout_ms": Int(timeoutMs.rounded()),
+            "foreground_app_switched": foregroundAppSwitched,
+            "completed_turns": completedModelTurns,
+            "has_steer_coalesce_timer": steerCoalesceTimerTask != nil,
+        ])
+
+        var outcome = "resolved_without_steering"
+        var timedOutByTimer = false
+        while true {
+            if Task.isCancelled || epoch != turnEpoch || !hasActiveTurn || state.isMuted {
+                outcome = yieldingToSteering ? "coalesced_into_steering" : "cancelled"
+                break
+            }
+            if yieldingToSteering || !steeringInbox.isEmpty {
+                outcome = "coalesced_into_steering"
+                break
+            }
+            if yieldingToPhysicalInput {
+                outcome = "physical_yield"
+                break
+            }
+            if eligibleAdditiveContinuation(epoch: epoch) != nil {
+                outcome = "coalesced_early_final"
+                break
+            }
+            if !hasPendingFollowUpSpeechForContinuationHold() {
+                outcome = "resolved_without_steering"
+                break
+            }
+
+            let now = monotonicNowProvider()
+            let remainingSec = deadline - now
+            if timedOutByTimer || remainingSec <= 0.001 {
+                if steerCoalesceTimerTask != nil,
+                   let flushed = takePendingSteerCoalesceWithoutCancelling() {
+                    let resolvedUID = flushed.utteranceID ?? telemetry.allocateVoiceUtteranceID()
+                    let waitedMs = max(0.0, (now - holdStartedAt) * 1000.0)
+                    telemetry.logEvent("continuation.speech_coalesce_hold_ended", fields: [
+                        "outcome": "flushed_steer_coalesce_at_deadline",
+                        "waited_ms": Int(waitedMs.rounded()),
+                        "utterance_id": resolvedUID,
+                    ])
+                    enqueueSteering(flushed.text, uid: resolvedUID)
+                    return
+                }
+                // Expire the currently held UIDs from repeating a second hold on later rounds while
+                // leaving `pendingBargeInUtteranceUIDs` intact so late Finals still steer normally.
+                activeTurnFollowUpSpeechUIDs.removeAll()
+                if let early = activeEarlyPlannerTurn, early.isRunning {
+                    continuationSpeechHoldTimedOutEarlyChainID = early.speechChainID
+                }
+                outcome = "timeout"
+                break
+            }
+
+            let waiterID = UUID()
+            let remainingNs = UInt64(max(1.0, remainingSec * 1_000_000_000.0))
+            let timeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: remainingNs)
+                guard !Task.isCancelled else { return }
+                self?.resumeContinuationSpeechHoldWaiter(id: waiterID, reason: .timeout)
+            }
+            let wakeReason = await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<ContinuationSpeechHoldWakeReason, Never>) in
+                    if Task.isCancelled
+                        || self.turnEpoch != epoch
+                        || !self.hasActiveTurn
+                        || self.state.isMuted
+                        || self.yieldingToSteering
+                        || self.yieldingToPhysicalInput
+                        || !self.steeringInbox.isEmpty
+                        || self.eligibleAdditiveContinuation(epoch: epoch) != nil
+                        || !self.hasPendingFollowUpSpeechForContinuationHold() {
+                        continuation.resume(returning: .signalled)
+                        return
+                    }
+                    // Defensive single-waiter invariant: resume any stale waiter before installing.
+                    self.wakeContinuationSpeechHoldWaiter(reason: .cancelled)
+                    self.continuationSpeechHoldWaiter = (id: waiterID, continuation: continuation)
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.resumeContinuationSpeechHoldWaiter(id: waiterID, reason: .cancelled)
+                }
+            }
+            timeoutTask.cancel()
+            if wakeReason == .timeout {
+                timedOutByTimer = true
+            }
+        }
+
+        let waitedMs = max(0.0, (monotonicNowProvider() - holdStartedAt) * 1000.0)
+        telemetry.logEvent("continuation.speech_coalesce_hold_ended", fields: [
+            "outcome": outcome,
+            "waited_ms": Int(waitedMs.rounded()),
+            "foreground_app_switched": foregroundAppSwitched,
+        ])
     }
 
     private func resetSteering(discardSpeech: Bool) {
@@ -4867,6 +5179,7 @@ public final class DesktopSession {
             voiceUtteranceLedger.insert(effectiveHoldUID, .resolved)
         }
         activeVoiceTelemetryUtteranceID = nil
+        clearActiveTurnFollowUpSpeech()
         if isUnactedVoiceTurn { activeTurnUserPrompt = "" }
         telemetry.logEvent("voice.brake", fields: ["partial": partial, "utterance_id": effectiveHoldUID ?? ""])
         interruptInternal(playCue: false, physicalTakeover: false, discardSpeechHolds: !partial)
@@ -4986,6 +5299,7 @@ public final class DesktopSession {
         activePromotedSpeculativeID = nil
         activeTurnTask?.cancel()
         finalizeResponseTask?.cancel()
+        wakeContinuationSpeechHoldWaiter()
         if replyState.executingCommandKind == .sleep { commandRunnerTask?.cancel() }
         let epoch = turnEpoch
         finalizeResponseTaskID &+= 1
@@ -5217,6 +5531,7 @@ public final class DesktopSession {
         activePromotedSpeculativeID = nil
         activeTurnTask?.cancel()
         finalizeResponseTask?.cancel()
+        wakeContinuationSpeechHoldWaiter()
         if !calledFromCommandRunner && replyState.executingCommandKind == .sleep {
             commandRunnerTask?.cancel()
         }
@@ -5867,6 +6182,11 @@ public final class DesktopSession {
         for entry in effectiveDeferredEntries {
             supersededUIDs.insert(entry.utteranceID)
         }
+        activeTurnFollowUpSpeechUIDs.subtract(supersededUIDs)
+        if let utteranceID, !utteranceID.isEmpty {
+            activeTurnFollowUpSpeechUIDs.remove(utteranceID)
+        }
+        defer { wakeContinuationSpeechHoldWaiter() }
 
         switch classification {
         case .identical:
@@ -7325,6 +7645,11 @@ public final class DesktopSession {
         cancelSpeechStoppedWatchdog()
         awaitingVoiceUtteranceFinal = false
         voiceUtteranceActive = false
+        if let promotedUID, !promotedUID.isEmpty {
+            activeTurnFollowUpSpeechUIDs.remove(promotedUID)
+        }
+        activeTurnFollowUpSpeechUIDs.subtract(promotedUIDs)
+        preActionSleepBaselineLock.withLock { $0 = PreActionSleepBaseline() }
         state.liveTranscript = rawText
         transcriptBuffer = ""
         state.transcriptFeedback.showAcknowledged(finalPrompt, source: "voice")
@@ -7637,6 +7962,7 @@ public final class DesktopSession {
             clearDeferredPreemptedVoiceState(clearBuffer: true)
             voiceUtteranceActive = false
             awaitingVoiceUtteranceFinal = false
+            clearActiveTurnFollowUpSpeech()
             if state.isVoiceActive || isVoiceLiveActive {
                 _ = voiceForwardingGate.disableAndAdvance()
                 audio.stop()
@@ -7660,6 +7986,9 @@ public final class DesktopSession {
             if let uid {
                 pendingBargeInUtteranceUIDs.remove(uid)
                 voiceUtteranceLedger.insert(uid, .resolved)
+                resolveActiveTurnFollowUpSpeech(uid)
+            } else {
+                clearActiveTurnFollowUpSpeech()
             }
             if reason.allowsCommitRelease {
                 releaseVoiceHold(uid)
@@ -7749,6 +8078,7 @@ public final class DesktopSession {
                 return true
             }()
             if !isIdleOrReady {
+                recordActiveTurnFollowUpSpeech(startedTelemetryUID)
                 if continuingActiveEarlyTurnChain {
                     if !startedTelemetryUID.isEmpty {
                         pendingBargeInUtteranceUIDs.insert(startedTelemetryUID)
@@ -7880,6 +8210,7 @@ public final class DesktopSession {
                 )
             }()
             if hasActiveTurn || isPromotingSpeculative {
+                recordActiveTurnFollowUpSpeech(stoppedTelemetryUID)
                 if stoppedMatchesRunningEarlyTurn {
                     if !stoppedTelemetryUID.isEmpty {
                         pendingBargeInUtteranceUIDs.insert(stoppedTelemetryUID)
@@ -7998,7 +8329,10 @@ public final class DesktopSession {
                 // A stop prefix ("不要" / "不对") can grow into a replacement request ("不要太快" /
                 // "不对，打开 Chrome"). Never revive the old plan; route a non-brake Final cleanly
                 // whether the session is idle, awaiting a newer onset, or already running a newer turn.
-                if let uid = incomingUID { voiceUtteranceLedger.insert(uid, .resolved) }
+                if let uid = incomingUID {
+                    voiceUtteranceLedger.insert(uid, .resolved)
+                    resolveActiveTurnFollowUpSpeech(uid)
+                }
                 if let id = normalizedItemID { recordStoppedOrSupersededUtteranceID(id) }
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty, !state.isMuted {
@@ -8107,6 +8441,7 @@ public final class DesktopSession {
                 if let id = normalizedItemID {
                     recordStoppedOrSupersededUtteranceID(id)
                     if cancelledUtteranceIDs.remove(id) != nil {
+                        resolveActiveTurnFollowUpSpeech(incomingUID)
                         let newerUtteranceInProgress =
                             (activeUtteranceID != nil && activeUtteranceID != id)
                             || voiceUtteranceActive
@@ -8606,6 +8941,7 @@ public final class DesktopSession {
         if let uid {
             pendingBargeInUtteranceUIDs.remove(uid)
             voiceUtteranceLedger.insert(uid, .resolved)
+            resolveActiveTurnFollowUpSpeech(uid)
             _ = matchPartialBrake(uid: uid, itemID: nil, consume: true)
             if voiceHolds[uid] != nil {
                 // Server ASR recognition/commit failure for a held utterance must NEVER authorize
@@ -8614,10 +8950,13 @@ public final class DesktopSession {
             } else {
                 guard activeVoiceTelemetryUtteranceID == nil || activeVoiceTelemetryUtteranceID == uid else { return }
             }
-        } else if !voiceHolds.isEmpty {
-            // Uncorrelated server error while a commit hold is active: fail closed without
-            // releasing Enter or marking active speech `.resolved`.
-            failClosedHold(forUtteranceID: nil, reason: "uncorrelated_transcription_error")
+        } else {
+            clearActiveTurnFollowUpSpeech()
+            if !voiceHolds.isEmpty {
+                // Uncorrelated server error while a commit hold is active: fail closed without
+                // releasing Enter or marking active speech `.resolved`.
+                failClosedHold(forUtteranceID: nil, reason: "uncorrelated_transcription_error")
+            }
         }
         cancelSpeechStoppedWatchdog()
         if RealtimeEvent.isTranscriptionConnectErrorMessage(message) {
@@ -9268,6 +9607,12 @@ public final class DesktopSession {
 
                 // Guarded speculative micro-batch watchdog for rapid consecutive unmodified `press` bursts (>= 3 steps).
                 frontBefore = currentFrontmostIdentity()
+                if replyState.batchInitialFrontmostPID == 0,
+                   frontBefore.pid > 0,
+                   !FocusDisposition.isPassiveOverlayCandidate(bundleID: frontBefore.bundleID, name: frontBefore.name),
+                   !ExternalAppTracker.shared.isSelfApp(pid: frontBefore.pid, bundleID: frontBefore.bundleID, name: frontBefore.name) {
+                    replyState.batchInitialFrontmostPID = frontBefore.pid
+                }
                 guard await prepareRapidPressBurstPreStep(
                     isRapidPressStep: isRapidPressStep,
                     activeModFlags: commandExecutor.state.activeModifierFlags,
@@ -9304,6 +9649,27 @@ public final class DesktopSession {
                         : nil
                     if isExternalOSAction {
                         effectLedger.executingExternalAction = true
+                        if env.streamThumbnail == nil {
+                            let targetDisplay = currentTargetDisplayIDForStream()
+                            let baselineSample = ScreenCaptureManager.shared.latestStreamThumbnailSample(
+                                for: targetDisplay
+                            )
+                            let baselinePID: pid_t? = frontBefore.pid > 0 ? frontBefore.pid : nil
+                            preActionSleepBaselineLock.withLock {
+                                $0 = PreActionSleepBaseline(
+                                    sample: baselineSample,
+                                    pid: baselinePID,
+                                    displayID: targetDisplay
+                                )
+                            }
+                        }
+                    } else if cmd.kind == .sleep && env.streamThumbnail == nil {
+                        let targetDisplay = currentTargetDisplayIDForStream()
+                        preActionSleepBaselineLock.withLock {
+                            if $0.displayID == nil {
+                                $0.displayID = targetDisplay
+                            }
+                        }
                     }
                     let completed: DesktopInput.CompletedCommand
                     if let focus = spotlight?.queryFocus {
@@ -9797,6 +10163,11 @@ public final class DesktopSession {
             let postScreenshotName = postCapture.screenshotName
 
             let frontAfter = currentFrontmostIdentity()
+            if frontBefore.pid > 0, frontAfter.pid > 0, frontAfter.pid != frontBefore.pid,
+               !FocusDisposition.isPassiveOverlayCandidate(bundleID: frontAfter.bundleID, name: frontAfter.name),
+               !ExternalAppTracker.shared.isSelfApp(pid: frontAfter.pid, bundleID: frontAfter.bundleID, name: frontAfter.name) {
+                replyState.observedForegroundAppSwitch = true
+            }
             if !frontAfter.name.isEmpty && activeTurnFrontmostApps.last != frontAfter.name {
                 activeTurnFrontmostApps.append(frontAfter.name)
             }
@@ -10143,6 +10514,15 @@ public final class DesktopSession {
             let cappedTail = !self.withinContinuationLimit && self.pendingAdditiveContinuation?.turnEpoch == epoch
                 && !self.replyState.hungUpByControlCommand && !self.state.isMuted
             if needsContinuation && self.withinContinuationLimit {
+                await self.waitForActiveFollowUpSpeechBeforeContinuation(
+                    epoch: epoch,
+                    recheck: recheck,
+                    stopErrorSelfHeal: stopErrorSelfHeal
+                )
+                guard !Task.isCancelled,
+                      epoch == self.turnEpoch,
+                      !self.yieldingToSteering,
+                      !self.yieldingToPhysicalInput else { return }
                 await self.sendContinuationTurn(epoch: epoch, recheck: recheck, stopErrorSelfHeal: stopErrorSelfHeal)
             } else if needsContinuation || cappedTail {
                 let notice = "已连续执行 \(self.completedModelTurns) 轮并暂停，如需继续请说“继续”。"
@@ -10674,6 +11054,7 @@ public final class DesktopSession {
         // window is still visibly open over the same underlying app (so Round 2 `press cmd+a` +
         // `text ...` retries inside our own Spotlight window instead of hitting `sensitive_overlay_active`).
         replyState.reset(continuing: true, preserveSpotlightVerification: pendingLaunch)
+        preActionSleepBaselineLock.withLock { $0 = PreActionSleepBaseline() }
         if keepSpotlightTarget {
             expectedKeyboardTarget = .spotlight(intent: .spotlightHotkey)
         } else if stillOpen {
@@ -10780,6 +11161,8 @@ public final class DesktopSession {
         // Preserve any admitted user Final currently waiting inside the bounded STEER_COALESCE buffer:
         // natural turn completion must hand it off as the next turn rather than silently dropping it.
         let pendingCoalescedSteer = takePendingSteerCoalesceWithoutCancelling()
+        clearActiveTurnFollowUpSpeech()
+        preActionSleepBaselineLock.withLock { $0 = PreActionSleepBaseline() }
         resetSteering(discardSpeech: false)
         releaseVoiceHolds(discard: false)
         executionPermit = ExecutionPermit()
@@ -10959,6 +11342,8 @@ public final class DesktopSession {
     }
 
     private func failActiveTurn(_ message: String) {
+        clearActiveTurnFollowUpSpeech()
+        preActionSleepBaselineLock.withLock { $0 = PreActionSleepBaseline() }
         resetSteering(discardSpeech: true)
         let wasActive = hasActiveTurn
         cancelSpeechStoppedWatchdog()
