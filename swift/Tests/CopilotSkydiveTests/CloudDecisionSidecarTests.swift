@@ -62,6 +62,7 @@ private final class MockDecisionHTTPProtocol: URLProtocol, @unchecked Sendable {
 
     private let stopLock = NSLock()
     private var isStopped = false
+    private var isFinished = false
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -100,12 +101,16 @@ private final class MockDecisionHTTPProtocol: URLProtocol, @unchecked Sendable {
 
         let finish: @Sendable () -> Void = { [weak self] in
             guard let self else { return }
-            let stopped = self.stopLock.withLock { self.isStopped }
+            let shouldDeliver = self.stopLock.withLock { () -> Bool in
+                if self.isStopped || self.isFinished { return false }
+                self.isFinished = true
+                return true
+            }
+            guard shouldDeliver else { return }
             Self.lock.withLock {
                 Self.inFlightCount = max(0, Self.inFlightCount - 1)
-                if !stopped { Self.completedCount += 1 }
+                Self.completedCount += 1
             }
-            guard !stopped else { return }
             switch behavior {
             case .unreachable:
                 self.client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
@@ -149,16 +154,14 @@ private final class MockDecisionHTTPProtocol: URLProtocol, @unchecked Sendable {
 
     override func stopLoading() {
         let shouldCountCancel = stopLock.withLock { () -> Bool in
-            if isStopped { return false }
+            if isStopped || isFinished { return false }
             isStopped = true
             return true
         }
         if shouldCountCancel {
             Self.lock.withLock {
-                // Only count explicit task cancellation while a request is still active in-flight.
-                if Self.inFlightCount > 0 {
-                    Self.cancelledCount += 1
-                }
+                Self.inFlightCount = max(0, Self.inFlightCount - 1)
+                Self.cancelledCount += 1
             }
         }
     }
@@ -608,7 +611,8 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let result = await classification.value
         await warm.value
         XCTAssertEqual(result, .abstain("chain_cancelled"))
-        XCTAssertEqual(MockDecisionHTTPProtocol.cancelledTasks, 1)
+        let cancelled = await waitUntil { MockDecisionHTTPProtocol.cancelledTasks == 1 }
+        XCTAssertTrue(cancelled)
         XCTAssertEqual(MockDecisionHTTPProtocol.requests.map(\.url.path), ["/health"])
 
         let retry = await model.classify(snapshot)
@@ -686,8 +690,8 @@ final class CloudDecisionSidecarTests: XCTestCase {
 
     @MainActor
     func testGemmaWarmUpFailureDoesNotBlockLiveClassifyAndIsCancellationSafe() async throws {
-        // Part A: A slow/failing warm-up completion must never block or serialize a live classify(),
-        // and its late failure must not clobber slots already warmed by live classify().
+        // Part A (P1): Live classify() preempts an in-flight slow warm-up /completion immediately,
+        // cancelling both warm-up HTTP slot requests while keeping cached setup (/health + templates).
         let warmUpMockHits = OSAllocatedUnfairLock(initialState: 0)
         MockDecisionHTTPProtocol.reset { request in
             if request.url.path == "/completion",
@@ -695,7 +699,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
                let prompt = body["prompt"] as? String,
                prompt.contains(#""user_partial_transcript":"""#) {
                 warmUpMockHits.withLock { $0 += 1 }
-                return .json(statusCode: 500, body: #"{"error":"metal_oom"}"#, delayMs: 500)
+                return .json(statusCode: 200, body: #"{"error":"slow_warmup"}"#, delayMs: 3000)
             }
             return Self.gemmaReply(request)
         }
@@ -713,16 +717,47 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let liveResult = await model.classify(partial("open Safari"))
         let classifyElapsedMs = (CFAbsoluteTimeGetCurrent() - classifyStart) * 1000.0
         guard case .gemmaScores = liveResult else {
-            return XCTFail("Expected live classify to succeed without waiting for slow warm-up; got \(liveResult)")
+            return XCTFail("Expected live classify to preempt slow warm-up and succeed; got \(liveResult)")
         }
-        XCTAssertLessThan(classifyElapsedMs, 350.0, "Live classify must not serialize behind a 500ms failing warm-up")
+        XCTAssertLessThan(classifyElapsedMs, 250.0, "Live classify must preempt warm-up instead of queuing behind it")
         await warm.value
-        XCTAssertEqual(warmUpMockHits.withLock { $0 }, 2)
+        let warmTotalElapsedMs = (CFAbsoluteTimeGetCurrent() - classifyStart) * 1000.0
+        XCTAssertLessThan(warmTotalElapsedMs, 250.0, "Preempted warm-up task must exit promptly once cancelled")
+        let warmCancelled = await waitUntil { MockDecisionHTTPProtocol.cancelledTasks == 2 }
+        XCTAssertTrue(warmCancelled, "Both in-flight warm-up /completion slots must be cancelled to free llama-server slots")
+        XCTAssertEqual(MockDecisionHTTPProtocol.getRequests.count, 1, "Preempting warm-up /completion must preserve cached setup")
 
-        // Late warm-up failure must not undo slots already warmed by live classify().
+        // Live classify warmed both slots, so a subsequent warmUp() is a no-op.
         let countAfterLive = MockDecisionHTTPProtocol.requestCount
         await model.warmUp()
         XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, countAfterLive)
+
+        // Part A2 (P1 through CloudDecisionSidecarClient): Under a tight logical timeout (250ms),
+        // live evaluate() preempts an in-flight 3000ms warmUp() on both slots instead of timing out.
+        let clientWarmHits = OSAllocatedUnfairLock(initialState: 0)
+        MockDecisionHTTPProtocol.reset { request in
+            if request.url.path == "/completion",
+               let body = (try? JSONSerialization.jsonObject(with: request.bodyData)) as? [String: Any],
+               let prompt = body["prompt"] as? String,
+               prompt.contains(#""user_partial_transcript":"""#) {
+                clientWarmHits.withLock { $0 += 1 }
+                return Self.gemmaReply(request, delay: 3000)
+            }
+            return Self.gemmaReply(request)
+        }
+        let client = gemmaClient(["SKYDIVE_DECISION_TIMEOUT_MS": "250"])
+        let clientWarm = Task { await client.warmUp() }
+        let clientWarmStarted = await waitUntil { clientWarmHits.withLock { $0 } == 2 }
+        XCTAssertTrue(clientWarmStarted)
+        let clientEvalStart = CFAbsoluteTimeGetCurrent()
+        let rawClientVerdict = await client.evaluate(snapshot: partial("open Safari", chain: "preempt"))
+        let clientVerdict = try XCTUnwrap(rawClientVerdict)
+        XCTAssertEqual(clientVerdict.outcome, .shadowWouldDispatch)
+        await clientWarm.value
+        XCTAssertLessThan((CFAbsoluteTimeGetCurrent() - clientEvalStart) * 1000.0, 250.0)
+        let clientWarmCancelled = await waitUntil { MockDecisionHTTPProtocol.cancelledTasks == 2 }
+        XCTAssertTrue(clientWarmCancelled)
+        XCTAssertEqual(MockDecisionHTTPProtocol.getRequests.count, 1)
 
         // Part B: Failed warm-up without a live classify leaves slots unwarmed so a later warmUp() retries.
         let retryHits = OSAllocatedUnfairLock(initialState: 0)
@@ -750,32 +785,57 @@ final class CloudDecisionSidecarTests: XCTestCase {
         await retryModel.warmUp()
         XCTAssertEqual(retryHits.withLock { $0 }, 4)
 
-        // Part C: Concurrent warmUp() calls deduplicate into a single pair of dummy completions.
-        MockDecisionHTTPProtocol.reset { Self.gemmaReply($0, delay: 120) }
-        let dedupModel = LlamaGemmaDecisionSidecar(
+        // Part C (P2): Cancelling one concurrent warmUp() waiter returns that waiter promptly without
+        // cancelling the shared warm-up flight while another active waiter still awaits it.
+        MockDecisionHTTPProtocol.reset { Self.gemmaReply($0, delay: 250) }
+        let sharedModel = LlamaGemmaDecisionSidecar(
             config: EnvConfig(values: [:]),
             protocolClasses: [MockDecisionHTTPProtocol.self]
         )
-        async let w1: Void = dedupModel.warmUp()
-        async let w2: Void = dedupModel.warmUp()
-        _ = await (w1, w2)
-        let dedupCompletions = MockDecisionHTTPProtocol.requests.filter { $0.url.path == "/completion" }
-        XCTAssertEqual(dedupCompletions.count, 2)
+        let waiter1 = Task { await sharedModel.warmUp() }
+        let sharedStarted = await waitUntil {
+            MockDecisionHTTPProtocol.requests.filter { $0.url.path == "/completion" }.count == 2
+        }
+        XCTAssertTrue(sharedStarted)
+        let waiter2 = Task { await sharedModel.warmUp() }
+        // Give waiter2 a moment to attach to the shared flight before cancelling only waiter2.
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        let cancelStart = CFAbsoluteTimeGetCurrent()
+        waiter2.cancel()
+        await waiter2.value
+        let waiter2ExitMs = (CFAbsoluteTimeGetCurrent() - cancelStart) * 1000.0
+        XCTAssertLessThan(waiter2ExitMs, 150.0, "Cancelled waiter should return promptly")
+        XCTAssertEqual(MockDecisionHTTPProtocol.cancelledTasks, 0, "Shared warm-up must keep running while waiter1 is active")
 
-        // Part D: Cancelling warmUp() while completions are in flight cancels HTTP tasks and allows retry.
+        await waiter1.value
+        XCTAssertEqual(MockDecisionHTTPProtocol.cancelledTasks, 0)
+        let sharedCompletions = MockDecisionHTTPProtocol.requests.filter { $0.url.path == "/completion" }
+        XCTAssertEqual(sharedCompletions.count, 2)
+        // Both slots were warmed by the surviving flight, so a subsequent warmUp() sends zero requests.
+        let countAfterShared = MockDecisionHTTPProtocol.requestCount
+        await sharedModel.warmUp()
+        XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, countAfterShared)
+
+        // Part D (P2): Cancelling all active waiters cancels the shared warm-up HTTP tasks and allows retry.
         MockDecisionHTTPProtocol.reset { Self.gemmaReply($0, delay: 350) }
         let cancelModel = LlamaGemmaDecisionSidecar(
             config: EnvConfig(values: [:]),
             protocolClasses: [MockDecisionHTTPProtocol.self]
         )
-        let cancellableWarm = Task { await cancelModel.warmUp() }
+        let wA = Task { await cancelModel.warmUp() }
         let inFlight = await waitUntil {
             MockDecisionHTTPProtocol.requests.filter { $0.url.path == "/completion" }.count == 2
         }
         XCTAssertTrue(inFlight)
-        cancellableWarm.cancel()
-        await cancellableWarm.value
-        XCTAssertGreaterThanOrEqual(MockDecisionHTTPProtocol.cancelledTasks, 1)
+        let wB = Task { await cancelModel.warmUp() }
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        wA.cancel()
+        await wA.value
+        XCTAssertEqual(MockDecisionHTTPProtocol.cancelledTasks, 0, "Last remaining waiter wB keeps flight alive")
+        wB.cancel()
+        await wB.value
+        let bothCancelled = await waitUntil { MockDecisionHTTPProtocol.cancelledTasks == 2 }
+        XCTAssertTrue(bothCancelled, "Cancelling the last waiter must abort both warm-up /completion requests")
 
         MockDecisionHTTPProtocol.reset { Self.gemmaReply($0) }
         await cancelModel.warmUp()

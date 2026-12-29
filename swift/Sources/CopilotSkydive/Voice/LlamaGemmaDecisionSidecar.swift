@@ -38,12 +38,24 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
         let completion_probabilities: [Distribution]
     }
 
+    private enum WaiterSlot {
+        case pending
+        case waiting(CheckedContinuation<Void, Never>)
+    }
+
+    private struct WarmUpFlight {
+        let id: UUID
+        let task: Task<Void, Never>
+        var waiters: [UUID: WaiterSlot]
+    }
+
     private let baseURL: URL?
     private let session: URLSession
     private let warmUpSession: URLSession
     private let warmUpTimeoutSeconds: TimeInterval
     private var setupTask: (id: UUID, task: Task<Setup, Error>)?
-    private var warmUpCompletionsTask: (id: UUID, task: Task<Void, Never>)?
+    private var warmUpFlight: WarmUpFlight?
+    private var activeClassifications: Int = 0
     private var warmedSlots: Set<Int> = []
 
     private static func makeSession(
@@ -191,12 +203,68 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
         }
     }
 
-    private func runWarmUpCompletions(id: UUID, slots: [Int], setup: Setup) async {
-        defer {
-            if warmUpCompletionsTask?.id == id {
-                warmUpCompletionsTask = nil
+    private func resumeWaiters(_ waiters: [UUID: WaiterSlot]) {
+        for slot in waiters.values {
+            if case .waiting(let continuation) = slot {
+                continuation.resume()
             }
         }
+    }
+
+    private func finishWarmUpFlight(id: UUID) {
+        guard let active = warmUpFlight, active.id == id else { return }
+        warmUpFlight = nil
+        resumeWaiters(active.waiters)
+    }
+
+    private func cancelWarmUpCompletions() {
+        guard let active = warmUpFlight else { return }
+        warmUpFlight = nil
+        active.task.cancel()
+        resumeWaiters(active.waiters)
+    }
+
+    private func attachWarmUpContinuation(
+        flightID: UUID,
+        waiterID: UUID,
+        continuation: CheckedContinuation<Void, Never>
+    ) {
+        guard var active = warmUpFlight, active.id == flightID,
+              case .pending = active.waiters[waiterID] else {
+            continuation.resume()
+            return
+        }
+        if Task.isCancelled {
+            active.waiters.removeValue(forKey: waiterID)
+            if active.waiters.isEmpty {
+                warmUpFlight = nil
+                active.task.cancel()
+            } else {
+                warmUpFlight = active
+            }
+            continuation.resume()
+            return
+        }
+        active.waiters[waiterID] = .waiting(continuation)
+        warmUpFlight = active
+    }
+
+    private func cancelWarmUpWaiter(flightID: UUID, waiterID: UUID) {
+        guard var active = warmUpFlight, active.id == flightID,
+              let slot = active.waiters.removeValue(forKey: waiterID) else { return }
+        if active.waiters.isEmpty {
+            warmUpFlight = nil
+            active.task.cancel()
+        } else {
+            warmUpFlight = active
+        }
+        if case .waiting(let continuation) = slot {
+            continuation.resume()
+        }
+    }
+
+    private func runWarmUpCompletions(id: UUID, slots: [Int], setup: Setup) async {
+        defer { finishWarmUpFlight(id: id) }
         guard !Task.isCancelled,
               let state = try? Self.encodeState(
                   activeTurnStatus: "idle",
@@ -215,29 +283,33 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
 
     func warmUp() async {
         // Best effort only; classify reports setup failures as privacy-safe abstentions
-        // and never blocks behind warm-up completions.
-        guard Self.allSlots.contains(where: { !warmedSlots.contains($0) }) else { return }
+        // and preempts in-flight warm-up completions instead of queuing behind them.
+        guard activeClassifications == 0,
+              Self.allSlots.contains(where: { !warmedSlots.contains($0) }) else { return }
         guard let setup = try? await setup() else { return }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, activeClassifications == 0 else { return }
         let slotsToWarm = Self.allSlots.filter { !warmedSlots.contains($0) }
         guard !slotsToWarm.isEmpty else { return }
 
-        let id: UUID
-        let task: Task<Void, Never>
-        if let active = warmUpCompletionsTask {
-            (id, task) = active
+        let waiterID = UUID()
+        let flightID: UUID
+        if var active = warmUpFlight {
+            active.waiters[waiterID] = .pending
+            warmUpFlight = active
+            flightID = active.id
         } else {
-            id = UUID()
-            task = Task { await self.runWarmUpCompletions(id: id, slots: slotsToWarm, setup: setup) }
-            warmUpCompletionsTask = (id, task)
+            let id = UUID()
+            let created = Task { await self.runWarmUpCompletions(id: id, slots: slotsToWarm, setup: setup) }
+            warmUpFlight = WarmUpFlight(id: id, task: created, waiters: [waiterID: .pending])
+            flightID = id
         }
+
         await withTaskCancellationHandler {
-            await task.value
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                self.attachWarmUpContinuation(flightID: flightID, waiterID: waiterID, continuation: continuation)
+            }
         } onCancel: {
-            task.cancel()
-        }
-        if warmUpCompletionsTask?.id == id {
-            warmUpCompletionsTask = nil
+            Task { await self.cancelWarmUpWaiter(flightID: flightID, waiterID: waiterID) }
         }
     }
 
@@ -276,7 +348,14 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
     }
 
     func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision {
+        activeClassifications += 1
+        defer { activeClassifications -= 1 }
         do {
+            // Preempt any in-flight dummy /completion warm-up so llama-server frees slots 0/1
+            // immediately while keeping cached setup (/health, /tokenize, /apply-template).
+            if !Task.isCancelled {
+                cancelWarmUpCompletions()
+            }
             let setup = try await setup()
             try Task.checkCancellation()
             let state = try Self.encodeState(
