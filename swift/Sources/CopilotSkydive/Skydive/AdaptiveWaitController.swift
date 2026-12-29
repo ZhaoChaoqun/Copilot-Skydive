@@ -115,41 +115,98 @@ extension DesktopSession {
 
     /// 100% generic, app-agnostic early-exit detector for long `sleep` waits (`>= 500ms`).
     /// Uses only two universal OS/visual signals — frontmost application PID transitions and
-    /// 32x20 grayscale luma thumbnail MAD from the live 15 fps `SCStream` buffer — with zero
-    /// per-app special cases:
-    /// - Static / standard apps: exits as soon as a foreground PID switch or macro visual jump
-    ///   (`baselineMAD >= 8.0`) is followed by 2 consecutive quiet frames (`interFrameMAD <= 2.2`).
+    /// 32x20 grayscale luma thumbnail diffs (global MAD + 4x4 block max-MAD) from the live
+    /// 15 fps `SCStream` buffer — with zero per-app special cases:
+    /// - App switches & macro jumps: exits as soon as a foreground PID switch or global visual jump
+    ///   (`baselineMAD >= 8.0`) is followed by 2 consecutive quiet frames (`interFrameMAD <= 2.2`)
+    ///   after `minFloorMs` (`200ms`).
+    /// - Localized same-window transitions (e.g. in-app tab switch or new chat message appearing):
+    ///   detects localized visual change via `4x4` tile `thumbnailMaxBlockMAD >= 6.0` and exits once
+    ///   `>= 2` consecutive frames stabilize locally (`interFrameBlockMAD <= 2.5` and
+    ///   `interFrameMAD <= 2.2`) after `localMinFloorMs` (`240ms`), while never prematurely exiting on
+    ///   zero-change frames or still-animating spinners/progress indicators.
     /// - Continuous-motion apps (live camera preview, video players, animations): once an OS
     ///   foreground app switch or macro visual jump has occurred and inter-frame deltas remain in
     ///   a bounded steady-motion band (not a full-window layout flash) for 3–4 consecutive polls
     ///   after a brief grace period, exits early instead of blocking for the full sleep duration.
+    /// - Sequence-aware: when `SCStream` frame `sequence` is provided, duplicate polls within one
+    ///   5-vsync jitter interval (`85ms` > `83.3ms` on 60 Hz displays) do not falsely count as fresh
+    ///   quiet frames, while full damage-free `.idle` intervals cleanly advance settle counts.
     public struct EarlyExitWaitDetector: Sendable {
         public static let activationThresholdMs: Double = 500.0
-        public static let pollIntervalMs: Double = 100.0
+        /// Slightly above 60 Hz 5-vsync `SCStream` jitter (`83.3ms`) with timer-slack margin over
+        /// `sameSequenceQuietIntervalMs` so static `.idle` intervals never miss a quiet poll.
+        public static let pollIntervalMs: Double = 88.0
         public static let minFloorMs: Double = 200.0
+        public static let localMinFloorMs: Double = 240.0
+        public static let sameSequenceQuietIntervalMs: Double = 84.0
         public static let macroJumpThreshold: Double = 8.0
+        public static let localJumpThreshold: Double = 6.0
         public static let settleThreshold: Double = 2.2
+        public static let localSettleThreshold: Double = 2.5
         public static let steadyMotionCeiling: Double = 18.0
         public static let noSwitchSteadyMotionCeiling: Double = 14.0
 
         private let baselinePID: pid_t?
         private let baselineThumb: [UInt8]?
         private var previousThumb: [UInt8]?
+        private var lastSequence: UInt64?
+        private var lastVisualSampleElapsedMs: Double = 0.0
         private var appSwitchElapsedMs: Double?
         private var macroJumpElapsedMs: Double?
+        private var localJumpElapsedMs: Double?
         private var consecutiveQuietFrames: Int = 0
+        private var consecutiveLocalQuietFrames: Int = 0
         private var consecutiveSteadyFrames: Int = 0
+        public private(set) var lastExitTrigger: String? = nil
 
-        public init(baselinePID: pid_t?, baselineThumb: [UInt8]?) {
+        public init(
+            baselinePID: pid_t?,
+            baselineThumb: [UInt8]?,
+            initialSequence: UInt64? = nil
+        ) {
             self.baselinePID = baselinePID
             self.baselineThumb = baselineThumb
             self.previousThumb = baselineThumb
+            self.lastSequence = initialSequence
+        }
+
+        /// Seeds visual/PID changes that already occurred during the immediately preceding OS action
+        /// before `sleep` began (e.g. a fast same-window repaint inside `click` or `press enter`),
+        /// keeping quiet frame counts at `0` so the detector still requires `>= 2` settled frames
+        /// past the minimum floor before exiting early.
+        public mutating func seedStartState(
+            currentPID: pid_t?,
+            currentThumb: [UInt8]?,
+            sequence: UInt64? = nil
+        ) {
+            if let basePID = baselinePID, let curPID = currentPID, curPID != basePID, appSwitchElapsedMs == nil {
+                appSwitchElapsedMs = 0.0
+            }
+            if let cur = currentThumb {
+                if let base = baselineThumb {
+                    if macroJumpElapsedMs == nil,
+                       ScreenCaptureManager.thumbnailMAD(cur, base) >= Self.macroJumpThreshold {
+                        macroJumpElapsedMs = 0.0
+                    }
+                    if localJumpElapsedMs == nil,
+                       ScreenCaptureManager.thumbnailMaxBlockMAD(cur, base) >= Self.localJumpThreshold {
+                        localJumpElapsedMs = 0.0
+                    }
+                }
+                previousThumb = cur
+                if let seq = sequence {
+                    lastSequence = seq
+                }
+                lastVisualSampleElapsedMs = 0.0
+            }
         }
 
         public mutating func observe(
             elapsedMs: Double,
             currentPID: pid_t?,
-            currentThumb: [UInt8]?
+            currentThumb: [UInt8]?,
+            sequence: UInt64? = nil
         ) -> Bool {
             if let basePID = baselinePID, let curPID = currentPID, curPID != basePID, appSwitchElapsedMs == nil {
                 appSwitchElapsedMs = elapsedMs
@@ -157,38 +214,87 @@ extension DesktopSession {
 
             var interFrameMAD: Double? = nil
             if let cur = currentThumb {
-                if let base = baselineThumb, macroJumpElapsedMs == nil {
-                    let baseMAD = ScreenCaptureManager.thumbnailMAD(cur, base)
-                    if baseMAD >= Self.macroJumpThreshold {
-                        macroJumpElapsedMs = elapsedMs
-                    }
-                }
-                if let prev = previousThumb {
-                    let delta = ScreenCaptureManager.thumbnailMAD(cur, prev)
-                    interFrameMAD = delta
-                    if delta <= Self.settleThreshold {
+                let isDuplicateSequence = (sequence != nil && lastSequence != nil && sequence == lastSequence)
+                if isDuplicateSequence {
+                    // Damage-driven SCStream delivers `.idle` heartbeats without incrementing `sequence`
+                    // once the screen becomes static. Only count a quiet interval after a full 5-vsync
+                    // frame period (`84ms` > `83.3ms`) has elapsed without new damage.
+                    if (elapsedMs - lastVisualSampleElapsedMs) >= Self.sameSequenceQuietIntervalMs {
+                        lastVisualSampleElapsedMs = elapsedMs
+                        interFrameMAD = 0.0
                         consecutiveQuietFrames += 1
-                    } else {
-                        consecutiveQuietFrames = 0
-                    }
-                    if delta <= Self.steadyMotionCeiling {
+                        if localJumpElapsedMs != nil {
+                            consecutiveLocalQuietFrames += 1
+                        }
                         consecutiveSteadyFrames += 1
-                    } else {
-                        consecutiveSteadyFrames = 0
                     }
+                } else {
+                    if let seq = sequence {
+                        lastSequence = seq
+                    }
+                    lastVisualSampleElapsedMs = elapsedMs
+                    var latchedLocalJumpThisPoll = false
+                    if let base = baselineThumb {
+                        if macroJumpElapsedMs == nil {
+                            let baseMAD = ScreenCaptureManager.thumbnailMAD(cur, base)
+                            if baseMAD >= Self.macroJumpThreshold {
+                                macroJumpElapsedMs = elapsedMs
+                            }
+                        }
+                        if localJumpElapsedMs == nil {
+                            let baseBlockMAD = ScreenCaptureManager.thumbnailMaxBlockMAD(cur, base)
+                            if baseBlockMAD >= Self.localJumpThreshold {
+                                localJumpElapsedMs = elapsedMs
+                                latchedLocalJumpThisPoll = true
+                                consecutiveLocalQuietFrames = 0
+                            }
+                        }
+                    }
+                    if let prev = previousThumb {
+                        let delta = ScreenCaptureManager.thumbnailMAD(cur, prev)
+                        let blockDelta = ScreenCaptureManager.thumbnailMaxBlockMAD(cur, prev)
+                        interFrameMAD = delta
+                        if delta <= Self.settleThreshold {
+                            consecutiveQuietFrames += 1
+                        } else {
+                            consecutiveQuietFrames = 0
+                        }
+                        if latchedLocalJumpThisPoll || localJumpElapsedMs == nil {
+                            // Never pre-accumulate quiet frames before `localJumpElapsedMs` latches
+                            // or on the poll that crosses `localJumpThreshold` (prevents slow fade-ins
+                            // from prematurely exiting mid-animation).
+                            consecutiveLocalQuietFrames = 0
+                        } else if delta <= Self.settleThreshold && blockDelta <= Self.localSettleThreshold {
+                            consecutiveLocalQuietFrames += 1
+                        } else {
+                            consecutiveLocalQuietFrames = 0
+                        }
+                        if delta <= Self.steadyMotionCeiling {
+                            consecutiveSteadyFrames += 1
+                        } else {
+                            consecutiveSteadyFrames = 0
+                        }
+                    }
+                    previousThumb = cur
                 }
-                previousThumb = cur
             }
-
-            guard elapsedMs >= Self.minFloorMs else { return false }
 
             let hasMacroEvent = (appSwitchElapsedMs != nil || macroJumpElapsedMs != nil)
-            guard hasMacroEvent else { return false }
 
-            // Path 1: Static / standard UI settled after transition (2 consecutive quiet frames).
-            if consecutiveQuietFrames >= 2 {
+            // Path 1: App switch or macro visual jump settled (2 consecutive quiet frames past `minFloorMs`).
+            if elapsedMs >= Self.minFloorMs, hasMacroEvent, consecutiveQuietFrames >= 2 {
+                lastExitTrigger = appSwitchElapsedMs != nil ? "pid_switch" : "macro_jump"
                 return true
             }
+
+            // Path 1b: Localized same-window visual transition (e.g. tab switch or new message bubble)
+            // settled locally (`>= 2` consecutive locally quiet frames past `localMinFloorMs`).
+            if elapsedMs >= Self.localMinFloorMs, localJumpElapsedMs != nil, consecutiveLocalQuietFrames >= 2 {
+                lastExitTrigger = "local_jump"
+                return true
+            }
+
+            guard elapsedMs >= Self.minFloorMs, hasMacroEvent else { return false }
 
             // Path 2: Foreground app switched + live/continuous-motion surface (e.g. camera, video, animation)
             // where pixels keep changing smoothly after the new window is up.
@@ -196,6 +302,7 @@ extension DesktopSession {
                 let sinceSwitch = elapsedMs - switchAt
                 if sinceSwitch >= 400.0 && (macroJumpElapsedMs != nil || sinceSwitch >= 600.0) {
                     if currentThumb == nil || consecutiveSteadyFrames >= 3 {
+                        lastExitTrigger = "steady_motion_switch"
                         return true
                     }
                 }
@@ -208,6 +315,7 @@ extension DesktopSession {
                let delta = interFrameMAD,
                delta <= Self.noSwitchSteadyMotionCeiling,
                consecutiveSteadyFrames >= 4 {
+                lastExitTrigger = "steady_motion_jump"
                 return true
             }
 
@@ -279,6 +387,7 @@ extension DesktopSession {
         public let effectiveHard: Bool
         public let earlyExited: Bool
         public let exitReason: ExitReason
+        public let exitTrigger: String?
 
         public init(
             requestedMs: Double,
@@ -286,7 +395,8 @@ extension DesktopSession {
             requestedHard: Bool,
             effectiveHard: Bool,
             earlyExited: Bool,
-            exitReason: ExitReason
+            exitReason: ExitReason,
+            exitTrigger: String? = nil
         ) {
             self.requestedMs = requestedMs
             self.actualMs = actualMs
@@ -294,10 +404,11 @@ extension DesktopSession {
             self.effectiveHard = effectiveHard
             self.earlyExited = earlyExited
             self.exitReason = exitReason
+            self.exitTrigger = exitTrigger
         }
 
         public var telemetryFields: [String: Any] {
-            [
+            var fields: [String: Any] = [
                 "requested_mode": requestedHard ? "hard" : "soft",
                 "effective_mode": effectiveHard ? "hard" : "soft",
                 "requested_ms": Int(requestedMs.rounded()),
@@ -306,15 +417,21 @@ extension DesktopSession {
                 "early_exited": earlyExited,
                 "exit_reason": exitReason.rawValue,
             ]
+            if let exitTrigger, !exitTrigger.isEmpty {
+                fields["exit_trigger"] = exitTrigger
+            }
+            return fields
         }
     }
 
     /// Adaptive app-agnostic sleep used by `CommandExecutor` for `sleep` commands:
     /// - When `hard == true` OR duration `< 500ms`, runs strict literal sleep (`sleepCheckingEpoch`,
     ///   `<5ms` interruptible on `turnEpoch`/cancellation) and NEVER invokes `EarlyExitWaitDetector`.
-    /// - When `hard == false` AND duration `>= 500ms`, polls `EarlyExitWaitDetector` every 100ms using only
-    ///   frontmost PID + live `SCStream` 32x20 luma thumbnails so finished transitions return early
-    ///   while never exceeding the requested sleep budget.
+    /// - When `hard == false` AND duration `>= 500ms`, polls `EarlyExitWaitDetector` every `85ms`
+    ///   (above 60 Hz 5-vsync `SCStream` jitter) using only frontmost PID + live `SCStream` 32x20
+    ///   luma thumbnails (global MAD + 4x4 localized block max-MAD) so both app switches and
+    ///   localized same-window UI updates exit cleanly once settled, while never exceeding the
+    ///   requested sleep budget.
     /// - Observes both `Task.isCancelled` and `turnEpoch` via `TurnEpochCoordinator` so any
     ///   interrupt or new turn wakes the sleep immediately without leaking across turns.
     @discardableResult
@@ -324,7 +441,10 @@ extension DesktopSession {
         expectedEpoch: UInt64,
         coordinator: TurnEpochCoordinator,
         frontmostPIDProvider: (@Sendable () async -> pid_t?)? = nil,
-        streamThumbnailProvider: (@Sendable () -> [UInt8]?)? = nil
+        streamThumbnailProvider: (@Sendable () -> [UInt8]?)? = nil,
+        streamSampleProvider: (@Sendable () -> ScreenCaptureManager.StreamThumbnailSample?)? = nil,
+        preActionBaselinePID: pid_t? = nil,
+        preActionBaselineSample: ScreenCaptureManager.StreamThumbnailSample? = nil
     ) async -> SleepExecutionOutcome {
         let requestedMs = Double(nanoseconds) / 1_000_000.0
         let effectiveHard = hard || requestedMs < EarlyExitWaitDetector.activationThresholdMs
@@ -380,11 +500,21 @@ extension DesktopSession {
                 return obs.rawFrontmost.pid > 0 ? obs.rawFrontmost.pid : nil
             }
         }
-        let resolveThumb: @Sendable () -> [UInt8]? = streamThumbnailProvider ?? {
-            ScreenCaptureManager.shared.latestStreamThumbnail()
+        let resolveSample: @Sendable () -> (thumb: [UInt8]?, sequence: UInt64?) = {
+            if let sampleProvider = streamSampleProvider {
+                guard let sample = sampleProvider() else { return (nil, nil) }
+                return (sample.thumbnail, sample.sequence)
+            }
+            if let thumbProvider = streamThumbnailProvider {
+                return (thumbProvider(), nil)
+            }
+            guard let sample = ScreenCaptureManager.shared.latestStreamThumbnailSample() else {
+                return (nil, nil)
+            }
+            return (sample.thumbnail, sample.sequence)
         }
 
-        let basePID = await resolvePID()
+        let startPID = await resolvePID()
         guard !isAborted() else {
             let actualMs = max(0.0, (CFAbsoluteTimeGetCurrent() - start) * 1000.0)
             return SleepExecutionOutcome(
@@ -396,8 +526,22 @@ extension DesktopSession {
                 exitReason: .cancelled
             )
         }
-        let baseThumb = resolveThumb()
-        var detector = EarlyExitWaitDetector(baselinePID: basePID, baselineThumb: baseThumb)
+        let startSample = resolveSample()
+        let effectiveBasePID = preActionBaselinePID ?? startPID
+        let effectiveBaseThumb = preActionBaselineSample?.thumbnail ?? startSample.thumb
+        let effectiveBaseSeq = preActionBaselineSample?.sequence ?? startSample.sequence
+        var detector = EarlyExitWaitDetector(
+            baselinePID: effectiveBasePID,
+            baselineThumb: effectiveBaseThumb,
+            initialSequence: effectiveBaseSeq
+        )
+        if preActionBaselinePID != nil || preActionBaselineSample != nil {
+            detector.seedStartState(
+                currentPID: startPID,
+                currentThumb: startSample.thumb,
+                sequence: startSample.sequence
+            )
+        }
         let pollNs = UInt64(EarlyExitWaitDetector.pollIntervalMs * 1_000_000.0)
 
         var earlyExited = false
@@ -428,8 +572,13 @@ extension DesktopSession {
                 cancelled = true
                 break
             }
-            let curThumb = resolveThumb()
-            if detector.observe(elapsedMs: nowElapsedMs, currentPID: curPID, currentThumb: curThumb) {
+            let curSample = resolveSample()
+            if detector.observe(
+                elapsedMs: nowElapsedMs,
+                currentPID: curPID,
+                currentThumb: curSample.thumb,
+                sequence: curSample.sequence
+            ) {
                 earlyExited = true
                 break
             }
@@ -447,7 +596,8 @@ extension DesktopSession {
             requestedHard: hard,
             effectiveHard: false,
             earlyExited: earlyExited,
-            exitReason: exitReason
+            exitReason: exitReason,
+            exitTrigger: earlyExited ? detector.lastExitTrigger : nil
         )
     }
 

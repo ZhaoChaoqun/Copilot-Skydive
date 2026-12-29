@@ -713,6 +713,19 @@ public struct EnvConfig: Sendable {
     /// compound execution; `<40ms` partial Fast Brake, Confirm Gate, Physical Input Yield, and
     /// Double-Escape remain unconditionally active.
     public var voiceHoldEnabled: Bool { bool("SKYDIVE_VOICE_HOLD_ENABLED", default: false) }
+    /// Bounded hold window (`SKYDIVE_CONTINUATION_SPEECH_HOLD_MS`, default `1800` ms; `0` disables)
+    /// at the continuation boundary after an app switch or short prep step when the user is actively
+    /// speaking a follow-up voice utterance, coalescing the arriving Final into the next round instead
+    /// of firing a wasted `stop`-only cloud request.
+    public var continuationSpeechHoldMs: Double {
+        guard let raw = self["SKYDIVE_CONTINUATION_SPEECH_HOLD_MS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Double(raw),
+              parsed.isFinite else {
+            return 1800.0
+        }
+        return min(max(parsed, 0.0), 5000.0)
+    }
     /// Maximum LLM continuation turns per user request (`SKYDIVE_MAX_CONTINUATION_TURNS`, default `150`; `0` disables the turn cap).
     public var maxContinuationTurns: Int {
         guard let raw = self["SKYDIVE_MAX_CONTINUATION_TURNS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
