@@ -1293,7 +1293,7 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_early_1")
         mono.advance(seconds: 1.5)
         session.dispatchEventForTesting(
-            .userTranscript("查一下明天的天气然后发给我", isFinal: false, utteranceMetrics: nearFieldMetrics(), itemID: "it_e1"),
+            .userTranscript("查一下明天的天气然后整理总结", isFinal: false, utteranceMetrics: nearFieldMetrics(), itemID: "it_e1"),
             telemetryUtteranceID: "u_early_1"
         )
         let earlyDispatched = await waitUntil { await transport.sentTurns.count == 1 }

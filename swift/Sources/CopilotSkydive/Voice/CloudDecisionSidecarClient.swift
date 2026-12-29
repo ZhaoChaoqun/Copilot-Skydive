@@ -34,7 +34,11 @@ public struct SpeechChainTracker: Sendable, Equatable {
         public var livePartialText: String
         public var lastSegmentEndedAtMonotonic: TimeInterval?
         public var earlyPlannerDispatched: Bool
+        public var earlyPlannerInFlight: Bool
+        public var earlyPlannerStageCount: Int
         public var dispatchedPartialText: String?
+        public var dispatchedPrefixes: [String]
+        public var cumulativeExecutedPrefix: String?
         public var braked: Bool
 
         public init(
@@ -46,7 +50,11 @@ public struct SpeechChainTracker: Sendable, Equatable {
             livePartialText: String = "",
             lastSegmentEndedAtMonotonic: TimeInterval? = nil,
             earlyPlannerDispatched: Bool = false,
+            earlyPlannerInFlight: Bool = false,
+            earlyPlannerStageCount: Int = 0,
             dispatchedPartialText: String? = nil,
+            dispatchedPrefixes: [String] = [],
+            cumulativeExecutedPrefix: String? = nil,
             braked: Bool = false
         ) {
             self.chainID = chainID
@@ -57,7 +65,11 @@ public struct SpeechChainTracker: Sendable, Equatable {
             self.livePartialText = livePartialText
             self.lastSegmentEndedAtMonotonic = lastSegmentEndedAtMonotonic
             self.earlyPlannerDispatched = earlyPlannerDispatched
+            self.earlyPlannerInFlight = earlyPlannerInFlight
+            self.earlyPlannerStageCount = earlyPlannerStageCount
             self.dispatchedPartialText = dispatchedPartialText
+            self.dispatchedPrefixes = dispatchedPrefixes
+            self.cumulativeExecutedPrefix = cumulativeExecutedPrefix
             self.braked = braked
         }
 
@@ -399,11 +411,34 @@ public struct SpeechChainTracker: Sendable, Equatable {
         return chain
     }
 
-    /// Records that the single allowed early planner turn has been dispatched for `chainID`.
-    public mutating func markEarlyPlannerDispatched(chainID: String, partialText: String) {
+    /// Records that an early planner stage has been dispatched for `chainID`.
+    public mutating func markEarlyPlannerDispatched(
+        chainID: String,
+        partialText: String,
+        stageIndex: Int? = nil
+    ) {
         guard var chain = activeChain, chain.chainID == chainID else { return }
         chain.earlyPlannerDispatched = true
+        chain.earlyPlannerInFlight = true
+        chain.earlyPlannerStageCount = stageIndex ?? (chain.earlyPlannerStageCount + 1)
         chain.dispatchedPartialText = partialText
+        if !partialText.isEmpty, !chain.dispatchedPrefixes.contains(partialText) {
+            chain.dispatchedPrefixes.append(partialText)
+        }
+        activeChain = chain
+    }
+
+    /// Marks the active early planner stage settled (Red Line 1 unlock + Red Line 2 executed-prefix tracking).
+    public mutating func markEarlyPlannerStageSettled(
+        chainID: String,
+        settledPrefix: String,
+        executedExternalActions: Bool
+    ) {
+        guard var chain = activeChain, chain.chainID == chainID else { return }
+        chain.earlyPlannerInFlight = false
+        if executedExternalActions, !settledPrefix.isEmpty {
+            chain.cumulativeExecutedPrefix = settledPrefix
+        }
         activeChain = chain
     }
 
@@ -552,11 +587,19 @@ public enum EarlyTurnFinalClassification: Equatable, Sendable {
             return .contradictionOrCancel(reason: "cloud_cancel_or_correction", isPureCancel: false)
         }
 
-        // 4. Strict identical-Final dedup: ONLY exact equality after trimming outer whitespace.
+        // 4. Strict identical-Final dedup: exact equality after trimming outer whitespace, or differing
+        // ONLY by trailing CJK sentence-ending punctuation (`。！？`, e.g. `"打开 teams 。"` vs `"打开 teams"`).
         // Deliberate case revisions (`ABC` -> `abc`) or internal punctuation revisions (`1.5` -> `1,5`)
         // must NEVER be swallowed as identical.
         let trimmedPartial = dispatchedPartial.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedPartial.isEmpty && trimmedPartial == trimmedFinal {
+            return .identical
+        }
+        let trailingCJKSentencePunct = CharacterSet.whitespacesAndNewlines
+            .union(CharacterSet(charactersIn: "。！？"))
+        let partialNoEndCJK = trimmedPartial.trimmingCharacters(in: trailingCJKSentencePunct)
+        let finalNoEndCJK = trimmedFinal.trimmingCharacters(in: trailingCJKSentencePunct)
+        if !partialNoEndCJK.isEmpty && partialNoEndCJK == finalNoEndCJK {
             return .identical
         }
 
@@ -676,6 +719,9 @@ public struct CloudDecisionSnapshot: Sendable, Equatable {
     public let timestampMonotonic: TimeInterval
     public let frontmostApp: String
     public let activeTurnStatus: String
+    /// True when triggered directly by a finalized prior utterance deferred by `fragment_deferred_while_speaking`
+    /// while the user continues speaking a follow-up segment in the same chain.
+    public let isDeferredFinalEvaluation: Bool
 
     public init(
         speechChainID: String,
@@ -683,7 +729,8 @@ public struct CloudDecisionSnapshot: Sendable, Equatable {
         chainStartedAtMonotonic: TimeInterval,
         timestampMonotonic: TimeInterval,
         frontmostApp: String,
-        activeTurnStatus: String = "idle"
+        activeTurnStatus: String = "idle",
+        isDeferredFinalEvaluation: Bool = false
     ) {
         self.speechChainID = speechChainID
         self.combinedText = combinedText
@@ -691,6 +738,7 @@ public struct CloudDecisionSnapshot: Sendable, Equatable {
         self.timestampMonotonic = timestampMonotonic
         self.frontmostApp = frontmostApp
         self.activeTurnStatus = activeTurnStatus
+        self.isDeferredFinalEvaluation = isDeferredFinalEvaluation
     }
 }
 
@@ -706,7 +754,15 @@ public struct CloudDecisionResult: Sendable, Equatable {
     public let backend: EnvConfig.DecisionBackend
     public let evaluationSequence: UInt64
     public let speechChainID: String
+    /// Full cumulative chain transcript covered by this verdict.
     public let evaluatedText: String
+    /// Exact instruction text evaluated by the sidecar and intended for early planner dispatch
+    /// (equals `evaluatedText` on Stage #1 / misfire retry, or the incremental delta suffix on Stage #2+ relay).
+    public let dispatchPromptText: String
+    /// 1-based early dispatch stage index on this voice chain.
+    public let stageIndex: Int
+    /// Cumulative prefix already executed by earlier stage(s) when this verdict is a Case-B delta relay.
+    public let settledPrefix: String?
     public let mode: CloudDecisionMode
     public let outcome: CloudDecisionOutcome
     public let canStartNow: Double?
@@ -719,6 +775,46 @@ public struct CloudDecisionResult: Sendable, Equatable {
     public let connectionReused: Bool?
     public let abstainReason: String?
 
+    public init(
+        backend: EnvConfig.DecisionBackend,
+        evaluationSequence: UInt64,
+        speechChainID: String,
+        evaluatedText: String,
+        dispatchPromptText: String? = nil,
+        stageIndex: Int = 1,
+        settledPrefix: String? = nil,
+        mode: CloudDecisionMode,
+        outcome: CloudDecisionOutcome,
+        canStartNow: Double?,
+        isCancelOrCorrection: Double?,
+        wouldDispatch: Bool,
+        elapsedMs: Double,
+        deltaChars: Int,
+        latencyMs: Double,
+        networkProtocol: String?,
+        connectionReused: Bool?,
+        abstainReason: String?
+    ) {
+        self.backend = backend
+        self.evaluationSequence = evaluationSequence
+        self.speechChainID = speechChainID
+        self.evaluatedText = evaluatedText
+        self.dispatchPromptText = dispatchPromptText ?? evaluatedText
+        self.stageIndex = max(1, stageIndex)
+        self.settledPrefix = settledPrefix
+        self.mode = mode
+        self.outcome = outcome
+        self.canStartNow = canStartNow
+        self.isCancelOrCorrection = isCancelOrCorrection
+        self.wouldDispatch = wouldDispatch
+        self.elapsedMs = elapsedMs
+        self.deltaChars = deltaChars
+        self.latencyMs = latencyMs
+        self.networkProtocol = networkProtocol
+        self.connectionReused = connectionReused
+        self.abstainReason = abstainReason
+    }
+
     /// Privacy-safe telemetry payload for `voice.cloud_decision_tick` — NEVER logs raw transcript text.
     public var telemetryFields: [String: Any] {
         var fields: [String: Any] = [
@@ -726,6 +822,7 @@ public struct CloudDecisionResult: Sendable, Equatable {
             "chain_id": speechChainID,
             "backend": backend.rawValue,
             "mode": mode.rawValue,
+            "stage_index": stageIndex,
             "elapsed_ms": (elapsedMs * 10.0).rounded() / 10.0,
             "delta_chars": deltaChars,
             "latency_ms": (latencyMs * 10.0).rounded() / 10.0,
@@ -734,6 +831,9 @@ public struct CloudDecisionResult: Sendable, Equatable {
             "outcome": outcome.rawValue,
             "would_dispatch": wouldDispatch,
         ]
+        if settledPrefix != nil {
+            fields["is_delta_relay"] = true
+        }
         // Keep the full calibrated distribution for offline local Gemma threshold sweeps.
         func loggedScore(_ score: Double) -> Double {
             backend == .local ? score : (score * 10000.0).rounded() / 10000.0
@@ -822,6 +922,7 @@ public actor CloudDecisionSidecarClient {
     public static let maxCancelScoreForDispatch: Double = 0.15
     public static let minCancelScoreForCorrection: Double = 0.85
     public static let gemmaCancelThreshold: Double = 0.32847715446080833
+    public static let defaultMaxEarlyStagesPerChain: Int = 4
 
     private static let sharedDefaultSessionPair: (session: URLSession, delegate: CloudDecisionSessionDelegate) = {
         let delegate = CloudDecisionSessionDelegate()
@@ -860,6 +961,7 @@ public actor CloudDecisionSidecarClient {
     public let threshold: Double
     public let gemmaThreshold: Double
     public let timeoutMs: Double
+    public let maxEarlyStagesPerChain: Int
     public let resolvedEndpointURL: URL?
 
     private let explicitApiKey: String?
@@ -873,6 +975,30 @@ public actor CloudDecisionSidecarClient {
     private struct PendingFollowUp: Sendable {
         let snapshot: CloudDecisionSnapshot
         let onResult: (@Sendable (CloudDecisionResult) -> Void)?
+    }
+
+    private struct ChainStageState: Sendable, Equatable {
+        /// Red Line 1: true while an early turn for this chain is pending MainActor acceptance or running.
+        var inFlight: Bool = false
+        /// Evaluation sequence owning the current tentative or active `inFlight` lock.
+        var inFlightEvaluationSequence: UInt64? = nil
+        /// Ensures `confirmEarlyDispatchAccepted` + `onEarlyTurnSettled` never double-count a stage.
+        var inFlightStageCounted: Bool = false
+        /// Total accepted/settled early dispatch stages on this chain (capped by `maxEarlyStagesPerChain`).
+        var startedStageCount: Int = 0
+        /// Red Line 2 Case B: cumulative transcript prefix already settled with >= 1 external action.
+        var settledActionPrefix: String? = nil
+        /// Red Line 2 Case A: prefix of a zero-action misfire; requires consistent growth beyond it.
+        var lastMisfiredPrefix: String? = nil
+        /// Explicitly closed (e.g. claimed by Layer-0 local prep).
+        var closed: Bool = false
+    }
+
+    private struct ScoringPlan: Sendable {
+        let textToScore: String
+        let deltaChars: Int
+        let stageIndex: Int
+        let settledPrefix: String?
     }
 
     private var lastWarmOrUsedAt: TimeInterval = -.infinity
@@ -890,7 +1016,7 @@ public actor CloudDecisionSidecarClient {
     private var lastScoredTextByChain: [String: String] = [:]
     private var latestSubmittedTextByChain: [String: String] = [:]
     private var chainGenerationByChain: [String: UInt64] = [:]
-    private var dispatchedChains: Set<String> = []
+    private var chainStageStateByChain: [String: ChainStageState] = [:]
     private var endedChains: Set<String> = []
     private var trackedChainOrder: [String] = []
 
@@ -903,6 +1029,7 @@ public actor CloudDecisionSidecarClient {
         localModel: (any LocalDecisionPredicting)? = nil,
         localHardTimeoutSeconds: TimeInterval = CloudDecisionSidecarClient.hardRequestTimeoutSeconds,
         handoffTimeoutSeconds: TimeInterval = CloudDecisionSidecarClient.handoffRequestTimeoutSeconds,
+        maxEarlyStagesPerChain: Int = CloudDecisionSidecarClient.defaultMaxEarlyStagesPerChain,
         protocolClasses: [AnyClass]? = nil,
         headersProviderOverride: (@Sendable () async throws -> [String: String])? = nil,
         monotonicNowProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
@@ -926,6 +1053,7 @@ public actor CloudDecisionSidecarClient {
         self.threshold = config.decisionThreshold
         self.gemmaThreshold = config.gemmaDecisionThreshold
         self.timeoutMs = config.decisionTimeoutMs
+        self.maxEarlyStagesPerChain = max(1, maxEarlyStagesPerChain)
         self.resolvedEndpointURL = config.decisionBackend == .cloud ? Self.resolveEndpointURL(config: config) : nil
         self.explicitApiKey = config.decisionApiKey
         self.auth = auth
@@ -1107,17 +1235,117 @@ public actor CloudDecisionSidecarClient {
         endChain(speechChainID)
     }
 
+    /// Confirms that `DesktopSession` actually started the early planner turn for `speechChainID`
+    /// (keeps Red Line 1 `inFlight` locked until `onEarlyTurnSettled` and increments stage count once).
+    public func confirmEarlyDispatchAccepted(
+        _ speechChainID: String,
+        evaluationSequence: UInt64? = nil
+    ) {
+        guard !speechChainID.isEmpty, !endedChains.contains(speechChainID) else { return }
+        guard var state = chainStageStateByChain[speechChainID], state.inFlight else { return }
+        if let seq = evaluationSequence, state.inFlightEvaluationSequence != seq {
+            return
+        }
+        if !state.inFlightStageCounted {
+            state.startedStageCount += 1
+            state.inFlightStageCounted = true
+        }
+        chainStageStateByChain[speechChainID] = state
+    }
+
+    /// Releases a tentative `dispatch_early` lock when `DesktopSession` did NOT start an early turn
+    /// (e.g. verdict arrived after `speech_stopped`, speculative turn took precedence, stale partial,
+    /// safety gate blocked, or screen locked), preventing permanent chain lockout.
+    public func releaseUnacceptedDispatch(
+        _ speechChainID: String,
+        evaluationSequence: UInt64? = nil,
+        clearScoredText: Bool = true
+    ) {
+        guard !speechChainID.isEmpty, !endedChains.contains(speechChainID) else { return }
+        guard var state = chainStageStateByChain[speechChainID], state.inFlight else { return }
+        if let seq = evaluationSequence, state.inFlightEvaluationSequence != seq {
+            return
+        }
+        state.inFlight = false
+        state.inFlightEvaluationSequence = nil
+        state.inFlightStageCounted = false
+        chainStageStateByChain[speechChainID] = state
+        if clearScoredText {
+            lastScoredTextByChain.removeValue(forKey: speechChainID)
+        }
+    }
+
     /// Re-opens a chain after MainActor discarded a stale positive verdict due to a live partial revision
     /// (e.g. `"Search Alice"` -> `"Search Bob"`), allowing the revised partial to be scored cleanly.
-    public func reopenChainAfterStaleVerdict(_ speechChainID: String) {
+    public func reopenChainAfterStaleVerdict(
+        _ speechChainID: String,
+        evaluationSequence: UInt64? = nil
+    ) {
+        releaseUnacceptedDispatch(
+            speechChainID,
+            evaluationSequence: evaluationSequence,
+            clearScoredText: false
+        )
+    }
+
+    /// Settles an accepted early turn on `speechChainID` (unlocking Red Line 1):
+    /// - Case A (`executedActions == false`): unlocks chain for full-partial re-evaluation once the
+    ///   live transcript grows meaningfully beyond `settledFullPrefix`.
+    /// - Case B (`executedActions == true`): advances `settledActionPrefix` so subsequent partials
+    ///   evaluate ONLY the newly spoken suffix (delta) without repeating earlier steps.
+    public func onEarlyTurnSettled(
+        _ speechChainID: String,
+        evaluationSequence: UInt64? = nil,
+        executedActions: Bool,
+        settledFullPrefix: String
+    ) {
         guard !speechChainID.isEmpty, !endedChains.contains(speechChainID) else { return }
-        dispatchedChains.remove(speechChainID)
+        var state = chainStageStateByChain[speechChainID] ?? ChainStageState()
+        if let seq = evaluationSequence,
+           let currentSeq = state.inFlightEvaluationSequence,
+           currentSeq != seq {
+            return
+        }
+        if !state.inFlightStageCounted {
+            state.startedStageCount += 1
+        }
+        state.inFlight = false
+        state.inFlightEvaluationSequence = nil
+        state.inFlightStageCounted = false
+        let trimmedPrefix = settledFullPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        if executedActions {
+            if !trimmedPrefix.isEmpty {
+                state.settledActionPrefix = trimmedPrefix
+            }
+            state.lastMisfiredPrefix = nil
+            lastScoredTextByChain.removeValue(forKey: speechChainID)
+        } else {
+            if !trimmedPrefix.isEmpty {
+                state.lastMisfiredPrefix = trimmedPrefix
+                // Keep `lastScoredTextByChain` in the exact same text space that `prepareScoringPlan`
+                // scores (incremental delta for Stage #2+, full prefix for Stage #1) so a Stage-2+
+                // 0-action misfire can NEVER re-dispatch identical text.
+                if let settledPrefix = state.settledActionPrefix,
+                   let misfiredDelta = Self.extractIncrementalDelta(
+                       fullText: trimmedPrefix,
+                       afterPrefix: settledPrefix
+                   ), !misfiredDelta.isEmpty {
+                    lastScoredTextByChain[speechChainID] = misfiredDelta
+                } else {
+                    lastScoredTextByChain[speechChainID] = trimmedPrefix
+                }
+            }
+        }
+        lastRequestStartedAtByChain.removeValue(forKey: speechChainID)
+        chainStageStateByChain[speechChainID] = state
     }
 
     /// Marks `speechChainID` as already dispatched/claimed so zero further cloud calls fire for it.
     public func markChainClosed(_ speechChainID: String) {
         guard !speechChainID.isEmpty else { return }
-        dispatchedChains.insert(speechChainID)
+        var state = chainStageStateByChain[speechChainID] ?? ChainStageState()
+        state.closed = true
+        chainStageStateByChain[speechChainID] = state
         endChain(speechChainID)
     }
 
@@ -1135,9 +1363,75 @@ public actor CloudDecisionSidecarClient {
         lastScoredTextByChain.removeAll()
         latestSubmittedTextByChain.removeAll()
         chainGenerationByChain.removeAll()
-        dispatchedChains.removeAll()
+        chainStageStateByChain.removeAll()
         endedChains.removeAll()
         trackedChainOrder.removeAll()
+    }
+
+    private func isChainEligibleForEvaluation(_ chainID: String) -> Bool {
+        guard !endedChains.contains(chainID) else { return false }
+        let state = chainStageStateByChain[chainID] ?? ChainStageState()
+        return !state.closed && !state.inFlight && state.startedStageCount < maxEarlyStagesPerChain
+    }
+
+    private static let cjkClauseSeparators: Set<Unicode.Scalar> = [
+        "，", "。", "；", "：", "、", "！", "？", "…", "\u{3000}",
+    ]
+
+    private static let trailingPrefixSeparators = CharacterSet.whitespacesAndNewlines
+        .union(CharacterSet(charactersIn: "。.,，!！?？;；:：、…"))
+
+    private static func isASCIIDigitScalar(_ s: Unicode.Scalar) -> Bool {
+        s.value >= 0x30 && s.value <= 0x39
+    }
+
+    private static func isASCIIAlnumScalar(_ s: Unicode.Scalar) -> Bool {
+        isASCIIDigitScalar(s)
+            || (s.value >= 0x41 && s.value <= 0x5A)
+            || (s.value >= 0x61 && s.value <= 0x7A)
+    }
+
+    private static func isASCIINonWhitespaceScalar(_ s: Unicode.Scalar) -> Bool {
+        s.value >= 0x21 && s.value <= 0x7E
+    }
+
+    /// Normalizes CJK clause separators (`，。；：、！？…`) and collapses whitespace while preserving
+    /// single spaces between ASCII tokens (so `"Search Ann"` never collapses to `"SearchAnn"`,
+    /// `"Send 1.5"` stays `"Send 1.5"`, and `"打开 teams 。"` / `"打开，teams"` both normalize to `"打开teams"`).
+    private static func normalizeClauseSeparatorsWithEndIndices(
+        _ text: String
+    ) -> (normalized: String, endIndices: [String.UnicodeScalarView.Index]) {
+        let view = text.unicodeScalars
+        var out = String.UnicodeScalarView()
+        var endIndices: [String.UnicodeScalarView.Index] = []
+        var lastEmitted: Unicode.Scalar? = nil
+        var pendingSpace = false
+
+        var idx = view.startIndex
+        while idx < view.endIndex {
+            let s = view[idx]
+            let nextIdx = view.index(after: idx)
+            if cjkClauseSeparators.contains(s) || CharacterSet.whitespacesAndNewlines.contains(s) {
+                if lastEmitted != nil {
+                    pendingSpace = true
+                }
+                idx = nextIdx
+                continue
+            }
+            if pendingSpace,
+               let prev = lastEmitted,
+               isASCIINonWhitespaceScalar(prev),
+               isASCIINonWhitespaceScalar(s) {
+                out.append(" ")
+                endIndices.append(idx)
+            }
+            pendingSpace = false
+            out.append(s)
+            endIndices.append(nextIdx)
+            lastEmitted = s
+            idx = nextIdx
+        }
+        return (String(out), endIndices)
     }
 
     /// Returns `true` when `full` equals `prefix` or extends `prefix` at a clean token/clause boundary
@@ -1153,19 +1447,13 @@ public actor CloudDecisionSidecarClient {
               let nextScalar = tailScalars.first else {
             return true
         }
-        let isASCIIDigit: (Unicode.Scalar) -> Bool = { $0.value >= 0x30 && $0.value <= 0x39 }
-        let isASCIIAlnum: (Unicode.Scalar) -> Bool = { s in
-            isASCIIDigit(s)
-                || (s.value >= 0x41 && s.value <= 0x5A)
-                || (s.value >= 0x61 && s.value <= 0x7A)
-        }
-        if isASCIIAlnum(lastPrefixScalar) {
-            if isASCIIAlnum(nextScalar) { return false }
-            if isASCIIDigit(lastPrefixScalar) && nextScalar == "%" { return false }
+        if isASCIIAlnumScalar(lastPrefixScalar) {
+            if isASCIIAlnumScalar(nextScalar) { return false }
+            if isASCIIDigitScalar(lastPrefixScalar) && nextScalar == "%" { return false }
             let tokenJoiners: Set<Unicode.Scalar> = [".", ",", "_", "-", "/", "@", ":"]
             if tokenJoiners.contains(nextScalar) {
                 let secondIdx = tailScalars.index(after: tailScalars.startIndex)
-                if secondIdx < tailScalars.endIndex && isASCIIAlnum(tailScalars[secondIdx]) {
+                if secondIdx < tailScalars.endIndex && isASCIIAlnumScalar(tailScalars[secondIdx]) {
                     return false
                 }
             }
@@ -1174,17 +1462,145 @@ public actor CloudDecisionSidecarClient {
     }
 
     /// Returns `true` when `evaluatedText` is still a token-boundary-aligned prefix of `currentText`
-    /// (exact match or pure additive extension; `false` when earlier words, numbers, or casing were revised,
-    /// e.g. `"Search Alice"` -> `"Search Bob"`, `"Search Ann"` -> `"Search Anna"`, or `"Type 1"` -> `"Type 10"`).
+    /// (exact match or pure additive extension, tolerant of streaming ASR whitespace/CJK clause-separator
+    /// churn such as `"打开 teams 。"` -> `"打开 teams，切到张三"`, while strictly rejecting earlier-word,
+    /// mid-token, decimal, or case revisions like `"Search Alice"` -> `"Search Bob"`, `"Search Ann"` -> `"Search Anna"`,
+    /// `"Type 1"` -> `"Type 10"`, `"Send 1.5"` -> `"Send 1,5"`, or `"Type ABC"` -> `"Type abc"`).
     public static func isConsistentPrefix(evaluatedText: String, currentText: String) -> Bool {
         let eval = evaluatedText.trimmingCharacters(in: .whitespacesAndNewlines)
         let cur = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !eval.isEmpty, !cur.isEmpty else { return false }
         if hasBoundaryAlignedPrefix(cur, prefix: eval) { return true }
-        let trailingPunct = CharacterSet(charactersIn: "。.,，!！?？;；:：、…")
-        let evalTrimmed = eval.trimmingCharacters(in: trailingPunct)
+        let evalTrimmed = eval.trimmingCharacters(in: trailingPrefixSeparators)
         guard !evalTrimmed.isEmpty else { return false }
-        return hasBoundaryAlignedPrefix(cur, prefix: evalTrimmed)
+        if hasBoundaryAlignedPrefix(cur, prefix: evalTrimmed) { return true }
+        let normEval = normalizeClauseSeparatorsWithEndIndices(evalTrimmed).normalized
+        let normCur = normalizeClauseSeparatorsWithEndIndices(cur).normalized
+        guard !normEval.isEmpty, !normCur.isEmpty else { return false }
+        return hasBoundaryAlignedPrefix(normCur, prefix: normEval)
+    }
+
+    // MARK: - Multi-Stage Incremental Delta & Red Line 3 Safety Helpers
+
+    private static let leadingCJKConnectors: [String] = [
+        "然后再", "接下来", "然后", "接着", "并且", "顺便", "之后", "再", "并",
+    ]
+
+    private static let leadingEnglishConnectors: [String] = [
+        "and then", "after that", "then", "and", "next", "also",
+    ]
+
+    private static let irreversibleCJKRegex: NSRegularExpression = try! NSRegularExpression(
+        pattern: "发送|发出|发出去|发给|发[一两]?[条封个段]?消息|发[一两]?[封个]?邮件|发微信|发短信|群发|提交|删除|删掉|彻底清除|清空|支付|付款|转账|确认(?:支付|付款|下单|发送|提交|删除|购买)|立即下单|下单购买|下单|购买|发布"
+    )
+
+    private static let irreversibleEnglishRegex: NSRegularExpression = try! NSRegularExpression(
+        pattern: "(?:\\b(?:send|sending|submit|submitting|delete|deleting|erase|wipe|pay|paying|purchase|purchasing|checkout|confirm)\\b|(?:^|[,;.]\\s*|\\b(?:and|then)\\s+)email\\s+\\S)",
+        options: [.caseInsensitive]
+    )
+
+    private static func trimmingLeadingSeparators(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var idx = trimmed.unicodeScalars.startIndex
+        while idx < trimmed.unicodeScalars.endIndex,
+              trailingPrefixSeparators.contains(trimmed.unicodeScalars[idx]) {
+            idx = trimmed.unicodeScalars.index(after: idx)
+        }
+        return String(trimmed.unicodeScalars[idx...])
+    }
+
+    /// Strips leading clause punctuation and connectors (`然后/接着/并且/顺便/再/并/and then/then/and/...`)
+    /// while preserving trailing punctuation on the remaining instruction.
+    public static func stripLeadingConnectors(_ text: String) -> String {
+        var current = trimmingLeadingSeparators(text)
+        var progressed = true
+        while progressed && !current.isEmpty {
+            progressed = false
+            for connector in leadingCJKConnectors {
+                if current.hasPrefix(connector) {
+                    let remainder = trimmingLeadingSeparators(String(current.dropFirst(connector.count)))
+                    if !remainder.isEmpty {
+                        current = remainder
+                        progressed = true
+                        break
+                    } else {
+                        return ""
+                    }
+                }
+            }
+            if progressed { continue }
+            let lower = current.lowercased()
+            for connector in leadingEnglishConnectors {
+                guard lower.hasPrefix(connector) else { continue }
+                let after = current.index(current.startIndex, offsetBy: connector.count)
+                if after == current.endIndex {
+                    return ""
+                }
+                let nextScalar = current[after...].unicodeScalars.first!
+                if !isASCIIAlnumScalar(nextScalar) {
+                    current = trimmingLeadingSeparators(String(current[after...]))
+                    progressed = true
+                    break
+                }
+            }
+        }
+        return current
+    }
+
+    /// Extracts the newly spoken suffix (delta) after `settledPrefix`, stripping leading connectors
+    /// and punctuation. Returns `nil` if `fullText` contradicts `settledPrefix`, or `""` if no
+    /// new instruction words exist after `settledPrefix`.
+    public static func extractIncrementalDelta(fullText: String, afterPrefix settledPrefix: String) -> String? {
+        let cur = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = settledPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cur.isEmpty, !prefix.isEmpty else { return nil }
+
+        let rawTail: String
+        if hasBoundaryAlignedPrefix(cur, prefix: prefix) {
+            rawTail = String(cur.dropFirst(prefix.count))
+        } else {
+            let prefixTrimmed = prefix.trimmingCharacters(in: trailingPrefixSeparators)
+            guard !prefixTrimmed.isEmpty else { return nil }
+            if hasBoundaryAlignedPrefix(cur, prefix: prefixTrimmed) {
+                rawTail = String(cur.dropFirst(prefixTrimmed.count))
+            } else {
+                let normPrefix = normalizeClauseSeparatorsWithEndIndices(prefixTrimmed).normalized
+                let (normCur, endIndices) = normalizeClauseSeparatorsWithEndIndices(cur)
+                guard !normPrefix.isEmpty,
+                      hasBoundaryAlignedPrefix(normCur, prefix: normPrefix) else {
+                    return nil
+                }
+                let prefixScalarCount = normPrefix.unicodeScalars.count
+                guard prefixScalarCount > 0, prefixScalarCount <= endIndices.count else {
+                    return nil
+                }
+                let endIdx = endIndices[prefixScalarCount - 1]
+                rawTail = String(cur.unicodeScalars[endIdx...])
+            }
+        }
+        return stripLeadingConnectors(rawTail)
+    }
+
+    /// Returns `true` when a Stage #2+ relay delta contains at least 2 CJK ideographs or 1 Latin word.
+    public static func isMeaningfulRelayDelta(_ delta: String) -> Bool {
+        let trimmed = delta.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return extractCJKScalars(from: trimmed).count >= 2
+            || !extractLatinWords(from: trimmed).isEmpty
+    }
+
+    /// Red Line 3: returns `true` when ANY part of the candidate early-dispatch text requests an
+    /// irreversible high-risk commit (`send / email / submit / delete / pay / confirm / 发送 / 发出 /
+    /// 发消息 / 删除 / 确认支付 / 提交`), ensuring compound utterances such as
+    /// `"打开 Teams 给张三发消息说..."` never early-dispatch an irreversible send portion before `Final`.
+    public static func containsIrreversibleAction(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        if irreversibleCJKRegex.firstMatch(in: trimmed, options: [], range: range) != nil {
+            return true
+        }
+        return irreversibleEnglishRegex.firstMatch(in: trimmed, options: [], range: range) != nil
     }
 
     // MARK: - 5-Gate ~2.5 Hz Evaluation & Single-Flight Dedup
@@ -1224,8 +1640,9 @@ public actor CloudDecisionSidecarClient {
         let chainID = snapshot.speechChainID
         guard !chainID.isEmpty else { return nil }
 
-        // Gate 5: at most 1 early-planner dispatch per speechChainID; stop once dispatched or ended.
-        guard !dispatchedChains.contains(chainID), !endedChains.contains(chainID) else {
+        // Gate 5 (Red Line 1 + stage cap): block while an early stage is in-flight, closed,
+        // ended, or has exhausted `maxEarlyStagesPerChain`.
+        guard isChainEligibleForEvaluation(chainID) else {
             return nil
         }
 
@@ -1258,7 +1675,7 @@ public actor CloudDecisionSidecarClient {
         pendingCadenceRetryTask?.cancel()
         pendingCadenceRetryTask = nil
         pendingFollowUp = nil
-        guard let deltaChars = checkCadenceAndDeltaGates(
+        guard let plan = prepareScoringPlan(
             for: snapshot,
             onResult: boundHandler,
             now: monotonicNowProvider()
@@ -1269,8 +1686,8 @@ public actor CloudDecisionSidecarClient {
         activeFlightFallback = (onFollowUpResult ?? onResult).map { (chainID: chainID, onResult: $0) }
         let (firstResult, flightToken) = await executeSingleFlightTick(
             snapshot: snapshot,
-            elapsedMs: elapsedMs,
-            deltaChars: deltaChars
+            plan: plan,
+            elapsedMs: elapsedMs
         )
         // Deliver primary verdict strictly BEFORE any queued follow-up can execute or emit.
         onResult?(firstResult)
@@ -1287,8 +1704,7 @@ public actor CloudDecisionSidecarClient {
         while canStartFlight, let item = pendingFollowUp {
             let next = item.snapshot
             let boundHandler = item.onResult
-            guard !dispatchedChains.contains(next.speechChainID),
-                  !endedChains.contains(next.speechChainID) else {
+            guard isChainEligibleForEvaluation(next.speechChainID) else {
                 pendingFollowUp = nil
                 continue
             }
@@ -1303,7 +1719,7 @@ public actor CloudDecisionSidecarClient {
             pendingFollowUp = nil
             pendingCadenceRetryTask?.cancel()
             pendingCadenceRetryTask = nil
-            guard let deltaChars = checkCadenceAndDeltaGates(
+            guard let plan = prepareScoringPlan(
                 for: next,
                 onResult: boundHandler,
                 now: monotonicNowProvider()
@@ -1314,8 +1730,8 @@ public actor CloudDecisionSidecarClient {
             activeFlightFallback = boundHandler.map { (chainID: next.speechChainID, onResult: $0) }
             let (followUp, followUpToken) = await executeSingleFlightTick(
                 snapshot: next,
-                elapsedMs: nextElapsed,
-                deltaChars: deltaChars
+                plan: plan,
+                elapsedMs: nextElapsed
             )
             boundHandler?(followUp)
             if awaitingResultDeliveryToken == followUpToken {
@@ -1353,8 +1769,7 @@ public actor CloudDecisionSidecarClient {
     ) async {
         guard !Task.isCancelled, globalResetGeneration == expectedGlobalGen,
               (chainGenerationByChain[chainID] ?? 0) == expectedChainGen,
-              !endedChains.contains(chainID),
-              !dispatchedChains.contains(chainID),
+              isChainEligibleForEvaluation(chainID),
               canStartFlight else {
             return
         }
@@ -1374,19 +1789,58 @@ public actor CloudDecisionSidecarClient {
         await drainPendingSnapshots()
     }
 
-    private func checkCadenceAndDeltaGates(
+    private func prepareScoringPlan(
         for snapshot: CloudDecisionSnapshot,
         onResult: (@Sendable (CloudDecisionResult) -> Void)?,
         now: TimeInterval
-    ) -> Int? {
+    ) -> ScoringPlan? {
         let chainID = snapshot.speechChainID
+        guard isChainEligibleForEvaluation(chainID) else { return nil }
+        let stageState = chainStageStateByChain[chainID] ?? ChainStageState()
+
+        // Red Line 2 Case A (applies to Stage #1 AND Stage #2+): after ANY 0-action misfire,
+        // require strictly new text beyond `lastMisfiredPrefix` before allowing re-evaluation.
+        if let misfired = stageState.lastMisfiredPrefix {
+            guard let growthBeyondMisfire = Self.extractIncrementalDelta(
+                fullText: snapshot.combinedText,
+                afterPrefix: misfired
+            ), !growthBeyondMisfire.isEmpty else {
+                return nil
+            }
+        }
+
+        let textToScore: String
+        let priorSettledPrefix: String?
+        let previousBaseline: String?
+        if let settledPrefix = stageState.settledActionPrefix {
+            // Red Line 2 Case B: evaluate ONLY the newly spoken suffix after `settledPrefix`.
+            guard let delta = Self.extractIncrementalDelta(
+                fullText: snapshot.combinedText,
+                afterPrefix: settledPrefix
+            ),
+                  !delta.isEmpty,
+                  Self.isMeaningfulRelayDelta(delta) else {
+                return nil
+            }
+            textToScore = delta
+            priorSettledPrefix = settledPrefix
+            previousBaseline = lastScoredTextByChain[chainID]
+        } else {
+            textToScore = snapshot.combinedText
+            priorSettledPrefix = nil
+            previousBaseline = lastScoredTextByChain[chainID] ?? stageState.lastMisfiredPrefix
+        }
+
         let delta = Self.hasMeaningfulDelta(
-            previous: lastScoredTextByChain[chainID],
-            current: snapshot.combinedText
+            previous: previousBaseline,
+            current: textToScore
         )
         guard delta.meaningful else { return nil }
-        // Gate 3: minimum cadence interval (`>= 400ms`) measured from actual wall-clock request start time.
-        if let lastStart = lastRequestStartedAtByChain[chainID] {
+
+        // Gate 3: minimum cadence interval (`200ms` default for cloud, `0ms` for local Gemma)
+        // measured from actual wall-clock request start time. Finalized deferred prior clauses
+        // (`fragment_deferred_while_speaking`) and zero-cadence local inference evaluate immediately.
+        if cadenceMs > 0.0, !snapshot.isDeferredFinalEvaluation, let lastStart = lastRequestStartedAtByChain[chainID] {
             let sinceLastMs = max(0.0, (now - lastStart) * 1000.0)
             if sinceLastMs + 1e-6 < cadenceMs {
                 // Keep the latest meaningful partial and its bound handler even if the previous inference already finished.
@@ -1395,7 +1849,12 @@ public actor CloudDecisionSidecarClient {
                 return nil
             }
         }
-        return delta.deltaChars
+        return ScoringPlan(
+            textToScore: textToScore,
+            deltaChars: delta.deltaChars,
+            stageIndex: stageState.startedStageCount + 1,
+            settledPrefix: priorSettledPrefix
+        )
     }
 
     /// Verifies whether `finalTranscript` is semantically compatible with the already-started
@@ -1528,10 +1987,20 @@ public actor CloudDecisionSidecarClient {
 
     private func executeSingleFlightTick(
         snapshot: CloudDecisionSnapshot,
-        elapsedMs: Double,
-        deltaChars: Int
+        plan: ScoringPlan,
+        elapsedMs: Double
     ) async -> (result: CloudDecisionResult, flightToken: UUID) {
         let chainID = snapshot.speechChainID
+        let deltaChars = plan.deltaChars
+        let scoringSnapshot = CloudDecisionSnapshot(
+            speechChainID: chainID,
+            combinedText: plan.textToScore,
+            chainStartedAtMonotonic: snapshot.chainStartedAtMonotonic,
+            timestampMonotonic: snapshot.timestampMonotonic,
+            frontmostApp: snapshot.frontmostApp,
+            activeTurnStatus: snapshot.activeTurnStatus,
+            isDeferredFinalEvaluation: snapshot.isDeferredFinalEvaluation
+        )
         nextEvaluationSequence &+= 1
         let evalSeq = nextEvaluationSequence
         let flightToken = UUID()
@@ -1559,6 +2028,9 @@ public actor CloudDecisionSidecarClient {
                     evaluationSequence: evalSeq,
                     speechChainID: chainID,
                     evaluatedText: snapshot.combinedText,
+                    dispatchPromptText: plan.textToScore,
+                    stageIndex: plan.stageIndex,
+                    settledPrefix: plan.settledPrefix,
                     mode: mode,
                     outcome: .abstain,
                     canStartNow: canStartNow,
@@ -1586,8 +2058,8 @@ public actor CloudDecisionSidecarClient {
             return abstain("invalid_backend")
         case .local:
             lastRequestStartedAtByChain[chainID] = startedAt
-            lastScoredTextByChain[chainID] = snapshot.combinedText
-            let verdict = await classifyLocally(snapshot, token: flightToken)
+            lastScoredTextByChain[chainID] = plan.textToScore
+            let verdict = await classifyLocally(scoringSnapshot, token: flightToken)
             guard let verdict else { return abstain("timeout") }
             localFlight = nil
             releasePhysicalSlot()
@@ -1638,7 +2110,7 @@ public actor CloudDecisionSidecarClient {
         do {
             bodyData = try Self.encodePayload(
                 model: deployment,
-                userPartialTranscript: snapshot.combinedText,
+                userPartialTranscript: plan.textToScore,
                 frontmostApp: snapshot.frontmostApp,
                 activeTurnStatus: snapshot.activeTurnStatus
             )
@@ -1657,7 +2129,7 @@ public actor CloudDecisionSidecarClient {
         // Record actual POST dispatch timestamp AFTER async auth completes so two real POSTs
         // can never fire < cadenceMs apart when auth takes time.
         lastRequestStartedAtByChain[chainID] = monotonicNowProvider()
-        lastScoredTextByChain[chainID] = snapshot.combinedText
+        lastScoredTextByChain[chainID] = plan.textToScore
 
         let httpOutcome = await sendPostWithLogicalTimeout(
             request: request,
@@ -1708,7 +2180,7 @@ public actor CloudDecisionSidecarClient {
         ) -> (result: CloudDecisionResult, flightToken: UUID) {
             // P1 #1: If a newer partial revised earlier words while this request was in flight
             // (e.g. `"Search Alice"` -> `"Search Bob"`), discard this stale positive verdict WITHOUT
-            // marking `dispatchedChains` or dropping `pendingSnapshot` so the revised partial is scored!
+            // locking `chainStageStateByChain` or dropping `pendingFollowUp` so the revised partial is scored!
             if wouldDispatch,
                let latestText = latestSubmittedTextByChain[chainID],
                !Self.isConsistentPrefix(evaluatedText: snapshot.combinedText, currentText: latestText) {
@@ -1721,15 +2193,29 @@ public actor CloudDecisionSidecarClient {
                 )
             }
 
+            // Red Line 3: Never early-dispatch irreversible high-risk actions across the entire candidate.
+            let blockedByRedLine3 = !correction && wouldDispatch
+                && Self.containsIrreversibleAction(plan.textToScore)
+
+            let effectiveWouldDispatch = wouldDispatch && !blockedByRedLine3
             let outcome: CloudDecisionOutcome
+            let holdReason: String?
             if correction {
                 outcome = .cancelOrCorrection
-            } else if wouldDispatch {
+                holdReason = nil
+            } else if effectiveWouldDispatch {
                 outcome = .dispatchEarly
-                dispatchedChains.insert(chainID)
+                holdReason = nil
+                var stageState = chainStageStateByChain[chainID] ?? ChainStageState()
+                // Tentatively mark in-flight (Red Line 1) until DesktopSession accepts or releases it.
+                stageState.inFlight = true
+                stageState.inFlightEvaluationSequence = evalSeq
+                stageState.inFlightStageCounted = false
+                chainStageStateByChain[chainID] = stageState
                 if pendingFollowUp?.snapshot.speechChainID == chainID { pendingFollowUp = nil }
             } else {
                 outcome = .hold
+                holdReason = blockedByRedLine3 ? "irreversible_high_risk" : nil
             }
 
             return (
@@ -1738,17 +2224,20 @@ public actor CloudDecisionSidecarClient {
                     evaluationSequence: evalSeq,
                     speechChainID: chainID,
                     evaluatedText: snapshot.combinedText,
+                    dispatchPromptText: plan.textToScore,
+                    stageIndex: plan.stageIndex,
+                    settledPrefix: plan.settledPrefix,
                     mode: mode,
                     outcome: outcome,
                     canStartNow: scores?.canStartNow,
                     isCancelOrCorrection: scores?.isCancelOrCorrection,
-                    wouldDispatch: wouldDispatch,
+                    wouldDispatch: effectiveWouldDispatch,
                     elapsedMs: elapsedMs,
                     deltaChars: deltaChars,
                     latencyMs: latencyMs,
                     networkProtocol: metrics?.networkProtocol,
                     connectionReused: metrics?.connectionReused,
-                    abstainReason: nil
+                    abstainReason: holdReason
                 ),
                 flightToken
             )
@@ -1830,7 +2319,7 @@ public actor CloudDecisionSidecarClient {
                 lastScoredTextByChain.removeValue(forKey: evicted)
                 latestSubmittedTextByChain.removeValue(forKey: evicted)
                 chainGenerationByChain.removeValue(forKey: evicted)
-                dispatchedChains.remove(evicted)
+                chainStageStateByChain.removeValue(forKey: evicted)
                 endedChains.remove(evicted)
             }
         }

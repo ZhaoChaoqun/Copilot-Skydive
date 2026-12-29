@@ -838,12 +838,14 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertTrue(MockDecisionHTTPProtocol.requests.allSatisfy { $0.url.host == "127.0.0.1" })
     }
 
-    func testGemmaDefaultThreshold078EvaluatesU006AndHoldBoundary() async throws {
-        // Direct calibrated score verification at 0.7876 (real utterance u006), 0.78 boundary, and 0.77.
+    func testGemmaDefaultThreshold085EvaluatesBoundaryAndRejectsIncompleteLeadIn() async throws {
+        XCTAssertEqual(EnvConfig.defaultGemmaDecisionThreshold, 0.85, accuracy: 1e-12)
+        // Direct calibrated score verification: 0.781 ("嗯，打开。") and 0.84 -> hold; 0.85 and 0.937 ("打开 teams") -> dispatchEarly.
         let scoresToExpect: [(start: Double, cancel: Double, expectedWouldDispatch: Bool, expectedOutcome: CloudDecisionOutcome)] = [
-            (0.7876, 0.01, true, .dispatchEarly),
-            (0.78, 0.01, true, .dispatchEarly),
-            (0.77, 0.01, false, .hold),
+            (0.937, 0.01, true, .dispatchEarly),
+            (0.85, 0.01, true, .dispatchEarly),
+            (0.84, 0.01, false, .hold),
+            (0.781, 0.01, false, .hold),
             // Cancel threshold remains unchanged at 0.32847715446080833 and overrides a high start score.
             (0.95, 0.32847715446080833, false, .cancelOrCorrection),
             (0.95, 0.32, true, .dispatchEarly),
@@ -853,7 +855,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
                 "SKYDIVE_DECISION_BACKEND": "local",
                 "SKYDIVE_CLOUD_DECISION_MODE": "active",
             ])
-            XCTAssertEqual(config.gemmaDecisionThreshold, 0.78, accuracy: 1e-12)
+            XCTAssertEqual(config.gemmaDecisionThreshold, 0.85, accuracy: 1e-12)
             XCTAssertEqual(config.cloudDecisionMode, .active)
             let fake = FakeLocalDecision { _ in .scores(start: tc.start, cancel: tc.cancel) }
             let client = CloudDecisionSidecarClient(
@@ -863,7 +865,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
                 headersProviderOverride: { XCTFail("Unexpected cloud auth"); return [:] }
             )
             let clientThreshold = await client.gemmaThreshold
-            XCTAssertEqual(clientThreshold, 0.78, accuracy: 1e-12)
+            XCTAssertEqual(clientThreshold, 0.85, accuracy: 1e-12)
             let rawResult = await client.evaluate(snapshot: partial("utterance \(idx)", chain: "c\(idx)"))
             let result = try XCTUnwrap(rawResult)
             XCTAssertEqual(result.mode, .active)
@@ -871,22 +873,22 @@ final class CloudDecisionSidecarTests: XCTestCase {
             XCTAssertEqual(result.outcome, tc.expectedOutcome, "start=\(tc.start), cancel=\(tc.cancel)")
         }
 
-        // End-to-end verification through LlamaGemmaDecisionSidecar calibration (raw -> calibrated 0.7876 vs 0.77).
+        // End-to-end verification through LlamaGemmaDecisionSidecar calibration (raw -> calibrated ~0.86 vs 0.7876).
         MockDecisionHTTPProtocol.reset { request in
             let text = String(decoding: request.bodyData, as: UTF8.self)
-            let rawStart = text.contains("u006") ? 0.9396026576399522 : 0.8889821089356532
+            let rawStart = text.contains("open_teams") ? 0.997587 : 0.9396026576399522
             return Self.gemmaReply(request, start: rawStart, cancel: 1e-8)
         }
         let e2eClient = gemmaClient()
-        let rawU006 = await e2eClient.evaluate(snapshot: partial("u006 real utterance", chain: "e2e-u006"))
-        let u006Result = try XCTUnwrap(rawU006)
-        XCTAssertEqual(try XCTUnwrap(u006Result.canStartNow), 0.7876, accuracy: 1e-6)
-        XCTAssertTrue(u006Result.wouldDispatch)
-        XCTAssertEqual(u006Result.outcome, .dispatchEarly)
+        let rawOpenTeams = await e2eClient.evaluate(snapshot: partial("open_teams complete utterance", chain: "e2e-open"))
+        let openTeamsResult = try XCTUnwrap(rawOpenTeams)
+        XCTAssertEqual(try XCTUnwrap(openTeamsResult.canStartNow), 0.86, accuracy: 1e-4)
+        XCTAssertTrue(openTeamsResult.wouldDispatch)
+        XCTAssertEqual(openTeamsResult.outcome, .dispatchEarly)
 
-        let rawHold = await e2eClient.evaluate(snapshot: partial("below knee utterance", chain: "e2e-hold"))
+        let rawHold = await e2eClient.evaluate(snapshot: partial("incomplete lead-in utterance", chain: "e2e-hold"))
         let holdResult = try XCTUnwrap(rawHold)
-        XCTAssertEqual(try XCTUnwrap(holdResult.canStartNow), 0.77, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(holdResult.canStartNow), 0.7876, accuracy: 1e-6)
         XCTAssertFalse(holdResult.wouldDispatch)
         XCTAssertEqual(holdResult.outcome, .hold)
     }
@@ -922,27 +924,27 @@ final class CloudDecisionSidecarTests: XCTestCase {
 
         let stricterConfig = EnvConfig(values: [
             "SKYDIVE_DECISION_BACKEND": "local",
-            "SKYDIVE_GEMMA_DECISION_THRESHOLD": " 0.85 ",
+            "SKYDIVE_GEMMA_DECISION_THRESHOLD": " 0.92 ",
         ])
-        XCTAssertEqual(stricterConfig.gemmaDecisionThreshold, 0.85, accuracy: 1e-12)
+        XCTAssertEqual(stricterConfig.gemmaDecisionThreshold, 0.92, accuracy: 1e-12)
         let stricterClient = CloudDecisionSidecarClient(
             config: stricterConfig,
-            localModel: FakeLocalDecision { _ in .scores(start: 0.7876, cancel: 0.01) },
+            localModel: FakeLocalDecision { _ in .scores(start: 0.88, cancel: 0.01) },
             protocolClasses: [MockDecisionHTTPProtocol.self],
             headersProviderOverride: { XCTFail("Unexpected cloud auth"); return [:] }
         )
-        let rawBlockedByOverride = await stricterClient.evaluate(snapshot: partial("u006 under 0.85", chain: "strict-1"))
+        let rawBlockedByOverride = await stricterClient.evaluate(snapshot: partial("below 0.92 override", chain: "strict-1"))
         let blockedByOverride = try XCTUnwrap(rawBlockedByOverride)
         XCTAssertFalse(blockedByOverride.wouldDispatch)
         XCTAssertEqual(blockedByOverride.outcome, .hold)
 
-        // 2. Invalid / blank / non-finite / out-of-range values safely default to 0.78.
+        // 2. Invalid / blank / non-finite / out-of-range values safely default to 0.85.
         for bad in ["", "   ", "abc", "nan", "NaN", "inf", "-inf", "-0.1", "0", "0.0", "1", "1.0", "1.5"] {
             let cfg = EnvConfig(values: [
                 "SKYDIVE_DECISION_BACKEND": "local",
                 "SKYDIVE_GEMMA_DECISION_THRESHOLD": bad,
             ])
-            XCTAssertEqual(cfg.gemmaDecisionThreshold, 0.78, accuracy: 1e-12, "Expected default 0.78 for '\(bad)'")
+            XCTAssertEqual(cfg.gemmaDecisionThreshold, 0.85, accuracy: 1e-12, "Expected default 0.85 for '\(bad)'")
         }
 
         // 3. Cloud SKYDIVE_DECISION_THRESHOLD and local Gemma SKYDIVE_GEMMA_DECISION_THRESHOLD stay strictly isolated.
@@ -975,16 +977,16 @@ final class CloudDecisionSidecarTests: XCTestCase {
             "SKYDIVE_DECISION_THRESHOLD": "0.95",
         ])
         XCTAssertEqual(gemmaWithCloudEnv.decisionThreshold, 0.95, accuracy: 1e-12)
-        XCTAssertEqual(gemmaWithCloudEnv.gemmaDecisionThreshold, 0.78, accuracy: 1e-12)
+        XCTAssertEqual(gemmaWithCloudEnv.gemmaDecisionThreshold, 0.85, accuracy: 1e-12)
         let gemmaIsoClient = CloudDecisionSidecarClient(
             config: gemmaWithCloudEnv,
-            localModel: FakeLocalDecision { _ in .scores(start: 0.7876, cancel: 0.01) },
+            localModel: FakeLocalDecision { _ in .scores(start: 0.86, cancel: 0.01) },
             protocolClasses: [MockDecisionHTTPProtocol.self],
             headersProviderOverride: { XCTFail("Unexpected cloud auth"); return [:] }
         )
         let rawGemmaIsoResult = await gemmaIsoClient.evaluate(snapshot: partial("gemma isolation check", chain: "gemma-iso"))
         let gemmaIsoResult = try XCTUnwrap(rawGemmaIsoResult)
-        XCTAssertTrue(gemmaIsoResult.wouldDispatch, "SKYDIVE_DECISION_THRESHOLD must not alter Gemma's 0.78 threshold")
+        XCTAssertTrue(gemmaIsoResult.wouldDispatch, "SKYDIVE_DECISION_THRESHOLD must not alter Gemma's 0.85 threshold")
         XCTAssertEqual(gemmaIsoResult.outcome, .dispatchEarly)
     }
 
@@ -1411,8 +1413,8 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let empty = EnvConfig(values: [:])
         XCTAssertEqual(empty.cloudDecisionMode, .off, "Unconfigured deployment must default mode to off")
         XCTAssertEqual(empty.decisionDeployment, "ms-decision-1-1")
-        XCTAssertEqual(empty.decisionMinElapsedMs, 1200.0, accuracy: 1e-6)
-        XCTAssertEqual(empty.decisionCadenceMs, 400.0, accuracy: 1e-6)
+        XCTAssertEqual(empty.decisionMinElapsedMs, 450.0, accuracy: 1e-6)
+        XCTAssertEqual(empty.decisionCadenceMs, 200.0, accuracy: 1e-6)
         XCTAssertEqual(empty.decisionThreshold, 0.85, accuracy: 1e-6)
         XCTAssertEqual(empty.decisionTimeoutMs, 850.0, accuracy: 1e-6)
 
@@ -1422,6 +1424,38 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let localDefault = EnvConfig(values: ["SKYDIVE_DECISION_BACKEND": "local"])
         XCTAssertEqual(localDefault.decisionBackend, .local)
         XCTAssertEqual(localDefault.cloudDecisionMode, .active, "Local backend without explicit mode defaults to active")
+        XCTAssertEqual(EnvConfig.defaultLocalDecisionMinElapsedMs, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(EnvConfig.defaultLocalDecisionCadenceMs, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(localDefault.decisionMinElapsedMs, 0.0, accuracy: 1e-6, "Local Gemma backend must default minElapsedMs to 0ms")
+        XCTAssertEqual(localDefault.decisionCadenceMs, 0.0, accuracy: 1e-6, "Local Gemma backend must default cadenceMs to 0ms")
+
+        let cloudExplicitDefault = EnvConfig(values: ["SKYDIVE_DECISION_BACKEND": "cloud"])
+        XCTAssertEqual(cloudExplicitDefault.decisionMinElapsedMs, 450.0, accuracy: 1e-6, "Cloud backend must default minElapsedMs to 450ms")
+        XCTAssertEqual(cloudExplicitDefault.decisionCadenceMs, 200.0, accuracy: 1e-6, "Cloud backend must default cadenceMs to 200ms")
+
+        let localExplicitOverride = EnvConfig(values: [
+            "SKYDIVE_DECISION_BACKEND": "local",
+            "SKYDIVE_DECISION_MIN_ELAPSED_MS": "300",
+            "SKYDIVE_DECISION_CADENCE_MS": "120",
+        ])
+        XCTAssertEqual(localExplicitOverride.decisionMinElapsedMs, 300.0, accuracy: 1e-6, "Explicit SKYDIVE_DECISION_MIN_ELAPSED_MS must override local default")
+        XCTAssertEqual(localExplicitOverride.decisionCadenceMs, 120.0, accuracy: 1e-6, "Explicit SKYDIVE_DECISION_CADENCE_MS must override local default")
+
+        let cloudExplicitOverride = EnvConfig(values: [
+            "SKYDIVE_DECISION_BACKEND": "cloud",
+            "SKYDIVE_DECISION_MIN_ELAPSED_MS": "650",
+            "SKYDIVE_DECISION_CADENCE_MS": "0",
+        ])
+        XCTAssertEqual(cloudExplicitOverride.decisionMinElapsedMs, 650.0, accuracy: 1e-6, "Explicit SKYDIVE_DECISION_MIN_ELAPSED_MS must override cloud default")
+        XCTAssertEqual(cloudExplicitOverride.decisionCadenceMs, 0.0, accuracy: 1e-6, "Explicit SKYDIVE_DECISION_CADENCE_MS=0 must be accepted")
+
+        let localInvalidOverride = EnvConfig(values: [
+            "SKYDIVE_DECISION_BACKEND": "local",
+            "SKYDIVE_DECISION_MIN_ELAPSED_MS": "invalid",
+            "SKYDIVE_DECISION_CADENCE_MS": "-5",
+        ])
+        XCTAssertEqual(localInvalidOverride.decisionMinElapsedMs, 0.0, accuracy: 1e-6, "Invalid override on local backend must fall back to 0ms")
+        XCTAssertEqual(localInvalidOverride.decisionCadenceMs, 0.0, accuracy: 1e-6, "Negative cadence on local backend must fall back to 0ms")
 
         let removedShadow = EnvConfig(values: [
             "SKYDIVE_DECISION_DEPLOYMENT": "ms-decision-1-1",
@@ -1625,7 +1659,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
                 return .json(statusCode: 200, body: "")
             }
             let raw = String(decoding: req.bodyData, as: UTF8.self)
-            if raw.contains("发给我自己") {
+            if raw.contains("整理成笔记") {
                 return .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON, delayMs: 20)
             }
             return .json(statusCode: 200, body: Self.holdResponseJSON, delayMs: 80)
@@ -1654,8 +1688,8 @@ final class CloudDecisionSidecarTests: XCTestCase {
 
         let chainStart = clock.now
 
-        // Gate 1: < 1200ms short turn pays 0 calls.
-        clock.advance(ms: 1150)
+        // Gate 1: < 450ms short turn pays 0 calls on cloud backend.
+        clock.advance(ms: 400)
         let rShort = await client.evaluate(snapshot: .init(
             speechChainID: "c5",
             combinedText: "打开 Safari 搜天气",
@@ -1666,9 +1700,9 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertNil(rShort)
         XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 0)
 
-        // Gate 2 + 3 + 4: First eligible tick at 1.20s fires call #1 (`hold`, 80ms delay).
+        // Gate 2 + 3 + 4: First eligible tick at 450ms fires call #1 (`hold`, 80ms delay).
         // While call #1 is in flight, rapid partials overwrite pendingSnapshot without raising concurrency > 1.
-        clock.advance(ms: 50) // +1200ms
+        clock.advance(ms: 50) // +450ms
         let followUps = OSAllocatedUnfairLock(initialState: [CloudDecisionResult]())
         async let firstCall = client.evaluate(
             snapshot: .init(
@@ -1681,8 +1715,8 @@ final class CloudDecisionSidecarTests: XCTestCase {
             onFollowUpResult: { res in followUps.withLock { $0.append(res) } }
         )
         try? await Task.sleep(nanoseconds: 20_000_000)
-        // Stale intermediate partial overwritten by latest pending snapshot while wall clock crosses >=400ms cadence.
-        clock.advance(ms: 250) // +1450ms
+        // Stale intermediate partial overwritten by latest pending snapshot while wall clock crosses >=200ms cadence.
+        clock.advance(ms: 120) // +570ms
         _ = await client.evaluate(snapshot: .init(
             speechChainID: "c5",
             combinedText: "查一下明天东",
@@ -1690,7 +1724,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
             timestampMonotonic: clock.now,
             frontmostApp: "Finder"
         ))
-        clock.advance(ms: 200) // +1650ms (450ms after call #1 start)
+        clock.advance(ms: 130) // +700ms (250ms after call #1 start)
         _ = await client.evaluate(snapshot: .init(
             speechChainID: "c5",
             combinedText: "查一下明天东京天气",
@@ -1704,8 +1738,8 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 2, "Only call #1 and latest pending snapshot should fire")
         XCTAssertEqual(followUps.withLock { $0.count }, 1)
 
-        // Gate 3: < 400ms since last start (+1650 + 250 = +1900ms) -> skipped.
-        clock.advance(ms: 250)
+        // Gate 3: < 200ms since last start (+700 + 120 = +820ms) -> skipped.
+        clock.advance(ms: 120)
         let rTooSoon = await client.evaluate(snapshot: .init(
             speechChainID: "c5",
             combinedText: "查一下明天东京天气然后总结",
@@ -1716,8 +1750,8 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertNil(rTooSoon)
         XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 2)
 
-        // Gate 4: >= 400ms (+2100ms) but only +1 CJK char ("然") -> skipped.
-        clock.advance(ms: 200)
+        // Gate 4: >= 200ms (+950ms) but only +1 CJK char ("然") -> skipped.
+        clock.advance(ms: 130)
         let rTinyDelta = await client.evaluate(snapshot: .init(
             speechChainID: "c5",
             combinedText: "查一下明天东京天气然",
@@ -1728,10 +1762,10 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertNil(rTinyDelta)
         XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 2)
 
-        // Gate 4 + Gate 5: +>=2 CJK chars ("发给我自己") at +2100ms -> triggers `.dispatchEarly` (call #3).
+        // Gate 4 + Gate 5: +>=2 CJK chars ("整理成笔记") at +950ms -> triggers `.dispatchEarly` (call #3).
         let rDispatch = await client.evaluate(snapshot: .init(
             speechChainID: "c5",
-            combinedText: "查一下明天东京天气，然后发给我自己",
+            combinedText: "查一下明天东京天气，然后整理成笔记",
             chainStartedAtMonotonic: chainStart,
             timestampMonotonic: clock.now,
             frontmostApp: "Finder"
@@ -1743,7 +1777,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         clock.advance(ms: 700)
         let rAfterDispatch = await client.evaluate(snapshot: .init(
             speechChainID: "c5",
-            combinedText: "查一下明天东京天气，然后发给我自己说明天早点来",
+            combinedText: "查一下明天东京天气，然后整理成笔记放到备忘录里",
             chainStartedAtMonotonic: chainStart,
             timestampMonotonic: clock.now,
             frontmostApp: "Finder"
@@ -1795,21 +1829,21 @@ final class CloudDecisionSidecarTests: XCTestCase {
         clock.advance(ms: 60)
         session.dispatchEventForTesting(.userTranscript("打开 Teams", isFinal: true), telemetryUtteranceID: "u024")
 
-        // u025 live partial at t+1251ms (>= 1200ms!): Decision sidecar MUST NOT be short-circuited
+        // u025 live partial at t+1251ms: Decision sidecar MUST NOT be short-circuited
         // and directly dispatches the early planner turn with combined u024+u025 text!
-        clock.advance(ms: 300) // total elapsed = 1251ms >= 1200ms
-        session.dispatchEventForTesting(.userTranscript("给我自己发一条消息", isFinal: false), telemetryUtteranceID: "u025")
+        clock.advance(ms: 300) // total elapsed = 1251ms
+        session.dispatchEventForTesting(.userTranscript("切到张三的聊天窗口", isFinal: false), telemetryUtteranceID: "u025")
         let dispatched = await waitUntil { await responsesRecorder.requestCount() == 1 }
         XCTAssertTrue(dispatched, "Cross-UID u024+u025 must dispatch directly via Decision sidecar without any local short-circuit")
         XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 1)
         let earlyBody = try await responsesRecorder.userMessageText(at: 0)
         XCTAssertTrue(earlyBody.contains(DesktopSession.livePartialTier2Header))
         XCTAssertTrue(earlyBody.contains("打开 Teams"))
-        XCTAssertTrue(earlyBody.contains("给我自己发一条消息"))
+        XCTAssertTrue(earlyBody.contains("切到张三的聊天窗口"))
 
-        // Further u025 partial on the same chain must NOT trigger a duplicate Decision call.
+        // Further u025 partial on the same chain while Stage #1 is in-flight must NOT trigger a duplicate Decision call.
         clock.advance(ms: 550)
-        session.dispatchEventForTesting(.userTranscript("给我自己发一条消息说明天早一点来", isFinal: false), telemetryUtteranceID: "u025")
+        session.dispatchEventForTesting(.userTranscript("切到张三的聊天窗口查看置顶消息", isFinal: false), telemetryUtteranceID: "u025")
         try? await Task.sleep(nanoseconds: 60_000_000)
         XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 1)
 
@@ -1817,13 +1851,13 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let rawH1 = await responsesRecorder.handle(at: 0)
         let h1 = try XCTUnwrap(rawH1)
         clock.advance(ms: 200)
-        session.dispatchEventForTesting(.userTranscript("给我自己发一条消息说明天早一点来", isFinal: true), telemetryUtteranceID: "u025")
+        session.dispatchEventForTesting(.userTranscript("切到张三的聊天窗口查看置顶消息", isFinal: true), telemetryUtteranceID: "u025")
         await h1.yieldSSE(sseCompletedPayload(responseID: "resp_u024_u025_1", deltas: ["stop\n"]))
         await h1.finish()
         let continued = await waitUntil { await responsesRecorder.requestCount() == 2 }
         XCTAssertTrue(continued)
         let req2Text = try await responsesRecorder.userMessageText(at: 1)
-        XCTAssertTrue(req2Text.contains("明天早一点来"))
+        XCTAssertTrue(req2Text.contains("查看置顶消息"))
     }
 
     // MARK: - 7. General Compound Utterance & Decision Sidecar Early Dispatch
@@ -2724,7 +2758,13 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertTrue(req1Sent)
         XCTAssertEqual(session.speechChainTracker.activeChain?.earlyPlannerDispatched, true)
 
-        // 2. Early turn completes cleanly while user is STILL speaking on the SAME chain (`hasActiveTurn` -> false).
+        // 2. While Stage #1 is in-flight, another partial MUST NOT trigger an overlapping Decision call (Red Line 1).
+        clock.advance(ms: 250)
+        session.dispatchEventForTesting(.userTranscript("查一下明天天气，然后发消息给张三", isFinal: false), telemetryUtteranceID: "u_p1_mutex")
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 1, "No overlapping Decision call while Stage #1 is in-flight")
+
+        // 3. Early turn completes cleanly while user is STILL speaking on the SAME chain (`hasActiveTurn` -> false).
         let rawH1 = await responsesRecorder.handle(at: 0)
         let h1 = try XCTUnwrap(rawH1)
         await h1.yieldSSE(sseCompletedPayload(responseID: "resp_mutex_early", deltas: ["stop\n"]))
@@ -2732,15 +2772,12 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let earlyFinished = await waitUntil { !session.isEarlyPlannerTurnRunningForTesting && session.hasActiveEarlyPlannerTurnForTesting }
         XCTAssertTrue(earlyFinished)
 
-        // 3. Subsequent partials AND speechStopped on the SAME chain MUST NOT trigger a second Decision
-        // call OR a Speculative Partial ASR launch (strict atomic mutual exclusion per chain).
-        clock.advance(ms: 100)
-        session.dispatchEventForTesting(.userTranscript("查一下明天天气，然后发消息给张三", isFinal: false), telemetryUtteranceID: "u_p1_mutex")
+        // 4. speechStopped on the SAME chain MUST NOT trigger a Speculative Partial ASR launch
+        //    (strict atomic mutual exclusion per chain), and irreversible delta stays held (Red Line 3)!
         clock.advance(ms: 300)
         session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_p1_mutex")
         try? await Task.sleep(nanoseconds: 80_000_000)
 
-        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 1, "No second Decision call on same chain")
         XCTAssertFalse(session.hasPendingSpeculativeTurnForTesting, "Speculative Partial ASR must NEVER launch after earlyPlannerDispatched")
         let countAfterStop = await responsesRecorder.requestCount()
         XCTAssertEqual(countAfterStop, 1, "Zero double dispatch before Final arrives")
@@ -2809,7 +2846,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let clock = DecisionFakeClock(start: 1200.0)
         MockDecisionHTTPProtocol.reset { req in
             let raw = String(decoding: req.bodyData, as: UTF8.self)
-            if !raw.contains("发给我自己") {
+            if !raw.contains("整理总结") {
                 return .json(statusCode: 200, body: Self.holdResponseJSON, delayMs: 240)
             }
             return .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON, delayMs: 10)
@@ -2847,7 +2884,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         clock.advance(ms: 450)
         let rDuringShield = await client.evaluate(snapshot: .init(
             speechChainID: "c_phys",
-            combinedText: "第一段查询内容然后发给我自己",
+            combinedText: "第一段查询内容然后整理总结",
             chainStartedAtMonotonic: start,
             timestampMonotonic: clock.now,
             frontmostApp: "Finder"
@@ -4348,8 +4385,8 @@ final class CloudDecisionSidecarTests: XCTestCase {
             Self.gemmaReplyWithHandoff(req, start: 0.9999, cancel: 1e-8, handoff: 0.95)
         }
         clock.advance(ms: 2000)
-        let partialB = "打开 teams 给玉林发消息"
-        let finalB = "打开 Teams 给玉玲发消息说你好"
+        let partialB = "打开 teams 找玉林聊天"
+        let finalB = "打开 Teams 找玉玲聊天说你好"
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_sem_homophone")
         clock.advance(ms: 1300)
         session.dispatchEventForTesting(.userTranscript(partialB, isFinal: false), telemetryUtteranceID: "u_sem_homophone")
@@ -4372,7 +4409,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let req4Obj = try await recorder.decodedBody(at: 3)
         let req4Text = try await recorder.userMessageText(at: 3)
         XCTAssertEqual(req4Obj["previous_response_id"] as? String, "resp_sem_homo_1")
-        XCTAssertTrue(req4Text.contains("玉玲发消息说你好"))
+        XCTAssertTrue(req4Text.contains("玉玲聊天说你好"))
         let rawH4 = await recorder.handle(at: 3)
         let h4 = try XCTUnwrap(rawH4)
         await h4.yieldSSE(sseCompletedPayload(responseID: "resp_sem_homo_2", deltas: ["stop\n"]))
@@ -4695,7 +4732,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
 
         sessionD.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_neg_brake")
         clockD.advance(ms: 1300)
-        sessionD.dispatchEventForTesting(.userTranscript("发消息说迟到5分钟", isFinal: false), telemetryUtteranceID: "u_neg_brake")
+        sessionD.dispatchEventForTesting(.userTranscript("打开 Teams 找张三聊天", isFinal: false), telemetryUtteranceID: "u_neg_brake")
         let reqD1Sent = await waitUntil { await recorderD.requestCount() == 1 }
         XCTAssertTrue(reqD1Sent)
         let rawHD1 = await recorderD.handle(at: 0)
@@ -5515,6 +5552,1326 @@ final class CloudDecisionSidecarTests: XCTestCase {
             let reqCount = await recorder.requestCount()
             XCTAssertEqual(reqCount, 1, "Reset session must NEVER promote or dispatch fallback")
             XCTAssertFalse(session.hasPendingSpeculativeTurnForTesting)
+        }
+    }
+
+    // MARK: - 16. Multi-Stage Conditional Incremental Early Dispatch & Field-Test Regressions
+
+    @MainActor
+    func testMultiStageCaseAZeroActionMisfireUnlocksAndReDispatchesWhenPartialGrows() async throws {
+        let scoredTexts = OSAllocatedUnfairLock(initialState: [String]())
+        let clock = DecisionFakeClock(start: 12_000.0)
+        let recorder = DecisionResponsesRecorder()
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: [
+                "SKYDIVE_DECISION_BACKEND": "local",
+            ],
+            localModel: FakeLocalDecision { snapshot in
+                scoredTexts.withLock { $0.append(snapshot.combinedText) }
+                return .scores(start: 0.94, cancel: 0.01)
+            },
+            clock: clock,
+            responsesRecorder: recorder
+        )
+        defer {
+            session.interrupt(playCue: false)
+            cleanup()
+        }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // Stage #1 misfires on incomplete `"嗯，打开。"` and completes with 0 external actions (`stop`).
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_misfire")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("嗯，打开。", isFinal: false), telemetryUtteranceID: "u_misfire")
+        let req1Sent = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(req1Sent)
+        let rawH1 = await recorder.handle(at: 0)
+        let h1 = try XCTUnwrap(rawH1)
+        await h1.yieldSSE(sseCompletedPayload(responseID: "resp_misfire_1", deltas: ["stop\n"]))
+        await h1.finish()
+        let settled = await waitUntil { !session.isEarlyPlannerTurnRunningForTesting && session.hasActiveEarlyPlannerTurnForTesting }
+        XCTAssertTrue(settled)
+        XCTAssertNil(session.earlyPlannerExecutedPrefixForTesting, "0-action misfire must not mark executed prefix")
+
+        // Duplicate partial without meaningful growth must NOT re-evaluate.
+        clock.advance(ms: 500)
+        session.dispatchEventForTesting(.userTranscript("嗯，打开。", isFinal: false), telemetryUtteranceID: "u_misfire")
+        await session.awaitCloudDecisionEvaluationForTesting()
+        XCTAssertEqual(scoredTexts.withLock { $0 }, ["嗯，打开。"])
+
+        // Partial grows with `"teams"` -> chain unlocks and re-evaluates full updated partial!
+        clock.advance(ms: 100)
+        session.dispatchEventForTesting(.userTranscript("嗯，打开。teams", isFinal: false), telemetryUtteranceID: "u_misfire")
+        let req2Sent = await waitUntil { await recorder.requestCount() == 2 }
+        XCTAssertTrue(req2Sent, "0-action misfire must unlock chain when live partial grows beyond misfired prefix")
+        XCTAssertEqual(scoredTexts.withLock { $0 }, ["嗯，打开。", "嗯，打开。teams"])
+        let req2Text = try await recorder.userMessageText(at: 1)
+        XCTAssertTrue(req2Text.contains("嗯，打开。teams"))
+        XCTAssertTrue(req2Text.contains(DesktopSession.livePartialTier2Header))
+
+        let rawH2 = await recorder.handle(at: 1)
+        let h2 = try XCTUnwrap(rawH2)
+        await h2.yieldSSE(sseCompletedPayload(responseID: "resp_misfire_2", deltas: ["stop\n"]))
+        await h2.finish()
+        _ = await waitUntil { state.phase == .listening && !session.isEarlyPlannerTurnRunningForTesting }
+    }
+
+    @MainActor
+    func testMultiStageRedLine1InFlightEarlyTurnBlocksOverlappingReDispatch() async throws {
+        let scoredTexts = OSAllocatedUnfairLock(initialState: [String]())
+        let clock = DecisionFakeClock(start: 12_500.0)
+        let recorder = DecisionResponsesRecorder()
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: [
+                "SKYDIVE_DECISION_BACKEND": "local",
+            ],
+            localModel: FakeLocalDecision { snapshot in
+                scoredTexts.withLock { $0.append(snapshot.combinedText) }
+                return .scores(start: 0.96, cancel: 0.01)
+            },
+            clock: clock,
+            responsesRecorder: recorder
+        )
+        defer {
+            session.interrupt(playCue: false)
+            cleanup()
+        }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_inflight")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("打开 Teams", isFinal: false), telemetryUtteranceID: "u_inflight")
+        let req1Sent = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(req1Sent)
+        XCTAssertTrue(session.isEarlyPlannerTurnRunningForTesting)
+
+        // While Stage #1 is STILL running, multiple rich partials arrive across >1s -> ZERO overlapping dispatches!
+        clock.advance(ms: 500)
+        session.dispatchEventForTesting(.userTranscript("打开 Teams，切到张三的聊天窗口", isFinal: false), telemetryUtteranceID: "u_inflight")
+        clock.advance(ms: 600)
+        session.dispatchEventForTesting(.userTranscript("打开 Teams，切到张三的聊天窗口，查看置顶消息", isFinal: false), telemetryUtteranceID: "u_inflight")
+        try? await Task.sleep(nanoseconds: 80_000_000)
+
+        let inFlightCount = await recorder.requestCount()
+        XCTAssertEqual(inFlightCount, 1, "Red Line 1: must NEVER dispatch a second early turn while Stage #1 is in-flight")
+        XCTAssertEqual(scoredTexts.withLock { $0 }, ["打开 Teams"], "Red Line 1: sidecar must not even evaluate overlapping partials while in-flight")
+
+        let rawH1 = await recorder.handle(at: 0)
+        let h1 = try XCTUnwrap(rawH1)
+        await h1.yieldSSE(sseCompletedPayload(responseID: "resp_rl1", deltas: ["stop\n"]))
+        await h1.finish()
+        // Wait for clean shutdown after releasing the test turn.
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_inflight")
+        session.dispatchEventForTesting(.userTranscript("算了", isFinal: true), telemetryUtteranceID: "u_inflight")
+        _ = await waitUntil { state.phase == .listening && !session.hasActiveEarlyPlannerTurnForTesting }
+    }
+
+    @MainActor
+    func testMultiStageCaseBDeltaRelayAndFinalHandoffTailSkipAndContradiction() async throws {
+        // Part A: Stage #1 executes real external action ("打开 Teams") -> Stage #2 evaluates ONLY delta ("切到张三的聊天窗口")
+        // without repeating Stage #1 -> Final sends ONLY remaining unspoken tail ("给他发消息说明天早点来").
+        let scoredTexts = OSAllocatedUnfairLock(initialState: [String]())
+        let clock = DecisionFakeClock(start: 13_000.0)
+        let recorder = DecisionResponsesRecorder()
+        let url = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: [
+                "SKYDIVE_DECISION_BACKEND": "local",
+            ],
+            localModel: FakeLocalDecision { snapshot in
+                scoredTexts.withLock { $0.append(snapshot.combinedText) }
+                return .scores(start: 0.96, cancel: 0.01)
+            },
+            clock: clock,
+            telemetryURL: url,
+            responsesRecorder: recorder
+        )
+        defer {
+            session.interrupt(playCue: false)
+            cleanup()
+        }
+        session.executeCommandOverrideForTesting = { cmd in
+            DesktopInput.CompletedCommand(command: cmd, summary: "executed \(cmd.kind.rawValue)")
+        }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_relay")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("先打开 Teams", isFinal: false), telemetryUtteranceID: "u_relay")
+        let req1Sent = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(req1Sent)
+
+        // Stage #1 executes a real external OS action (`move` + `click left`) and finishes.
+        let rawH1 = await recorder.handle(at: 0)
+        let h1 = try XCTUnwrap(rawH1)
+        await h1.yieldSSE(sseCompletedPayload(responseID: "resp_stage1", deltas: ["move 200,200\nclick left\nstop\n"]))
+        await h1.finish()
+        let stage1Settled = await waitUntil {
+            !session.isEarlyPlannerTurnRunningForTesting && session.earlyPlannerExecutedPrefixForTesting == "先打开 Teams"
+        }
+        XCTAssertTrue(stage1Settled)
+
+        // User continues speaking step #2 -> ONLY delta `"切到张三的聊天窗口"` is sent to Gemma AND to Terra!
+        clock.advance(ms: 300)
+        session.dispatchEventForTesting(.userTranscript("先打开 Teams，然后切到张三的聊天窗口", isFinal: false), telemetryUtteranceID: "u_relay")
+        let req2Sent = await waitUntil { await recorder.requestCount() == 2 }
+        XCTAssertTrue(req2Sent, "Case B: settled Stage #1 must relay Stage #2 on the newly spoken delta")
+        XCTAssertEqual(scoredTexts.withLock { $0 }, ["先打开 Teams", "切到张三的聊天窗口"])
+
+        let req2Obj = try await recorder.decodedBody(at: 1)
+        let req2Text = try await recorder.userMessageText(at: 1)
+        XCTAssertEqual(req2Obj["previous_response_id"] as? String, "resp_stage1")
+        XCTAssertTrue(req2Text.contains(DesktopSession.earlyRelayStageTier2Header(earlierExecutedPrefix: "先打开 Teams", stageIndex: 2)))
+        XCTAssertTrue(req2Text.hasSuffix("切到张三的聊天窗口"), "Stage #2 prompt must send ONLY the incremental delta, got: \(req2Text)")
+
+        // Complete Stage #2 with a real external action (`move` + `click left`) as well.
+        let rawH2 = await recorder.handle(at: 1)
+        let h2 = try XCTUnwrap(rawH2)
+        await h2.yieldSSE(sseCompletedPayload(responseID: "resp_stage2", deltas: ["move 320,260\nclick left\nstop\n"]))
+        await h2.finish()
+        let stage2Settled = await waitUntil {
+            !session.isEarlyPlannerTurnRunningForTesting
+                && session.earlyPlannerExecutedPrefixForTesting == "先打开 Teams，然后切到张三的聊天窗口"
+        }
+        XCTAssertTrue(stage2Settled)
+
+        // Final arrives with remaining irreversible step #3 -> Final handoff sends ONLY `"给他发消息说明天早点来"`!
+        clock.advance(ms: 300)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_relay")
+        let fullFinal = "先打开 Teams，然后切到张三的聊天窗口，然后给他发消息说明天早点来"
+        session.dispatchEventForTesting(.userTranscript(fullFinal, isFinal: true), telemetryUtteranceID: "u_relay")
+        let req3Sent = await waitUntil { await recorder.requestCount() == 3 }
+        XCTAssertTrue(req3Sent)
+
+        let req3Obj = try await recorder.decodedBody(at: 2)
+        let req3Text = try await recorder.userMessageText(at: 2)
+        XCTAssertEqual(req3Obj["previous_response_id"] as? String, "resp_stage2")
+        XCTAssertTrue(req3Text.hasSuffix("给他发消息说明天早点来"), "Final handoff must send ONLY the remaining unspoken tail, got: \(req3Text)")
+        XCTAssertEqual(state.liveTranscript, fullFinal)
+
+        let rawH3 = await recorder.handle(at: 2)
+        let h3 = try XCTUnwrap(rawH3)
+        await h3.yieldSSE(sseCompletedPayload(responseID: "resp_stage3_final", deltas: ["stop\n"]))
+        await h3.finish()
+        _ = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+
+        // Part B: Fully executed multi-stage Final (only trailing `"。"` added) -> identical_noop, 0 extra LLM requests!
+        clock.advance(ms: 2500)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_full_done")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("先打开 Teams", isFinal: false), telemetryUtteranceID: "u_full_done")
+        let req4Sent = await waitUntil { await recorder.requestCount() == 4 }
+        XCTAssertTrue(req4Sent)
+        let rawH4 = await recorder.handle(at: 3)
+        let h4 = try XCTUnwrap(rawH4)
+        await h4.yieldSSE(sseCompletedPayload(responseID: "resp_done_s1", deltas: ["move 120,120\nclick left\nstop\n"]))
+        await h4.finish()
+        _ = await waitUntil { !session.isEarlyPlannerTurnRunningForTesting && session.earlyPlannerExecutedPrefixForTesting == "先打开 Teams" }
+
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.userTranscript("先打开 Teams，切到张三的聊天窗口", isFinal: false), telemetryUtteranceID: "u_full_done")
+        let req5Sent = await waitUntil { await recorder.requestCount() == 5 }
+        XCTAssertTrue(req5Sent)
+        let rawH5 = await recorder.handle(at: 4)
+        let h5 = try XCTUnwrap(rawH5)
+        await h5.yieldSSE(sseCompletedPayload(responseID: "resp_done_s2", deltas: ["move 180,180\nclick left\nstop\n"]))
+        await h5.finish()
+        _ = await waitUntil { !session.isEarlyPlannerTurnRunningForTesting && session.earlyPlannerStageCountForTesting == 2 }
+
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_full_done")
+        session.dispatchEventForTesting(.userTranscript("先打开 Teams，切到张三的聊天窗口。", isFinal: true), telemetryUtteranceID: "u_full_done")
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        let countAfterCompleteFinal = await recorder.requestCount()
+        XCTAssertEqual(countAfterCompleteFinal, 5, "Fully executed multi-stage Final must skip redundant turn")
+
+        // Part C: Contradiction after multi-stage dispatch ("张三" -> "李四") triggers Branch 3 replan!
+        clock.advance(ms: 2500)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_contra")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("先打开 Teams", isFinal: false), telemetryUtteranceID: "u_contra")
+        let req6Sent = await waitUntil { await recorder.requestCount() == 6 }
+        XCTAssertTrue(req6Sent)
+        let rawH6 = await recorder.handle(at: 5)
+        let h6 = try XCTUnwrap(rawH6)
+        await h6.yieldSSE(sseCompletedPayload(responseID: "resp_c_s1", deltas: ["move 120,120\nclick left\nstop\n"]))
+        await h6.finish()
+        _ = await waitUntil { !session.isEarlyPlannerTurnRunningForTesting && session.earlyPlannerExecutedPrefixForTesting == "先打开 Teams" }
+
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.userTranscript("先打开 Teams，切到张三的聊天窗口", isFinal: false), telemetryUtteranceID: "u_contra")
+        let req7Sent = await waitUntil { await recorder.requestCount() == 7 }
+        XCTAssertTrue(req7Sent)
+        let rawH7 = await recorder.handle(at: 6)
+        let h7 = try XCTUnwrap(rawH7)
+
+        // Final contradicts Stage #2 ("张三" -> "李四") while Stage #2 is running -> cancels & replans!
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_contra")
+        session.dispatchEventForTesting(.userTranscript("先打开 Teams，切到李四的聊天窗口", isFinal: true), telemetryUtteranceID: "u_contra")
+        let h7Cancelled = await waitUntil { await h7.isTerminated }
+        XCTAssertTrue(h7Cancelled)
+        let req8Sent = await waitUntil { await recorder.requestCount() == 8 }
+        XCTAssertTrue(req8Sent)
+        let req8Text = try await recorder.userMessageText(at: 7)
+        XCTAssertTrue(req8Text.contains("先打开 Teams，切到李四的聊天窗口"))
+        let rawH8 = await recorder.handle(at: 7)
+        let h8 = try XCTUnwrap(rawH8)
+        await h8.yieldSSE(sseCompletedPayload(responseID: "resp_c_replan", deltas: ["stop\n"]))
+        await h8.finish()
+        _ = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+    }
+
+    @MainActor
+    func testStrictPrefixExtensionDuringGemmaRPCAcceptsVerdictWithoutStaleDiscard() async throws {
+        // Direct prefix consistency checks for streaming ASR whitespace & CJK punctuation churn.
+        XCTAssertTrue(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "打开 teams 。", currentText: "打开 teams，切到张三的聊天窗口"))
+        XCTAssertTrue(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "打开，teams 。", currentText: "打开 teams 切到张三的聊天窗口"))
+        XCTAssertTrue(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "打开 Teams", currentText: "打开Teams，切到张三的聊天窗口"))
+        XCTAssertFalse(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Search Ann", currentText: "Search Anna"))
+        XCTAssertFalse(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Send 1.5", currentText: "Send 1,5"))
+        XCTAssertFalse(CloudDecisionSidecarClient.isConsistentPrefix(evaluatedText: "Type ABC", currentText: "Type abc and save"))
+
+        // End-to-end: while Gemma is evaluating `"打开 teams 。"`, live partial strictly extends to
+        // `"打开 teams，切到张三的聊天窗口"`. Verdict must be ACCEPTED immediately (0 stale_verdict discards!).
+        let evalCount = OSAllocatedUnfairLock(initialState: 0)
+        let entered = OSAllocatedUnfairLock(initialState: false)
+        let release = AsyncStream<Void>.makeStream()
+        defer { release.continuation.finish() }
+
+        let clock = DecisionFakeClock(start: 14_000.0)
+        let recorder = DecisionResponsesRecorder()
+        let url = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: [
+                "SKYDIVE_DECISION_BACKEND": "local",
+            ],
+            localModel: FakeLocalDecision { _ in
+                evalCount.withLock { $0 += 1 }
+                entered.withLock { $0 = true }
+                for await _ in release.stream { break }
+                return .scores(start: 0.96, cancel: 0.01)
+            },
+            clock: clock,
+            telemetryURL: url,
+            responsesRecorder: recorder
+        )
+        defer {
+            session.interrupt(playCue: false)
+            cleanup()
+        }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_ext")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("打开 teams 。", isFinal: false), telemetryUtteranceID: "u_ext")
+        let started = await waitUntil { entered.withLock { $0 } }
+        XCTAssertTrue(started)
+
+        // User keeps speaking additional words during Gemma's 36ms RPC.
+        clock.advance(ms: 36)
+        session.dispatchEventForTesting(.userTranscript("打开 teams，切到张三的聊天窗口", isFinal: false), telemetryUtteranceID: "u_ext")
+        release.continuation.finish()
+
+        let dispatched = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(dispatched, "Strict prefix extension during Gemma RPC must accept verdict immediately")
+        XCTAssertEqual(evalCount.withLock { $0 }, 1, "Must NOT discard and wait for a second cadence poll")
+
+        session.telemetry.flush()
+        let staleDiscards = try readTelemetryRecords(at: url).filter {
+            ($0["name"] as? String) == "voice.early_turn_stale_verdict_discarded"
+        }
+        XCTAssertTrue(staleDiscards.isEmpty, "Strict prefix extension must emit 0 early_turn_stale_verdict_discarded events")
+
+        let rawH1 = await recorder.handle(at: 0)
+        let h1 = try XCTUnwrap(rawH1)
+        await h1.yieldSSE(sseCompletedPayload(responseID: "resp_ext", deltas: ["stop\n"]))
+        await h1.finish()
+        _ = await waitUntil { state.phase == .listening && !session.isEarlyPlannerTurnRunningForTesting }
+    }
+
+    @MainActor
+    func testMultiStageRedLine3IrreversibleHighRiskDeltaHeldAndUnfinalizedHotkeyBlocked() async throws {
+        // 1. Pure Red Line 3 full-candidate classifier checks (Chinese, English, and compound clauses).
+        for risky in [
+            "给我发一条消息说明天早点来",
+            "然后给他发消息说开会",
+            "打开 Teams 给张三发消息说明天早点来",
+            "打开 Teams，然后给他发消息",
+            "切到张三的聊天窗口然后发消息说你好",
+            "查一下明天东京天气，然后发给我自己",
+            "把这封邮件发送出去",
+            "嗯，删除这个文件",
+            "打开 Finder 删除旧文件",
+            "确认支付这笔订单",
+            "提交表单",
+            "send the message to Alice",
+            "Switch to Alice's chat and send hello",
+            "email Bob saying hello",
+            "Open Mail and email Bob saying hello",
+            "submit the order now",
+            "delete all temp files",
+            "pay the invoice",
+            "confirm payment",
+        ] {
+            XCTAssertTrue(
+                CloudDecisionSidecarClient.containsIrreversibleAction(risky),
+                "Expected Red Line 3 to block irreversible candidate: '\(risky)'"
+            )
+        }
+        for safe in [
+            "打开 Teams",
+            "切到张三的聊天窗口",
+            "打开 Teams 找张三聊天",
+            "打开 Safari 搜一下明天的天气",
+            "打开邮件看看未读",
+            "Open Mail",
+            "Check my email from Alice",
+            "Switch to Alice's chat window",
+        ] {
+            XCTAssertFalse(
+                CloudDecisionSidecarClient.containsIrreversibleAction(safe),
+                "Expected safe candidate to pass Red Line 3: '\(safe)'"
+            )
+        }
+
+        // 2. End-to-end: Stage #1 executes "打开 Teams"; Stage #2 irreversible delta ("给他发消息说明天早点来")
+        //    is HELD (NOT early-dispatched) even when Gemma scores 0.99, and waits cleanly for Final!
+        let clock = DecisionFakeClock(start: 15_000.0)
+        let recorder = DecisionResponsesRecorder()
+        let url = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: [
+                "SKYDIVE_DECISION_BACKEND": "local",
+            ],
+            localModel: FakeLocalDecision { _ in .scores(start: 0.99, cancel: 0.01) },
+            clock: clock,
+            telemetryURL: url,
+            responsesRecorder: recorder
+        )
+        defer {
+            session.interrupt(playCue: false)
+            cleanup()
+        }
+        session.executeCommandOverrideForTesting = { cmd in
+            DesktopInput.CompletedCommand(command: cmd, summary: "executed \(cmd.kind.rawValue)")
+        }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_rl3")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("打开 Teams", isFinal: false), telemetryUtteranceID: "u_rl3")
+        let req1Sent = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(req1Sent)
+        let rawH1 = await recorder.handle(at: 0)
+        let h1 = try XCTUnwrap(rawH1)
+        await h1.yieldSSE(sseCompletedPayload(responseID: "resp_rl3_s1", deltas: ["move 150,150\nclick left\nstop\n"]))
+        await h1.finish()
+        _ = await waitUntil { !session.isEarlyPlannerTurnRunningForTesting && session.earlyPlannerExecutedPrefixForTesting == "打开 Teams" }
+
+        // User dictates irreversible Stage #2 delta while still speaking -> MUST NOT early-dispatch!
+        clock.advance(ms: 300)
+        session.dispatchEventForTesting(.userTranscript("打开 Teams，然后给他发消息说明天早点来", isFinal: false), telemetryUtteranceID: "u_rl3")
+        await session.awaitCloudDecisionEvaluationForTesting()
+        try? await Task.sleep(nanoseconds: 60_000_000)
+
+        let countBeforeFinal = await recorder.requestCount()
+        XCTAssertEqual(countBeforeFinal, 1, "Red Line 3: irreversible Stage #2 delta must NOT be early-dispatched")
+        session.telemetry.flush()
+        let heldTick = try readTelemetryRecords(at: url).last { ($0["name"] as? String) == "voice.cloud_decision_tick" }
+        XCTAssertEqual(heldTick?["outcome"] as? String, "hold")
+        XCTAssertEqual(heldTick?["abstain_reason"] as? String, "irreversible_high_risk")
+
+        // 3. Runtime Red Line 3 check: ActionSafetyPolicy.evaluateEarlyPartialIrreversibleCommit deterministically
+        //    blocks send/delete hotkeys, `confirm`, and bare Return/Enter (or embedded newline) on chat/email/form
+        //    surfaces while allowing Spotlight & browser URL/search bars!
+        let teamsCmdReturn = SkydiveAppEvent.Command(kind: .press, keyToken: "cmd+return")
+        let blockedSend = ActionSafetyPolicy.evaluateEarlyPartialIrreversibleCommit(
+            context: ActionSafetyEvaluationContext(
+                command: teamsCmdReturn,
+                frontmostBundleID: "com.microsoft.teams2",
+                frontmostAppName: "Microsoft Teams"
+            )
+        )
+        XCTAssertEqual(blockedSend?.ruleID, "comms_cmd_return_send")
+
+        let bareReturn = SkydiveAppEvent.Command(kind: .press, keyToken: "return")
+        let embeddedNewline = SkydiveAppEvent.Command(kind: .text, text: "hello\n")
+        XCTAssertEqual(
+            ActionSafetyPolicy.evaluateEarlyPartialIrreversibleCommit(
+                context: ActionSafetyEvaluationContext(
+                    command: bareReturn,
+                    frontmostBundleID: "com.microsoft.teams2",
+                    frontmostAppName: "Microsoft Teams"
+                )
+            )?.ruleID,
+            "early_partial_comms_bare_enter"
+        )
+        XCTAssertEqual(
+            ActionSafetyPolicy.evaluateEarlyPartialIrreversibleCommit(
+                context: ActionSafetyEvaluationContext(
+                    command: embeddedNewline,
+                    frontmostBundleID: "com.tinyspeck.slackmacgap",
+                    frontmostAppName: "Slack"
+                )
+            )?.ruleID,
+            "early_partial_comms_bare_enter"
+        )
+        XCTAssertEqual(
+            ActionSafetyPolicy.evaluateEarlyPartialIrreversibleCommit(
+                context: ActionSafetyEvaluationContext(
+                    command: bareReturn,
+                    frontmostBundleID: "com.google.Chrome",
+                    frontmostAppName: "Google Chrome",
+                    focusedAXRole: "AXTextArea",
+                    focusedAXIsEditable: true
+                )
+            )?.ruleID,
+            "early_partial_web_form_bare_enter"
+        )
+        XCTAssertEqual(
+            ActionSafetyPolicy.evaluateEarlyPartialIrreversibleCommit(
+                context: ActionSafetyEvaluationContext(
+                    command: bareReturn,
+                    frontmostBundleID: "com.apple.Safari",
+                    frontmostAppName: "Safari",
+                    focusedAXRole: "AXTextField",
+                    focusedAXIsEditable: true,
+                    focusedAXIdentifierOrLabel: "Message input"
+                )
+            )?.ruleID,
+            "early_partial_web_form_bare_enter"
+        )
+        XCTAssertNil(
+            ActionSafetyPolicy.evaluateEarlyPartialIrreversibleCommit(
+                context: ActionSafetyEvaluationContext(
+                    command: bareReturn,
+                    frontmostBundleID: "com.apple.Safari",
+                    frontmostAppName: "Safari",
+                    focusedAXRole: "AXTextField",
+                    focusedAXIsEditable: true,
+                    focusedAXIdentifierOrLabel: "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD"
+                )
+            ),
+            "Safari URL/address bar Return must stay allowed during early partial"
+        )
+        XCTAssertNil(
+            ActionSafetyPolicy.evaluateEarlyPartialIrreversibleCommit(
+                context: ActionSafetyEvaluationContext(
+                    command: bareReturn,
+                    frontmostBundleID: "com.google.Chrome",
+                    frontmostAppName: "Google Chrome",
+                    focusedAXRole: "AXTextField",
+                    focusedAXIsEditable: true,
+                    focusedAXIdentifierOrLabel: "Address and search bar"
+                )
+            ),
+            "Chrome Omnibox Return must stay allowed during early partial"
+        )
+        let spotlightReturn = ActionSafetyPolicy.evaluateEarlyPartialIrreversibleCommit(
+            context: ActionSafetyEvaluationContext(
+                command: bareReturn,
+                frontmostBundleID: "com.apple.Spotlight",
+                frontmostAppName: "Spotlight",
+                isSpotlightActive: true
+            )
+        )
+        XCTAssertNil(spotlightReturn, "Spotlight Return must stay allowed during early partial")
+
+        // Clean finish via Final -> executes remaining tail once user confirms by finishing speech.
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_rl3")
+        session.dispatchEventForTesting(.userTranscript("打开 Teams，然后给他发消息说明天早点来", isFinal: true), telemetryUtteranceID: "u_rl3")
+        let req2Sent = await waitUntil { await recorder.requestCount() == 2 }
+        XCTAssertTrue(req2Sent)
+        let rawH2 = await recorder.handle(at: 1)
+        let h2 = try XCTUnwrap(rawH2)
+        await h2.yieldSSE(sseCompletedPayload(responseID: "resp_rl3_final", deltas: ["stop\n"]))
+        await h2.finish()
+        _ = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+    }
+
+    func testMultiStageSidecarEnforcesMaxEarlyStagesCapAndPreservesCancelOnRiskyPhrase() async throws {
+        let clock = DecisionFakeClock(start: 15_500.0)
+        let scored = OSAllocatedUnfairLock(initialState: [String]())
+        let client = CloudDecisionSidecarClient(
+            config: EnvConfig(values: [
+                "SKYDIVE_DECISION_BACKEND": "local",
+                "SKYDIVE_CLOUD_DECISION_MODE": "active",
+            ]),
+            localModel: FakeLocalDecision { snapshot in
+                scored.withLock { $0.append(snapshot.combinedText) }
+                if snapshot.combinedText.contains("别发") {
+                    return .scores(start: 0.96, cancel: 0.60)
+                }
+                return .scores(start: 0.96, cancel: 0.01)
+            },
+            maxEarlyStagesPerChain: 2,
+            monotonicNowProvider: { clock.now }
+        )
+
+        let start = clock.now
+        clock.advance(ms: 1300)
+        let rawS1 = await client.evaluate(snapshot: .init(
+            speechChainID: "c_cap",
+            combinedText: "打开 Teams",
+            chainStartedAtMonotonic: start,
+            timestampMonotonic: clock.now,
+            frontmostApp: "Finder"
+        ))
+        let s1 = try XCTUnwrap(rawS1)
+        XCTAssertEqual(s1.outcome, .dispatchEarly)
+        XCTAssertEqual(s1.stageIndex, 1)
+        await client.onEarlyTurnSettled("c_cap", evaluationSequence: s1.evaluationSequence, executedActions: true, settledFullPrefix: s1.evaluatedText)
+
+        clock.advance(ms: 200)
+        let rawS2 = await client.evaluate(snapshot: .init(
+            speechChainID: "c_cap",
+            combinedText: "打开 Teams，切到张三的聊天窗口",
+            chainStartedAtMonotonic: start,
+            timestampMonotonic: clock.now,
+            frontmostApp: "Microsoft Teams"
+        ))
+        let s2 = try XCTUnwrap(rawS2)
+        XCTAssertEqual(s2.outcome, .dispatchEarly)
+        XCTAssertEqual(s2.stageIndex, 2)
+        XCTAssertEqual(s2.dispatchPromptText, "切到张三的聊天窗口")
+        await client.onEarlyTurnSettled("c_cap", evaluationSequence: s2.evaluationSequence, executedActions: true, settledFullPrefix: s2.evaluatedText)
+
+        // Stage #3 must be capped (`maxEarlyStagesPerChain == 2`).
+        clock.advance(ms: 500)
+        let s3 = await client.evaluate(snapshot: .init(
+            speechChainID: "c_cap",
+            combinedText: "打开 Teams，切到张三的聊天窗口，查看文件列表",
+            chainStartedAtMonotonic: start,
+            timestampMonotonic: clock.now,
+            frontmostApp: "Microsoft Teams"
+        ))
+        XCTAssertNil(s3, "Stage cap must prevent runaway multi-stage loops")
+        XCTAssertEqual(scored.withLock { $0 }, ["打开 Teams", "切到张三的聊天窗口"])
+
+        // Cancel phrase containing risky verb ("别发消息了") must still yield `.cancelOrCorrection`, not `.hold`.
+        let rawCancel = await client.evaluate(snapshot: .init(
+            speechChainID: "c_cancel_risk",
+            combinedText: "别发消息了",
+            chainStartedAtMonotonic: start,
+            timestampMonotonic: clock.now,
+            frontmostApp: "Microsoft Teams"
+        ))
+        let cancelVerdict = try XCTUnwrap(rawCancel)
+        XCTAssertEqual(cancelVerdict.outcome, .cancelOrCorrection)
+    }
+
+    func testLocalDefaultsZeroElapsedZeroCadenceSkipsDuplicatePartialWhileCloudUses450And200() async throws {
+        let scored = OSAllocatedUnfairLock(initialState: [String]())
+        let localClient = CloudDecisionSidecarClient(
+            config: EnvConfig(values: ["SKYDIVE_DECISION_BACKEND": "local"]),
+            localModel: FakeLocalDecision { snapshot in
+                scored.withLock { $0.append(snapshot.combinedText) }
+                let score = snapshot.combinedText.contains("teams") ? 0.94 : 0.40
+                return .scores(start: score, cancel: 0.01)
+            }
+        )
+        let localMinElapsed = await localClient.minElapsedMs
+        let localCadence = await localClient.cadenceMs
+        XCTAssertEqual(localMinElapsed, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(localCadence, 0.0, accuracy: 1e-6)
+
+        // At 0ms elapsed, local Gemma evaluates immediately without any artificial stopwatch delay.
+        let rawFirst = await localClient.evaluate(snapshot: .init(
+            speechChainID: "c_local_zero",
+            combinedText: "打开",
+            chainStartedAtMonotonic: 10.0,
+            timestampMonotonic: 10.0,
+            frontmostApp: "Finder"
+        ))
+        let first = try XCTUnwrap(rawFirst)
+        XCTAssertEqual(first.outcome, .hold)
+
+        // Duplicate identical partial text is skipped (0 redundant local inferences).
+        let duplicate = await localClient.evaluate(snapshot: .init(
+            speechChainID: "c_local_zero",
+            combinedText: "打开",
+            chainStartedAtMonotonic: 10.0,
+            timestampMonotonic: 10.01,
+            frontmostApp: "Finder"
+        ))
+        XCTAssertNil(duplicate, "Duplicate unchanged partial text must not be re-scored")
+
+        // New partial 10ms later evaluates immediately (0ms cadence) and dispatches on >= 0.85!
+        let rawSecond = await localClient.evaluate(snapshot: .init(
+            speechChainID: "c_local_zero",
+            combinedText: "打开 teams",
+            chainStartedAtMonotonic: 10.0,
+            timestampMonotonic: 10.01,
+            frontmostApp: "Finder"
+        ))
+        let second = try XCTUnwrap(rawSecond)
+        XCTAssertEqual(second.outcome, .dispatchEarly)
+        XCTAssertEqual(scored.withLock { $0 }, ["打开", "打开 teams"])
+
+        // Cloud backend defaults to 450ms minElapsedMs and 200ms cadenceMs.
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.holdResponseJSON)
+        }
+        let cloudClock = DecisionFakeClock(start: 20.0)
+        let cloudClient = CloudDecisionSidecarClient(
+            config: EnvConfig(values: [
+                "SKYDIVE_DECISION_BACKEND": "cloud",
+                "SKYDIVE_CLOUD_DECISION_MODE": "active",
+                "SKYDIVE_DECISION_DEPLOYMENT": "ms-decision-1-1",
+                "SKYDIVE_DECISION_ENDPOINT": "https://unit.test",
+                "SKYDIVE_DECISION_API_KEY": "test-key",
+            ]),
+            protocolClasses: [MockDecisionHTTPProtocol.self],
+            monotonicNowProvider: { cloudClock.now }
+        )
+        let cloudMinElapsed = await cloudClient.minElapsedMs
+        let cloudCadence = await cloudClient.cadenceMs
+        XCTAssertEqual(cloudMinElapsed, 450.0, accuracy: 1e-6)
+        XCTAssertEqual(cloudCadence, 200.0, accuracy: 1e-6)
+
+        let cloudStart = cloudClock.now
+        cloudClock.advance(ms: 400) // < 450ms -> skipped
+        let cloudTooEarly = await cloudClient.evaluate(snapshot: .init(
+            speechChainID: "c_cloud_450",
+            combinedText: "打开 teams",
+            chainStartedAtMonotonic: cloudStart,
+            timestampMonotonic: cloudClock.now,
+            frontmostApp: "Finder"
+        ))
+        XCTAssertNil(cloudTooEarly)
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 0)
+
+        cloudClock.advance(ms: 50) // 450ms -> fires call #1
+        let rawCloudFirst = await cloudClient.evaluate(snapshot: .init(
+            speechChainID: "c_cloud_450",
+            combinedText: "打开 teams",
+            chainStartedAtMonotonic: cloudStart,
+            timestampMonotonic: cloudClock.now,
+            frontmostApp: "Finder"
+        ))
+        XCTAssertEqual(rawCloudFirst?.outcome, .hold)
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 1)
+
+        cloudClock.advance(ms: 150) // < 200ms cadence -> deferred
+        let cloudTooSoon = await cloudClient.evaluate(snapshot: .init(
+            speechChainID: "c_cloud_450",
+            combinedText: "打开 teams 切到张三",
+            chainStartedAtMonotonic: cloudStart,
+            timestampMonotonic: cloudClock.now,
+            frontmostApp: "Finder"
+        ))
+        XCTAssertNil(cloudTooSoon)
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 1)
+
+        cloudClock.advance(ms: 50) // 200ms cadence reached -> fires call #2
+        let rawCloudSecond = await cloudClient.evaluate(snapshot: .init(
+            speechChainID: "c_cloud_450",
+            combinedText: "打开 teams 切到张三的聊天",
+            chainStartedAtMonotonic: cloudStart,
+            timestampMonotonic: cloudClock.now,
+            frontmostApp: "Finder"
+        ))
+        XCTAssertEqual(rawCloudSecond?.outcome, .hold)
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 2)
+    }
+
+    @MainActor
+    func testDroppedDispatchEarlyAfterSpeechStoppedDoesNotLockChainAndDeferredCompleteClauseDispatchesStage1() async throws {
+        // Live field regression from `copilot-auto-c43654e7-20261229-222554`:
+        // 1. Late `dispatch_early` verdict for `u001` dropped after `speech_stopped` / `u002` start must NOT lock `chain_1`.
+        // 2. When `u001`'s Final ("打开 teams 。") is deferred via `fragment_deferred_while_speaking` while `u002`
+        //    is speaking (even with empty `u002` partial!), immediately evaluate & dispatch Stage #1 early turn,
+        //    and reconcile cleanly on `u002` Final without re-executing `u001`!
+        let gateFirstVerdict = OSAllocatedUnfairLock(initialState: false)
+        let firstStarted = OSAllocatedUnfairLock(initialState: false)
+        let releaseFirst = AsyncStream<Void>.makeStream()
+        defer { releaseFirst.continuation.finish() }
+        let scoredTexts = OSAllocatedUnfairLock(initialState: [String]())
+
+        let clock = DecisionFakeClock(start: 16_000.0)
+        let recorder = DecisionResponsesRecorder()
+        let url = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: [
+                "SKYDIVE_DECISION_BACKEND": "local",
+            ],
+            localModel: FakeLocalDecision { snapshot in
+                scoredTexts.withLock { $0.append(snapshot.combinedText) }
+                let shouldGate = gateFirstVerdict.withLock { already -> Bool in
+                    if already { return false }
+                    already = true
+                    return true
+                }
+                if shouldGate {
+                    firstStarted.withLock { $0 = true }
+                    for await _ in releaseFirst.stream { break }
+                }
+                return .scores(start: 0.9585, cancel: 0.01)
+            },
+            clock: clock,
+            telemetryURL: url,
+            responsesRecorder: recorder
+        )
+        defer {
+            session.interrupt(playCue: false)
+            cleanup()
+        }
+        session.executeCommandOverrideForTesting = { cmd in
+            DesktopInput.CompletedCommand(command: cmd, summary: "executed \(cmd.kind.rawValue)")
+        }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // 1. u001 ("打开 teams 。") starts and submits partial to Gemma.
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u001")
+        let chainID = try XCTUnwrap(session.speechChainTracker.activeChain?.chainID)
+        clock.advance(ms: 1200)
+        session.dispatchEventForTesting(.userTranscript("打开 teams 。", isFinal: false), telemetryUtteranceID: "u001")
+        let firstInFlight = await waitUntil { firstStarted.withLock { $0 } }
+        XCTAssertTrue(firstInFlight)
+
+        // 2. u001 stops, and 80ms later u002 starts inheriting the SAME `chain_1` (clearing `livePartialText`).
+        clock.advance(ms: 15)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u001")
+        clock.advance(ms: 80)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u002")
+        XCTAssertEqual(session.speechChainTracker.activeChain?.chainID, chainID)
+
+        // 3. Now u001's late `dispatch_early` verdict (0.9585) returns and is DROPPED by DesktopSession
+        //    (because u002 cleared `livePartialText` before u001's Final arrived).
+        //    Bug #1 fix: `chain_1` MUST NOT stay locked inside `CloudDecisionSidecarClient`!
+        releaseFirst.continuation.finish()
+        let firstTickLogged = await waitUntil {
+            session.telemetry.flush()
+            return (try? self.readTelemetryRecords(at: url))?.contains {
+                ($0["name"] as? String) == "voice.cloud_decision_tick"
+                    && ($0["outcome"] as? String) == "dispatch_early"
+            } == true
+        }
+        XCTAssertTrue(firstTickLogged)
+        let reqCountAfterDrop = await recorder.requestCount()
+        XCTAssertEqual(reqCountAfterDrop, 0, "Dropped late u001 verdict should not have dispatched yet")
+
+        // 4. 200ms later, u001's Final ("打开 teams 。") arrives while u002 is STILL actively speaking
+        //    with NO u002 partial yet (`livePartialText == ""`).
+        //    Bug #2 fix: `fragment_deferred_while_speaking` IMMEDIATELY evaluates `"打开 teams 。"`
+        //    and dispatches Stage #1 early turn!
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.userTranscript("打开 teams 。", isFinal: true), telemetryUtteranceID: "u001")
+
+        let stage1Dispatched = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(
+            stage1Dispatched,
+            "Deferred complete clause u001 must immediately trigger Stage #1 early dispatch while u002 is speaking"
+        )
+        let stage1Text = try await recorder.userMessageText(at: 0)
+        XCTAssertTrue(stage1Text.contains("打开 teams 。"))
+        XCTAssertTrue(stage1Text.contains(DesktopSession.livePartialTier2Header))
+
+        // Stage #1 executes real action (opens Teams) and settles while user dictates u002.
+        let rawH1 = await recorder.handle(at: 0)
+        let h1 = try XCTUnwrap(rawH1)
+        await h1.yieldSSE(sseCompletedPayload(responseID: "resp_c436_s1", deltas: ["move 240,180\nclick left\nstop\n"]))
+        await h1.finish()
+        let settled = await waitUntil {
+            !session.isEarlyPlannerTurnRunningForTesting && session.earlyPlannerExecutedPrefixForTesting == "打开 teams 。"
+        }
+        XCTAssertTrue(settled)
+        XCTAssertTrue(session.unactedVoiceBuffer.isEmpty, "Settled Stage #1 must consume deferred u001 from unactedVoiceBuffer")
+
+        // 5. u002 emits irreversible send-message partial -> held by Red Line 3 until Final!
+        clock.advance(ms: 500)
+        session.dispatchEventForTesting(.userTranscript("给我发一条消息说，呃，明天早点来吧。", isFinal: false), telemetryUtteranceID: "u002")
+        await session.awaitCloudDecisionEvaluationForTesting()
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        let countDuringU002 = await recorder.requestCount()
+        XCTAssertEqual(countDuringU002, 1, "Red Line 3 must hold irreversible u002 message-send delta until Final")
+
+        // 6. u002 stops and Final arrives -> continues directly on Stage #1's `previous_response_id`
+        //    with ONLY the remaining u002 tail (never re-executing `"打开 teams 。"`!).
+        clock.advance(ms: 400)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u002")
+        session.dispatchEventForTesting(.userTranscript("给我发一条消息说，呃，明天早点来吧。", isFinal: true), telemetryUtteranceID: "u002")
+        let finalDispatched = await waitUntil { await recorder.requestCount() == 2 }
+        XCTAssertTrue(finalDispatched)
+        let req2Obj = try await recorder.decodedBody(at: 1)
+        let req2Text = try await recorder.userMessageText(at: 1)
+        XCTAssertEqual(req2Obj["previous_response_id"] as? String, "resp_c436_s1")
+        XCTAssertTrue(req2Text.hasSuffix("给我发一条消息说，呃，明天早点来吧。"))
+        XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
+
+        let rawH2 = await recorder.handle(at: 1)
+        let h2 = try XCTUnwrap(rawH2)
+        await h2.yieldSSE(sseCompletedPayload(responseID: "resp_c436_final", deltas: ["stop\n"]))
+        await h2.finish()
+        _ = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+    }
+
+    @MainActor
+    func testMultiStageRedLine3RuntimeCommandGateBlocksIrreversibleHotkeyBeforeFinal() async throws {
+        let clock = DecisionFakeClock(start: 17_000.0)
+        let recorder = DecisionResponsesRecorder()
+        let url = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://chaoqun-skydive-jpe.openai.azure.com/",
+            "AZURE_OPENAI_API_KEY": "test-responses-key",
+            "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0",
+            "SKYDIVE_KV_WARMUP": "0",
+            "SKYDIVE_TELEMETRY": "1",
+            "SKYDIVE_TELEMETRY_SCREENSHOTS": "0",
+            "SKYDIVE_DECISION_BACKEND": "local",
+            "SKYDIVE_CLOUD_DECISION_MODE": "active",
+        ])
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: true, keepTextOverride: true, eventsFileURL: url)
+        let frame = try makeSolidFrame()
+        let responsesClient = ResponsesClient(
+            config: cfg,
+            model: "gpt-6.1-terra",
+            sessionID: "decision-rl3-runtime",
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "test-responses-key"] },
+            streamExecutorOverride: { req in
+                let handle = DecisionControlledSSEHandle()
+                var capturedCont: AsyncThrowingStream<Data, Error>.Continuation!
+                let stream = AsyncThrowingStream<Data, Error> { cont in capturedCont = cont }
+                capturedCont.onTermination = { _ in Task { await handle.markTerminated() } }
+                await handle.attach(capturedCont)
+                await recorder.record(request: req, handle: handle)
+                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+        let sidecar = CloudDecisionSidecarClient(
+            config: cfg,
+            localModel: FakeLocalDecision { _ in .scores(start: 0.96, cancel: 0.01) },
+            monotonicNowProvider: { clock.now }
+        )
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: responsesClient,
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 901) },
+                postActionSleep: { _ in }
+            ),
+            cloudDecisionSidecar: sidecar
+        )
+        defer { session.interrupt(playCue: false) }
+        session.monotonicNowProvider = { clock.now }
+        let executedCommands = OSAllocatedUnfairLock(initialState: [SkydiveAppEvent.Command.Kind]())
+        session.executeCommandOverrideForTesting = { cmd in
+            executedCommands.withLock { $0.append(cmd.kind) }
+            return DesktopInput.CompletedCommand(command: cmd, summary: "executed \(cmd.kind.rawValue)")
+        }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_rl3_rt")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("切到张三的聊天窗口", isFinal: false), telemetryUtteranceID: "u_rl3_rt")
+        let req1Sent = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(req1Sent)
+
+        // Even if the model tries to press Cmd+Return (Teams Send) during an unfinalized early turn,
+        // Red Line 3 runtime gate MUST block it with 0 OS keystrokes dispatched!
+        let rawH1 = await recorder.handle(at: 0)
+        let h1 = try XCTUnwrap(rawH1)
+        await h1.yieldSSE(sseCompletedPayload(responseID: "resp_rl3_rt1", deltas: ["press cmd+return\nstop\n"]))
+        await h1.finish()
+
+        let blockedEventLogged = await waitUntil {
+            session.telemetry.flush()
+            return (try? self.readTelemetryRecords(at: url))?.contains {
+                ($0["name"] as? String) == "voice.early_turn_commit_blocked"
+                    && ($0["rule_id"] as? String) == "comms_cmd_return_send"
+            } == true
+        }
+        XCTAssertTrue(blockedEventLogged, "Unfinalized early turn must emit voice.early_turn_commit_blocked for Cmd+Return in Teams")
+        XCTAssertTrue(executedCommands.withLock { $0.isEmpty }, "Blocked irreversible send hotkey must execute 0 OS commands")
+    }
+
+    @MainActor
+    func testStage2ZeroActionMisfireBlocksIdenticalReDispatchAndNeverSkipsMatchingFinal() async throws {
+        // Codex P1 #1 negative controls:
+        // Part A: Stage #1 executes real action ("先打开 Teams"), Stage #2 misfires with 0 external actions ("切到张三").
+        //   - Identical / punctuation-only / connector-only subsequent partials MUST NOT re-score or re-dispatch!
+        //   - Final matching the 0-action Stage #2 ("先打开 Teams，切到张三") MUST NOT be skipped as identical_noop;
+        //     it must dispatch the unexecuted Stage #2 tail ("切到张三") without repeating Stage #1!
+        let scoredTexts = OSAllocatedUnfairLock(initialState: [String]())
+        let clock = DecisionFakeClock(start: 18_000.0)
+        let recorder = DecisionResponsesRecorder()
+        let url = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: [
+                "SKYDIVE_DECISION_BACKEND": "local",
+            ],
+            localModel: FakeLocalDecision { snapshot in
+                scoredTexts.withLock { $0.append(snapshot.combinedText) }
+                return .scores(start: 0.96, cancel: 0.01)
+            },
+            clock: clock,
+            telemetryURL: url,
+            responsesRecorder: recorder
+        )
+        defer {
+            session.interrupt(playCue: false)
+            cleanup()
+        }
+        session.executeCommandOverrideForTesting = { cmd in
+            DesktopInput.CompletedCommand(command: cmd, summary: "executed \(cmd.kind.rawValue)")
+        }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_s2_misfire")
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.userTranscript("先打开 Teams", isFinal: false), telemetryUtteranceID: "u_s2_misfire")
+        let s1Sent = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(s1Sent)
+        let rawH1 = await recorder.handle(at: 0)
+        let h1 = try XCTUnwrap(rawH1)
+        await h1.yieldSSE(sseCompletedPayload(responseID: "resp_s2m_s1", deltas: ["move 120,120\nclick left\nstop\n"]))
+        await h1.finish()
+        let s1Settled = await waitUntil {
+            !session.isEarlyPlannerTurnRunningForTesting && session.earlyPlannerExecutedPrefixForTesting == "先打开 Teams"
+        }
+        XCTAssertTrue(s1Settled)
+
+        // Stage #2 dispatches delta "切到张三" and completes with 0 external actions (`stop`).
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.userTranscript("先打开 Teams，切到张三", isFinal: false), telemetryUtteranceID: "u_s2_misfire")
+        let s2Sent = await waitUntil { await recorder.requestCount() == 2 }
+        XCTAssertTrue(s2Sent)
+        let rawH2 = await recorder.handle(at: 1)
+        let h2 = try XCTUnwrap(rawH2)
+        await h2.yieldSSE(sseCompletedPayload(responseID: "resp_s2m_s2_noop", deltas: ["stop\n"]))
+        await h2.finish()
+        let s2Settled = await waitUntil { !session.isEarlyPlannerTurnRunningForTesting }
+        XCTAssertTrue(s2Settled)
+        XCTAssertEqual(session.earlyPlannerExecutedPrefixForTesting, "先打开 Teams", "0-action Stage #2 must not advance cumulativeExecutedPrefix")
+
+        // Identical, trailing-punctuation, and connector-only partials MUST NOT re-score or re-dispatch!
+        for redundant in [
+            "先打开 Teams，切到张三",
+            "先打开 Teams，切到张三。",
+            "先打开 Teams，切到张三，然后",
+        ] {
+            clock.advance(ms: 100)
+            session.dispatchEventForTesting(.userTranscript(redundant, isFinal: false), telemetryUtteranceID: "u_s2_misfire")
+            await session.awaitCloudDecisionEvaluationForTesting()
+        }
+        let countAfterRedundant = await recorder.requestCount()
+        XCTAssertEqual(countAfterRedundant, 2, "Stage-2 0-action misfire must NEVER re-dispatch identical/non-growing text")
+        XCTAssertEqual(scoredTexts.withLock { $0 }, ["先打开 Teams", "切到张三"])
+
+        // Final arrives matching the 0-action misfired Stage #2 -> MUST NOT skip as identical_noop!
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_s2_misfire")
+        session.dispatchEventForTesting(.userTranscript("先打开 Teams，切到张三", isFinal: true), telemetryUtteranceID: "u_s2_misfire")
+        let finalSent = await waitUntil { await recorder.requestCount() == 3 }
+        XCTAssertTrue(finalSent, "Final matching a 0-action misfired Stage #2 must NOT be skipped as identical_noop")
+        let req3Text = try await recorder.userMessageText(at: 2)
+        XCTAssertTrue(req3Text.hasSuffix("切到张三"), "Misfire fallback should run unexecuted Stage #2 tail without repeating Stage #1, got: \(req3Text)")
+        XCTAssertTrue(req3Text.contains("[User finished speaking; earlier partial \"先打开 Teams\" already started"))
+        session.telemetry.flush()
+        let handoffA = try XCTUnwrap(readTelemetryRecords(at: url).last {
+            ($0["name"] as? String) == "voice.early_turn_final_handoff"
+        })
+        XCTAssertEqual(handoffA["branch"] as? String, "branch1_misfire_final_fallback")
+        XCTAssertEqual(handoffA["misfire_recovery"] as? Bool, true)
+        let rawH3 = await recorder.handle(at: 2)
+        let h3 = try XCTUnwrap(rawH3)
+        await h3.yieldSSE(sseCompletedPayload(responseID: "resp_s2m_final", deltas: ["stop\n"]))
+        await h3.finish()
+        _ = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+
+        // Part B: Stage #1 executes "先打开 Teams", Stage #2 misfires on "先打开 Teams，切到张三",
+        // then partial grows strictly ("先打开 Teams，切到张三的聊天窗口") -> unlocks and re-dispatches delta!
+        clock.advance(ms: 2500)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_s2_grow")
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.userTranscript("先打开 Teams", isFinal: false), telemetryUtteranceID: "u_s2_grow")
+        let b1Sent = await waitUntil { await recorder.requestCount() == 4 }
+        XCTAssertTrue(b1Sent)
+        let rawHB1 = await recorder.handle(at: 3)
+        let hB1 = try XCTUnwrap(rawHB1)
+        await hB1.yieldSSE(sseCompletedPayload(responseID: "resp_s2g_s1", deltas: ["move 120,120\nclick left\nstop\n"]))
+        await hB1.finish()
+        _ = await waitUntil { !session.isEarlyPlannerTurnRunningForTesting && session.earlyPlannerExecutedPrefixForTesting == "先打开 Teams" }
+
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.userTranscript("先打开 Teams，切到张三", isFinal: false), telemetryUtteranceID: "u_s2_grow")
+        let b2Sent = await waitUntil { await recorder.requestCount() == 5 }
+        XCTAssertTrue(b2Sent)
+        let rawHB2 = await recorder.handle(at: 4)
+        let hB2 = try XCTUnwrap(rawHB2)
+        await hB2.yieldSSE(sseCompletedPayload(responseID: "resp_s2g_s2_noop", deltas: ["stop\n"]))
+        await hB2.finish()
+        _ = await waitUntil { !session.isEarlyPlannerTurnRunningForTesting }
+
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.userTranscript("先打开 Teams，切到张三的聊天窗口", isFinal: false), telemetryUtteranceID: "u_s2_grow")
+        let b3Sent = await waitUntil { await recorder.requestCount() == 6 }
+        XCTAssertTrue(b3Sent, "Strictly new text beyond misfired Stage #2 must unlock and re-dispatch")
+        let b3Text = try await recorder.userMessageText(at: 5)
+        XCTAssertTrue(b3Text.hasSuffix("切到张三的聊天窗口"))
+        let rawHB3 = await recorder.handle(at: 5)
+        let hB3 = try XCTUnwrap(rawHB3)
+        await hB3.yieldSSE(sseCompletedPayload(responseID: "resp_s2g_s3", deltas: ["move 220,220\nclick left\nstop\n"]))
+        await hB3.finish()
+        _ = await waitUntil { !session.isEarlyPlannerTurnRunningForTesting }
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_s2_grow")
+        session.dispatchEventForTesting(.userTranscript("先打开 Teams，切到张三的聊天窗口", isFinal: true), telemetryUtteranceID: "u_s2_grow")
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        let countAfterRealStage3 = await recorder.requestCount()
+        XCTAssertEqual(countAfterRealStage3, 6, "Once Stage #3 actually executed external actions, identical Final cleanly skips")
+
+        // Part C: Stage #1 itself misfires with 0 external actions ("打开日历"), then identical Final arrives ->
+        // MUST NOT skip as identical_noop; runs full Final cleanly!
+        clock.advance(ms: 2500)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_s1_misfire_final")
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.userTranscript("打开日历", isFinal: false), telemetryUtteranceID: "u_s1_misfire_final")
+        let c1Sent = await waitUntil { await recorder.requestCount() == 7 }
+        XCTAssertTrue(c1Sent)
+        let rawHC1 = await recorder.handle(at: 6)
+        let hC1 = try XCTUnwrap(rawHC1)
+        await hC1.yieldSSE(sseCompletedPayload(responseID: "resp_s1m_noop", deltas: ["stop\n"]))
+        await hC1.finish()
+        _ = await waitUntil { !session.isEarlyPlannerTurnRunningForTesting && session.hasActiveEarlyPlannerTurnForTesting }
+
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_s1_misfire_final")
+        session.dispatchEventForTesting(.userTranscript("打开日历", isFinal: true), telemetryUtteranceID: "u_s1_misfire_final")
+        let c2Sent = await waitUntil { await recorder.requestCount() == 8 }
+        XCTAssertTrue(c2Sent, "Final matching a 0-action misfired Stage #1 must NOT be skipped as identical_noop")
+        let c2Text = try await recorder.userMessageText(at: 7)
+        XCTAssertTrue(c2Text.contains("打开日历"))
+        XCTAssertFalse(c2Text.contains("already started"), "0-action Stage #1 fallback must not claim earlier partial already started")
+        let rawHC2 = await recorder.handle(at: 7)
+        let hC2 = try XCTUnwrap(rawHC2)
+        await hC2.yieldSSE(sseCompletedPayload(responseID: "resp_s1m_final", deltas: ["stop\n"]))
+        await hC2.finish()
+        _ = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+    }
+
+    @MainActor
+    func testMultiStageRedLine3CompoundIrreversibleHeldAndBareEnterGuardedInChatAndWebForms() async throws {
+        // Codex P1 #2 negative controls:
+        // Part A: Compound partial `"打开 Teams 给张三发消息说明天早点来"` MUST NOT early-dispatch the send portion!
+        let clock = DecisionFakeClock(start: 19_000.0)
+        let recorder = DecisionResponsesRecorder()
+        let url = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: [
+                "SKYDIVE_DECISION_BACKEND": "local",
+            ],
+            localModel: FakeLocalDecision { _ in .scores(start: 0.99, cancel: 0.01) },
+            clock: clock,
+            telemetryURL: url,
+            responsesRecorder: recorder
+        )
+        defer {
+            session.interrupt(playCue: false)
+            cleanup()
+        }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_compound_rl3")
+        clock.advance(ms: 200)
+        session.dispatchEventForTesting(.userTranscript("打开 Teams 给张三发消息说明天早点来", isFinal: false), telemetryUtteranceID: "u_compound_rl3")
+        await session.awaitCloudDecisionEvaluationForTesting()
+        try? await Task.sleep(nanoseconds: 60_000_000)
+
+        let earlyCount = await recorder.requestCount()
+        XCTAssertEqual(earlyCount, 0, "Red Line 3: compound irreversible partial must NOT early-dispatch")
+        session.telemetry.flush()
+        let holdTick = try XCTUnwrap(readTelemetryRecords(at: url).last { ($0["name"] as? String) == "voice.cloud_decision_tick" })
+        XCTAssertEqual(holdTick["outcome"] as? String, "hold")
+        XCTAssertEqual(holdTick["abstain_reason"] as? String, "irreversible_high_risk")
+
+        // Executes cleanly once Final arrives.
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_compound_rl3")
+        session.dispatchEventForTesting(.userTranscript("打开 Teams 给张三发消息说明天早点来", isFinal: true), telemetryUtteranceID: "u_compound_rl3")
+        let finalCount = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(finalCount)
+        let rawHF = await recorder.handle(at: 0)
+        let hF = try XCTUnwrap(rawHF)
+        await hF.yieldSSE(sseCompletedPayload(responseID: "resp_compound_final", deltas: ["stop\n"]))
+        await hF.finish()
+        _ = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+
+        // Part B: End-to-end bare `press return` during unfinalized early turn:
+        //   1) Blocked on Microsoft Teams (`early_partial_comms_bare_enter`, 0 OS commands);
+        //   2) Blocked on Chrome in-page `AXTextArea` (`early_partial_web_form_bare_enter`, 0 OS commands);
+        //   3) Allowed on Safari URL bar `AXTextField` (`WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD`, 1 OS command)!
+        struct BareEnterCase {
+            let uid: String
+            let appName: String
+            let bundleID: String
+            let pid: pid_t
+            let ax: KeyboardAXFocusContext
+            let expectedBlockedRuleID: String?
+        }
+        let cases: [BareEnterCase] = [
+            BareEnterCase(
+                uid: "u_enter_teams",
+                appName: "Microsoft Teams",
+                bundleID: "com.microsoft.teams2",
+                pid: 911,
+                ax: KeyboardAXFocusContext(axAvailable: true, focusedElementPID: 911, focusedElementBundleID: "com.microsoft.teams2", role: "AXTextArea", isEditable: true),
+                expectedBlockedRuleID: "early_partial_comms_bare_enter"
+            ),
+            BareEnterCase(
+                uid: "u_enter_chrome_form",
+                appName: "Google Chrome",
+                bundleID: "com.google.Chrome",
+                pid: 912,
+                ax: KeyboardAXFocusContext(axAvailable: true, focusedElementPID: 912, focusedElementBundleID: "com.google.Chrome", role: "AXTextArea", isEditable: true, identifierOrLabel: "Compose message"),
+                expectedBlockedRuleID: "early_partial_web_form_bare_enter"
+            ),
+            BareEnterCase(
+                uid: "u_enter_safari_url",
+                appName: "Safari",
+                bundleID: "com.apple.Safari",
+                pid: 913,
+                ax: KeyboardAXFocusContext(axAvailable: true, focusedElementPID: 913, focusedElementBundleID: "com.apple.Safari", role: "AXTextField", isEditable: true, identifierOrLabel: "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD"),
+                expectedBlockedRuleID: nil
+            ),
+        ]
+
+        for tc in cases {
+            let cClock = DecisionFakeClock(start: 20_000.0)
+            let cRecorder = DecisionResponsesRecorder()
+            let cURL = makeTelemetryFile()
+            defer { try? FileManager.default.removeItem(at: cURL) }
+            let (cState, cCleanup) = try makeIsolatedState()
+            defer { cCleanup() }
+            let cCfg = EnvConfig(values: [
+                "AZURE_OPENAI_ENDPOINT": "https://chaoqun-skydive-jpe.openai.azure.com/",
+                "AZURE_OPENAI_API_KEY": "test-responses-key",
+                "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "0",
+                "SKYDIVE_KV_WARMUP": "0",
+                "SKYDIVE_TELEMETRY": "1",
+                "SKYDIVE_TELEMETRY_SCREENSHOTS": "0",
+                "SKYDIVE_DECISION_BACKEND": "local",
+                "SKYDIVE_CLOUD_DECISION_MODE": "active",
+            ])
+            let cTelemetry = TelemetryLogger(config: cCfg, enabledOverride: true, keepTextOverride: true, eventsFileURL: cURL)
+            let cFrame = try makeSolidFrame()
+            let cResponses = ResponsesClient(
+                config: cCfg,
+                model: "gpt-6.1-terra",
+                sessionID: "decision-bare-enter-\(tc.uid)",
+                telemetry: cTelemetry,
+                headersProviderOverride: { ["api-key": "test-responses-key"] },
+                streamExecutorOverride: { req in
+                    let handle = DecisionControlledSSEHandle()
+                    var capturedCont: AsyncThrowingStream<Data, Error>.Continuation!
+                    let stream = AsyncThrowingStream<Data, Error> { cont in capturedCont = cont }
+                    capturedCont.onTermination = { _ in Task { await handle.markTerminated() } }
+                    await handle.attach(capturedCont)
+                    await cRecorder.record(request: req, handle: handle)
+                    return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+                }
+            )
+            let cSidecar = CloudDecisionSidecarClient(
+                config: cCfg,
+                localModel: FakeLocalDecision { _ in .scores(start: 0.96, cancel: 0.01) },
+                monotonicNowProvider: { cClock.now }
+            )
+            let cSession = DesktopSession(
+                state: cState,
+                config: cCfg,
+                realtime: cResponses,
+                telemetry: cTelemetry,
+                environment: DesktopEnvironment(
+                    captureFrame: { _ in cFrame },
+                    frontmostAppProvider: { AppIdentity(name: tc.appName, bundleID: tc.bundleID, pid: tc.pid) },
+                    postActionSleep: { _ in }
+                ),
+                cloudDecisionSidecar: cSidecar
+            )
+            defer { cSession.interrupt(playCue: false) }
+            cSession.monotonicNowProvider = { cClock.now }
+            cSession.keyboardTargetGuardProbes = KeyboardTargetGuard.Probes(
+                observeTarget: {
+                    KeyboardTargetSnapshot(
+                        process: KeyboardProcessIdentity(pid: tc.pid, bundleID: tc.bundleID, appName: tc.appName),
+                        windowID: 500,
+                        axContext: tc.ax,
+                        focusGeneration: 1
+                    )
+                },
+                focusGeneration: { 1 },
+                isProcessAlive: { _ in true },
+                isSecureInputActive: { false },
+                isComposerFocused: { false },
+                frontmostWindowID: { _ in 500 },
+                hasModalSheet: { _ in false }
+            )
+            let executed = OSAllocatedUnfairLock(initialState: [SkydiveAppEvent.Command.Kind]())
+            cSession.executeCommandOverrideForTesting = { cmd in
+                executed.withLock { $0.append(cmd.kind) }
+                return DesktopInput.CompletedCommand(command: cmd, summary: "executed \(cmd.kind.rawValue)")
+            }
+            await cSession.wireRealtimeEventsForTesting()
+            cState.isVoiceActive = true
+            cState.phase = .listening
+
+            cSession.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: tc.uid)
+            cClock.advance(ms: 200)
+            cSession.dispatchEventForTesting(.userTranscript("打开页面", isFinal: false), telemetryUtteranceID: tc.uid)
+            let sent = await waitUntil { await cRecorder.requestCount() == 1 }
+            XCTAssertTrue(sent)
+
+            let rawH = await cRecorder.handle(at: 0)
+            let h = try XCTUnwrap(rawH)
+            await h.yieldSSE(sseCompletedPayload(responseID: "resp_\(tc.uid)", deltas: ["press return\nstop\n"]))
+            await h.finish()
+
+            if let expectedRule = tc.expectedBlockedRuleID {
+                let blocked = await waitUntil {
+                    cSession.telemetry.flush()
+                    return (try? self.readTelemetryRecords(at: cURL))?.contains {
+                        ($0["name"] as? String) == "voice.early_turn_commit_blocked"
+                            && ($0["rule_id"] as? String) == expectedRule
+                    } == true
+                }
+                XCTAssertTrue(blocked, "Expected \(expectedRule) for \(tc.uid)")
+                XCTAssertTrue(executed.withLock { $0.isEmpty }, "Blocked bare Return must execute 0 OS commands for \(tc.uid)")
+            } else {
+                let ran = await waitUntil { executed.withLock { $0.contains(.press) } }
+                XCTAssertTrue(ran, "Safari URL bar Return must be allowed and executed during early partial")
+            }
         }
     }
 }
