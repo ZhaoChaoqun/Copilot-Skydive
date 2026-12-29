@@ -583,12 +583,14 @@ public struct UnactedVoiceFragmentBuffer: Equatable, Sendable {
             lastActivityAt = nil
             return (latest, 0, discarded)
         }
-        guard !entries.isEmpty else {
-            return (latest, 0, 0)
-        }
+        return (promptWithRetainedFragments(latestVoice: latest), entries.count, 0)
+    }
+
+    /// Render an already pruned snapshot without consuming fragments or refreshing their TTL.
+    func promptWithRetainedFragments(latestVoice latest: String) -> String {
+        guard !entries.isEmpty else { return latest }
         let earlier = entries.map(\.text).joined(separator: " | ")
-        let prompt = "[Earlier unexecuted voice]: \(earlier)\n[Latest voice]: \(latest)"
-        return (prompt, entries.count, 0)
+        return "[Earlier unexecuted voice]: \(earlier)\n[Latest voice]: \(latest)"
     }
 
     public mutating func popLatestFragment(now: CFAbsoluteTime) -> UnactedVoiceFragment? {

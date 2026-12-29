@@ -1276,10 +1276,10 @@ public actor CloudDecisionSidecarClient {
             "questions": [
                 "can_start_now": [
                     "type": "noul",
-                    "instructions": "Decide whether user_partial_transcript already contains at least one clear, concrete leading desktop step that an intelligent desktop assistant can safely start right now while the user continues speaking the rest of the sentence.",
+                    "instructions": "Can a desktop assistant safely start one concrete leading step in user_partial_transcript now? Judge the first step, not whether the sentence is complete. 首步明确即可，不必等整句说完。",
                     "criteria": [
-                        "true": "A clear leading action and target are already stated (e.g., opening an app/page, navigating to a tab/contact, searching a stated query, locating a named file), even though more instructions may follow.",
-                        "false": "The utterance is still a bare lead-in, filler, incomplete word, or lacks the concrete action/target needed to take a useful first step.",
+                        "true": "Action and target are clear: open an app/page, find a contact/file or search a stated query. 打开 Teams 然后…、去 Chrome 搜一下…、打开微信找… (open the app only), 帮我开一局 2048… (open the game).",
+                        "false": "Filler, bare lead-in or incomplete target (呃、帮我、打开、然后、打开微…、open the…). Never guess a missing target or query.",
                     ],
                 ],
                 "is_cancel_or_correction": [

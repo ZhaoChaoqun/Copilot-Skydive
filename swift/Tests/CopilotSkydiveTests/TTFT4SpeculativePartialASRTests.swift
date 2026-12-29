@@ -851,6 +851,118 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
         XCTAssertEqual(reqCount, 1)
     }
 
+    @MainActor
+    func testSpeculativeAppendRequiresLiteralBoundaryAndNoCorrection() {
+        for (partial, final) in [
+            ("打开 Teams", "打开 Teams 然后给 Yulin 发消息"), ("Open Teams", "Open Teams and message Yulin"),
+            ("打开日历", "打开日历，再切到明天"), ("Type 1", "Type 1 and press Tab")
+        ] {
+            XCTAssertTrue(DesktopSession.isSafeSpeculativeAppend(partial: partial, final: final), final)
+        }
+        for (partial, final) in [
+            ("Search Ann", "Search Anna"), ("Type 1", "Type 10"), ("1.5", "1/5"), ("ABC", "abc"),
+            ("Type 1", "Type 1.5"), ("Type 1", "Type 1,000"), ("Type 1", "Type 1%"),
+            ("Open a", "Open a.com"), ("Open A", "open A then B"), ("打开 日历", "打开日历再搜索"),
+            ("打开 Safari", "打开 Safari 算了"), ("打开 Safari", "打开 Safari，别发"),
+            ("打开 Safari", "打开 Safari，改成 Chrome"), ("Open Teams", "Open Teams, no, open Mail"),
+            ("Type 1.5", "Type 1,5 then stop"), ("Search Anna", "Search Ann")
+        ] {
+            XCTAssertFalse(DesktopSession.isSafeSpeculativeAppend(partial: partial, final: final), final)
+        }
+    }
+
+    @MainActor
+    func testUnsafeAppendsDiscardBeforePromotionAndSubmitOnlyTheFinal() async throws {
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+        let frame = try makeSolidFrame(displayID: 401)
+        let transport = TTFT4SuspendedPromoteMockTransport()
+        let session = DesktopSession(
+            state: state, config: makeTestEnvConfig(), realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "App", bundleID: "com.example.app", pid: 401) },
+                postActionSleep: { _ in }
+            )
+        )
+        defer { session.interrupt(playCue: false) }
+        state.isVoiceActive = true
+        for (index, pair) in [("Type 1", "Type 10"), ("打开 Safari", "打开 Safari 算了")].enumerated() {
+            let uid = "unsafe_\(index)"
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: uid)
+            session.dispatchEventForTesting(.userTranscript(pair.0, isFinal: false), telemetryUtteranceID: uid)
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: uid)
+            let started = await waitUntil { await transport.startedSpeculativeIDs.count == index + 1 }
+            XCTAssertTrue(started)
+            session.dispatchEventForTesting(.userTranscript(pair.1, isFinal: true), telemetryUtteranceID: uid)
+            let discarded = await waitUntil {
+                let requests = await transport.formalSentTexts
+                let discardedIDs = await transport.discardedSpeculativeIDs
+                return requests.count == index + 1 && requests.last?.contains(pair.1) == true && discardedIDs.count == index + 1
+            }
+            XCTAssertTrue(discarded, pair.1)
+            session.interrupt(playCue: false)
+        }
+    }
+
+    @MainActor
+    func testDeferredSpeculationExpiresBeforeFinalOrDuringPromotionWithoutReplay() async throws {
+        for expireDuringPromotion in [false, true] {
+            let (state, cleanup) = try makeIsolatedState()
+            defer { cleanup() }
+            let url = makeTelemetryFile()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let clock = TTFT4FakeClock(start: 100)
+            let transport = TTFT4SuspendedPromoteMockTransport()
+            let cfg = makeTestEnvConfig()
+            let log = TelemetryLogger(config: cfg, enabledOverride: true, eventsFileURL: url)
+            let clicks = TTFT4LockedBox(0)
+            let frame = try makeSolidFrame(displayID: 401)
+            let session = DesktopSession(
+                state: state, config: cfg, realtime: transport, telemetry: log,
+                environment: DesktopEnvironment(
+                    captureFrame: { _ in frame },
+                    frontmostAppProvider: { AppIdentity(name: "App", bundleID: "com.example.app", pid: 401) },
+                    clickAction: { _, _, _, _ in clicks.value += 1 }, postActionSleep: { _ in }
+                )
+            )
+            defer { session.interrupt(playCue: false) }
+            session.nowProvider = { clock.now }
+            session.frontmostWindowIDProviderForTesting = { _ in 1 }
+            session.activeDisplayIDProviderForTesting = { 401 }
+            state.isVoiceActive = true
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "a")
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "a")
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "b")
+            session.dispatchEventForTesting(.userTranscript("older fragment", isFinal: true), telemetryUtteranceID: "a")
+            session.dispatchEventForTesting(.userTranscript("current action", isFinal: false), telemetryUtteranceID: "b")
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "b")
+            let started = await waitUntil { await transport.startedSpeculativeIDs.count == 1 }
+            XCTAssertTrue(started)
+            XCTAssertEqual(session.unactedVoiceBuffer.retainedUtteranceIDs, ["a"])
+            if !expireDuringPromotion { clock.advance(ms: 16_000) }
+            session.dispatchEventForTesting(.userTranscript("current action", isFinal: true), telemetryUtteranceID: "b")
+            if expireDuringPromotion {
+                await transport.waitUntilPromoteEntered()
+                clock.advance(ms: 16_000)
+                await transport.releasePromote()
+            }
+            let retried = await waitUntil { await transport.formalSentTexts.count == 1 }
+            XCTAssertTrue(retried)
+            let texts = await transport.formalSentTexts
+            XCTAssertTrue(texts.first?.contains("current action") == true)
+            XCTAssertFalse(texts.first?.contains("older fragment") == true)
+            XCTAssertEqual(clicks.value, 0)
+            let rolledBack = await transport.cancelledPromotedIDs.count
+            XCTAssertEqual(rolledBack, expireDuringPromotion ? 1 : 0)
+            log.flush()
+            let outcomes = try readTelemetryRecords(at: url).filter { $0["name"] as? String == "speculative.outcome" }
+            XCTAssertEqual(outcomes.count, 1)
+            XCTAssertEqual(outcomes.first?["reason"] as? String, "deferred_fragments_changed")
+        }
+    }
+
     // MARK: - 2. Speculative MISS (Text Mismatch -> Cancel Stream, Zero Side Effects, Fallback Submit)
 
     @MainActor
@@ -3112,7 +3224,7 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
         state.isVoiceActive = true
         state.phase = .listening
 
-        // 1) `deferred_voice_fragments` skip path (preempted u_defer_a buffered while u_defer_b stops).
+        // 1) A deferred prefix now participates in the speculative request, but stays unconsumed until adoption.
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_defer_a")
         session.dispatchEventForTesting(.userTranscript("先打开", isFinal: false, itemID: "item_defer_a"), telemetryUtteranceID: "u_defer_a")
         session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_defer_a")
@@ -3122,7 +3234,12 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
         // Late Final for u_defer_a buffers into unactedVoiceBuffer!
         session.dispatchEventForTesting(.userTranscript("先打开日历", isFinal: true, itemID: "item_defer_a"), telemetryUtteranceID: "u_defer_a")
         session.dispatchEventForTesting(.userTranscript("再新建日程", isFinal: false, itemID: "item_defer_b"), telemetryUtteranceID: "u_defer_b")
+        let beforeStop = session.unactedVoiceBuffer
         session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_defer_b")
+        let composed = await waitUntil { await recorder.requestCount() == 3 }
+        XCTAssertTrue(composed)
+        XCTAssertEqual(session.unactedVoiceBuffer, beforeStop)
+        XCTAssertEqual(beforeStop.retainedUtteranceIDs, ["u_defer_a"])
         // Clear deferred buffer & pending awaiting state cleanly before exercising subsequent skip paths.
         session.interrupt(playCue: false)
         session.dispatchEventForTesting(.userTranscript("再新建日程", isFinal: true, itemID: "item_defer_b"), telemetryUtteranceID: "u_defer_b")
@@ -3207,8 +3324,8 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
         let records = try readTelemetryRecords(at: telemetryURL)
         let skipped = records.filter { ($0["name"] as? String) == "speculative.skipped" }
 
+        XCTAssertFalse(skipped.contains { $0["utterance_id"] as? String == "u_defer_b" })
         let expectedPairs: [(String, String)] = [
-            ("deferred_voice_fragments", "u_defer_b"),
             ("display_transition", "u_disp"),
             ("geometry_changed", "u_geo"),
             ("duplicate_utterance", "u_mis_1"),

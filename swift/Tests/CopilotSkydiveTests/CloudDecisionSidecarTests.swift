@@ -529,6 +529,15 @@ final class CloudDecisionSidecarTests: XCTestCase {
         let qCancel = try XCTUnwrap(questions["is_cancel_or_correction"] as? [String: Any])
         XCTAssertEqual(qStart["type"] as? String, "noul")
         XCTAssertEqual(qCancel["type"] as? String, "noul")
+        let criteria = try XCTUnwrap(qStart["criteria"] as? [String: String])
+        for example in ["打开 Teams 然后", "去 Chrome 搜一下", "帮我开一局 2048", "打开微信找", "open an app"] {
+            XCTAssertTrue(criteria["true"]?.contains(example) == true, example)
+        }
+        for example in ["呃", "帮我", "打开", "然后", "incomplete"] {
+            XCTAssertTrue(criteria["false"]?.contains(example) == true, example)
+        }
+        let cancelCriteria = try XCTUnwrap(qCancel["criteria"] as? [String: String])
+        XCTAssertTrue(cancelCriteria["true"]?.contains("别发") == true)
 
         // Verify privacy-safe telemetry NEVER contains raw transcript text.
         let telemetryJSON = try String(
@@ -825,6 +834,217 @@ final class CloudDecisionSidecarTests: XCTestCase {
     }
 
     // MARK: - 7. General Non-App Compound Utterance & Pure-Cloud (`SKYDIVE_JEV_PREP_ENABLED=false`) Early Dispatch
+
+    @MainActor
+    func testComposedSpeculationConsumesOnceAndContinuesOnlyOnAdditiveFinal() async throws {
+        for additive in [false, true] {
+            let clock = DecisionFakeClock(start: 100)
+            let recorder = DecisionResponsesRecorder()
+            let url = makeTelemetryFile()
+            let (session, state, cleanup) = try makeSessionFixture(
+                envExtra: ["SKYDIVE_JEV_MODE": "off", "SKYDIVE_CLOUD_DECISION_MODE": "off",
+                           "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1"],
+                clock: clock, telemetryURL: url, responsesRecorder: recorder
+            )
+            defer {
+                session.interrupt(playCue: false)
+                cleanup()
+                try? FileManager.default.removeItem(at: url)
+            }
+            await session.wireRealtimeEventsForTesting()
+            state.isVoiceActive = true
+            state.phase = .listening
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "first")
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "first")
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "last")
+            session.dispatchEventForTesting(.userTranscript("打开日历", isFinal: true), telemetryUtteranceID: "first")
+            let partial = "切到明天"
+            let final = additive ? "切到明天，然后查看下午的安排" : partial
+            session.dispatchEventForTesting(.userTranscript(partial, isFinal: false), telemetryUtteranceID: "last")
+            let original = session.unactedVoiceBuffer
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "last")
+            let started = await waitUntil { await recorder.requestCount() == 1 }
+            XCTAssertTrue(started)
+            XCTAssertEqual(original.retainedUtteranceIDs, ["first"])
+            XCTAssertEqual(session.unactedVoiceBuffer, original)
+            let prefix = try await recorder.userMessageText(at: 0)
+            XCTAssertTrue(prefix.contains("[Earlier unexecuted voice]: 打开日历\n[Latest voice]: \(partial)"))
+            let raw = await recorder.handle(at: 0)
+            let first = try XCTUnwrap(raw)
+            session.dispatchEventForTesting(.userTranscript(final, isFinal: true), telemetryUtteranceID: "last")
+            let adopted = await waitUntil { session.unactedVoiceBuffer.isEmpty && !session.hasPendingSpeculativeTurnForTesting }
+            XCTAssertTrue(adopted)
+            let countBeforeDone = await recorder.requestCount()
+            XCTAssertEqual(countBeforeDone, 1)
+            await first.yieldSSE(sseCompletedPayload(responseID: "resp_prefix", deltas: ["stop\n"]))
+            await first.finish()
+            if additive {
+                let continued = await waitUntil { await recorder.requestCount() == 2 }
+                XCTAssertTrue(continued)
+                let body = try await recorder.decodedBody(at: 1)
+                let text = try await recorder.userMessageText(at: 1)
+                XCTAssertEqual(body["previous_response_id"] as? String, "resp_prefix")
+                XCTAssertTrue(text.contains(DesktopSession.earlyTurnCompletedContinuationHeader(earlierPartial: partial)))
+                XCTAssertTrue(text.contains("[Earlier unexecuted voice]: 打开日历\n[Latest voice]: \(final)"))
+                XCTAssertEqual(text.components(separatedBy: "打开日历").count, 2)
+                let rawSecond = await recorder.handle(at: 1)
+                let second = try XCTUnwrap(rawSecond)
+                await second.yieldSSE(sseCompletedPayload(responseID: "resp_tail", deltas: ["stop\n"]))
+                await second.finish()
+            }
+            let done = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+            XCTAssertTrue(done)
+            let total = await recorder.requestCount()
+            XCTAssertEqual(total, additive ? 2 : 1)
+            session.telemetry.flush()
+            let records = try readTelemetryRecords(at: url)
+            let starts = records.filter { $0["name"] as? String == "turn.start" }
+            XCTAssertEqual(starts.count, 1)
+            XCTAssertEqual(starts.first?["utterance_ids"] as? [String], ["first", "last"])
+            XCTAssertEqual(records.filter { $0["name"] as? String == "turn.end" }.count, 1)
+            let hits = records.filter { $0["name"] as? String == "speculative.outcome" }
+            XCTAssertEqual(hits.count, 1)
+            XCTAssertEqual(hits.first?["hit"] as? Bool, true)
+            XCTAssertEqual(hits.first?["promotion_kind"] as? String, additive ? "tail_append" : "exact")
+        }
+    }
+
+    @MainActor
+    func testInterruptedPromotedAppendNeverResurfacesInNextTurn() async throws {
+        let recorder = DecisionResponsesRecorder()
+        let url = makeTelemetryFile()
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: ["SKYDIVE_JEV_MODE": "off", "SKYDIVE_CLOUD_DECISION_MODE": "off",
+                       "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1"],
+            clock: DecisionFakeClock(start: 100), telemetryURL: url, responsesRecorder: recorder
+        )
+        defer {
+            session.interrupt(playCue: false)
+            cleanup()
+            try? FileManager.default.removeItem(at: url)
+        }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "cancel")
+        session.dispatchEventForTesting(.userTranscript("Open Notes", isFinal: false), telemetryUtteranceID: "cancel")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "cancel")
+        let started = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(started)
+        session.dispatchEventForTesting(.userTranscript("Open Notes then start a draft", isFinal: true), telemetryUtteranceID: "cancel")
+        let promoted = await waitUntil {
+            session.telemetry.flush()
+            return (try? self.readTelemetryRecords(at: url))?.contains { $0["promotion_kind"] as? String == "tail_append" } == true
+        }
+        XCTAssertTrue(promoted)
+        session.interrupt(playCue: false)
+        session.submitTextPrompt("Fresh question")
+        let nextSent = await waitUntil { await recorder.requestCount() == 2 }
+        XCTAssertTrue(nextSent)
+        let text = try await recorder.userMessageText(at: 1)
+        XCTAssertTrue(text.contains("Fresh question"))
+        XCTAssertFalse(text.contains("start a draft"))
+        let raw = await recorder.handle(at: 1)
+        let next = try XCTUnwrap(raw)
+        await next.yieldSSE(sseCompletedPayload(responseID: "resp_new", deltas: ["stop\n"]))
+        await next.finish()
+        let finished = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+        XCTAssertTrue(finished)
+        let total = await recorder.requestCount()
+        XCTAssertEqual(total, 2, "Stopping the new turn must not flush an old additive continuation")
+    }
+
+    @MainActor
+    func testInFlightDecisionAfterStopWinsOnlyWithoutSpeculation() async throws {
+        for speculate in [false, true] {
+            MockDecisionHTTPProtocol.reset { _ in
+                .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON, delayMs: 120)
+            }
+            let clock = DecisionFakeClock(start: 100)
+            let recorder = DecisionResponsesRecorder()
+            let url = makeTelemetryFile()
+            let (session, state, cleanup) = try makeSessionFixture(
+                envExtra: ["SKYDIVE_JEV_MODE": "off", "SKYDIVE_SPECULATIVE_PARTIAL_ASR": speculate ? "1" : "0"],
+                clock: clock, telemetryURL: url, responsesRecorder: recorder
+            )
+            defer {
+                session.interrupt(playCue: false)
+                cleanup()
+                try? FileManager.default.removeItem(at: url)
+            }
+            await session.wireRealtimeEventsForTesting()
+            state.isVoiceActive = true
+            state.phase = .listening
+            let partial = "查一下明天东京的天气"
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "late")
+            clock.advance(ms: 1300)
+            session.dispatchEventForTesting(.userTranscript(partial, isFinal: false), telemetryUtteranceID: "late")
+            let posted = await waitUntil { !MockDecisionHTTPProtocol.postRequests.isEmpty }
+            XCTAssertTrue(posted)
+            XCTAssertFalse(session.hasActiveEarlyPlannerTurnForTesting)
+            session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "late")
+            XCTAssertEqual(session.hasPendingSpeculativeTurnForTesting, speculate)
+            let verdictReturned = await waitUntil {
+                session.telemetry.flush()
+                return (try? self.readTelemetryRecords(at: url))?.contains {
+                    $0["name"] as? String == "voice.cloud_decision_tick" && $0["outcome"] as? String == "dispatch_early"
+                } == true
+            }
+            XCTAssertTrue(verdictReturned, "Exercise the late dispatch verdict, not an abstention")
+            let launched = await waitUntil { await recorder.requestCount() == 1 }
+            XCTAssertTrue(launched)
+            XCTAssertEqual(session.hasPendingSpeculativeTurnForTesting, speculate)
+            XCTAssertEqual(session.hasActiveEarlyPlannerTurnForTesting, !speculate)
+            let request = try await recorder.userMessageText(at: 0)
+            XCTAssertEqual(request.contains(DesktopSession.livePartialTier2Header), !speculate)
+            session.dispatchEventForTesting(.userTranscript(partial, isFinal: true), telemetryUtteranceID: "late")
+            let first = await recorder.handle(at: 0)
+            let handle = try XCTUnwrap(first)
+            await handle.yieldSSE(sseCompletedPayload(responseID: "resp_late", deltas: ["stop\n"]))
+            await handle.finish()
+            let done = await waitUntil { state.phase == .listening && !session.hasPendingSpeculativeTurnForTesting }
+            XCTAssertTrue(done)
+            let count = await recorder.requestCount()
+            XCTAssertEqual(count, 1)
+        }
+    }
+
+    @MainActor
+    func testStoppedRevisionInvalidatesLateDecisionWithoutAnotherCloudCall() async throws {
+        MockDecisionHTTPProtocol.reset { _ in
+            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON, delayMs: 120)
+        }
+        let clock = DecisionFakeClock(start: 100)
+        let recorder = DecisionResponsesRecorder()
+        let url = makeTelemetryFile()
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: ["SKYDIVE_JEV_MODE": "off"], clock: clock, telemetryURL: url, responsesRecorder: recorder
+        )
+        defer {
+            session.interrupt(playCue: false)
+            cleanup()
+            try? FileManager.default.removeItem(at: url)
+        }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "revised")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("Search Alice", isFinal: false), telemetryUtteranceID: "revised")
+        let posted = await waitUntil { !MockDecisionHTTPProtocol.postRequests.isEmpty }
+        XCTAssertTrue(posted)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "revised")
+        session.dispatchEventForTesting(.userTranscript("Search Bob", isFinal: false), telemetryUtteranceID: "revised")
+        let rejected = await waitUntil {
+            session.telemetry.flush()
+            return (try? self.readTelemetryRecords(at: url))?.contains {
+                $0["name"] as? String == "voice.early_turn_stale_verdict_discarded"
+            } == true
+        }
+        XCTAssertTrue(rejected)
+        XCTAssertFalse(session.hasActiveEarlyPlannerTurnForTesting)
+        let requests = await recorder.requestCount()
+        XCTAssertEqual(requests, 0)
+        XCTAssertEqual(MockDecisionHTTPProtocol.postRequests.count, 1)
+    }
 
     @MainActor
     func testPureCloudModeDispatchesEarlyTurnWithTier2LivePartialHeaderAndZeroTier1Mutation() async throws {

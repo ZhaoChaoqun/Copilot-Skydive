@@ -741,10 +741,10 @@ final class JevClauseDispatcherTests: XCTestCase {
 
         var expectedReqs = 0
 
-        // Utterance 1 & 2: Two consecutive pure tail_append mismatches MUST NOT increment streak or arm 35s cooldown!
+        // Token extensions are still tail_append misses (not safe promotions), not cooldown strikes.
         let tailAppendCases: [(uid: String, partial: String, finalText: String)] = [
-            ("u_tail_1", "打开 Teams", "打开 Teams 然后给 Yulin 发消息"),
-            ("u_tail_2", "Open Teams", "Open Teams and message Yulin"),
+            ("u_tail_1", "Search Ann", "Search Anna"),
+            ("u_tail_2", "Type 1", "Type 10"),
         ]
         for tc in tailAppendCases {
             session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: tc.uid)
