@@ -354,6 +354,46 @@ public enum DesktopInput {
         }
     }
 
+    /// Outcome of attempting `AXPress` on a verified macOS `AXApplicationDockItem`.
+    public enum DockAXPressOutcome: Equatable, Sendable {
+        /// `AXPress` returned `.success` — Dock item was activated without posting raw mouse events.
+        case pressed
+        /// Target was not eligible or `AXPress` definitively did not execute (non-timeout AX error);
+        /// safe to fall back to the standard `.privateState` `CGEvent` warp + click path.
+        case notEligibleOrNoPress
+        /// `AXPress` timed out (`.cannotComplete`) after IPC dispatch — Dock may have already
+        /// begun activating the app, so caller must NOT double-fire a raw `CGEvent` click.
+        case pressTimedOut
+    }
+
+    /// Injectable Accessibility fast-path for plain unmodified single left-clicks on verified
+    /// macOS Dock application icons (`AXDockItem` / `AXApplicationDockItem`), pressing directly
+    /// via `AXPress` before `CGWarpMouseCursorPosition` so Dock magnification cannot shift target
+    /// hitboxes and residual modifier flags cannot trigger context menus.
+    public struct DockAXBackend: Sendable {
+        /// Probes `screenPoint` (with a bounded 50ms timeout in `.live`) and returns a press
+        /// closure (150ms press timeout in `.live`) when the hit element or its immediate parent
+        /// is a verified `com.apple.dock` `AXApplicationDockItem` whose frame contains `screenPoint`;
+        /// returns `nil` otherwise.
+        public var resolveApplicationDockItemPress: @Sendable (CGPoint) -> (@Sendable () -> DockAXPressOutcome)?
+
+        public init(
+            resolveApplicationDockItemPress: @escaping @Sendable (CGPoint) -> (@Sendable () -> DockAXPressOutcome)?
+        ) {
+            self.resolveApplicationDockItemPress = resolveApplicationDockItemPress
+        }
+
+        public static let live = DockAXBackend(
+            resolveApplicationDockItemPress: { screenPoint in
+                VirtualInput.resolveLiveApplicationDockItemPress(at: screenPoint)
+            }
+        )
+
+        public static let noop = DockAXBackend(
+            resolveApplicationDockItemPress: { _ in nil }
+        )
+    }
+
     /// Keystroke timing profile for `press` commands.
     public struct PressPacing: Equatable, Sendable {
         public let keyDownHoldUs: UInt32
@@ -573,6 +613,13 @@ public final class CommandExecutor: @unchecked Sendable {
         /// Optional clipboard backend override for atomic clipboard-paste text delivery (Issue #157).
         /// When `nil`, uses `.live` (`NSPasteboard.general`) when `postEvents == true` and `.noop` otherwise.
         public var clipboardBackend: DesktopInput.ClipboardBackend?
+        /// Optional Accessibility Dock-press backend for plain unmodified single left-clicks on
+        /// `AXApplicationDockItem` icons (Issue #176). When `nil`, live execution (`postEvents == true`)
+        /// uses `.live` and headless execution (`postEvents == false`) skips Dock AX probing.
+        public var dockAXBackend: DesktopInput.DockAXBackend?
+        /// Internal test seam observing mouse-button event posting in `executeClick` so headless
+        /// unit tests can verify Dock `AXPress` bypasses raw mouse CGEvents and fallback posts them.
+        internal var onClickMouseButtonPosted: (@Sendable (SkydiveAppEvent.MouseButton, Bool, CGPoint, Int, CGEventFlags) -> Void)?
         /// Internal test seam for injecting hardware key-posting failures (e.g. `Cmd+V` keyUp failure)
         /// while preserving the real `VirtualInput.postKey` default in production and ordinary tests.
         internal var postTextKeyOverride: (@Sendable (CGKeyCode, Bool, CGEventFlags, Bool) throws -> Void)?
@@ -892,6 +939,17 @@ public final class CommandExecutor: @unchecked Sendable {
             let cur = settings.postEvents ? VirtualInput.currentCursor() : _state.cursorPosition
             return (settings.clickPacing, _state.activeModifierFlags, settings.postEvents, cur, _currentPictureMonotonicTime)
         }
+        let dockAXBackend = delegates.dockAXBackend
+        let onClickMouseButtonPosted = delegates.onClickMouseButtonPosted
+        let canUseDockAXPress = button == .left
+            && requestedCount == 1
+            && resolvedClickState == 1
+            && flags.isEmpty
+            && !dismissed
+            && (postEvents || dockAXBackend != nil)
+        let activeDockAXBackend: DesktopInput.DockAXBackend? = canUseDockAXPress
+            ? (dockAXBackend ?? .live)
+            : nil
 
         await delegates.onWillStartPointerActivity?(preTakeoverPoint)
         if Task.isCancelled {
@@ -906,7 +964,7 @@ public final class CommandExecutor: @unchecked Sendable {
             throw DesktopControlError.userInputConflict(conflict.reason)
         }
 
-        let clickResult = await VirtualInput.performOffMain { [self] () -> Result<Void, DesktopControlError> in
+        let clickResult = await VirtualInput.performOffMain { [self] () -> Result<DesktopInput.DockAXPressOutcome, DesktopControlError> in
             let requiresBarrier = VoiceCommitRisk.requiresBarrier(mouseButton: button)
             var postedAnyClick = false
             do {
@@ -917,6 +975,40 @@ public final class CommandExecutor: @unchecked Sendable {
                 ) {
                     throw DesktopControlError.userInputConflict(conflict.reason)
                 }
+
+                // Plain unmodified single left-click on a verified Dock app icon presses directly
+                // via Accessibility BEFORE warping the cursor so Dock magnification cannot shift
+                // adjacent icons' hitboxes and no right-click context menu can open.
+                if let activeDockAXBackend,
+                   let performDockPress = activeDockAXBackend.resolveApplicationDockItemPress(screenPoint) {
+                    if let conflict = self.physicalMonitor.activeConflict(
+                        forCommandScope: .mouseButton,
+                        pictureTime: pictureTime
+                    ) {
+                        throw DesktopControlError.userInputConflict(conflict.reason)
+                    }
+                    // Check permit immediately before sync AX IPC WITHOUT holding ExecutionPermit's
+                    // lock across Mach IPC so voice.brake / permit revocation stays 0ms non-blocking.
+                    try ExecutionPermit.checkDispatch(commit: requiresBarrier)
+                    switch performDockPress() {
+                    case .pressed:
+                        self.lock.withLock { self._state.cursorPosition = screenPoint }
+                        self.delegates.onCursorMoved?(screenPoint)
+                        self.delegates.onCursorClicked?(screenPoint)
+                        if postEvents && pacing.postClickSettleUs > 0 { usleep(pacing.postClickSettleUs) }
+                        return .success(.pressed)
+                    case .pressTimedOut:
+                        // Dock may already be handling the timed-out AXPress IPC — do NOT fall
+                        // back to a duplicate raw CGEvent click.
+                        self.lock.withLock { self._state.cursorPosition = screenPoint }
+                        self.delegates.onCursorMoved?(screenPoint)
+                        self.delegates.onCursorClicked?(screenPoint)
+                        return .success(.pressTimedOut)
+                    case .notEligibleOrNoPress:
+                        break
+                    }
+                }
+
                 if postEvents {
                     try VirtualInput.warpAndMoveCursor(
                         to: screenPoint,
@@ -939,9 +1031,11 @@ public final class CommandExecutor: @unchecked Sendable {
                         throw DesktopControlError.userInputConflict(conflict.reason)
                     }
                     try VirtualInput.postMouseButton(button, down: true, at: screenPoint, clickState: resolvedClickState, flags: flags, postEvents: postEvents)
+                    onClickMouseButtonPosted?(button, true, screenPoint, resolvedClickState, flags)
                     postedAnyClick = true
                     if postEvents && pacing.mouseDownHoldUs > 0 { usleep(pacing.mouseDownHoldUs) }
                     try VirtualInput.postMouseButton(button, down: false, at: screenPoint, clickState: resolvedClickState, flags: flags, postEvents: postEvents)
+                    onClickMouseButtonPosted?(button, false, screenPoint, resolvedClickState, flags)
                     if postEvents && pacing.postClickSettleUs > 0 { usleep(pacing.postClickSettleUs) }
                 } else {
                     for c in 1...requestedCount {
@@ -958,6 +1052,7 @@ public final class CommandExecutor: @unchecked Sendable {
                         }
                         do {
                             try VirtualInput.postMouseButton(button, down: true, at: screenPoint, clickState: c, flags: flags, postEvents: postEvents)
+                            onClickMouseButtonPosted?(button, true, screenPoint, c, flags)
                         } catch let err as DesktopControlError {
                             if postedAnyClick {
                                 throw DesktopControlError.partiallyDispatchedOutcomeUnknown(
@@ -969,6 +1064,7 @@ public final class CommandExecutor: @unchecked Sendable {
                         postedAnyClick = true
                         if postEvents && pacing.mouseDownHoldUs > 0 { usleep(pacing.mouseDownHoldUs) }
                         try VirtualInput.postMouseButton(button, down: false, at: screenPoint, clickState: c, flags: flags, postEvents: postEvents)
+                        onClickMouseButtonPosted?(button, false, screenPoint, c, flags)
                         if postEvents {
                             if c < requestedCount && pacing.interClickDelayUs > 0 {
                                 usleep(pacing.interClickDelayUs)
@@ -978,22 +1074,38 @@ public final class CommandExecutor: @unchecked Sendable {
                         }
                     }
                 }
-                return .success(())
+                return .success(.notEligibleOrNoPress)
             } catch let err as DesktopControlError {
                 return .failure(err)
             } catch {
                 return .failure(.executionFailed(error.localizedDescription))
             }
         }
-        try clickResult.get()
+        let dockAXOutcome = try clickResult.get()
 
-        let baseSummary = dismissed
-            ? "Dismissed annotation."
-            : String(format: "Clicked %@ (x%d) at (%.0f, %.0f).", button.rawValue, resolvedClickState, screenPoint.x, screenPoint.y)
+        let baseSummary: String
+        let telemetryNote: String?
+        if dismissed {
+            baseSummary = "Dismissed annotation."
+            telemetryNote = nil
+        } else {
+            switch dockAXOutcome {
+            case .pressed:
+                baseSummary = String(format: "Activated Dock item via AXPress at (%.0f, %.0f).", screenPoint.x, screenPoint.y)
+                telemetryNote = "dock_ax_press"
+            case .pressTimedOut:
+                baseSummary = String(format: "Dock AXPress timed out at (%.0f, %.0f); outcome uncertain (skipped duplicate click).", screenPoint.x, screenPoint.y)
+                telemetryNote = "dock_ax_press_timed_out"
+            case .notEligibleOrNoPress:
+                baseSummary = String(format: "Clicked %@ (x%d) at (%.0f, %.0f).", button.rawValue, resolvedClickState, screenPoint.x, screenPoint.y)
+                telemetryNote = nil
+            }
+        }
         return DesktopInput.CompletedCommand(
             command: command,
             summary: baseSummary,
             dismissedAnnotation: dismissed,
+            telemetryNote: telemetryNote,
             screenPoint: screenPoint
         )
     }
@@ -1004,7 +1116,9 @@ public final class CommandExecutor: @unchecked Sendable {
             throw DesktopControlError.safetyBlocked(blocked)
         }
         let dx = command.scrollDX ?? 0
-        let (postEvents, pictureTime) = lock.withLock { (settings.postEvents, _currentPictureMonotonicTime) }
+        let (heldFlags, postEvents, pictureTime) = lock.withLock {
+            (_state.activeModifierFlags, settings.postEvents, _currentPictureMonotonicTime)
+        }
         let res = await VirtualInput.performOffMain { [self] () -> Result<Void, DesktopControlError> in
             do {
                 if let conflict = self.physicalMonitor.activeConflict(
@@ -1014,7 +1128,7 @@ public final class CommandExecutor: @unchecked Sendable {
                     throw DesktopControlError.userInputConflict(conflict.reason)
                 }
                 if postEvents {
-                    guard let ev = VirtualInput.makeScrollEvent(dy: dy, dx: dx) else {
+                    guard let ev = VirtualInput.makeScrollEvent(dy: dy, dx: dx, flags: heldFlags) else {
                         throw DesktopControlError.cannotCreateMouseEvent
                     }
                     try ExecutionPermit.post(commit: false) {

@@ -866,4 +866,67 @@ final class ArchitectureContractTests: XCTestCase {
         XCTAssertEqual(appStateBroadcasts, 0, "High-frequency audio meter updates must never invalidate top-level AppState")
         XCTAssertEqual(meterBroadcasts, 1, "Leaf AudioMeterModel should publish once for active RMS update")
     }
+
+    func testContract5VirtualInputEnforcesPrivateEventSourceAndUnconditionalFlags() throws {
+        let sourcesRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // CopilotSkydiveTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // swift
+            .appendingPathComponent("Sources/CopilotSkydive", isDirectory: true)
+
+        let virtualInputURL = sourcesRoot.appendingPathComponent("Skydive/VirtualInput.swift")
+        let virtualInputSource = try String(contentsOf: virtualInputURL, encoding: .utf8)
+
+        XCTAssertTrue(
+            virtualInputSource.contains("makePrivateEventSource()")
+                && virtualInputSource.contains("CGEventSource(stateID: .privateState)"),
+            "VirtualInput.swift must route all synthetic CGEvents through a .privateState event source helper"
+        )
+
+        let forbiddenVirtualInputPatterns = [
+            "mouseEventSource: nil",
+            "scrollWheelEvent2Source: nil",
+            "keyboardEventSource: nil",
+            "if !flags.isEmpty",
+            "mouseEventSource: makePrivateEventSource()",
+            "scrollWheelEvent2Source: makePrivateEventSource()",
+            "keyboardEventSource: makePrivateEventSource()",
+        ]
+        for forbidden in forbiddenVirtualInputPatterns {
+            XCTAssertFalse(
+                virtualInputSource.contains(forbidden),
+                "VirtualInput.swift must never contain '\(forbidden)' (Issue #176: synthetic events must unwrap a non-nil .privateState source and unconditionally assign ev.flags)"
+            )
+        }
+
+        // Fail-closed runtime invariant: all 6 synthetic CGEvent factories MUST return nil if
+        // private event-source creation fails, never silently falling back to source: nil.
+        let pt = CGPoint(x: 100, y: 100)
+        XCTAssertNil(VirtualInput.makeMoveEvent(to: pt, eventSourceProvider: { nil }))
+        XCTAssertNil(VirtualInput.makeDragEvent(to: pt, button: .left, eventSourceProvider: { nil }))
+        XCTAssertNil(VirtualInput.makeMouseButtonEvent(.left, down: true, at: pt, eventSourceProvider: { nil }))
+        XCTAssertNil(VirtualInput.makeScrollEvent(dy: -120, dx: 0, eventSourceProvider: { nil }))
+        XCTAssertNil(VirtualInput.makeKeyEvent(keyCode: 0, down: true, eventSourceProvider: { nil }))
+        XCTAssertNil(VirtualInput.makeUnicodeChunkEvents(Array("a".utf16), eventSourceProvider: { nil }))
+
+        // Whitespace-tolerant scan across every production Swift file so no synthetic CGEvent
+        // can reintroduce a nil event source anywhere under Sources/CopilotSkydive.
+        let nilEventSourceRegex = try NSRegularExpression(
+            pattern: #"(?:mouseEventSource|scrollWheelEvent2Source|keyboardEventSource)\s*:\s*nil\b"#
+        )
+        let enumerator = try XCTUnwrap(
+            FileManager.default.enumerator(at: sourcesRoot, includingPropertiesForKeys: nil)
+        )
+        var scannedSwiftFiles = 0
+        for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
+            scannedSwiftFiles += 1
+            let content = try String(contentsOf: fileURL, encoding: .utf8)
+            let range = NSRange(content.startIndex..<content.endIndex, in: content)
+            XCTAssertNil(
+                nilEventSourceRegex.firstMatch(in: content, options: [], range: range),
+                "\(fileURL.lastPathComponent) must never construct synthetic CGEvents with a nil EventSource"
+            )
+        }
+        XCTAssertGreaterThan(scannedSwiftFiles, 0)
+    }
 }
