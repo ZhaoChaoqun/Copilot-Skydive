@@ -2181,6 +2181,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             private var eventHandler: (@Sendable (AzureTranscriptionEvent, String?) -> Void)?
             private(set) var isConnected = false
             private(set) var connectCount = 0
+            private(set) var disconnectCount = 0
             private(set) var receivedAudio: [Data] = []
             private var holdHandlerSetup = true
             private var setupEnteredWaiters: [CheckedContinuation<Void, Never>] = []
@@ -2223,6 +2224,7 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             }
 
             func disconnect() async {
+                disconnectCount += 1
                 isConnected = false
             }
 
@@ -2331,5 +2333,44 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         XCTAssertTrue(stillConnectedAfterRace, "Older stopVoiceTranscription() must NOT disconnect a newer restarted voice connection")
         XCTAssertTrue(voiceFlagAfterRace)
         await transportC.disconnect()
+
+        // Part D (Codex Round-2 Delta): Foreground connectVoiceIfNeeded() suspended in `ensureChildHandlersWired()`
+        // when `stopVoiceTranscription()` runs MUST NOT resurrect the stopped connection upon resuming, and
+        // `stopVoiceTranscription()` must still disconnect cleanly (not blocked by stale foreground count).
+        let mockD = HandlerGateMockSTT()
+        let responsesD = ResponsesClient(
+            config: cfg,
+            model: cfg.responsesModel,
+            instructions: "STATIC",
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "test-key"] }
+        )
+        let transportD = ResponsesVoiceDirectTransport(
+            config: cfg,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            transcriptionClient: mockD,
+            responsesClient: responsesD
+        )
+
+        let staleForegroundConnect = Task {
+            try await transportD.connectVoiceIfNeeded()
+        }
+        await mockD.waitForHandlerSetupEntry()
+
+        // Stop voice while foreground connectVoiceIfNeeded() is suspended in ensureChildHandlersWired().
+        await transportD.stopVoiceTranscription()
+
+        // Release handler setup gate -> stale foreground connect MUST observe epoch mismatch and exit cleanly.
+        await mockD.releaseHandlerSetup()
+        try await staleForegroundConnect.value
+
+        let connectsD = await mockD.connectCount
+        let disconnectsD = await mockD.disconnectCount
+        let connectedD = await mockD.connected()
+        let voiceFlagD = await transportD.isVoiceTranscriptionConnected()
+        XCTAssertEqual(connectsD, 0, "Stale foreground connectVoiceIfNeeded() suspended before stop must NOT call client.connect()")
+        XCTAssertEqual(disconnectsD, 1, "stopVoiceTranscription() must still invoke disconnect() even if a pre-stop foreground connect was suspended")
+        XCTAssertFalse(connectedD, "Voice socket must remain disconnected after concurrent stop")
+        XCTAssertFalse(voiceFlagD, "isVoiceTranscriptionConnected must remain false after concurrent stop")
     }
 }

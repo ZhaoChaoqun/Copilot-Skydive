@@ -679,7 +679,6 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         guard voiceTranscriptionStopped,
               transcriptionConnectTask == nil,
               !isTranscriptionConnected,
-              pendingForegroundVoiceConnectCount == 0,
               pendingVoiceChunks.isEmpty else {
             return false
         }
@@ -693,12 +692,18 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         isBackgroundPrewarm: Bool,
         expectedPrewarmEpoch: UInt64?
     ) async throws {
-        let initialEpoch = expectedPrewarmEpoch ?? voiceConnectEpoch
+        let connectEpoch: UInt64
         if !isBackgroundPrewarm {
+            if voiceTranscriptionStopped || voiceExplicitlyStopped {
+                voiceConnectEpoch &+= 1
+                voiceTranscriptionStopped = false
+                voiceExplicitlyStopped = false
+            }
+            connectEpoch = voiceConnectEpoch
             pendingForegroundVoiceConnectCount += 1
             isVoicePrewarmOnly = false
-            voiceTranscriptionStopped = false
-            voiceExplicitlyStopped = false
+        } else {
+            connectEpoch = expectedPrewarmEpoch ?? voiceConnectEpoch
         }
         defer {
             if !isBackgroundPrewarm {
@@ -707,16 +712,14 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         }
 
         await ensureChildHandlersWired()
+        guard !Task.isCancelled,
+              voiceConnectEpoch == connectEpoch,
+              !voiceTranscriptionStopped,
+              !voiceExplicitlyStopped else {
+            return
+        }
         if !isBackgroundPrewarm {
             isVoicePrewarmOnly = false
-        }
-        if isBackgroundPrewarm {
-            guard !Task.isCancelled,
-                  voiceConnectEpoch == initialEpoch,
-                  !voiceTranscriptionStopped,
-                  !voiceExplicitlyStopped else {
-                return
-            }
         }
         if isTranscriptionConnected {
             _ = await transcriptionClient.wakeIfDormant()
@@ -731,10 +734,8 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             }
             return
         }
-        let epoch = voiceConnectEpoch
+        let epoch = connectEpoch
         if !isBackgroundPrewarm {
-            voiceTranscriptionStopped = false
-            voiceExplicitlyStopped = false
             isVoicePrewarmOnly = false
         } else if pendingForegroundVoiceConnectCount == 0 && pendingVoiceChunks.isEmpty {
             isVoicePrewarmOnly = true
@@ -808,7 +809,6 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         await responsesClient.discardAllUnpromotedSpeculativeResponses()
         guard voiceConnectEpoch == stopEpoch,
               voiceTranscriptionStopped,
-              pendingForegroundVoiceConnectCount == 0,
               transcriptionConnectTask == nil,
               !isTranscriptionConnected else {
             return
@@ -875,6 +875,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     public func commitAudioBuffer() async throws {
         isVoicePrewarmOnly = false
         try await connectVoiceIfNeeded()
+        guard isTranscriptionConnected else { return }
         await drainPendingVoiceChunks()
         try await transcriptionClient.commitAudioBuffer()
     }
