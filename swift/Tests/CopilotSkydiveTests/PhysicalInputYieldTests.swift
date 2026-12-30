@@ -1203,7 +1203,8 @@ final class PhysicalInputYieldTests: XCTestCase {
         let steeringSent = await waitUntil { await transport.userTexts.count == 2 }
         XCTAssertTrue(steeringSent)
         let steeringPrompt = await transport.userTexts[1].text
-        XCTAssertTrue(steeringPrompt.contains("[Voice steering]"))
+        XCTAssertTrue(steeringPrompt.contains("Update: voice_steering"))
+        XCTAssertFalse(steeringPrompt.contains("Ignore any unexecuted"))
         XCTAssertFalse(
             steeringPrompt.contains("[User input interruption] NACK"),
             "Voice steering MUST NOT emit a fresh-picture NACK when pictureTime <= pictureRequiredAfter: \(steeringPrompt)"

@@ -228,14 +228,122 @@ public final class TelemetryLogger: @unchecked Sendable {
         backend: String,
         model: String,
         voiceHotkey: String,
-        replyActionOrder: ReplyActionOrder = .actionBeforeReply
+        replyActionOrder: ReplyActionOrder = .actionBeforeReply,
+        endpointHost: String? = nil,
+        endpointSource: String? = nil
     ) {
-        logEvent("session.start", fields: [
+        var fields: [String: Any] = [
             "backend": backend,
             "model": model,
             "voice_hotkey": voiceHotkey,
             "reply_action_order": replyActionOrder.rawValue
-        ])
+        ]
+        if let endpointHost, !endpointHost.isEmpty {
+            fields["endpoint_host"] = endpointHost
+        }
+        if let endpointSource, !endpointSource.isEmpty {
+            fields["endpoint_source"] = endpointSource
+        }
+        logEvent("session.start", fields: fields)
+    }
+
+    private func sanitizeDiagnosticString(_ raw: String, maxLength: Int = 300) -> String {
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(min(raw.unicodeScalars.count, maxLength))
+        for scalar in raw.unicodeScalars {
+            if out.count >= maxLength { break }
+            if scalar.value < 0x20 || scalar.value == 0x7F {
+                out.append(" ")
+            } else {
+                out.append(scalar)
+            }
+        }
+        return String(out).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public func logResponseTerminal(
+        _ metadata: ResponseTerminalMetadata,
+        round: Int? = nil,
+        callID: String? = nil,
+        turnOverride: Int? = nil,
+        executedCommands: Int? = nil,
+        superseded: Bool = false
+    ) {
+        let activeCtx = currentLLMRoundContext
+        let resolvedRound = round ?? activeCtx?.round
+        let resolvedCallID = callID ?? activeCtx?.callID
+        var fields: [String: Any] = [
+            "outcome": metadata.outcome.telemetryStatus,
+            "has_refusal_content": metadata.hasRefusalContent,
+            "usage_present": metadata.usagePresent,
+            "input_tokens_present": metadata.inputTokensPresent,
+            "output_tokens_present": metadata.outputTokensPresent,
+            "first_delta_chars": metadata.firstDeltaChars,
+            "delta_count": metadata.deltaCount,
+            "total_text_chars": metadata.totalTextChars,
+            "refusal_chars": metadata.refusalChars,
+            "used_previous_response_id": metadata.usedPreviousResponseID,
+            "transmitted_image_count": metadata.transmittedImageCount,
+            "retained_image_count": metadata.retainedImageCount,
+        ]
+        if let reason = metadata.outcome.reasonDetail {
+            let clean = sanitizeDiagnosticString(reason)
+            if !clean.isEmpty { fields["outcome_reason"] = clean }
+        }
+        if let rid = metadata.responseID {
+            let clean = sanitizeDiagnosticString(rid)
+            if !clean.isEmpty { fields["response_id"] = clean }
+        }
+        if let status = metadata.responseStatus {
+            let clean = sanitizeDiagnosticString(status)
+            if !clean.isEmpty { fields["response_status"] = clean }
+        }
+        if let incompleteReason = metadata.incompleteReason {
+            let clean = sanitizeDiagnosticString(incompleteReason)
+            if !clean.isEmpty { fields["incomplete_reason"] = clean }
+        }
+        if let httpStatusCode = metadata.httpStatusCode {
+            fields["http_status_code"] = httpStatusCode
+        }
+        if let requestID = metadata.requestID {
+            let clean = sanitizeDiagnosticString(requestID)
+            if !clean.isEmpty { fields["request_id"] = clean }
+        }
+        if !metadata.contentFilters.isEmpty {
+            fields["content_filters"] = metadata.contentFilters.map {
+                $0.telemetryDictionary { self.sanitizeDiagnosticString($0) }
+            }
+        }
+        if !metadata.outputContentTypes.isEmpty {
+            fields["output_content_types"] = metadata.outputContentTypes.map {
+                sanitizeDiagnosticString($0, maxLength: 64)
+            }
+        }
+        if let inputTokens = metadata.inputTokens {
+            fields["input_tokens"] = inputTokens
+        }
+        if let outputTokens = metadata.outputTokens {
+            fields["output_tokens"] = outputTokens
+        }
+        if let cachedTokens = metadata.cachedTokens {
+            fields["cached_tokens"] = cachedTokens
+        }
+        if let reasoningTokens = metadata.reasoningTokens {
+            fields["reasoning_tokens"] = reasoningTokens
+        }
+        if let executedCommands {
+            fields["executed_commands"] = executedCommands
+        }
+        if superseded {
+            fields["superseded"] = true
+        }
+        if let resolvedRound, resolvedRound > 0 {
+            fields["round"] = resolvedRound
+        }
+        if let resolvedCallID, !resolvedCallID.isEmpty {
+            fields["call_id"] = resolvedCallID
+        }
+        logEvent("response.terminal", fields: fields, turnOverride: turnOverride)
     }
 
     public func logResponsesUsage(

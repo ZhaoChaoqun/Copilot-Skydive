@@ -1169,7 +1169,7 @@ final class Issue64CanvasContinuationAndClearTests: XCTestCase {
 
         let header = try await sendVoice(correction, to: session, via: transport)
         XCTAssertTrue(header.contains("Original request (already started, do not replay completed steps): \"\(goal)\""))
-        XCTAssertTrue(header.contains("User request:\n\(correction)"))
+        XCTAssertTrue(header.contains("Latest user request:\n\(correction)"))
         XCTAssertNil(session.inkLayer.activeTool)
         XCTAssertNil(session.inkLayer.activeStrokeID)
         XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)

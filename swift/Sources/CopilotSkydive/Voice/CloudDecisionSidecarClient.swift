@@ -965,6 +965,7 @@ public actor CloudDecisionSidecarClient {
     public let resolvedEndpointURL: URL?
 
     private let explicitApiKey: String?
+    private let canFallbackToMainAzureApiKey: Bool
     private let auth: AuthProvider?
     private let headersProviderOverride: (@Sendable () async throws -> [String: String])?
     private let monotonicNowProvider: @Sendable () -> TimeInterval
@@ -1056,6 +1057,7 @@ public actor CloudDecisionSidecarClient {
         self.maxEarlyStagesPerChain = max(1, maxEarlyStagesPerChain)
         self.resolvedEndpointURL = config.decisionBackend == .cloud ? Self.resolveEndpointURL(config: config) : nil
         self.explicitApiKey = config.decisionApiKey
+        self.canFallbackToMainAzureApiKey = Self.decisionEndpointMatchesMainAzureResource(config: config)
         self.auth = auth
         self.headersProviderOverride = headersProviderOverride
         self.monotonicNowProvider = monotonicNowProvider
@@ -1096,6 +1098,42 @@ public actor CloudDecisionSidecarClient {
     ///   requires `https` AND a recognized Azure AI host suffix (`.services.ai.azure.com`,
     ///   `.cognitiveservices.azure.com`, or `.openai.azure.com`), converting the latter two to
     ///   `.services.ai.azure.com`. Plain `http://` or non-Azure hosts are rejected (`nil`).
+    /// Returns `true` only when the resolved Decision endpoint belongs to the same Azure resource
+    /// as the main Responses/Azure OpenAI endpoint (either implicitly derived from it, or explicitly
+    /// pointing to the same resource host). Prevents splicing the primary resource's `AZURE_OPENAI_API_KEY`
+    /// onto a separate `SKYDIVE_DECISION_ENDPOINT` resource.
+    public static func decisionEndpointMatchesMainAzureResource(config: EnvConfig) -> Bool {
+        guard let explicit = config.decisionEndpoint else {
+            return true
+        }
+        let responsesEP = config["SKYDIVE_RESPONSES_ENDPOINT"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mainRaw = (responsesEP?.isEmpty == false ? responsesEP : nil) ?? config.azureEndpoint
+        guard let mainRaw,
+              !mainRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let decisionURL = buildDecisionURL(from: explicit, convertAzureHost: false),
+              let decisionHost = decisionURL.host?.lowercased(),
+              !decisionHost.isEmpty else {
+            return false
+        }
+        let mainWithScheme = mainRaw.contains("://") ? mainRaw : "https://\(mainRaw)"
+        guard let mainHost = URLComponents(string: mainWithScheme)?.host?.lowercased(),
+              !mainHost.isEmpty else {
+            return false
+        }
+        return canonicalAzureHostIdentity(decisionHost) == canonicalAzureHostIdentity(mainHost)
+    }
+
+    private static func canonicalAzureHostIdentity(_ host: String) -> String {
+        let lower = host.lowercased()
+        for suffix in allowedImplicitAzureHostSuffixes where lower.hasSuffix(suffix) {
+            let prefix = String(lower.dropLast(suffix.count))
+            if !prefix.isEmpty && !prefix.hasSuffix(".") {
+                return "\(prefix).azure"
+            }
+        }
+        return lower
+    }
+
     public static func resolveEndpointURL(config: EnvConfig) -> URL? {
         if let explicit = config.decisionEndpoint {
             return buildDecisionURL(from: explicit, convertAzureHost: false)
@@ -2303,10 +2341,17 @@ public actor CloudDecisionSidecarClient {
         }
     }
 
-    private func resolveAuthHeaders() async throws -> [String: String] {
+    internal nonisolated var usesMainAzureApiKeyFallbackForTesting: Bool { canFallbackToMainAzureApiKey }
+
+    internal func resolveAuthHeaders() async throws -> [String: String] {
         if let key = explicitApiKey, !key.isEmpty { return ["api-key": key] }
         if let headersProviderOverride { return try await headersProviderOverride() }
-        if let auth { return try await auth.azureHeaders() }
+        if let auth {
+            if canFallbackToMainAzureApiKey {
+                return try await auth.azureHeaders()
+            }
+            return try await auth.entraHeaders()
+        }
         throw AuthError.missingCredentials
     }
 

@@ -449,25 +449,28 @@ final class ResponsesClientTests: XCTestCase {
             XCTAssertLessThan(first, done, "assistantTextDelta must emit immediately upon receiving its SSE frame")
         }
 
-        XCTAssertEqual(collected, [
-            .responseCreated(responseID: "resp_001"),
-            .assistantTextDelta("你好，"),
-            .assistantTextDelta("明天10点评审🎯"),
-            .assistantTextDone("你好，明天10点评审🎯"),
-            .responseCompleted(usage: ResponsesUsage(
+        XCTAssertEqual(collected.count, 6)
+        XCTAssertEqual(collected[0], .responseCreated(responseID: "resp_001"))
+        XCTAssertEqual(collected[1], .assistantTextDelta("你好，"))
+        XCTAssertEqual(collected[2], .assistantTextDelta("明天10点评审🎯"))
+        XCTAssertEqual(collected[3], .assistantTextDone("你好，明天10点评审🎯"))
+        XCTAssertEqual(collected[5], .streamDone)
+
+        if case .responseCompleted(let usage, let metadata) = collected[4], let usage {
+            XCTAssertEqual(usage, ResponsesUsage(
                 inputTokens: 1500,
                 outputTokens: 42,
                 cachedTokens: 1200,
                 reasoningTokens: 0
-            )),
-            .streamDone
-        ])
-
-        if case .responseCompleted(let usage) = collected[4], let usage {
+            ))
             XCTAssertEqual(usage.cacheHitRate, 0.8, accuracy: 1e-6)
             XCTAssertEqual(usage.totalTokens, 1542)
+            XCTAssertEqual(metadata.outcome, .completed)
+            XCTAssertEqual(metadata.responseID, "resp_001")
+            XCTAssertEqual(metadata.deltaCount, 2)
+            XCTAssertTrue(metadata.usagePresent)
         } else {
-            XCTFail("Expected responseCompleted usage")
+            XCTFail("Expected responseCompleted usage and immutable terminal metadata")
         }
     }
 
@@ -490,11 +493,15 @@ final class ResponsesClientTests: XCTestCase {
         var events = parser.feed(Data(sse.utf8))
         events.append(contentsOf: parser.finish())
 
-        XCTAssertEqual(events, [
-            .error("[server_error] Upstream timeout"),
-            .error("[rate_limit_exceeded] Too many requests"),
-            .error("raw unparsed error frame")
-        ])
+        XCTAssertEqual(events.count, 3)
+        if case .error(let msg, let meta) = events[0] {
+            XCTAssertEqual(msg, "[server_error] Upstream timeout")
+            XCTAssertEqual(meta?.outcome, .failed(message: "[server_error] Upstream timeout"))
+        } else {
+            XCTFail("Expected .error with failed metadata for response.failed")
+        }
+        XCTAssertEqual(events[1], .error("[rate_limit_exceeded] Too many requests"))
+        XCTAssertEqual(events[2], .error("raw unparsed error frame"))
     }
 
     // MARK: 7. End-to-End Mocked Streaming Flow & Multi-Turn Cache Continuity
@@ -615,6 +622,8 @@ final class ResponsesClientTests: XCTestCase {
                 dones.append(full)
             case .responseDone:
                 responseDoneCount += 1
+            case .responseTerminal(let meta) where meta.outcome == .completed:
+                responseDoneCount += 1
             case .error(let msg):
                 XCTFail("Unexpected error event: \(msg)")
             default:
@@ -684,8 +693,8 @@ final class ResponsesClientTests: XCTestCase {
 
         let events = await collector.events
         for ev in events {
-            if case .responseDone = ev {
-                XCTFail("Cancelled response must not emit .responseDone")
+            if ev.responseTerminalMetadata != nil {
+                XCTFail("Cancelled response must not emit terminal event")
             }
             if case .error(let msg) = ev {
                 XCTFail("Cancelled response must not emit spurious .error(\(msg))")

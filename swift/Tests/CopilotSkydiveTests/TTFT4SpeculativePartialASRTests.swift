@@ -2923,7 +2923,7 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
                 directCaptured.value.append(("created", gen))
             case .assistantTextDelta:
                 directCaptured.value.append(("delta", gen))
-            case .responseDone:
+            case .responseDone, .responseTerminal:
                 directCaptured.value.append(("done", gen))
             default:
                 break
@@ -2980,7 +2980,7 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
                 compositeCaptured.value.append(("created", gen))
             case .assistantTextDelta:
                 compositeCaptured.value.append(("delta", gen))
-            case .responseDone:
+            case .responseDone, .responseTerminal:
                 compositeCaptured.value.append(("done", gen))
             default:
                 break

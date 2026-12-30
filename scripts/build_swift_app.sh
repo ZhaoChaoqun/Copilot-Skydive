@@ -152,12 +152,13 @@ else
     echo "Note: CAM++ v2 CoreML models not cached under $SPEAKER_MODELS_ROOT (run scripts/fetch_speaker_embedding_model.sh to enable on-device speaker embeddings)."
 fi
 
-# 3. Info.plist with TCC usage descriptions, Dock icon support & optional local dev project .env hint
+# 3. Info.plist with TCC usage descriptions, Dock icon support & explicit opt-in project dir hint
 DISTRIBUTION_BUILD="${SKYDIVE_DISTRIBUTION_BUILD:-0}"
 REQUIRE_DEVELOPER_ID="${SKYDIVE_REQUIRE_DEVELOPER_ID:-0}"
+INJECT_PROJECT_DIR="${SKYDIVE_INJECT_PROJECT_DIR:-0}"
 
 PROJECT_DIR_PLIST_ENTRY=""
-if [[ "$DISTRIBUTION_BUILD" != "1" ]]; then
+if [[ "$DISTRIBUTION_BUILD" != "1" && "$INJECT_PROJECT_DIR" == "1" ]]; then
     PROJECT_DIR_PLIST_ENTRY="    <key>CopilotSkydiveProjectDir</key>
     <string>${PROJECT_DIR}</string>
 "

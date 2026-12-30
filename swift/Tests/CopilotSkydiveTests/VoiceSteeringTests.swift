@@ -802,7 +802,7 @@ final class VoiceSteeringTests: XCTestCase {
         XCTAssertTrue(latestUserPayload.contains("circle") && latestUserPayload.contains("press left"), latestUserPayload)
 
         // Rolled-back intermediate steering requests (resp_2, resp_3) must NOT remain as duplicate items in conversationWindow!
-        let steeringUserMessages = req3Texts.filter { $0.contains("[Voice steering]") }
+        let steeringUserMessages = req3Texts.filter { $0.contains("Update: voice_steering") }
         XCTAssertEqual(steeringUserMessages.count, 1, "Rolled-back steering user messages must not duplicate in ResponsesClient history")
 
         // Complete resp_4 -> acknowledges all three steering updates cleanly.
@@ -1405,8 +1405,8 @@ final class VoiceSteeringTests: XCTestCase {
         XCTAssertTrue(sentC)
         let textsC = await transport.userTexts
         let reqC = try XCTUnwrap(textsC.last)
-        XCTAssertTrue(reqC.contains("User request:\nSteering C"), reqC)
-        XCTAssertFalse(reqC.contains("User request:\nSteering B"), "Already-committed Steering B must never be redelivered:\n\(reqC)")
+        XCTAssertTrue(reqC.contains("Latest user request:\nSteering C"), reqC)
+        XCTAssertFalse(reqC.contains("Latest user request:\nSteering B"), "Already-committed Steering B must never be redelivered:\n\(reqC)")
 
         // Part B: 24+ cancelled commands must NEVER evict confirmedExecuted or dispatchedOutcomeUnknown receipts.
         var ledger = EffectLedger()
