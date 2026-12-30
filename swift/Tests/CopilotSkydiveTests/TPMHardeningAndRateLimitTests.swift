@@ -454,7 +454,8 @@ final class TPMHardeningAndRateLimitTests: XCTestCase {
         XCTAssertEqual(payload["previous_response_id"] as? String, "resp_1")
         let window = await client.conversationSnapshot()
         XCTAssertEqual(window.retainedScreenshotCount, 1)
-        XCTAssertTrue(SkydiveSystemPrompt.buildSessionPrompt().contains("sleep 800"))
+        XCTAssertTrue(SkydiveSystemPrompt.buildSessionPrompt().contains("sleep 1000 hard"))
+        XCTAssertFalse(SkydiveSystemPrompt.buildSessionPrompt().contains("sleep 800"))
     }
 
     @MainActor

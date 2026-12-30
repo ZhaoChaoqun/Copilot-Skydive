@@ -1101,7 +1101,7 @@ public final class DesktopSession {
     }
 
     public nonisolated static let livePartialTier2Header =
-        "[Live partial — user is still speaking: start ONLY the clearly stated leading step(s); do NOT guess unfinished details or submit/send/delete/pay/confirm until the user finishes.]"
+        "[Live partial — user is still speaking: start ONLY the clearly stated leading step(s); do NOT guess unfinished details or submit/send/delete/pay/approve until the user finishes.]"
 
     public nonisolated static func earlyRelayStageTier2Header(
         earlierExecutedPrefix: String,
@@ -1112,7 +1112,7 @@ public final class DesktopSession {
             .replacingOccurrences(of: "\"", with: "'")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let bounded = String(sanitized.prefix(200))
-        return "[Live partial stage \(stageIndex) — user is still speaking; earlier prefix \"\(bounded)\" already executed: continue ONLY with this incremental step from the fresh screenshot, do NOT repeat earlier steps, and do NOT guess unfinished details or submit/send/delete/pay/confirm until the user finishes.]"
+        return "[Live partial stage \(stageIndex) — user is still speaking; earlier prefix \"\(bounded)\" already executed: continue ONLY with this incremental step from the fresh screenshot, do NOT repeat earlier steps, and do NOT guess unfinished details or submit/send/delete/pay/approve until the user finishes.]"
     }
 
     public nonisolated static func earlyTurnCompletedContinuationHeader(earlierPartial: String) -> String {
@@ -2830,6 +2830,7 @@ public final class DesktopSession {
                 )
                 let logger = self?.currentTelemetry() ?? initialTelemetry
                 logger.logEvent("sleep.executed", fields: outcome.telemetryFields)
+                return outcome
             }
         } else {
             let streamThumbOverride = env.streamThumbnail
@@ -2887,6 +2888,7 @@ public final class DesktopSession {
                 )
                 let logger = self?.currentTelemetry() ?? initialTelemetry
                 logger.logEvent("sleep.executed", fields: outcome.telemetryFields)
+                return outcome
             }
             delegates.pressPacingSleepAsync = nil
         }
@@ -11447,10 +11449,20 @@ public final class DesktopSession {
                 }
                 guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput, !executionPermit.isRevoked else {
                     if epoch == turnEpoch && (yieldingToSteering || yieldingToPhysicalInput) {
-                        recordCancelledCommands([cmd])
-                        // A concurrent handoff supersedes the response, not the delivery failure.
+                        // A concurrent handoff supersedes the response, not a partial/uncertain delivery.
                         if case DesktopControlError.keyboardTargetBlocked(let delivery, let reason, _) = error {
+                            if delivery == .partiallyDelivered || delivery == .submissionUncertain {
+                                effectLedger.recordDispatchedOutcomeUnknown(
+                                    cmdDescription,
+                                    isExternalAction: isExternalOSAction,
+                                    isVisualAction: isVisualAction
+                                )
+                            } else {
+                                recordCancelledCommands([cmd])
+                            }
                             await revokeKeyboardFocus(reason, delivery: delivery, epoch: epoch)
+                        } else {
+                            recordCancelledCommands([cmd])
                         }
                     }
                     return
@@ -11462,11 +11474,20 @@ public final class DesktopSession {
                 let currentIndex = turnCommandIndex
                 replyState.executedCommands.append(cmd.kind)
                 replyState.executedCommandEntries.append(cmd)
-                effectLedger.recordFailed(
-                    cmdDescription,
-                    isExternalAction: isExternalOSAction,
-                    isVisualAction: isVisualAction
-                )
+                if case DesktopControlError.keyboardTargetBlocked(let delivery, _, _) = error,
+                   delivery == .partiallyDelivered || delivery == .submissionUncertain {
+                    effectLedger.recordDispatchedOutcomeUnknown(
+                        cmdDescription,
+                        isExternalAction: isExternalOSAction,
+                        isVisualAction: isVisualAction
+                    )
+                } else {
+                    effectLedger.recordFailed(
+                        cmdDescription,
+                        isExternalAction: isExternalOSAction,
+                        isVisualAction: isVisualAction
+                    )
+                }
                 let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
                 let controlError = error as? DesktopControlError
                 if case .userInputConflict = controlError {
@@ -11585,7 +11606,15 @@ public final class DesktopSession {
             }
             if isExternalOSAction || isVisualAction
                 || [.taskActivate, .taskDismiss, .taskFinish, .confirmCancel].contains(cmd.kind) {
-                recordEffect(cmdDescription, isExternalAction: isExternalOSAction, isVisualAction: isVisualAction)
+                if completed.telemetryNote == "dock_ax_press_timed_out" {
+                    effectLedger.recordDispatchedOutcomeUnknown(
+                        cmdDescription,
+                        isExternalAction: isExternalOSAction,
+                        isVisualAction: isVisualAction
+                    )
+                } else {
+                    recordEffect(cmdDescription, isExternalAction: isExternalOSAction, isVisualAction: isVisualAction)
+                }
             }
             let shortcut = Self.commandShortcut(cmd, modifiers: activeModFlags)
             if isSpotlightHotkey {
@@ -11988,9 +12017,10 @@ public final class DesktopSession {
             } else if let hook = env.moveAction {
                 await hook(screenPt)
             }
+            let picturePt = CoordinateResolver.cgPointToFramePixel(screenPt, in: space)
             return DesktopInput.CompletedCommand(
                 command: effectiveCommand,
-                summary: "Moved pointer to (\(Int(screenPt.x)),\(Int(screenPt.y))).",
+                summary: "Moved pointer to (\(Int(picturePt.x.rounded())),\(Int(picturePt.y.rounded()))).",
                 screenPoint: screenPt
             )
         }
@@ -12016,9 +12046,10 @@ public final class DesktopSession {
             let btn = (effectiveCommand.button ?? .left).rawValue
             let count = effectiveCommand.clickCount ?? 1
             await clickHook(screenPt, btn, count, [])
+            let picturePt = CoordinateResolver.cgPointToFramePixel(screenPt, in: space)
             return DesktopInput.CompletedCommand(
                 command: effectiveCommand,
-                summary: "Clicked \(btn) at (\(Int(screenPt.x)),\(Int(screenPt.y))).",
+                summary: "Clicked \(btn) at (\(Int(picturePt.x.rounded())),\(Int(picturePt.y.rounded()))).",
                 screenPoint: screenPt
             )
         }
@@ -12645,7 +12676,45 @@ public final class DesktopSession {
         let earlyContinuationNotice = steering ? nil : earlyFinalContinuation.map {
             Self.earlyTurnCompletedContinuationHeader(earlierPartial: $0.dispatchedPartial)
         }
-        var header = buildTier2TurnHeader(
+        let continuationGen = realtime.reserveResponseGeneration()
+        let steeringItems = steering ? steeringInbox.deliver(forGeneration: continuationGen) : []
+        let steeringRequest = steering ? steeringItems.map(\.text).joined(separator: "\n") : nil
+        let willHaveDeliveredVisualSummary = (activeTurnDeliveredVisualSummary != nil) || (pendingVisualSummary != nil)
+
+        var transitionRecheckNotice: String? = nil
+        var stopErrorSelfHealNotice: String? = nil
+        if let recheck {
+            checkedTransitions.insert(recheck)
+            telemetry.logEvent("turn.unverified_transition_recheck", fields: [
+                "reason": recheck.rawValue,
+                "recheck_index": checkedTransitions.count,
+            ])
+            transitionRecheckNotice = "[Transition recheck] You stopped before observing the result. Verify the user's original goal against this new screenshot. "
+                + "If complete, reply only with `stop`. Otherwise continue only the remaining steps without `stop`. "
+                + "Never repeat a send or submission; ask if its outcome is unclear."
+        } else if stopErrorSelfHeal {
+            stopErrorSelfHealUsedInTurn = true
+            telemetry.logEvent("turn.stop_error_self_heal", fields: [
+                "error_count": replyState.errorDiagnostics.count,
+            ])
+            stopErrorSelfHealNotice = "[Self-heal after command errors] One or more commands failed before `stop`. "
+                + "Review the error diagnostics and current screen above, fix any missing or rejected commands, "
+                + "and finish with `stop` once complete."
+        }
+        var screenshotDeduped = false
+        if canOmitScreenshot, let previous = lastSentScreen, previous.epoch == epoch,
+           let screen, let mad = previous.snapshot.unchangedMaxBlockMAD(screen) {
+            attachments.removeAll()
+            screenshotDeduped = true
+            telemetry.logEvent("continuation.sleep_screenshot_deduped", fields: [
+                "sleep_commands": replyState.executedCommands.count,
+                "max_block_mad": (mad * 100.0).rounded() / 100.0
+            ])
+        } else {
+            lastSentScreen = screen.map { (epoch, $0) }
+        }
+
+        let header = buildTier2TurnHeader(
             confirmedCommands: confirmed,
             errorDiagnostics: replyState.errorDiagnostics + [keyboardFocusLoss?.recoveryHint].compactMap { $0 },
             isContinuation: true,
@@ -12653,12 +12722,19 @@ public final class DesktopSession {
             userInputInterruptionNotice: userInputNACKNotice,
             targetAppOverride: currentFrontmostIdentity(),
             lastPointerHint: lastPointerHint,
-            earlyPartialNoticeOverride: earlyContinuationNotice
+            earlyPartialNoticeOverride: earlyContinuationNotice,
+            continuationUserRequest: !steering ? earlyFinalContinuation?.prompt : nil,
+            isVoiceSteeringUpdate: steering,
+            effectLedgerSummary: (steering || isPhysicalYieldHandoff) ? effectLedger.summary : nil,
+            priorGoalContext: (steering && !willHaveDeliveredVisualSummary) ? String(activeTurnUserPrompt.prefix(320)) : nil,
+            activeGoalContext: (!steering && isPhysicalYieldHandoff && !activeTurnUserPrompt.isEmpty) ? String(activeTurnUserPrompt.prefix(320)) : nil,
+            latestUserRequest: steeringRequest,
+            transitionRecheckNotice: transitionRecheckNotice,
+            stopErrorSelfHealNotice: stopErrorSelfHealNotice,
+            screenUnchangedAfterSleep: screenshotDeduped
         )
-        let continuationGen = realtime.reserveResponseGeneration()
-        let steeringItems = steering ? steeringInbox.deliver(forGeneration: continuationGen) : []
+
         if !steering, let earlyCont = earlyFinalContinuation {
-            header += "\nUser request:\n\(earlyCont.prompt)"
             activeTurnUserPrompt = earlyCont.prompt
             activeTurnRawVoicePrompt = earlyCont.finalText
             activeTurnRawVoiceUtteranceID = earlyCont.utteranceID
@@ -12674,13 +12750,7 @@ public final class DesktopSession {
             turnDefaultTargetApp = currentFrontmostIdentity()
         }
         if steering {
-            let request = steeringItems.map(\.text).joined(separator: "\n")
-            header += "\nUpdate: voice_steering"
-            header += "\n" + effectLedger.summary
-            if activeTurnDeliveredVisualSummary == nil {
-                header += "\nPrior goal (context only): \(String(activeTurnUserPrompt.prefix(320)).debugDescription)"
-            }
-            header += "\nLatest user request:\n\(request)"
+            let request = steeringRequest ?? ""
             activeTurnVisualProgress = VisualProgress(request: request)
             activeTurnRawVoicePrompt = request
             activeTurnRawVoiceUtteranceID = steeringItems.last?.id
@@ -12705,10 +12775,6 @@ public final class DesktopSession {
             }
             syncPhysicalYieldDispatchState()
         } else if isPhysicalYieldHandoff {
-            header += "\n" + effectLedger.summary
-            if !activeTurnUserPrompt.isEmpty {
-                header += "\nActive goal (context only): \(String(activeTurnUserPrompt.prefix(320)).debugDescription)"
-            }
             turnDefaultTargetApp = currentFrontmostIdentity()
             yieldingResponseGeneration = nil
             executionPermit.revoke()
@@ -12725,37 +12791,6 @@ public final class DesktopSession {
             syncPhysicalYieldDispatchState()
         } else {
             focusDriftedDuringVoiceHold = false
-        }
-        if let recheck {
-            checkedTransitions.insert(recheck)
-            telemetry.logEvent("turn.unverified_transition_recheck", fields: [
-                "reason": recheck.rawValue,
-                "recheck_index": checkedTransitions.count,
-            ])
-            header += "\n[Transition recheck] You stopped before observing the result. Verify the user's original goal against this new screenshot. "
-                + "If complete, reply only with `stop`. Otherwise continue only the remaining steps without `stop`. "
-                + "Never repeat a send or submission; ask if its outcome is unclear."
-        } else if stopErrorSelfHeal {
-            stopErrorSelfHealUsedInTurn = true
-            telemetry.logEvent("turn.stop_error_self_heal", fields: [
-                "error_count": replyState.errorDiagnostics.count,
-            ])
-            header += "\n[Self-heal after command errors] One or more commands failed before `stop`. "
-                + "Review the error diagnostics and current screen above, fix any missing or rejected commands, "
-                + "and finish with `stop` once complete."
-        }
-        var screenshotDeduped = false
-        if canOmitScreenshot, let previous = lastSentScreen, previous.epoch == epoch,
-           let screen, let mad = previous.snapshot.unchangedMaxBlockMAD(screen) {
-            header += "\n[Screen unchanged after sleep]"
-            attachments.removeAll()
-            screenshotDeduped = true
-            telemetry.logEvent("continuation.sleep_screenshot_deduped", fields: [
-                "sleep_commands": replyState.executedCommands.count,
-                "max_block_mad": (mad * 100.0).rounded() / 100.0
-            ])
-        } else {
-            lastSentScreen = screen.map { (epoch, $0) }
         }
 
         // A fresh launch can still need its first verification after yielding. Reused query
@@ -13462,7 +13497,16 @@ public final class DesktopSession {
         frameOverride: CapturedFrame? = nil,
         consumePendingNotices: Bool = true,
         lastPointerHint: String? = nil,
-        earlyPartialNoticeOverride: String? = nil
+        earlyPartialNoticeOverride: String? = nil,
+        continuationUserRequest: String? = nil,
+        isVoiceSteeringUpdate: Bool = false,
+        effectLedgerSummary: String? = nil,
+        priorGoalContext: String? = nil,
+        activeGoalContext: String? = nil,
+        latestUserRequest: String? = nil,
+        transitionRecheckNotice: String? = nil,
+        stopErrorSelfHealNotice: String? = nil,
+        screenUnchangedAfterSleep: Bool = false
     ) -> String {
         let now = Date()
         let dateFormatter = DateFormatter()
@@ -13485,28 +13529,35 @@ public final class DesktopSession {
             return "\(front.name) (\(front.bundleID))"
         }()
 
+        let geometry = frameOverride?.geometry ?? lastCapturedGeometry
         let evaluatedReview = appSession.evaluatePendingReview(nowMonotonic: monotonicNowProvider())
         let reviewSummary: String? = evaluatedReview.map { rev in
+            let reviewPt: CGPoint = geometry?.toImage(
+                screenX: Double(rev.screenPoint.x),
+                screenY: Double(rev.screenPoint.y)
+            ) ?? rev.screenPoint
+            let rx = Int(reviewPt.x.rounded())
+            let ry = Int(reviewPt.y.rounded())
             switch rev.phase {
             case .awaitingUser:
                 return String(
                     format: "confirm pending (%@) at (%d,%d), %.0fms",
                     rev.mode.rawValue,
-                    Int(rev.screenPoint.x),
-                    Int(rev.screenPoint.y),
+                    rx,
+                    ry,
                     rev.durationMs
                 )
             case .expired:
                 return String(
-                    format: "confirm expired (fail-closed) at (%d,%d); request confirm again or confirm.cancel",
-                    Int(rev.screenPoint.x),
-                    Int(rev.screenPoint.y)
+                    format: "confirm expired (NOT executed; await fresh user instruction or confirm cancel) at (%d,%d)",
+                    rx,
+                    ry
                 )
             case .elapsed:
                 return String(
                     format: "confirm elapsed at (%d,%d)",
-                    Int(rev.screenPoint.x),
-                    Int(rev.screenPoint.y)
+                    rx,
+                    ry
                 )
             }
         }
@@ -13524,7 +13575,7 @@ public final class DesktopSession {
                 case .awaitingUser:
                     return "status=pending mode=\(rev.mode.rawValue)\(summaryNote) (NOT executed)"
                 case .expired:
-                    return "status=expired mode=\(rev.mode.rawValue)\(summaryNote) (NOT executed; do NOT auto-retry)"
+                    return "status=expired mode=\(rev.mode.rawValue)\(summaryNote) (NOT executed; do NOT auto-retry; await fresh user instruction or confirm cancel)"
                 case .elapsed:
                     return "status=elapsed mode=\(rev.mode.rawValue)\(summaryNote) (review window finished; inspect fresh screenshot before acting)"
                 }
@@ -13547,13 +13598,12 @@ public final class DesktopSession {
                 let statusLabel = (source == "command") ? "cancelled_by_command" : "cancelled_by_user"
                 return "status=\(statusLabel) mode=\(outcome.mode.rawValue) source=\(source) (NOT executed; do NOT auto-retry)"
             case .expired:
-                return "status=expired mode=\(outcome.mode.rawValue) (NOT executed; do NOT auto-retry)"
+                return "status=expired mode=\(outcome.mode.rawValue) (NOT executed; do NOT auto-retry; await fresh user instruction or confirm cancel)"
             case .invalidated(let reason):
                 return "status=invalidated mode=\(outcome.mode.rawValue) reason=\(reason) (NOT executed; target or turn changed)"
             }
         }()
 
-        let geometry = frameOverride?.geometry ?? lastCapturedGeometry
         let pictureW = (frameOverride == nil ? lastMultiDisplayLayout?.compositeWidth : nil) ?? geometry?.imageWidth
         let pictureH = (frameOverride == nil ? lastMultiDisplayLayout?.compositeHeight : nil) ?? geometry?.imageHeight
         let pointsPerPixel: Double? = geometry.map { $0.screenWidth / Double(max(1, $0.imageWidth)) }
@@ -13593,11 +13643,16 @@ public final class DesktopSession {
             ? nil
             : activeCanvases.map(DesktopCanvasWindows.formattedSummary(for:)).joined(separator: "; ")
 
+        let interruptedDrawingSummary = pendingVisualSummary
+        if let summary = interruptedDrawingSummary, consumePendingNotices {
+            deliverVisualSummary(summary)
+        }
+
         let turnState = SkydiveSystemPrompt.TurnState(
             dateString: dateFormatter.string(from: now),
             timeString: timeFormatter.string(from: now),
             monotonicSeconds: ProcessInfo.processInfo.systemUptime,
-            frameTimestampSeconds: lastFrameMonotonicSeconds,
+            frameTimestampSeconds: frameOverride?.capturedAtMonotonic ?? lastFrameMonotonicSeconds,
             roundTripSeconds: lastRoundTripSeconds,
             heldModifiers: inputState.heldModifierNames,
             heldKeys: inputState.heldRegularKeyNames,
@@ -13614,6 +13669,7 @@ public final class DesktopSession {
             pictureWidth: pictureW,
             pictureHeight: pictureH,
             displayPointsPerPixel: pointsPerPixel,
+            cursorSpeedPreset: state.cursorSpeedPreset,
             composerPictureRect: composerPictureRect,
             multiDisplaySummary: multiDisplaySummary,
             inputSource: inputSource,
@@ -13622,18 +13678,21 @@ public final class DesktopSession {
             memoryUpdateNotices: memoryUpdateNotices,
             earlyPartialNotice: earlyPartialNotice,
             voiceAdmissionHeader: voiceAdmissionHeader,
-            activeCanvasesSummary: activeCanvasesSummary
+            activeCanvasesSummary: activeCanvasesSummary,
+            interruptedDrawingSummary: interruptedDrawingSummary,
+            errorDiagnostics: errorDiagnostics,
+            continuationUserRequest: continuationUserRequest,
+            isVoiceSteeringUpdate: isVoiceSteeringUpdate,
+            effectLedgerSummary: effectLedgerSummary,
+            priorGoalContext: priorGoalContext,
+            activeGoalContext: activeGoalContext,
+            latestUserRequest: latestUserRequest,
+            transitionRecheckNotice: transitionRecheckNotice,
+            stopErrorSelfHealNotice: stopErrorSelfHealNotice,
+            screenUnchangedAfterSleep: screenUnchangedAfterSleep
         )
 
-        var header = SkydiveSystemPrompt.buildTurnHeader(turnState)
-        if let summary = pendingVisualSummary {
-            header += "\nInterrupted drawing: \(summary)"
-            if consumePendingNotices { deliverVisualSummary(summary) }
-        }
-        if !errorDiagnostics.isEmpty {
-            header += "\nCommand errors:\n" + errorDiagnostics.map { "- \($0)" }.joined(separator: "\n")
-        }
-        return header
+        return SkydiveSystemPrompt.buildTurnHeader(turnState)
     }
 
     private func encodeCommandSummaryJSON(_ cmd: SkydiveAppEvent.Command) -> String {

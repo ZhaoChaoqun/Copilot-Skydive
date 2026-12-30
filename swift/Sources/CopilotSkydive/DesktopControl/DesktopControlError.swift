@@ -171,11 +171,11 @@ public enum DesktopControlError: Error, Equatable, LocalizedError, Sendable {
         case .reviewPending:
             return "A review is pending. Click or press a key when ready, or use confirm cancel to dismiss it."
         case .reviewExpired:
-            return "The pending confirmation review expired without explicit user approval. Action blocked; request confirm again or use confirm cancel."
+            return "The pending confirmation review expired without explicit user approval (NOT executed; await fresh user instruction or confirm cancel)."
         case .reviewInProgress:
             return "The review is still in progress. Check the next picture."
         case .clearTakesNoArguments:
-            return "clear takes no arguments."
+            return "Use clear or clear id NAME [canvas CID]."
         case .inspectTakesNoArguments:
             return "inspect takes no arguments."
         case .invalidTaskID:

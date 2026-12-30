@@ -307,12 +307,17 @@ struct EffectLedger: Sendable, Equatable {
     }
 
     var interruptedExternalSummary: String? {
-        var parts = Array(confirmedExternalDescriptions.suffix(5))
-        for unknown in unknownOutcomeDescriptions.suffix(3) {
-            parts.append("unknown outcome: \(unknown)")
+        let confirmed = Array(confirmedExternalDescriptions.suffix(5))
+        let unknown = Array(unknownOutcomeDescriptions.suffix(3))
+        var sections: [String] = []
+        if !confirmed.isEmpty {
+            sections.append("confirmed: \(confirmed.joined(separator: ", "))")
         }
-        guard !parts.isEmpty else { return nil }
-        return parts.joined(separator: ", ")
+        if !unknown.isEmpty {
+            sections.append("unknown outcome: \(unknown.joined(separator: ", "))")
+        }
+        guard !sections.isEmpty else { return nil }
+        return sections.joined(separator: "; ")
     }
 
     mutating func recordExecuted(_ description: String, isExternalAction: Bool, isVisualAction: Bool) {

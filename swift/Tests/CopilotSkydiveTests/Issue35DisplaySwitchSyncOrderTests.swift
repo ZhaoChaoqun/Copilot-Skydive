@@ -528,6 +528,7 @@ final class Issue35DisplaySwitchSyncOrderTests: XCTestCase {
             headersProviderOverride: { ["api-key": "test-key"] }
         )
         let responsesAsProtocol: any RealtimeTransport = responsesClient
+        let responsesInstructionsBefore = await responsesClient.conversationSnapshot().instructions
         let responsesChars = await responsesAsProtocol.syncPictureGeometry(
             pictureWidth: 1056,
             pictureHeight: 594,
@@ -536,10 +537,15 @@ final class Issue35DisplaySwitchSyncOrderTests: XCTestCase {
         )
         XCTAssertNotNil(responsesChars, "ResponsesClient must witness RealtimeTransport.syncPictureGeometry")
         XCTAssertGreaterThan(responsesChars ?? 0, 100)
-        let responsesInstructions = await responsesClient.conversationSnapshot().instructions
-        XCTAssertTrue(
-            responsesInstructions.contains("1056") && responsesInstructions.contains("594"),
-            "ResponsesClient.syncPictureGeometry must update system instructions with captured picture geometry"
+        let responsesInstructionsAfter = await responsesClient.conversationSnapshot().instructions
+        XCTAssertEqual(
+            responsesInstructionsAfter,
+            responsesInstructionsBefore,
+            "ResponsesClient.syncPictureGeometry must keep Tier-1 instructions immutable for KV cache stability"
+        )
+        XCTAssertFalse(
+            responsesInstructionsAfter.contains("1056x594"),
+            "Dynamic picture dimensions belong in Tier-2 TurnState, never Tier-1 instructions"
         )
         await responsesAsProtocol.resetConversation(rotateCacheKey: true)
 

@@ -417,9 +417,10 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         )
         XCTAssertTrue(transport is ResponsesVoiceDirectTransport)
 
-        // System prompt embeds canonical 32-command Skydive protocol
+        // System prompt embeds canonical 31-command Skydive protocol without dynamic Tier-2 geometry
         let wirePrompt = ResponsesVoiceDirectTransport.makeSystemInstructions(config: apiKeyCfg)
-        XCTAssertTrue(wirePrompt.contains("Picture:"))
+        XCTAssertTrue(wirePrompt.contains("31-command desktop protocol"))
+        XCTAssertFalse(wirePrompt.contains("Picture:"))
         XCTAssertTrue(wirePrompt.contains("hotkey spotlight"))
 
         // DesktopSession sets backendLabel to "Responses Direct (<model>)"

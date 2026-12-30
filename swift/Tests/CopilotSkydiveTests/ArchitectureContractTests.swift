@@ -552,14 +552,18 @@ final class ArchitectureContractTests: XCTestCase {
             }
         }
 
-        XCTAssertEqual(parsedNarrationCount, 1, "Expected the Spotlight narration line in ## Examples")
+        XCTAssertEqual(parsedNarrationCount, 0, "Action-first default examples must omit trailing narration noise")
         XCTAssertGreaterThanOrEqual(parsedCommandKinds.count, 15, "Expected full command coverage in ## Examples")
         let expectedKinds: Set<SkydiveAppEvent.Command.Kind> = [
-            .hotkey, .sleep, .text, .press, .move, .click, .stop, .box, .ink, .annotationsClear
+            .hotkey, .sleep, .text, .press, .move, .click, .stop, .box, .ink
         ]
         XCTAssertTrue(
             expectedKinds.isSubset(of: Set(parsedCommandKinds)),
             "## Examples should cover canonical verbs; parsed: \(Set(parsedCommandKinds))"
+        )
+        XCTAssertFalse(
+            parsedCommandKinds.contains(.annotationsClear),
+            "## Examples must teach named ink text1 id replacement, never bare clear"
         )
     }
 

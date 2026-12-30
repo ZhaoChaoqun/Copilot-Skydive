@@ -883,7 +883,7 @@ final class LiveAuditFixesTests: XCTestCase {
             prompt.contains("reserve explicit `platter`+`label` only for diagram/canvas layouts"),
             "Prompt must reserve explicit platter+label strictly for diagram/canvas layouts"
         )
-        XCTAssertTrue(prompt.contains("run `clear` (or reuse `label id`) before resizing/replacing text"), "Prompt must instruct clearing prior text when resizing/replacing replies")
+        XCTAssertTrue(prompt.contains("reuse stable `id` (or `clear id NAME`) when resizing/replacing text"), "Prompt must teach named id in-place update rather than bare clear when resizing/replacing replies")
         XCTAssertFalse(
             prompt.contains("platter 400,120,760,188 tint black radius 16 id reply_bg"),
             "Default visual reply example must not teach oversized manual black platter rectangles"
@@ -1131,7 +1131,7 @@ final class LiveAuditFixesTests: XCTestCase {
 
     @MainActor
     func testInkText1AndExplicitLabelSizeScalePicturePixelsToScreenPointsWhilePreservingNamedStyles() async throws {
-        // 1. System prompt default baseline is 20pt converted to picture pixels across densities.
+        // 1. Tier-1 stays immutable across display densities while Tier-2 emits exact `default_text1_px` (20pt / ppp).
         let mbpPrompt = SkydiveSystemPrompt.buildSessionPrompt(
             config: SkydiveSystemPrompt.SessionConfiguration(
                 displayPointsPerPixel: 1512.0 / 1280.0,
@@ -1139,8 +1139,6 @@ final class LiveAuditFixesTests: XCTestCase {
                 pictureHeight: 831
             )
         )
-        XCTAssertTrue(mbpPrompt.contains("Default text1 SIZE=17px"), "20pt at 1.18125 pt/px should yield 17px")
-
         let external4KPrompt = SkydiveSystemPrompt.buildSessionPrompt(
             config: SkydiveSystemPrompt.SessionConfiguration(
                 displayPointsPerPixel: 2.0,
@@ -1148,7 +1146,33 @@ final class LiveAuditFixesTests: XCTestCase {
                 pictureHeight: 720
             )
         )
-        XCTAssertTrue(external4KPrompt.contains("Default text1 SIZE=10px"), "20pt at 2.0 pt/px should yield 10px")
+        XCTAssertEqual(mbpPrompt, external4KPrompt, "Tier-1 prompt must stay byte-identical across display densities")
+
+        let mbpHeader = SkydiveSystemPrompt.buildTurnHeader(
+            SkydiveSystemPrompt.TurnState(
+                dateString: "2026-12-30",
+                timeString: "10:00:00",
+                monotonicSeconds: 1.0,
+                frameTimestampSeconds: 1.0,
+                pictureWidth: 1280,
+                pictureHeight: 831,
+                displayPointsPerPixel: 1512.0 / 1280.0
+            )
+        )
+        XCTAssertTrue(mbpHeader.contains("default_text1_px: 17"), "20pt at 1.18125 pt/px should yield 17px in Tier-2")
+
+        let external4KHeader = SkydiveSystemPrompt.buildTurnHeader(
+            SkydiveSystemPrompt.TurnState(
+                dateString: "2026-12-30",
+                timeString: "10:00:00",
+                monotonicSeconds: 1.0,
+                frameTimestampSeconds: 1.0,
+                pictureWidth: 1280,
+                pictureHeight: 720,
+                displayPointsPerPixel: 2.0
+            )
+        )
+        XCTAssertTrue(external4KHeader.contains("default_text1_px: 10"), "20pt at 2.0 pt/px should yield 10px in Tier-2")
 
         // 2. DesktopSession scales `ink text1` and explicit numeric `label size N` from picture px -> screen pt,
         //    while keeping named Apple typography `style` presets in native screen points.

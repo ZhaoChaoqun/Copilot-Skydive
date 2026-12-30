@@ -343,7 +343,8 @@ final class MemoryClosedLoopTests: XCTestCase {
             cursorSpeedPreset: .balanced
         )
         let afterSyncInstructions = await responsesClient.conversationSnapshot().instructions
-        XCTAssertTrue(afterSyncInstructions.contains("1056x594"))
+        XCTAssertEqual(afterSyncInstructions, initialInstructions, "syncPictureGeometry must keep Tier-1 byte-identical for KV cache stability")
+        XCTAssertFalse(afterSyncInstructions.contains("1056x594"))
         XCTAssertTrue(
             afterSyncInstructions.contains("## User Memory (Persistent Cross-Session)")
                 && afterSyncInstructions.contains("Zheng Niu (牛争)"),

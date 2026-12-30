@@ -1290,6 +1290,7 @@ final class VoiceSteeringTests: XCTestCase {
             session.commandExecutor.delegates.sleepWithModeAsync = { _, _ in
                 sleepEntered.fulfill()
                 await withCheckedContinuation { cont in sleepGate.value = cont }
+                return nil
             }
 
             session.dispatchEventForTesting(.assistantTextDelta("sleep 500\npress enter\n"))

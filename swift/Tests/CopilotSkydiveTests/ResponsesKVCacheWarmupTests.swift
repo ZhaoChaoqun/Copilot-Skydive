@@ -282,9 +282,9 @@ final class ResponsesKVCacheWarmupTests: XCTestCase {
         XCTAssertEqual(warmupPayload["max_output_tokens"] as? Int, 16)
         XCTAssertNil(warmupPayload["previous_response_id"])
 
-        // Verify frozen memory snapshot & synced picture geometry are present in the warmed instructions.
+        // Verify frozen memory snapshot is present and Tier-1 stays geometry-invariant across syncPictureGeometry.
         let warmedInstructions = try XCTUnwrap(warmupPayload["instructions"] as? String)
-        XCTAssertTrue(warmedInstructions.contains("1280x720"))
+        XCTAssertFalse(warmedInstructions.contains("1280x720"), "Dynamic picture dimensions must not be baked into Tier-1")
         XCTAssertTrue(warmedInstructions.contains("Prefer concise replies."))
 
         // Verify minimal text-only probe with ZERO screenshots.
@@ -443,7 +443,7 @@ final class ResponsesKVCacheWarmupTests: XCTestCase {
         httpCount = await probe.count()
         XCTAssertEqual(httpCount, 3, "Concurrent KV warmup calls for same prefix must coalesce into 1 HTTP request")
 
-        // 5. Changing instructions via syncPictureGeometry (before any real turn) allows a fresh warmup.
+        // 5. syncPictureGeometry across different display geometries must NEVER bust Tier-1 KV cache.
         _ = await client.syncPictureGeometry(
             pictureWidth: 1280,
             pictureHeight: 720,
@@ -452,9 +452,15 @@ final class ResponsesKVCacheWarmupTests: XCTestCase {
         )
         await client.prewarmKVCache(maxIdleSeconds: 240)
         httpCount = await probe.count()
+        XCTAssertEqual(httpCount, 3, "syncPictureGeometry must keep Tier-1 byte-identical and NOT trigger redundant warmup")
+
+        // Changing instructions explicitly (before any real turn) allows a fresh warmup.
+        await client.setInstructions("EXPLICIT_UPDATED_PREFIX_BEFORE_TURN_1")
+        await client.prewarmKVCache(maxIdleSeconds: 240)
+        httpCount = await probe.count()
         XCTAssertEqual(httpCount, 4, "Changed instructions (new prefix hash) before Turn 1 must trigger fresh warmup")
 
-        // Repeat with unchanged synced geometry skips HTTP.
+        // Repeat with unchanged instructions skips HTTP.
         await client.prewarmKVCache(maxIdleSeconds: 240)
         httpCount = await probe.count()
         XCTAssertEqual(httpCount, 4)
@@ -670,37 +676,33 @@ final class ResponsesKVCacheWarmupTests: XCTestCase {
         var count = await probe.count()
         XCTAssertEqual(count, 1, "connectVoiceIfNeeded() must not re-warm an already-warm prefix")
 
-        // 3. First syncPictureGeometry changing instructions before Turn 1 triggers 1 fresh warmup.
+        // 3. syncPictureGeometry across different display geometries must keep Tier-1 immutable
+        //    and NEVER bust KV cache or trigger redundant re-warmups.
         _ = await transport.syncPictureGeometry(
             pictureWidth: 1056,
             pictureHeight: 686,
             displayPointsPerPixel: 1.43,
             cursorSpeedPreset: .balanced
         )
-        let warmed2 = await waitUntil { await probe.count() == 2 }
-        XCTAssertTrue(warmed2, "Changed geometry before Turn 1 must trigger fresh KV warmup for new prefix")
-
-        // Calling syncPictureGeometry again with identical geometry must NOT re-warm.
-        _ = await transport.syncPictureGeometry(
-            pictureWidth: 1056,
-            pictureHeight: 686,
-            displayPointsPerPixel: 1.43,
-            cursorSpeedPreset: .balanced
-        )
-        try? await Task.sleep(nanoseconds: 40_000_000)
-        count = await probe.count()
-        XCTAssertEqual(count, 2)
-
-        // 4. disconnect() cancels an in-flight KV warmup cleanly.
-        await probe.configure(delayNanoseconds: 500_000_000)
         _ = await transport.syncPictureGeometry(
             pictureWidth: 1280,
             pictureHeight: 720,
             displayPointsPerPixel: 2.0,
-            cursorSpeedPreset: .balanced
+            cursorSpeedPreset: .fast
         )
-        await probe.waitForStart(expectedCount: 3)
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        count = await probe.count()
+        XCTAssertEqual(count, 1, "Geometry/preset changes must not invalidate Tier-1 or trigger re-warmups")
+
+        // 4. disconnect() cancels an in-flight KV warmup cleanly.
+        await probe.configure(delayNanoseconds: 500_000_000)
+        await responses.setInstructions("EXPLICIT_NEW_PREFIX_FOR_DISCONNECT_CANCEL")
+        let warmupTask = Task {
+            await transport.prewarmKVCache(maxIdleSeconds: 0)
+        }
+        await probe.waitForStart(expectedCount: 2)
         await transport.disconnect()
+        _ = await warmupTask.value
 
         let cancelled = await waitUntil { await probe.totalCancelled() >= 1 }
         XCTAssertTrue(cancelled, "disconnect() must cancel any in-flight KV warmup task cleanly")
@@ -3013,7 +3015,7 @@ final class ResponsesKVCacheWarmupTests: XCTestCase {
         // Initial instructions before geometry sync already honor `reply_before_action`
         let initialSnapshot = await client.conversationSnapshot()
         XCTAssertTrue(initialSnapshot.instructions.contains("- Brief progress narration: put any brief natural-language progress narration"))
-        XCTAssertTrue(initialSnapshot.instructions.contains("Opening the app.\nhotkey spotlight"))
+        XCTAssertTrue(initialSnapshot.instructions.contains("Opening the app.\nmove 312,571\nclick"))
         XCTAssertFalse(initialSnapshot.instructions.contains("- Action-first & brief progress narration:"))
 
         // Sync realistic non-1.0 ptScale display geometry (1280x720 picture -> 2560x1440 screen, ppp = 2.0)
@@ -3045,7 +3047,7 @@ final class ResponsesKVCacheWarmupTests: XCTestCase {
         XCTAssertEqual(kvInstructions, realInstructions, "Tier-1 KV warmup instructions must match real turn byte-for-byte")
         XCTAssertEqual(visualInstructions, realInstructions, "Visual KV warmup instructions must match real turn byte-for-byte")
         XCTAssertTrue(realInstructions.contains("- Brief progress narration: put any brief natural-language progress narration"))
-        XCTAssertTrue(realInstructions.contains("Opening the app.\nhotkey spotlight"))
+        XCTAssertTrue(realInstructions.contains("Opening the app.\nmove 312,571\nclick"))
         XCTAssertTrue(realInstructions.contains("Dock-first app launch:"))
         XCTAssertTrue(realInstructions.contains("emit ONE `ink text1` command for BOTH single-line and multi-line visual answers"))
 

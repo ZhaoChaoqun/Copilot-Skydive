@@ -265,7 +265,10 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         )
     }
 
-    /// Builds Skydive Tier-1 session system instructions for `ResponsesClient`.
+    /// Builds immutable Skydive Tier-1 session system instructions for `ResponsesClient`.
+    /// Dynamic per-display geometry, cursor speed preset, and frontmost app parameters are retained
+    /// for API compatibility but intentionally excluded from Tier-1 so Azure Prompt Cache hits stay
+    /// locked; those dynamic values are emitted strictly in Tier-2 `TurnState` headers.
     public static func makeSystemInstructions(
         config: EnvConfig = .shared,
         frontmostBundleID: String? = nil,
@@ -277,34 +280,26 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         userCustomInstructions: String? = nil,
         memorySnapshot: String? = nil
     ) -> String {
+        _ = frontmostBundleID
+        _ = frontmostAppName
         let resolvedWidth = max(320, pictureWidth ?? config.captureMaxWidth)
         let resolvedHeight = max(180, pictureHeight ?? Int((Double(resolvedWidth) * 9.0 / 16.0).rounded()))
-        var customParts: [String] = []
-        if let appName = frontmostAppName, !appName.isEmpty {
-            if let bundleID = frontmostBundleID, !bundleID.isEmpty {
-                customParts.append("Current frontmost app: \(appName) (\(bundleID)).")
-            } else {
-                customParts.append("Current frontmost app: \(appName).")
-            }
-        }
-        if let extra = userCustomInstructions?.trimmingCharacters(in: .whitespacesAndNewlines), !extra.isEmpty {
-            customParts.append(extra)
-        }
+        let trimmedExtra = userCustomInstructions?.trimmingCharacters(in: .whitespacesAndNewlines)
         return SkydiveSystemPrompt.buildSessionPrompt(
             config: SkydiveSystemPrompt.SessionConfiguration(
                 cursorSpeedPreset: cursorSpeedPreset,
                 displayPointsPerPixel: displayPointsPerPixel,
                 pictureWidth: resolvedWidth,
                 pictureHeight: resolvedHeight,
-                userCustomInstructions: customParts.isEmpty ? nil : customParts.joined(separator: "\n"),
+                userCustomInstructions: (trimmedExtra?.isEmpty == false) ? trimmedExtra : nil,
                 memorySnapshot: memorySnapshot,
                 replyActionOrder: config.replyActionOrder
             )
         )
     }
 
-    /// Synchronizes Tier-1 system instructions with actual captured frame geometry.
-    /// Threads the startup-frozen `frozenMemorySnapshot` without re-reading disk, preserving Azure Prompt Cache.
+    /// Synchronizes picture geometry metadata for speculation compatibility without mutating Tier-1
+    /// system instructions or resetting the Responses server chain (preserving Azure Prompt Cache).
     @discardableResult
     public func syncPictureGeometry(
         pictureWidth: Int,
@@ -316,23 +311,12 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         lastSyncedPictureHeight = pictureHeight
         lastSyncedPointsPerPixel = displayPointsPerPixel
         lastSyncedCursorSpeedPreset = cursorSpeedPreset
-        let updated = Self.makeSystemInstructions(
-            config: config,
-            cursorSpeedPreset: cursorSpeedPreset,
+        return await responsesClient.syncPictureGeometry(
             pictureWidth: pictureWidth,
             pictureHeight: pictureHeight,
             displayPointsPerPixel: displayPointsPerPixel,
-            userCustomInstructions: userCustomInstructions,
-            memorySnapshot: frozenMemorySnapshot
+            cursorSpeedPreset: cursorSpeedPreset
         )
-        let changed = await responsesClient.setInstructionsCheckingChange(updated)
-        if changed && isConnected {
-            let shouldRewarm = await responsesClient.shouldAutoRewarmAfterInstructionChange()
-            if isConnected && shouldRewarm {
-                scheduleBackgroundPrewarm(includeConnectionPrewarm: false, forceRestart: true)
-            }
-        }
-        return updated.count
     }
 
     /// Constructs `AzureTranscriptionConfiguration` from `EnvConfig`.
