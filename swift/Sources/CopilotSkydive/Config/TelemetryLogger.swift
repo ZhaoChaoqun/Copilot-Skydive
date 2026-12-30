@@ -247,6 +247,20 @@ public final class TelemetryLogger: @unchecked Sendable {
         logEvent("session.start", fields: fields)
     }
 
+    private func sanitizeDiagnosticString(_ raw: String, maxLength: Int = 300) -> String {
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(min(raw.unicodeScalars.count, maxLength))
+        for scalar in raw.unicodeScalars {
+            if out.count >= maxLength { break }
+            if scalar.value < 0x20 || scalar.value == 0x7F {
+                out.append(" ")
+            } else {
+                out.append(scalar)
+            }
+        }
+        return String(out).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     public func logResponseTerminal(
         _ metadata: ResponseTerminalMetadata,
         round: Int? = nil,
@@ -272,29 +286,38 @@ public final class TelemetryLogger: @unchecked Sendable {
             "transmitted_image_count": metadata.transmittedImageCount,
             "retained_image_count": metadata.retainedImageCount,
         ]
-        if let reason = metadata.outcome.reasonDetail, !reason.isEmpty {
-            fields["outcome_reason"] = reason
+        if let reason = metadata.outcome.reasonDetail {
+            let clean = sanitizeDiagnosticString(reason)
+            if !clean.isEmpty { fields["outcome_reason"] = clean }
         }
-        if let rid = metadata.responseID, !rid.isEmpty {
-            fields["response_id"] = rid
+        if let rid = metadata.responseID {
+            let clean = sanitizeDiagnosticString(rid)
+            if !clean.isEmpty { fields["response_id"] = clean }
         }
-        if let status = metadata.responseStatus, !status.isEmpty {
-            fields["response_status"] = status
+        if let status = metadata.responseStatus {
+            let clean = sanitizeDiagnosticString(status)
+            if !clean.isEmpty { fields["response_status"] = clean }
         }
-        if let incompleteReason = metadata.incompleteReason, !incompleteReason.isEmpty {
-            fields["incomplete_reason"] = incompleteReason
+        if let incompleteReason = metadata.incompleteReason {
+            let clean = sanitizeDiagnosticString(incompleteReason)
+            if !clean.isEmpty { fields["incomplete_reason"] = clean }
         }
         if let httpStatusCode = metadata.httpStatusCode {
             fields["http_status_code"] = httpStatusCode
         }
-        if let requestID = metadata.requestID, !requestID.isEmpty {
-            fields["request_id"] = requestID
+        if let requestID = metadata.requestID {
+            let clean = sanitizeDiagnosticString(requestID)
+            if !clean.isEmpty { fields["request_id"] = clean }
         }
         if !metadata.contentFilters.isEmpty {
-            fields["content_filters"] = metadata.contentFilters.map { $0.telemetryDictionary() }
+            fields["content_filters"] = metadata.contentFilters.map {
+                $0.telemetryDictionary { self.sanitizeDiagnosticString($0) }
+            }
         }
         if !metadata.outputContentTypes.isEmpty {
-            fields["output_content_types"] = metadata.outputContentTypes
+            fields["output_content_types"] = metadata.outputContentTypes.map {
+                sanitizeDiagnosticString($0, maxLength: 64)
+            }
         }
         if let inputTokens = metadata.inputTokens {
             fields["input_tokens"] = inputTokens

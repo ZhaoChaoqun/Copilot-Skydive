@@ -152,11 +152,93 @@ final class EnvConfigTests: XCTestCase {
         XCTAssertEqual(cfgKeyOnly.azureApiKey, "rotated-key-456")
         XCTAssertTrue(cfgKeyOnly.clearedInheritedKeys.isEmpty)
 
+        // Negative control 3 (Round-1 P1): higher-priority layer exports the EXACT SAME normalized endpoint
+        // (including trailing slash, case, or .cognitiveservices vs .openai on the same Azure resource) ->
+        // MUST preserve inherited lower-priority AZURE_OPENAI_API_KEY!
+        let cfgSameEndpointSlash = EnvConfig.load(
+            searchPaths: [lowEnv],
+            environment: ["AZURE_OPENAI_ENDPOINT": "https://VOICE-LIVE-TIP-RESOURCE.cognitiveservices.azure.com/"]
+        )
+        XCTAssertEqual(
+            cfgSameEndpointSlash.azureApiKey,
+            oldSecret,
+            "Exporting the same normalized Azure resource endpoint MUST NOT wipe inherited AZURE_OPENAI_API_KEY"
+        )
+        XCTAssertTrue(cfgSameEndpointSlash.clearedInheritedKeys.isEmpty)
+
+        // Round-1 P1: Changing AZURE_OPENAI_ENDPOINT when SKYDIVE_DECISION_ENDPOINT is NOT explicitly pinned
+        // ALSO moves the derived decision endpoint -> MUST clear inherited SKYDIVE_DECISION_API_KEY!
+        let derivedLowEnv = dir.appendingPathComponent("derived-low.env")
+        try """
+        AZURE_OPENAI_ENDPOINT=https://old-main.openai.azure.com
+        AZURE_OPENAI_API_KEY=old-main-key
+        SKYDIVE_DECISION_API_KEY=old-derived-decision-key
+        """.write(to: derivedLowEnv, atomically: true, encoding: .utf8)
+        let cfgDerivedCleared = EnvConfig.load(
+            searchPaths: [derivedLowEnv],
+            environment: ["AZURE_OPENAI_ENDPOINT": "https://new-main.cognitiveservices.azure.com"]
+        )
+        XCTAssertNil(cfgDerivedCleared.azureApiKey)
+        XCTAssertNil(
+            cfgDerivedCleared.decisionApiKey,
+            "Changing AZURE_OPENAI_ENDPOINT without explicit SKYDIVE_DECISION_ENDPOINT must clear inherited SKYDIVE_DECISION_API_KEY"
+        )
+        XCTAssertEqual(cfgDerivedCleared.clearedInheritedKeys, ["AZURE_OPENAI_API_KEY", "SKYDIVE_DECISION_API_KEY"])
+
+        // Negative control 4: When SKYDIVE_DECISION_ENDPOINT IS explicitly pinned in lower layer, changing
+        // AZURE_OPENAI_ENDPOINT only clears AZURE_OPENAI_API_KEY and preserves pinned SKYDIVE_DECISION_API_KEY.
+        let cfgPinnedDecision = EnvConfig.load(
+            searchPaths: [lowEnv],
+            environment: ["AZURE_OPENAI_ENDPOINT": "https://brand-new-main.openai.azure.com"]
+        )
+        XCTAssertNil(cfgPinnedDecision.azureApiKey)
+        XCTAssertEqual(cfgPinnedDecision.decisionApiKey, oldDecisionSecret)
+        XCTAssertEqual(cfgPinnedDecision.clearedInheritedKeys, ["AZURE_OPENAI_API_KEY"])
+
         // Zero secret leakage across provenance & conflict structures.
         let serializedProvenance = "\(cfg.sources) \(cfg.overrideConflicts) \(cfg.clearedInheritedKeys)"
         XCTAssertFalse(serializedProvenance.contains(oldSecret))
         XCTAssertFalse(serializedProvenance.contains(oldDecisionSecret))
         XCTAssertFalse(serializedProvenance.contains(dir.path), "Provenance labels must never expose raw filesystem paths")
+    }
+
+    func testCloudDecisionSidecarNeverSplicesMainAzureApiKeyOntoDifferentExplicitDecisionEndpoint() {
+        // Explicit SKYDIVE_DECISION_ENDPOINT on a DIFFERENT resource without SKYDIVE_DECISION_API_KEY
+        // must NEVER fall back to main AZURE_OPENAI_API_KEY!
+        let crossResourceCfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://main-resource.openai.azure.com",
+            "AZURE_OPENAI_API_KEY": "main-resource-secret",
+            "SKYDIVE_DECISION_ENDPOINT": "https://other-decision-resource.services.ai.azure.com",
+            "SKYDIVE_DECISION_DEPLOYMENT": "ms-decision-1-1",
+            "SKYDIVE_CLOUD_DECISION_MODE": "active",
+        ])
+        XCTAssertFalse(CloudDecisionSidecarClient.decisionEndpointMatchesMainAzureResource(config: crossResourceCfg))
+        let crossClient = CloudDecisionSidecarClient(config: crossResourceCfg, auth: AuthProvider(config: crossResourceCfg))
+        XCTAssertFalse(
+            crossClient.usesMainAzureApiKeyFallbackForTesting,
+            "Different explicit SKYDIVE_DECISION_ENDPOINT must use Entra ID or its own key, never main AZURE_OPENAI_API_KEY"
+        )
+
+        // Same Azure resource (.openai.azure.com <-> .services.ai.azure.com) MAY share main AZURE_OPENAI_API_KEY.
+        let sameResourceCfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://chaoqun-skydive-jpe.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "same-resource-secret",
+            "SKYDIVE_DECISION_ENDPOINT": "https://chaoqun-skydive-jpe.services.ai.azure.com",
+            "SKYDIVE_DECISION_DEPLOYMENT": "ms-decision-1-1",
+            "SKYDIVE_CLOUD_DECISION_MODE": "active",
+        ])
+        XCTAssertTrue(CloudDecisionSidecarClient.decisionEndpointMatchesMainAzureResource(config: sameResourceCfg))
+        let sameClient = CloudDecisionSidecarClient(config: sameResourceCfg, auth: AuthProvider(config: sameResourceCfg))
+        XCTAssertTrue(sameClient.usesMainAzureApiKeyFallbackForTesting)
+
+        // Derived decision endpoint (no explicit SKYDIVE_DECISION_ENDPOINT) shares the main resource.
+        let derivedCfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://chaoqun-skydive-jpe.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "derived-resource-secret",
+            "SKYDIVE_DECISION_DEPLOYMENT": "ms-decision-1-1",
+            "SKYDIVE_CLOUD_DECISION_MODE": "active",
+        ])
+        XCTAssertTrue(CloudDecisionSidecarClient.decisionEndpointMatchesMainAzureResource(config: derivedCfg))
     }
 
     func testBuildScriptGatesProjectDirInjectionBehindExplicitOptIn() throws {

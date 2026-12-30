@@ -17,9 +17,11 @@ Built as a self-contained SwiftPM package (`swift/`) with zero external Swift de
 ## Quick Start
 
 ```bash
-# 1. Configure Azure credentials
-cp .env.example .env
-# Edit .env (leave AZURE_OPENAI_API_KEY empty to use Azure Entra ID via `az login`)
+# 1. Configure Azure credentials (user runtime .env)
+mkdir -p "$HOME/Library/Application Support/CopilotSkydive"
+cp .env.example "$HOME/Library/Application Support/CopilotSkydive/.env"
+# Edit that .env (leave AZURE_OPENAI_API_KEY empty to use Azure Entra ID via `az login`)
+# Or set SKYDIVE_ENV_FILE=/path/to/custom.env per launch.
 
 # 2. (Optional) Download local CoreML voice models (~8 MB Smart-Turn v3.2 + Silero VAD)
 ./scripts/fetch_smart_turn_model.sh
@@ -60,7 +62,12 @@ Key runtime environment variables (see `.env.example` for the full list):
 - `SKYDIVE_POINTER_MARKER`: annotates post-click/drag screenshots with a red crosshair for optional A/B coordinate calibration (defaults to `0`, disabled by default; set `1` to enable).
 - `SKYDIVE_VOICE_HOTKEY=ctrl+opt+space`: global summon hotkey (`⌃⌥Space`).
 
-`.env` files are loaded in priority order (process environment overrides files): current working directory, parent directory, app bundle `Resources/.env`, `CopilotSkydiveProjectDir/.env`, and `~/Library/Application Support/CopilotSkydive/.env`.
+`.env` configuration follows a deterministic 3-tier priority model (higher tier wins; overriding an endpoint with a different resource without a matching API key automatically clears any inherited lower-tier API key):
+1. Process environment (`ProcessInfo.processInfo.environment`)
+2. User runtime `.env`: `SKYDIVE_ENV_FILE` (when non-empty in process env), otherwise `~/Library/Application Support/CopilotSkydive/.env`
+3. Optional bundled non-secret defaults: app bundle `Resources/.env` (lowest-priority fallback)
+
+Legacy `cwd/.env`, `../.env`, and `CopilotSkydiveProjectDir/.env` auto-loading are not used. `scripts/build_swift_app.sh` omits `CopilotSkydiveProjectDir` from `Info.plist` by default; pass `SKYDIVE_INJECT_PROJECT_DIR=1` only if you explicitly want it injected for local development tooling (never injected when `SKYDIVE_DISTRIBUTION_BUILD=1`).
 
 ## Architecture (`swift/`)
 

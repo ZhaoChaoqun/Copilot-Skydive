@@ -130,31 +130,37 @@ public enum ResponseOutcome: Sendable, Equatable {
 }
 
 /// Redacted summary of a single Azure `response.content_filters` entry.
+/// Strictly distinguishes enforcement (`blocked == true || !filteredCategories.isEmpty`)
+/// from diagnostic-only annotations (`detectedCategories`).
 /// Never stores or logs raw filtered text snippets or user PII.
 public struct ResponseContentFilterSummary: Sendable, Equatable {
     public let blocked: Bool?
     public let sourceType: String?
     public let filteredCategories: [String]
+    public let detectedCategories: [String]
 
     public init(
         blocked: Bool? = nil,
         sourceType: String? = nil,
-        filteredCategories: [String] = []
+        filteredCategories: [String] = [],
+        detectedCategories: [String] = []
     ) {
         self.blocked = blocked
         self.sourceType = sourceType
         self.filteredCategories = filteredCategories
+        self.detectedCategories = detectedCategories
     }
 
     public var isFilteredOrBlocked: Bool {
         blocked == true || !filteredCategories.isEmpty
     }
 
-    public func telemetryDictionary() -> [String: Any] {
+    public func telemetryDictionary(sanitize: (String) -> String = { $0 }) -> [String: Any] {
         var dict: [String: Any] = [:]
         if let blocked { dict["blocked"] = blocked }
-        if let sourceType, !sourceType.isEmpty { dict["source_type"] = sourceType }
-        if !filteredCategories.isEmpty { dict["filtered_categories"] = filteredCategories }
+        if let sourceType, !sourceType.isEmpty { dict["source_type"] = sanitize(sourceType) }
+        if !filteredCategories.isEmpty { dict["filtered_categories"] = filteredCategories.map(sanitize) }
+        if !detectedCategories.isEmpty { dict["detected_categories"] = detectedCategories.map(sanitize) }
         return dict
     }
 }
@@ -241,6 +247,19 @@ public struct ResponseTerminalMetadata: Sendable, Equatable {
             && outputTokensPresent
             && inputTokens == 0
             && outputTokens == 0
+    }
+
+    /// Single source of truth across transport and session for terminal outcomes that represent
+    /// an enforced safety filter, native model refusal, or explicit `0/0` zero-usage incomplete cutoff.
+    public var isHardSafetyOrZeroUsageStop: Bool {
+        switch outcome {
+        case .filtered, .refused:
+            return true
+        case .incompleteUnknown, .outputLimit:
+            return isZeroUsageSignature
+        case .completed, .failed, .cancelled:
+            return false
+        }
     }
 }
 
@@ -457,10 +476,6 @@ public protocol RealtimeTransport: Sendable {
     func clearVoiceAudioBuffer() async
     /// Compacts committed history at the end of a user turn, after all continuations.
     func compactAfterCompletedTurn() async
-    /// Rolls back the unsynced assistant output item from the given response generation when
-    /// a turn ends in refusal, content filtering, or zero-command incomplete termination so
-    /// refusal prose never poisons subsequent turns after server chain reset.
-    func rollbackLastAssistantOutput(forGeneration generation: UInt64?) async
     /// Runs an isolated, non-mutating visual KV Prompt Cache warmup for a static speech-start
     /// screenshot (`store: false`, exact prefix alignment through `input_image`).
     @discardableResult
@@ -564,7 +579,6 @@ public extension RealtimeTransport {
     func stopVoiceTranscription() async {}
     func clearVoiceAudioBuffer() async {}
     func compactAfterCompletedTurn() async {}
-    func rollbackLastAssistantOutput(forGeneration generation: UInt64?) async {}
     @discardableResult
     func prewarmVisualKVCache(jpegData: Data, frameHash: String?) async -> ResponsesKVWarmupOutcome {
         .skippedDisabled

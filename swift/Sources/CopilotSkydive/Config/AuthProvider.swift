@@ -21,6 +21,13 @@ public actor AuthProvider {
         if let key = config.azureApiKey {
             return ["api-key": key]
         }
+        return try await entraHeaders()
+    }
+
+    /// Always returns an Entra ID bearer token header, ignoring `AZURE_OPENAI_API_KEY`.
+    /// Used when a secondary service (e.g. an explicit `SKYDIVE_DECISION_ENDPOINT` on a different
+    /// Azure resource) must never splice the primary resource's API key onto another host.
+    public func entraHeaders() async throws -> [String: String] {
         let token = try await entraToken(resource: Self.cognitiveServicesResource)
         return ["Authorization": "Bearer \(token)"]
     }

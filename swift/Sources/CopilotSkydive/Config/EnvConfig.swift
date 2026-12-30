@@ -339,20 +339,53 @@ public struct EnvConfig: Sendable {
         var dotEnvDefiningSources: [String: [String]] = [:]
         var clearedKeySet: Set<String> = []
 
+        func clearInheritedApiKeyIfNeeded(_ apiKeyName: String, layerValues: [String: String], label: String) {
+            let layerKeyVal = layerValues[apiKeyName]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if layerKeyVal.isEmpty,
+               let existingKey = merged[apiKeyName],
+               !existingKey.isEmpty,
+               keySources[apiKeyName] != label {
+                merged.removeValue(forKey: apiKeyName)
+                keySources.removeValue(forKey: apiKeyName)
+                clearedKeySet.insert(apiKeyName)
+            }
+        }
+
         func applyLayer(_ layerValues: [String: String], label: String, isDotEnv: Bool) {
-            // Identify paired endpoints actively set to non-empty values in this layer.
+            // Only clear an inherited lower-priority API key when a higher-priority layer sets a
+            // normalized endpoint that actually differs from the inherited endpoint for that pair.
+            var mainEndpointChanged = false
             for pair in endpointToApiKeyPairs {
-                if let epVal = layerValues[pair.endpointKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !epVal.isEmpty {
-                    let layerKeyVal = layerValues[pair.apiKey]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    if layerKeyVal.isEmpty,
-                       let existingKey = merged[pair.apiKey],
-                       !existingKey.isEmpty,
-                       keySources[pair.apiKey] != label {
-                        merged.removeValue(forKey: pair.apiKey)
-                        keySources.removeValue(forKey: pair.apiKey)
-                        clearedKeySet.insert(pair.apiKey)
+                guard let epVal = layerValues[pair.endpointKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !epVal.isEmpty else {
+                    continue
+                }
+                let newNorm = Self.normalizedEndpointComparisonKey(epVal)
+                let siblingEndpointKeys: [String] = (pair.apiKey == "AZURE_OPENAI_API_KEY")
+                    ? ["AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_BASE_URL", "SKYDIVE_RESPONSES_ENDPOINT"]
+                    : [pair.endpointKey]
+                let existingEp = merged[pair.endpointKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ?? siblingEndpointKeys.compactMap {
+                        let v = merged[$0]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        return (v?.isEmpty == false) ? v : nil
+                    }.first
+                guard let existingEp, !existingEp.isEmpty else { continue }
+                let oldNorm = Self.normalizedEndpointComparisonKey(existingEp)
+                if newNorm != oldNorm {
+                    clearInheritedApiKeyIfNeeded(pair.apiKey, layerValues: layerValues, label: label)
+                    if pair.endpointKey == "AZURE_OPENAI_ENDPOINT" || pair.endpointKey == "SKYDIVE_RESPONSES_ENDPOINT" {
+                        mainEndpointChanged = true
                     }
+                }
+            }
+
+            // When the primary Azure endpoint changes and no explicit SKYDIVE_DECISION_ENDPOINT is pinned,
+            // the derived decision endpoint also moved to the new resource — clear any inherited decision key.
+            if mainEndpointChanged {
+                let layerDecisionEP = layerValues["SKYDIVE_DECISION_ENDPOINT"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let existingDecisionEP = merged["SKYDIVE_DECISION_ENDPOINT"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if layerDecisionEP.isEmpty && existingDecisionEP.isEmpty {
+                    clearInheritedApiKeyIfNeeded("SKYDIVE_DECISION_API_KEY", layerValues: layerValues, label: label)
                 }
             }
 
@@ -406,6 +439,41 @@ public struct EnvConfig: Sendable {
             overrideConflicts: conflicts,
             clearedInheritedKeys: clearedKeySet.sorted()
         )
+    }
+
+    /// Canonical comparison key for Azure / OpenAI endpoints so cosmetic differences (trailing slash,
+    /// letter case, `.cognitiveservices.azure.com` vs `.openai.azure.com` / `.services.ai.azure.com` on
+    /// the same resource) compare equal while distinct hosts/resources compare unequal.
+    internal static func normalizedEndpointComparisonKey(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let withScheme = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        guard let comps = URLComponents(string: withScheme),
+              let rawHost = comps.host?.lowercased(),
+              !rawHost.isEmpty else {
+            return trimmed.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        }
+        let scheme = (comps.scheme ?? "https").lowercased()
+        let azureSuffixes = [
+            ".cognitiveservices.azure.com",
+            ".services.ai.azure.com",
+            ".openai.azure.com",
+        ]
+        var normalizedHost = rawHost
+        for suffix in azureSuffixes where rawHost.hasSuffix(suffix) {
+            let prefix = String(rawHost.dropLast(suffix.count))
+            if !prefix.isEmpty && !prefix.hasSuffix(".") {
+                normalizedHost = "\(prefix).openai.azure.com"
+            }
+            break
+        }
+        var path = comps.path
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        if path == "/" { path = "" }
+        let portPart = comps.port.map { ":\($0)" } ?? ""
+        return "\(scheme)://\(normalizedHost)\(portPart)\(path.lowercased())"
     }
 
     public static func defaultEnvPaths(
