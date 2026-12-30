@@ -6239,15 +6239,16 @@ public final class DesktopSession {
                 utteranceID: triggerUID
             )
 
-            // Bound async `.stop` strictly to its origin review/epoch and never let a stale `.stop`
-            // cancel a newly replaced Confirm Gate review B, kill a newly started unrelated turn,
-            // or drop younger utterances that arrived in `transcriptFeed` while awaiting the router.
+            // Bound async `.stop` strictly to its origin review/epoch (unconditionally across `.idle`,
+            // `.running`, and `.confirmPending`) so a stale `.stop` routed during `.idle` can NEVER
+            // kill a brand-new turn that started while awaiting, nor cancel a replaced review B,
+            // nor drop younger utterances that arrived in `transcriptFeed` while awaiting the router.
             var stopConsumeMatchingUIDs: Set<String>? = nil
             if verdict.decision == .stop {
                 let staleConfirmStop = (routerState == .confirmPending
                     && appSession.currentPendingReview?.id != preAwaitPendingReviewID)
-                let staleRunningStop = (routerState == .running && turnEpoch != preAwaitEpoch)
-                if staleConfirmStop || staleRunningStop {
+                let staleEpochStop = (turnEpoch != preAwaitEpoch)
+                if staleConfirmStop || staleEpochStop {
                     // Retire ONLY the stale `.stop`'s own utterance(s), preserving any younger UIDs
                     // in `transcriptFeed` so the loop does NOT re-evaluate the retired `.stop`!
                     let matchingUIDs = Set(snapshotUIDs.filter { !$0.isEmpty })
@@ -6378,6 +6379,13 @@ public final class DesktopSession {
                     }
                     if let preservedFeed {
                         transcriptFeed = preservedFeed
+                        if !state.isMuted && !transcriptFeed.isEmpty {
+                            scheduleRouteAndDrain(
+                                triggerUID: transcriptFeed.activeUtteranceID ?? transcriptFeed.utteranceIDs.last,
+                                itemID: nil,
+                                utteranceMetrics: nil
+                            )
+                        }
                     }
                     if !input.speechConfirmed {
                         recordPartialCancelledReviewUtterance(
@@ -6403,6 +6411,13 @@ public final class DesktopSession {
                 )
                 if let preservedFeed {
                     transcriptFeed = preservedFeed
+                    if !state.isMuted && !transcriptFeed.isEmpty {
+                        scheduleRouteAndDrain(
+                            triggerUID: transcriptFeed.activeUtteranceID ?? transcriptFeed.utteranceIDs.last,
+                            itemID: nil,
+                            utteranceMetrics: nil
+                        )
+                    }
                 }
                 return
             }
@@ -7855,8 +7870,7 @@ public final class DesktopSession {
             return
         }
         if matchPartialBrake(uid: incomingUID, itemID: normalizedItemID, consume: false) { return }
-        if let uid = incomingUID,
-           voiceUtteranceLedger.contains(uid, .resolved) || voiceUtteranceLedger.contains(uid, .stopped) {
+        if let uid = incomingUID, voiceUtteranceLedger.contains(uid, .resolved) {
             return
         }
         guard !state.isMuted else { return }
@@ -7868,6 +7882,26 @@ public final class DesktopSession {
         guard !trimmed.isEmpty else { return }
         let effectiveUID = incomingUID ?? activeVoiceTelemetryUtteranceID
         let now = monotonicNowProvider()
+
+        if let uid = incomingUID, voiceUtteranceLedger.contains(uid, .stopped) {
+            // Post-`speechStopped` partial revision (e.g. `Alice -> speechStopped -> Bob`) for the
+            // active utterance: update the feed and bump revision so an in-flight `.run` for `Alice`
+            // is rejected rather than executing stale pre-stop text, while waiting for authoritative Final.
+            if transcriptFeed.activeUtteranceID == uid || transcriptFeed.utteranceIDs.contains(uid) {
+                let routerState = currentVoiceRouterState()
+                if transcriptFeed.ingestPartial(
+                    trimmed,
+                    utteranceID: uid,
+                    at: now,
+                    singleUtteranceOnly: routerState == .confirmPending
+                ) {
+                    transcriptFeed.markEvaluated(revision: transcriptFeed.revision)
+                    lastEvaluatedRouterState = routerState
+                    lastEvaluatedLiveSpeaker = resolveLiveSpeakerHint(utteranceID: uid, text: trimmed)
+                }
+            }
+            return
+        }
 
         // Confirm Gate active: partial may ONLY cancel at 0ms — NEVER approve!
         if let pending = appSession.currentPendingReview, pending.phase == .awaitingUser {
@@ -8425,8 +8459,12 @@ public final class DesktopSession {
                 pendingVoiceAdmissionContext = nil
                 var fields: [String: Any] = [
                     "reason": reason,
-                    "text_preview": String(finalPrompt.prefix(80)),
+                    "text_chars": finalPrompt.count,
                 ]
+                let speaker = resolveLiveSpeakerHint(utteranceID: resolvedFinalUID, text: finalPrompt)
+                if telemetry.keepText && speaker != .other {
+                    fields["text_preview"] = String(finalPrompt.prefix(80))
+                }
                 if let resolvedFinalUID, !resolvedFinalUID.isEmpty {
                     fields["utterance_id"] = resolvedFinalUID
                 }

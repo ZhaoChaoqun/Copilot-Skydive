@@ -898,12 +898,13 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         let confirmFinalApprove = await disabledClient.route(VoiceRouterInput(state: .confirmPending, speechConfirmed: true, text: "确认发送", liveSpeaker: .owner))
         XCTAssertEqual(confirmFinalApprove.decision, .run)
 
-        // P1 #6: Disabled/offline fallback in `.running` MUST NOT default ordinary non-brake Final
-        // to `.redirect` (fixes #183 "他也不是很稳定啊" under disabled/offline fallback too!).
-        let runningSideRemark = await disabledClient.route(
-            VoiceRouterInput(state: .running, activeGoal: "给欣然发消息", speechConfirmed: true, text: "他也不是很稳定啊", liveSpeaker: .unknown)
+        // P1 #6 / Round-2 #4: Disabled/offline fallback in `.running` MUST NOT default ordinary
+        // non-brake Final to `.redirect` (never preempts/aborts in-flight SSE like #183), and returns
+        // `.run` so real follow-up additions (e.g. "再打开 Safari") drain cleanly once the round ends.
+        let runningFollowUp = await disabledClient.route(
+            VoiceRouterInput(state: .running, activeGoal: "打开备忘录", speechConfirmed: true, text: "再打开 Safari", liveSpeaker: .unknown)
         )
-        XCTAssertEqual(runningSideRemark.decision, .ambient, "Disabled/offline fallback while running must NOT default non-brake Final to .redirect")
+        XCTAssertEqual(runningFollowUp.decision, .run, "Disabled/offline fallback while running must route non-brake Final as non-preemptive .run (never .redirect)")
 
         // Compound `.brakeAndSteer` still redirects at 0ms under offline fallback.
         let runningCompoundRedirect = await disabledClient.route(
@@ -2064,6 +2065,240 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
             .joined(separator: "\n")
         XCTAssertTrue(userText.contains(DesktopSession.livePartialTier2Header), "Live partial turn must include Tier-2 [Live partial ...] header")
         XCTAssertTrue(userText.contains("打开 Safari 搜一下明天的天气，然后"))
+    }
+
+    // MARK: - 19. Round-2 #1: Stale Idle .stop vs Newly Started Turn + BrakeVoice Re-Drains Preserved Younger Feed
+
+    @MainActor
+    func testStaleIdleStopNeverKillsNewTurnAndBrakeVoiceRedrainsPreservedYoungerFeed() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let transport = SharedMockRealtimeTransport()
+        let frame = try makeFrame()
+        let idleStopGate = SharedLockedBox<CheckedContinuation<VoiceRouterVerdict, Never>?>(nil)
+        let runningStopGate = SharedLockedBox<CheckedContinuation<VoiceRouterVerdict, Never>?>(nil)
+
+        let router = ScriptedVoiceRouter { input in
+            if input.state == .idle && input.text == "停旧空闲" {
+                return await withCheckedContinuation { cont in idleStopGate.value = cont }
+            }
+            if input.state == .running && input.text == "慢停当前" {
+                return await withCheckedContinuation { cont in runningStopGate.value = cont }
+            }
+            return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.97], latencyMs: 5.0)
+        }
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0", "SKYDIVE_KV_WARMUP": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 930) },
+                postActionSleep: { _ in }
+            ),
+            physicalMonitor: makeIsolatedPhysicalMonitor(),
+            voiceRouter: router
+        )
+        defer { session.interrupt(playCue: false) }
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // Part A: Async `.stop` routed during `.idle` MUST NOT kill a brand-new turn started while awaiting!
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_idle_stop")
+        session.dispatchEventForTesting(.userTranscript("停旧空闲", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_idle_stop")
+        let idleGateArmed = await waitUntil { idleStopGate.value != nil }
+        XCTAssertTrue(idleGateArmed)
+
+        // Brand-new turn starts while `.idle` router call is still in-flight (bumping `turnEpoch`).
+        session.submitTextPrompt("Keep running new turn")
+        let newTurnSent = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(newTurnSent)
+        let protectedEpoch = session.turnEpoch
+
+        // Stale `.idle` `.stop` resolves late -> MUST be retired by unconditional `turnEpoch != preAwaitEpoch` guard!
+        idleStopGate.value?.resume(returning: VoiceRouterVerdict(decision: .stop, probabilities: [.stop: 0.99], latencyMs: 12.0))
+        idleStopGate.value = nil
+        await session.awaitVoiceRouterDrainForTesting()
+        XCTAssertTrue(session.singleTrackPlan.isActive, "Stale .idle .stop must NEVER kill a newly started turn")
+        XCTAssertEqual(session.turnEpoch, protectedEpoch)
+        let cancelsAfterStaleIdleStop = await transport.cancelResponseCount
+        XCTAssertEqual(cancelsAfterStaleIdleStop, 0)
+
+        // Part B: Async `.stop` while `running` + younger Final arriving in `transcriptFeed` while awaiting ->
+        // `brakeVoice` stops the old turn, restores younger `preservedFeed`, AND immediately re-drains it!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_slow_stop")
+        session.dispatchEventForTesting(.userTranscript("慢停当前", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_slow_stop")
+        let runGateArmed = await waitUntil { runningStopGate.value != nil }
+        XCTAssertTrue(runGateArmed)
+
+        // Younger Final arrives while `u_slow_stop` is awaiting the router.
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_younger_run")
+        session.dispatchEventForTesting(.userTranscript("打开计算器", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_younger_run")
+
+        // Now `u_slow_stop` returns `.stop` -> stops Turn 1 and MUST immediately drain younger "打开计算器" as Turn 2!
+        runningStopGate.value?.resume(returning: VoiceRouterVerdict(decision: .stop, probabilities: [.stop: 0.99], latencyMs: 12.0))
+        runningStopGate.value = nil
+
+        let youngerDispatched = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(youngerDispatched, "Preserved younger Final must be immediately re-drained after brakeVoice (never stranded)")
+        let rawTurn2 = await transport.userTexts.last?.text
+        XCTAssertTrue(rawTurn2?.contains("打开计算器") == true)
+    }
+
+    // MARK: - 20. Round-2 #2: Post-speechStopped Partial Revision (Alice -> speechStopped -> Bob) Rejects Late Alice
+
+    @MainActor
+    func testPostSpeechStoppedPartialRevisionInvalidatesStalePreStopFeedRevision() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let transport = SharedMockRealtimeTransport()
+        let frame = try makeFrame()
+        let aliceGate = SharedLockedBox<CheckedContinuation<VoiceRouterVerdict, Never>?>(nil)
+
+        let router = ScriptedVoiceRouter { input in
+            if input.text == "Search Alice" && !input.speechConfirmed {
+                return await withCheckedContinuation { cont in aliceGate.value = cont }
+            }
+            if input.speechConfirmed {
+                return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.98], latencyMs: 5.0)
+            }
+            return VoiceRouterVerdict(decision: .wait, probabilities: [.wait: 0.9], latencyMs: 5.0)
+        }
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0", "SKYDIVE_KV_WARMUP": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Safari", bundleID: "com.apple.Safari", pid: 931) },
+                postActionSleep: { _ in }
+            ),
+            physicalMonitor: makeIsolatedPhysicalMonitor(),
+            voiceRouter: router
+        )
+        defer { session.interrupt(playCue: false) }
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // 1) Pre-stop partial "Search Alice" starts async router evaluation at revision R1.
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_ab")
+        session.dispatchEventForTesting(.userTranscript("Search Alice", isFinal: false, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_ab")
+        let gateArmed = await waitUntil { aliceGate.value != nil }
+        XCTAssertTrue(gateArmed)
+        let preStopRevision = session.transcriptFeed.revision
+
+        // 2) `speechStopped` fires, then revised post-stop partial "Search Bob" arrives BEFORE Final!
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_ab")
+        session.dispatchEventForTesting(.userTranscript("Search Bob", isFinal: false, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_ab")
+        XCTAssertEqual(session.transcriptFeed.text, "Search Bob", "Post-speechStopped revision must update feed text")
+        XCTAssertGreaterThan(session.transcriptFeed.revision, preStopRevision, "Post-speechStopped revision must bump feed revision")
+
+        // 3) Stale async `.run` for "Search Alice" resolves late -> MUST be rejected (0 dispatches of Alice)!
+        aliceGate.value?.resume(returning: VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.99], latencyMs: 15.0))
+        aliceGate.value = nil
+        await session.awaitVoiceRouterDrainForTesting()
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        let countAfterLateAlice = await transport.userTexts.count
+        XCTAssertEqual(countAfterLateAlice, 0, "Stale pre-stop 'Search Alice' .run must be rejected after post-stop 'Search Bob' bumped revision")
+
+        // 4) Authoritative Final "Search Bob" arrives -> dispatches cleanly!
+        session.dispatchEventForTesting(.userTranscript("Search Bob", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_ab")
+        let bobSent = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(bobSent)
+        let rawBob = await transport.userTexts.first?.text
+        XCTAssertTrue(rawBob?.contains("Search Bob") == true)
+        XCTAssertFalse(rawBob?.contains("Search Alice") == true)
+    }
+
+    // MARK: - 21. Round-2 #3 & #4: Disabled-Sidecar Running Final Routes Non-Preemptive .run + Ignored-Voice Privacy Gate
+
+    @MainActor
+    func testDisabledSidecarRunningFinalRoutesRunPreservingInFlightSSEAndBargeInIgnoredPrivacyGate() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let eventsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-bargein-privacy-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: eventsURL) }
+
+        let transport = SharedMockRealtimeTransport()
+        let frame = try makeFrame()
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_POINTER_MARKER": "0",
+            "SKYDIVE_KV_WARMUP": "0",
+            "SKYDIVE_CLOUD_DECISION_MODE": "off",
+        ])
+        let telemetry = TelemetryLogger(
+            config: cfg,
+            enabledOverride: true,
+            keepTextOverride: false,
+            eventsFileURL: eventsURL,
+            asyncIOOverride: false
+        )
+
+        // No `voiceRouter:` override and `SKYDIVE_CLOUD_DECISION_MODE=off` -> exercises real disabled fallback!
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 932) },
+                postActionSleep: { _ in }
+            ),
+            physicalMonitor: makeIsolatedPhysicalMonitor()
+        )
+        defer { session.interrupt(playCue: false) }
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // Turn 1 starts in idle.
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_off_1")
+        session.dispatchEventForTesting(.userTranscript("打开备忘录", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_off_1")
+        let s1 = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(s1)
+        session.dispatchEventForTesting(.responseCreated)
+        let activeEpoch = session.turnEpoch
+
+        // 1) Low-energy ignored barge-in (`voice.barge_in_ignored`) MUST gate `text_preview` behind `keepText == false`!
+        let farField = SpeechUtteranceMetrics(peakRMS: 0.020, meanRMS: 0.015, speechDurationMs: 400, frameCount: 10)
+        session.dispatchEventForTesting(.userTranscript("旁边秘密对话内容", isFinal: true, utteranceMetrics: farField), telemetryUtteranceID: "u_off_ign")
+        telemetry.flush()
+        let events = try readEvents(at: eventsURL)
+        let ignoredEv = try XCTUnwrap(events.first { ($0["name"] as? String) == "voice.barge_in_ignored" })
+        XCTAssertNil(ignoredEv["text_preview"], "voice.barge_in_ignored must gate text_preview behind telemetry.keepText")
+        XCTAssertEqual(ignoredEv["text_chars"] as? Int, "旁边秘密对话内容".count)
+
+        // 2) Substantive non-brake Final "再打开 Safari" during `running` under `mode == .off` ->
+        //    routes `.run` (NEVER aborts/cancels in-flight SSE, preserves epoch, marks goal dirty,
+        //    and drains cleanly once Round 1 completes!).
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_off_2")
+        session.dispatchEventForTesting(.userTranscript("再打开 Safari", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_off_2")
+        XCTAssertEqual(session.turnEpoch, activeEpoch, "Disabled-sidecar .running .run must NEVER preempt or bump turnEpoch")
+        let cancelsMidTurn = await transport.cancelResponseCount
+        XCTAssertEqual(cancelsMidTurn, 0, "Disabled-sidecar .running .run must NEVER cancel in-flight SSE stream")
+        XCTAssertTrue(session.singleTrackPlan.isDirty)
+        XCTAssertTrue(session.singleTrackPlan.activeGoal.contains("打开备忘录"))
+        XCTAssertTrue(session.singleTrackPlan.activeGoal.contains("再打开 Safari"))
+
+        // Round 1 finishes -> single-flight `drain()` automatically dispatches complete updated goal!
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let drained = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(drained, "Single-flight drain() must dispatch follow-up addition when disabled-sidecar turn finishes")
+        let rawDrained = await transport.userTexts.last?.text
+        XCTAssertTrue(rawDrained?.contains("再打开 Safari") == true)
     }
 }
 

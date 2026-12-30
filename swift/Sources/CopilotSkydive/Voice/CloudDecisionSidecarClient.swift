@@ -1701,9 +1701,11 @@ public actor CloudDecisionSidecarClient {
                 }
                 // Under disabled/offline fallback while running, ordinary non-brake speech MUST NOT
                 // default to `.redirect` (which would abort/rollback the active turn on casual remarks
-                // like #183 "他也不是很稳定啊"). Treat as `.ambient` so the active turn stays intact.
+                // like #183 "他也不是很稳定啊"), nor silently drop real follow-ups like "再打开 Safari".
+                // In single-track v2, `.run` while running keeps the in-flight SSE alive (zero preemption)
+                // and cleanly drains any updated goal once the current round completes.
                 return VoiceRouterVerdict(
-                    decision: .ambient,
+                    decision: .run,
                     probabilities: [:],
                     latencyMs: latencyMs,
                     shortCircuitedReason: "fallback:\(reason)"
