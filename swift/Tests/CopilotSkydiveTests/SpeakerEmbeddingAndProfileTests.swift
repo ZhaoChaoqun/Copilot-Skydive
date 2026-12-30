@@ -1,6 +1,7 @@
 import CoreAudio
 import CoreML
 import Foundation
+import os
 import XCTest
 @testable import CopilotSkydive
 
@@ -1279,6 +1280,278 @@ final class SpeakerEmbeddingAndProfileTests: XCTestCase {
             crossCosine,
             0.99,
             "Distinct signals must NOT collapse to identical CAM++ v2 embeddings (got cosine=\(crossCosine))"
+        )
+    }
+
+    // MARK: - Wave 1 PR-3a: Sliding-Window Streaming `evaluateLiveWindow`
+
+    private func makePCM24kData(
+        durationMs: Int,
+        rms: Double,
+        frequencyHz: Double = 300.0,
+        dcOffset: Double = 0.0
+    ) -> Data {
+        let sampleCount = (SpeakerEmbeddingMath.sampleRate24k * durationMs) / 1000
+        let peak = min(0.95, max(0.0, rms * sqrt(2.0)))
+        var data = Data(capacity: sampleCount * 2)
+        for i in 0..<sampleCount {
+            let t = Double(i) / Double(SpeakerEmbeddingMath.sampleRate24k)
+            let val = min(0.99, max(-0.99, dcOffset + peak * sin(2.0 * .pi * frequencyHz * t)))
+            let sample = Int16(clamping: Int((val * 32_767.0).rounded()))
+            var le = sample.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    func testEvaluateLiveWindowBelowMinDurationReturnsUnknownWithoutInvokingBackend() {
+        let ownerVec = makeBasisVector(seed: 0)
+        let backendCalls = OSAllocatedUnfairLock(initialState: 0)
+        let backend = ClosureSpeakerEmbeddingBackend { _ in
+            backendCalls.withLock { $0 += 1 }
+            return ownerVec
+        }
+        let engine = SpeakerEmbeddingEngine(backend: backend)
+        let profile = SpeakerEmbeddingEngine.LiveOwnerSpeakerProfile(
+            prototypes: [ownerVec],
+            ownerMediumThreshold: 0.48,
+            overlapCosineThreshold: 0.35,
+            noiseFloorRMS: 0.002
+        )
+
+        XCTAssertEqual(engine.evaluateLiveWindow(pcm24kMono: Data(), ownerProfile: profile), .unknown)
+        XCTAssertEqual(
+            engine.evaluateLiveWindow(pcm24kMono: makePCM24kData(durationMs: 300, rms: 0.06), ownerProfile: profile),
+            .unknown
+        )
+        XCTAssertEqual(
+            engine.evaluateLiveWindow(pcm24kMono: makePCM24kData(durationMs: 599, rms: 0.06), ownerProfile: profile),
+            .unknown
+        )
+        XCTAssertEqual(backendCalls.withLock { $0 }, 0, "< 600ms must return .unknown without invoking CAM++")
+    }
+
+    func testEvaluateLiveWindowClassifiesOwnerOtherGreyZoneLowSNRAndTrailingSlice() throws {
+        let ownerVec = makeBasisVector(seed: 0)
+        let otherVec = makeBasisVector(seed: 4)
+        // Grey-zone vector strictly between overlapCosineThreshold (0.35) and ownerMediumThreshold (0.48).
+        let greyVec = makeBlendedUnitVector(ownerVec, otherVec, weightA: 0.42, weightB: 0.9075)
+        let greySim = SpeakerEmbeddingMath.cosineSimilarity(greyVec, ownerVec)
+        XCTAssertGreaterThan(greySim, 0.35)
+        XCTAssertLessThan(greySim, 0.48)
+
+        let returnedVec = OSAllocatedUnfairLock(initialState: ownerVec)
+        let backend = ClosureSpeakerEmbeddingBackend { _ in
+            returnedVec.withLock { $0 }
+        }
+        let engine = SpeakerEmbeddingEngine(backend: backend)
+        let profile = SpeakerEmbeddingEngine.LiveOwnerSpeakerProfile(
+            prototypes: [ownerVec],
+            ownerMediumThreshold: 0.48,
+            overlapCosineThreshold: 0.35,
+            noiseFloorRMS: 0.002
+        )
+
+        // 1. Near-field & far-field Owner (>= 600ms, sim >= 0.48) -> .owner.
+        returnedVec.withLock { $0 = ownerVec }
+        XCTAssertEqual(
+            engine.evaluateLiveWindow(pcm24kMono: makePCM24kData(durationMs: 600, rms: 0.06), ownerProfile: profile),
+            .owner
+        )
+        XCTAssertEqual(
+            engine.evaluateLiveWindow(pcm24kMono: makePCM24kData(durationMs: 1_000, rms: 0.008), ownerProfile: profile),
+            .owner
+        )
+
+        // 2. High-confidence non-owner requires >= 1000ms (600-999ms stays .unknown, >= 1000ms -> .other).
+        returnedVec.withLock { $0 = otherVec }
+        XCTAssertEqual(
+            engine.evaluateLiveWindow(pcm24kMono: makePCM24kData(durationMs: 750, rms: 0.06), ownerProfile: profile),
+            .unknown,
+            "600-999ms non-owner clips must stay .unknown (preserving 1000ms guard)"
+        )
+        XCTAssertEqual(
+            engine.evaluateLiveWindow(pcm24kMono: makePCM24kData(durationMs: 999, rms: 0.06), ownerProfile: profile),
+            .unknown,
+            "999ms clip must stay .unknown before hitting 1000ms floor"
+        )
+        XCTAssertEqual(
+            engine.evaluateLiveWindow(pcm24kMono: makePCM24kData(durationMs: 1_000, rms: 0.06), ownerProfile: profile),
+            .other
+        )
+        XCTAssertEqual(
+            engine.evaluateLiveWindow(pcm24kMono: makePCM24kData(durationMs: 1_000, rms: 0.012), ownerProfile: profile),
+            .other
+        )
+        XCTAssertEqual(
+            engine.evaluateLiveWindow(pcm24kMono: makePCM24kData(durationMs: 1_000, rms: 0.008), ownerProfile: profile),
+            .other
+        )
+
+        // 2b. Dedicated nonOwnerHighConfidenceUpperBound (NOT overlapCosineThreshold) governs `.other`.
+        let distinctBoundsProfile = SpeakerEmbeddingEngine.LiveOwnerSpeakerProfile(
+            prototypes: [ownerVec],
+            ownerMediumThreshold: 0.55,
+            nonOwnerHighConfidenceUpperBound: 0.25,
+            overlapCosineThreshold: 0.45,
+            noiseFloorRMS: 0.002
+        )
+        let midBetweenBounds = makeBlendedUnitVector(ownerVec, otherVec, weightA: 0.35, weightB: 0.9367)
+        XCTAssertGreaterThan(SpeakerEmbeddingMath.cosineSimilarity(midBetweenBounds, ownerVec), 0.25)
+        XCTAssertLessThan(SpeakerEmbeddingMath.cosineSimilarity(midBetweenBounds, ownerVec), 0.45)
+        returnedVec.withLock { $0 = midBetweenBounds }
+        XCTAssertEqual(
+            engine.evaluateLiveWindow(pcm24kMono: makePCM24kData(durationMs: 1_200, rms: 0.06), ownerProfile: distinctBoundsProfile),
+            .unknown,
+            "Similarity above nonOwnerHighConfidenceUpperBound (0.25) must stay .unknown even when below overlapCosineThreshold (0.45)"
+        )
+        returnedVec.withLock { $0 = otherVec }
+        XCTAssertEqual(
+            engine.evaluateLiveWindow(pcm24kMono: makePCM24kData(durationMs: 1_200, rms: 0.06), ownerProfile: distinctBoundsProfile),
+            .other
+        )
+
+        // 3. Low-SNR noise floor (0.002 RMS against 0.002 floor -> ~0 dB SNR) MUST stay .unknown, never .other!
+        XCTAssertEqual(
+            engine.evaluateLiveWindow(pcm24kMono: makePCM24kData(durationMs: 1_000, rms: 0.002), ownerProfile: profile),
+            .unknown,
+            "Invalid/low SNR audio must never be classified as high-confidence .other"
+        )
+
+        // 4. Grey-zone similarity (0.35 <= sim < 0.48) stays .unknown (never falsely blocks owner).
+        returnedVec.withLock { $0 = greyVec }
+        XCTAssertEqual(
+            engine.evaluateLiveWindow(pcm24kMono: makePCM24kData(durationMs: 1_000, rms: 0.06), ownerProfile: profile),
+            .unknown
+        )
+
+        // 5. Uncalibrated (empty owner profile) returns .unknown with ZERO backend calls, even on >= 2.0s audio.
+        let uncalibratedCalls = OSAllocatedUnfairLock(initialState: 0)
+        let countingEngine = SpeakerEmbeddingEngine(backend: ClosureSpeakerEmbeddingBackend { slice in
+            uncalibratedCalls.withLock { $0 += 1 }
+            let mean = slice.reduce(0.0, +) / Float(max(1, slice.count))
+            return mean >= 0 ? ownerVec : otherVec
+        })
+        let uncalibrated = SpeakerEmbeddingEngine.LiveOwnerSpeakerProfile(prototypes: [], noiseFloorRMS: 0.002)
+        var longMixed = makePCM24kData(durationMs: 1_250, rms: 0.06, dcOffset: 0.25)
+        longMixed.append(makePCM24kData(durationMs: 1_250, rms: 0.06, dcOffset: -0.25))
+        XCTAssertEqual(
+            countingEngine.evaluateLiveWindow(pcm24kMono: longMixed, ownerProfile: uncalibrated),
+            .unknown,
+            "Uncalibrated >= 2.0s audio must return .unknown without emitting .overlap or running inference"
+        )
+        XCTAssertEqual(uncalibratedCalls.withLock { $0 }, 0)
+
+        // 5b. Low-SNR room noise on >= 2.0s audio returns .unknown with ZERO backend calls (never false .overlap).
+        var longLowSNR = makePCM24kData(durationMs: 1_250, rms: 0.002, dcOffset: 0.0)
+        longLowSNR.append(makePCM24kData(durationMs: 1_250, rms: 0.002, dcOffset: 0.0))
+        XCTAssertEqual(
+            countingEngine.evaluateLiveWindow(pcm24kMono: longLowSNR, ownerProfile: profile),
+            .unknown,
+            "Low-SNR >= 2.0s room noise must bail out before multi-window overlap detection"
+        )
+        XCTAssertEqual(uncalibratedCalls.withLock { $0 }, 0)
+
+        // 6. Non-zero-based Data.dropFirst(2) slice & odd trailing byte never crash and evaluate trailing 1.5s accurately.
+        let signBackend = ClosureSpeakerEmbeddingBackend { slice in
+            let mean = slice.reduce(0.0, +) / Float(max(1, slice.count))
+            return mean >= 0 ? ownerVec : otherVec
+        }
+        let trailingEngine = SpeakerEmbeddingEngine(backend: signBackend)
+        var pcm1800 = makePCM24kData(durationMs: 300, rms: 0.04, dcOffset: -0.30)
+        pcm1800.append(makePCM24kData(durationMs: 1_500, rms: 0.06, dcOffset: 0.30))
+        pcm1800.append(0x7F) // odd byte must not misalign Int16 decoding
+        let sliced1800 = pcm1800.dropFirst(2) // non-zero startIndex!
+        XCTAssertNotEqual(sliced1800.startIndex, 0)
+        XCTAssertEqual(
+            trailingEngine.evaluateLiveWindow(pcm24kMono: sliced1800, minDurationMs: 600.0, windowSeconds: 1.5, ownerProfile: profile),
+            .owner
+        )
+
+        // Non-zero-based Data.dropFirst(2) slice on >= 2.0s multi-window path also succeeds without crashing.
+        let slicedLongMixed = longMixed.dropFirst(2)
+        XCTAssertNotEqual(slicedLongMixed.startIndex, 0)
+        XCTAssertEqual(
+            trailingEngine.evaluateLiveWindow(pcm24kMono: slicedLongMixed, minDurationMs: 600.0, windowSeconds: 1.5, ownerProfile: profile),
+            .overlap
+        )
+
+        // 7. Trailing window extraction failure must return .unknown (never fall back to earlier windows).
+        let windowIdx = OSAllocatedUnfairLock(initialState: 0)
+        let failLastWindowBackend = ClosureSpeakerEmbeddingBackend { _ in
+            let call = windowIdx.withLock { i -> Int in
+                i += 1
+                return i
+            }
+            // Windows 1 and 2 succeed as Owner; window 3 (strict trailing 1.5s) fails extraction.
+            return call >= 3 ? nil : ownerVec
+        }
+        let failLastEngine = SpeakerEmbeddingEngine(backend: failLastWindowBackend)
+        let consistent2500 = makePCM24kData(durationMs: 2_500, rms: 0.06, dcOffset: 0.25)
+        XCTAssertEqual(
+            failLastEngine.evaluateLiveWindow(pcm24kMono: consistent2500, minDurationMs: 600.0, windowSeconds: 1.5, ownerProfile: profile),
+            .unknown,
+            "Failed trailing window extraction must return .unknown rather than falling back to earlier windows"
+        )
+    }
+
+    func testEvaluateLiveWindowDetectsMultiWindowOverlapAndSupportsStoreAndAsync() async throws {
+        let ownerVec = makeBasisVector(seed: 0)
+        let otherVec = makeBasisVector(seed: 5)
+        XCTAssertLessThan(SpeakerEmbeddingMath.cosineSimilarity(ownerVec, otherVec), 0.1)
+
+        // Positive DC mean -> Owner, Negative DC mean -> Other.
+        let backend = ClosureSpeakerEmbeddingBackend { slice in
+            let mean = slice.reduce(0.0, +) / Float(max(1, slice.count))
+            return mean >= 0 ? ownerVec : otherVec
+        }
+        let engine = SpeakerEmbeddingEngine(backend: backend)
+
+        let (storageURL, cleanup) = try makeTempStorageURL()
+        defer { cleanup() }
+        let store = SpeakerProfileStore(storageURL: storageURL, loadFromDisk: false)
+        XCTAssertTrue(store.enrollOwnerPrototype(embedding: ownerVec, deviceBucket: .builtInMic))
+
+        // 1. Multi-window overlap: 1.25s Owner followed by 1.25s Other (total 2.5s >= 2.0s) -> .overlap!
+        var overlappedPCM = makePCM24kData(durationMs: 1_250, rms: 0.06, dcOffset: 0.25)
+        overlappedPCM.append(makePCM24kData(durationMs: 1_250, rms: 0.06, dcOffset: -0.25))
+        let overlapHint = engine.evaluateLiveWindow(
+            pcm24kMono: overlappedPCM,
+            ownerProfile: store,
+            deviceBucket: .builtInMic,
+            noiseFloorRMS: 0.002
+        )
+        XCTAssertEqual(overlapHint, .overlap)
+
+        // 2. Consistent 2.5s Owner -> .owner; consistent 2.5s Other -> .other.
+        let consistentOwnerPCM = makePCM24kData(durationMs: 2_500, rms: 0.06, dcOffset: 0.25)
+        XCTAssertEqual(
+            engine.evaluateLiveWindow(
+                pcm24kMono: consistentOwnerPCM,
+                ownerProfile: store,
+                deviceBucket: .builtInMic,
+                noiseFloorRMS: 0.002
+            ),
+            .owner
+        )
+
+        let consistentOtherPCM = makePCM24kData(durationMs: 2_500, rms: 0.06, dcOffset: -0.25)
+        let profileSnapshot = SpeakerEmbeddingEngine.LiveOwnerSpeakerProfile.from(
+            store: store,
+            deviceBucket: .builtInMic,
+            noiseFloorRMS: 0.002
+        )
+        let asyncOtherHint = await engine.evaluateLiveWindowAsync(
+            pcm24kMono: consistentOtherPCM,
+            ownerProfile: profileSnapshot
+        )
+        XCTAssertEqual(asyncOtherHint, .other)
+
+        // 3. Unavailable backend degrades cleanly to .unknown.
+        let unavailableEngine = SpeakerEmbeddingEngine(backend: UnavailableSpeakerEmbeddingBackend())
+        XCTAssertEqual(
+            unavailableEngine.evaluateLiveWindow(pcm24kMono: consistentOwnerPCM, ownerProfile: profileSnapshot),
+            .unknown
         )
     }
 }
