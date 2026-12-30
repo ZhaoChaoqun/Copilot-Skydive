@@ -27,6 +27,7 @@ public enum SkydiveSystemPrompt {
         public let defaultSaveFolder: String
         public let userCustomInstructions: String?
         public var memorySnapshot: String?
+        public var replyActionOrder: ReplyActionOrder
 
         public init(
             commandFormat: CommandFormat = .reply,
@@ -46,7 +47,8 @@ public enum SkydiveSystemPrompt {
             ],
             defaultSaveFolder: String = "~/Documents/Skydive",
             userCustomInstructions: String? = nil,
-            memorySnapshot: String? = nil
+            memorySnapshot: String? = nil,
+            replyActionOrder: ReplyActionOrder = .actionBeforeReply
         ) {
             self.commandFormat = commandFormat
             self.cursorSpeedPreset = cursorSpeedPreset
@@ -62,6 +64,7 @@ public enum SkydiveSystemPrompt {
             self.defaultSaveFolder = defaultSaveFolder
             self.userCustomInstructions = userCustomInstructions
             self.memorySnapshot = memorySnapshot
+            self.replyActionOrder = replyActionOrder
         }
     }
 
@@ -208,13 +211,47 @@ public enum SkydiveSystemPrompt {
 
         let defaultText1SizePx = Int((20.0 * pxPerPt).rounded())
 
+        let progressNarrationBullet: String = {
+            switch config.replyActionOrder {
+            case .actionBeforeReply:
+                return "- Action-first & brief progress narration: when a turn executes desktop actions, emit executable action lines FIRST (NEVER emit natural-language narration before the first action command). Omit narration during action-only rounds, or place at most one short progress sentence AFTER the action batch (before `stop`, if any) on its own separate line followed by a newline (`\\n`) — it streams into the auto-fading bottom narration capsule. NEVER place a command on the same line as narration; never emit multi-paragraph prose."
+            case .replyBeforeAction:
+                return "- Brief progress narration: put any brief natural-language progress narration on its own separate line followed by a newline (`\\n`) before the first command (e.g., `Checking the window.`) — it streams into the auto-fading bottom narration capsule. NEVER place a command on the same line as narration; keep it to one short sentence, never multi-paragraph prose."
+            }
+        }()
+
+        let launchKnownAppExample: String = {
+            switch config.replyActionOrder {
+            case .actionBeforeReply:
+                return """
+                Launch a known app (continue — no `stop`):
+                hotkey spotlight
+                sleep 250
+                text AppName
+                press enter
+                sleep 800
+                Opening the app.
+                """
+            case .replyBeforeAction:
+                return """
+                Launch a known app (continue — no `stop`):
+                Opening the app.
+                hotkey spotlight
+                sleep 250
+                text AppName
+                press enter
+                sleep 800
+                """
+            }
+        }()
+
         let formatGuidance: String = {
             switch config.commandFormat {
             case .reply:
                 return """
                 Output contract (`reply`):
                 - Output raw command lines, one per line. NEVER wrap commands in backticks (`...`), fences (```), or bullets, and never invent verbs (`say`, `done`).
-                - Action-first & brief progress narration: when a turn executes desktop actions, emit executable action lines FIRST (NEVER emit natural-language narration before the first action command). Omit narration during action-only rounds, or place at most one short progress sentence AFTER the action batch (before `stop`, if any) on its own separate line followed by a newline (`\\n`) — it streams into the auto-fading bottom narration capsule. NEVER place a command on the same line as narration; never emit multi-paragraph prose.
+                \(progressNarrationBullet)
                 - Final visual answers (no TTS): default to `ink text1 [COLOR] [SIZE] X,Y:TEXT` — emit ONE `ink text1` command for BOTH single-line and multi-line visual answers, lists, and meeting summaries using escaped `\\n` between lines (e.g. `ink text1 white \(defaultText1SizePx) 400,130:Line 1\\nLine 2\\nLine 3`; auto fit-content pill/rounded card; match pill contrast to target backdrop: `ink text1 black` for white pill + black text over dark windows/terminals, `ink text1 white` for black pill + white text over light windows; `bg on [COLOR]|off` tints/hides it; below Composer+gap); reserve explicit `platter`+`label` only for diagram/canvas layouts, never for text replies or meeting lists; run `clear` (or reuse `label id`) before resizing/replacing text; then `stop`.
                 - Continuation vs `stop` (`stop` ends the run):
                   * Unfinished / need a fresh screenshot (multi-step UI, app launch/inspect, ongoing task): NEVER emit `stop`.
@@ -291,13 +328,7 @@ public enum SkydiveSystemPrompt {
             ink text1 white \(defaultText1SizePx * 2) 400,130:Bigger!
             stop
 
-            Launch a known app (continue — no `stop`):
-            hotkey spotlight
-            sleep 250
-            text AppName
-            press enter
-            sleep 800
-            Opening the app.
+            \(launchKnownAppExample)
 
             Open a row before acting (continue — no `stop`):
             move 640,90

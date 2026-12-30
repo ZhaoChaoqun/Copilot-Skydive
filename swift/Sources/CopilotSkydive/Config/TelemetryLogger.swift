@@ -224,8 +224,18 @@ public final class TelemetryLogger: @unchecked Sendable {
         return url
     }
 
-    public func logSessionStart(backend: String, model: String, voiceHotkey: String) {
-        logEvent("session.start", fields: ["backend": backend, "model": model, "voice_hotkey": voiceHotkey])
+    public func logSessionStart(
+        backend: String,
+        model: String,
+        voiceHotkey: String,
+        replyActionOrder: ReplyActionOrder = .actionBeforeReply
+    ) {
+        logEvent("session.start", fields: [
+            "backend": backend,
+            "model": model,
+            "voice_hotkey": voiceHotkey,
+            "reply_action_order": replyActionOrder.rawValue
+        ])
     }
 
     public func logResponsesUsage(

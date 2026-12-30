@@ -44,6 +44,30 @@ public enum CloudDecisionMode: String, CaseIterable, Sendable, Equatable {
     }
 }
 
+/// Controls narration vs. executable desktop action ordering in the `.reply` system prompt
+/// (`SKYDIVE_REPLY_ACTION_ORDER`).
+/// - `actionBeforeReply` (default): emit executable desktop action lines first; optional brief narration after.
+/// - `replyBeforeAction`: allow a single short progress narration line before the first command.
+public enum ReplyActionOrder: String, CaseIterable, Sendable, Equatable {
+    case actionBeforeReply = "action_before_reply"
+    case replyBeforeAction = "reply_before_action"
+
+    public static func parse(_ raw: String?) -> ReplyActionOrder {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return .actionBeforeReply
+        }
+        switch raw {
+        case "reply_before_action", "reply-before-action", "reply_first", "reply-first", "reply":
+            return .replyBeforeAction
+        case "action_before_reply", "action-before-reply", "action_first", "action-first", "action":
+            return .actionBeforeReply
+        default:
+            return .actionBeforeReply
+        }
+    }
+}
+
 /// Parsed macOS Carbon global hotkey specification (default `ctrl+opt+space` -> `⌃⌥Space`).
 public struct VoiceHotkeySpec: Equatable, Sendable {
     public static let defaultRaw = "ctrl+opt+space"
@@ -408,6 +432,11 @@ public struct EnvConfig: Sendable {
             return 1024
         }
         return min(16_384, max(16, limit))
+    }
+    /// Controls narration vs. action ordering in `.reply` system prompt (`SKYDIVE_REPLY_ACTION_ORDER`:
+    /// `action_before_reply` default | `reply_before_action`).
+    public var replyActionOrder: ReplyActionOrder {
+        ReplyActionOrder.parse(self["SKYDIVE_REPLY_ACTION_ORDER"])
     }
     /// Optional sliding-window cap. By default, screenshots are appended until the batch watermark is reached.
     public var responsesMaxRetainedScreenshots: Int? {

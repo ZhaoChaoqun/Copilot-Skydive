@@ -1460,7 +1460,8 @@ public actor ResponsesClient: RealtimeTransport {
         let initialInstructions = instructions ?? SkydiveSystemPrompt.buildSessionPrompt(
             config: SkydiveSystemPrompt.SessionConfiguration(
                 userCustomInstructions: userCustomInstructions,
-                memorySnapshot: resolvedSnapshot
+                memorySnapshot: resolvedSnapshot,
+                replyActionOrder: config.replyActionOrder
             )
         )
         self.conversationWindow = ResponsesConversationWindow(
@@ -1630,7 +1631,8 @@ public actor ResponsesClient: RealtimeTransport {
                 pictureWidth: pictureWidth,
                 pictureHeight: pictureHeight,
                 userCustomInstructions: userCustomInstructions,
-                memorySnapshot: frozenMemorySnapshot
+                memorySnapshot: frozenMemorySnapshot,
+                replyActionOrder: config.replyActionOrder
             )
         )
         setInstructions(updated)
@@ -1694,7 +1696,8 @@ public actor ResponsesClient: RealtimeTransport {
                     pictureWidth: width,
                     pictureHeight: height,
                     userCustomInstructions: userCustomInstructions,
-                    memorySnapshot: refreshed
+                    memorySnapshot: refreshed,
+                    replyActionOrder: config.replyActionOrder
                 )
             )
             conversationWindow.setInstructions(updated)

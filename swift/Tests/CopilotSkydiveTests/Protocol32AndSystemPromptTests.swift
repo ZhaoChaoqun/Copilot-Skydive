@@ -1561,4 +1561,166 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
         XCTAssertLessThan(wakeLatencyMs, 200.0, "In-flight hard sleep must abort immediately on response.failed")
         XCTAssertTrue(pressedKeys.value.isEmpty, "Queued 'press enter' after failed hard sleep must never fire")
     }
+
+    // MARK: - 11. `SKYDIVE_REPLY_ACTION_ORDER` Configuration & Prompt Contract
+
+    func testEnvConfigReplyActionOrderParsingAndSafeFallback() {
+        // Default when unset or blank
+        XCTAssertEqual(EnvConfig(values: [:]).replyActionOrder, .actionBeforeReply)
+        XCTAssertEqual(EnvConfig(values: ["SKYDIVE_REPLY_ACTION_ORDER": ""]).replyActionOrder, .actionBeforeReply)
+        XCTAssertEqual(EnvConfig(values: ["SKYDIVE_REPLY_ACTION_ORDER": "   \t\n  "]).replyActionOrder, .actionBeforeReply)
+
+        // All Reply-Before-Action aliases (case & whitespace tolerant)
+        for raw in [
+            "reply_before_action",
+            "reply-before-action",
+            "reply_first",
+            "reply-first",
+            "reply",
+            "  REPLY_BEFORE_ACTION  ",
+            "Reply-First"
+        ] {
+            XCTAssertEqual(
+                EnvConfig(values: ["SKYDIVE_REPLY_ACTION_ORDER": raw]).replyActionOrder,
+                .replyBeforeAction,
+                "Expected .replyBeforeAction for '\(raw)'"
+            )
+        }
+
+        // All Action-Before-Reply aliases
+        for raw in [
+            "action_before_reply",
+            "action-before-reply",
+            "action_first",
+            "action-first",
+            "action",
+            "  ACTION-BEFORE-REPLY "
+        ] {
+            XCTAssertEqual(
+                EnvConfig(values: ["SKYDIVE_REPLY_ACTION_ORDER": raw]).replyActionOrder,
+                .actionBeforeReply,
+                "Expected .actionBeforeReply for '\(raw)'"
+            )
+        }
+
+        // Unrecognized values safely fall back to default `.actionBeforeReply`
+        for unknown in ["invalid", "both", "1", "true", "narration"] {
+            XCTAssertEqual(
+                EnvConfig(values: ["SKYDIVE_REPLY_ACTION_ORDER": unknown]).replyActionOrder,
+                .actionBeforeReply,
+                "Expected safe fallback .actionBeforeReply for '\(unknown)'"
+            )
+        }
+    }
+
+    func testSystemPromptSwitchesReplyActionOrderWhilePreservingRT22AndDockFirst() throws {
+        // Realistic non-1.0 ptScale (1280x720 picture -> 2560x1440 screen, ppp = 2.0)
+        let actionFirstPrompt = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(
+                commandFormat: .reply,
+                displayPointsPerPixel: 2.0,
+                pictureWidth: 1280,
+                pictureHeight: 720,
+                replyActionOrder: .actionBeforeReply
+            )
+        )
+        let defaultPrompt = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(
+                commandFormat: .reply,
+                displayPointsPerPixel: 2.0,
+                pictureWidth: 1280,
+                pictureHeight: 720
+            )
+        )
+        XCTAssertEqual(actionFirstPrompt, defaultPrompt, "Default replyActionOrder must be .actionBeforeReply")
+
+        let replyFirstPrompt = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(
+                commandFormat: .reply,
+                displayPointsPerPixel: 2.0,
+                pictureWidth: 1280,
+                pictureHeight: 720,
+                replyActionOrder: .replyBeforeAction
+            )
+        )
+
+        // Action-Before-Reply bullet & post-action example
+        XCTAssertTrue(actionFirstPrompt.contains("- Action-first & brief progress narration:"))
+        XCTAssertTrue(actionFirstPrompt.contains("NEVER emit natural-language narration before the first action command"))
+        XCTAssertTrue(actionFirstPrompt.contains("hotkey spotlight\nsleep 250\ntext AppName\npress enter\nsleep 800\nOpening the app."))
+        XCTAssertFalse(actionFirstPrompt.contains("- Brief progress narration: put any brief natural-language progress narration"))
+        XCTAssertFalse(actionFirstPrompt.contains("Opening the app.\nhotkey spotlight"))
+
+        // Reply-Before-Action bullet & pre-action example
+        XCTAssertTrue(replyFirstPrompt.contains(#"- Brief progress narration: put any brief natural-language progress narration on its own separate line followed by a newline (`\n`) before the first command (e.g., `Checking the window.`) — it streams into the auto-fading bottom narration capsule. NEVER place a command on the same line as narration; keep it to one short sentence, never multi-paragraph prose."#))
+        XCTAssertTrue(replyFirstPrompt.contains("Launch a known app (continue — no `stop`):\nOpening the app.\nhotkey spotlight\nsleep 250\ntext AppName\npress enter\nsleep 800"))
+        XCTAssertFalse(replyFirstPrompt.contains("- Action-first & brief progress narration:"))
+        XCTAssertFalse(replyFirstPrompt.contains("sleep 800\nOpening the app."))
+
+        // Both modes MUST retain PR #167 RT22 multiline `ink text1` and PR #173 Dock-first guidance
+        let rt22Rule = "emit ONE `ink text1` command for BOTH single-line and multi-line visual answers"
+        let rt22Example = "Multi-line reply or list (one `ink text1` with escaped `\\n`):"
+        let dockFirstRule = "Dock-first app launch: when launching or switching to an app whose icon is clearly visible on the Dock, prefer clicking its Dock icon directly in 1 step rather than opening Spotlight."
+        for prompt in [actionFirstPrompt, replyFirstPrompt] {
+            XCTAssertTrue(prompt.contains(rt22Rule))
+            XCTAssertTrue(prompt.contains(rt22Example))
+            XCTAssertTrue(prompt.contains(dockFirstRule))
+            for disallowed in ["Teams", "Slack", "Outlook", "WeChat", "Messages", "WhatsApp"] {
+                XCTAssertFalse(prompt.localizedCaseInsensitiveContains(disallowed))
+            }
+        }
+
+        // Verify all lines in `## Examples` parse cleanly in `.replyBeforeAction` mode too
+        let examplesStart = try XCTUnwrap(replyFirstPrompt.range(of: "## Examples\n"))
+        let cursorStart = try XCTUnwrap(replyFirstPrompt.range(of: "\n\n## Cursor motion"))
+        let examplesBody = String(replyFirstPrompt[examplesStart.upperBound..<cursorStart.lowerBound])
+        let bounds = DesktopCommandSyntax.PictureBounds(width: 1280, height: 720)
+        for rawLine in examplesBody.components(separatedBy: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, !line.hasSuffix(":") else { continue }
+            let parsed = try DesktopCommandSyntax.parseReplyLine(line, pictureBounds: bounds)
+            if line == "Opening the app." {
+                XCTAssertEqual(parsed, .prose("Opening the app."))
+            } else if case .command = parsed {
+                // valid command
+            } else {
+                XCTFail("Unexpected non-command line in replyBeforeAction examples: \(line)")
+            }
+        }
+    }
+
+    @MainActor
+    func testSessionStartTelemetryRecordsReplyActionOrder() async throws {
+        let eventsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-session-start-order-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: eventsURL) }
+
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_REPLY_ACTION_ORDER": "reply_before_action",
+            "SKYDIVE_RESPONSES_MODEL": "gpt-4.1"
+        ])
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: true, eventsFileURL: eventsURL)
+        let session = DesktopSession(
+            state: AppState(),
+            config: cfg,
+            telemetry: telemetry,
+            captureFrameHook: { _ in nil }
+        )
+
+        let expectedChars = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(replyActionOrder: .replyBeforeAction)
+        ).count
+        XCTAssertEqual(session.lastSyncedSystemPromptChars, expectedChars)
+
+        session.dispatchEventForTesting(.connected(backend: "Responses Direct (gpt-4.1)"))
+        telemetry.flush()
+
+        let raw = try String(contentsOf: eventsURL, encoding: .utf8)
+        let records: [[String: Any]] = raw.split(separator: "\n").compactMap { line in
+            guard let data = line.data(using: .utf8) else { return nil }
+            return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        }
+        let sessionStart = try XCTUnwrap(records.first { ($0["name"] as? String) == "session.start" })
+        XCTAssertEqual(sessionStart["reply_action_order"] as? String, "reply_before_action")
+    }
 }
