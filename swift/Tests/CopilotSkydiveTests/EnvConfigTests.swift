@@ -349,4 +349,25 @@ final class EnvConfigTests: XCTestCase {
         XCTAssertEqual(conflicts.first?["winning_source"] as? String, "explicit_env_file")
         XCTAssertEqual(conflicts.first?["overridden_sources"] as? [String], ["custom_dotenv_0"])
     }
+
+    func testTranscriptionIdleDormancySecondsDefaultsTo300AndHonorsOverridesAndDisable() {
+        let defaultCfg = EnvConfig(values: [:])
+        XCTAssertEqual(defaultCfg.transcriptionIdleDormancySeconds, 300.0)
+
+        let txDefault = ResponsesVoiceDirectTransport.makeTranscriptionConfiguration(config: defaultCfg)
+        XCTAssertEqual(txDefault.idleDormancySeconds, 300.0)
+        XCTAssertEqual(txDefault.keepalivePingIntervalSeconds, 25.0)
+
+        let overrideCfg = EnvConfig(values: ["SKYDIVE_TRANSCRIPTION_IDLE_DORMANCY_SECONDS": "180"])
+        XCTAssertEqual(overrideCfg.transcriptionIdleDormancySeconds, 180.0)
+
+        let disabledZeroCfg = EnvConfig(values: ["SKYDIVE_TRANSCRIPTION_IDLE_DORMANCY_SECONDS": "0"])
+        XCTAssertEqual(disabledZeroCfg.transcriptionIdleDormancySeconds, 0.0)
+
+        let disabledNegCfg = EnvConfig(values: ["SKYDIVE_TRANSCRIPTION_IDLE_DORMANCY_SECONDS": "-15"])
+        XCTAssertEqual(disabledNegCfg.transcriptionIdleDormancySeconds, 0.0)
+
+        let invalidCfg = EnvConfig(values: ["SKYDIVE_TRANSCRIPTION_IDLE_DORMANCY_SECONDS": "not_a_number"])
+        XCTAssertEqual(invalidCfg.transcriptionIdleDormancySeconds, 300.0)
+    }
 }

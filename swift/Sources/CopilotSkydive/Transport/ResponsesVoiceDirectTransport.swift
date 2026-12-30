@@ -1,15 +1,39 @@
+import AppKit
 import CoreGraphics
 import Foundation
 
 /// Composite `RealtimeTransport` implementing `responses-direct`:
 /// - Voice capture -> `AzureTranscriptionClient` (`azure-streaming-asr` over Voice Live v1),
-///   connected lazily on demand when voice audio is streamed so pure-text (`⌥K`) turns never block
-///   on the transcription WebSocket handshake.
+///   pre-connected eagerly in the background on `connect()` / `prewarmVoiceConnection()` without
+///   blocking pure-text (`⌥K`) turns or failing startup if ASR is temporarily unreachable.
 /// - Vision + reasoning -> `ResponsesClient` (`gpt-4.1` over Azure `/openai/v1/responses` SSE)
 /// - Command protocol -> `Skydive-Wire v1` line-streaming DSL
 /// - Locked reasoning effort: keeps `reasoning.effort` pinned to the configured baseline (default `.none`)
 ///   for the entire session so Azure Prompt Cache hits stay locked in the same KV cache slot.
 public actor ResponsesVoiceDirectTransport: RealtimeTransport {
+    private final class SystemWakeObserver: @unchecked Sendable {
+        private let token: NSObjectProtocol
+        private let center: NotificationCenter
+
+        init(
+            center: NotificationCenter = NSWorkspace.shared.notificationCenter,
+            onWake: @escaping @Sendable () -> Void
+        ) {
+            self.center = center
+            self.token = center.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: nil
+            ) { _ in
+                onWake()
+            }
+        }
+
+        deinit {
+            center.removeObserver(token)
+        }
+    }
+
     private enum ChildEvent: Sendable {
         case transcription(AzureTranscriptionEvent, telemetryUtteranceID: String?)
         case responses(RealtimeEvent, UInt64?)
@@ -89,8 +113,16 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     private var isConnected = false
     private var isTranscriptionConnected = false
     private var voiceTranscriptionStopped = false
+    private var voiceExplicitlyStopped = false
+    private var isVoicePrewarmOnly = false
+    private var pendingForegroundVoiceConnectCount = 0
     private var voiceConnectEpoch: UInt64 = 0
-    private var transcriptionConnectTask: Task<Void, Error>?
+    private var transcriptionConnectTask: Task<UInt64, Error>?
+    private var voicePrewarmTask: Task<Void, Never>?
+    private var voicePrewarmTaskID: UUID?
+    private var voiceWakeTask: Task<Void, Never>?
+    private var voiceWakeTaskID: UUID?
+    private var systemWakeObserver: SystemWakeObserver?
     private var backgroundPrewarmTask: Task<Void, Never>?
     private var backgroundPrewarmTaskID: UUID?
     private var explicitPrewarmTasks: [UUID: Task<Void, Never>] = [:]
@@ -107,6 +139,8 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     deinit {
         childEventContinuation?.finish()
         childEventPumpTask?.cancel()
+        voicePrewarmTask?.cancel()
+        voiceWakeTask?.cancel()
         transcriptionConnectTask?.cancel()
         backgroundPrewarmTask?.cancel()
         for task in explicitPrewarmTasks.values {
@@ -369,19 +403,178 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         await transcriptionClient.setDormancyHandler(handler)
     }
 
-    /// Connects the Responses SSE transport immediately without blocking on the voice transcription
-    /// WebSocket handshake (transcription connects lazily on first audio/voice operation).
+    /// Connects the Responses SSE transport immediately and eagerly pre-warms the voice
+    /// transcription WebSocket in the background (when voice has not been explicitly stopped)
+    /// without blocking text-only startup or failing `connect()` if ASR is temporarily unreachable.
     public func connect() async throws {
         await ensureChildHandlersWired()
         try await responsesClient.connect()
         isConnected = true
+        if !voiceExplicitlyStopped {
+            voiceTranscriptionStopped = false
+        }
         // Non-blocking cold-start prewarm: warm Tier-1 KV Cache + TLS 1.3 + HTTP/2 + Auth before Turn 1.
         scheduleBackgroundPrewarm(
             includeConnectionPrewarm: true,
             connectionMaxIdleSeconds: 45,
             forceRestart: false
         )
+        // Non-blocking eager ASR pre-connect: eliminate 1-3s TLS+WS cold-start penalty on first utterance.
+        prewarmVoiceConnection(automatic: true)
         emitEvent(.connected(backend: "Responses Direct (\(config.responsesModel))"))
+    }
+
+    /// Idempotently pre-warms the voice transcription WebSocket in the background without blocking
+    /// callers or failing if ASR is temporarily unreachable:
+    /// - Safe no-op when voice was explicitly stopped via `stopVoiceTranscription()`.
+    /// - If transcription is already connected (e.g. `.dormant` after idle/sleep), proactively wakes
+    ///   it back toward `.ready` via `transcriptionClient.wakeIfDormant()`.
+    /// - Otherwise kicks off `connectVoiceIfNeeded()` in a tracked cancellable background task.
+    public func prewarmVoiceConnection() {
+        prewarmVoiceConnection(automatic: false)
+    }
+
+    /// Idempotently pre-warms idle transport connections (Responses KV/HTTP2 + Voice ASR WebSocket)
+    /// without blocking callers when voice has not been explicitly stopped.
+    public func prewarmIfIdle(connectionMaxIdleSeconds: TimeInterval = 45) {
+        scheduleBackgroundPrewarm(
+            includeConnectionPrewarm: true,
+            connectionMaxIdleSeconds: connectionMaxIdleSeconds,
+            forceRestart: false
+        )
+        prewarmVoiceConnection(automatic: true)
+    }
+
+    /// Invoked on macOS wake (`NSWorkspace.didWakeNotification`) to re-warm Responses and wake any
+    /// `.dormant` voice transcription socket before the user speaks.
+    internal func handleSystemDidWake() {
+        guard isConnected else { return }
+        prewarmIfIdle()
+    }
+
+    private func prewarmVoiceConnection(automatic: Bool) {
+        guard !voiceTranscriptionStopped, !voiceExplicitlyStopped else { return }
+        if automatic && transcriptionClient.skipsAutomaticPrewarmUnderXCTest {
+            return
+        }
+        if isTranscriptionConnected {
+            guard voiceWakeTask == nil else { return }
+            let epoch = voiceConnectEpoch
+            let client = transcriptionClient
+            let taskID = UUID()
+            voiceWakeTaskID = taskID
+            voiceWakeTask = Task { [weak self] in
+                await self?.runBackgroundVoiceWake(client: client, taskID: taskID, expectedEpoch: epoch)
+            }
+            return
+        }
+        guard voicePrewarmTask == nil, transcriptionConnectTask == nil else { return }
+        let epoch = voiceConnectEpoch
+        let taskID = UUID()
+        voicePrewarmTaskID = taskID
+        voicePrewarmTask = Task { [weak self] in
+            await self?.runBackgroundVoicePrewarm(taskID: taskID, expectedEpoch: epoch)
+        }
+    }
+
+    private func cancelVoicePrewarmTasks() {
+        voicePrewarmTask?.cancel()
+        voicePrewarmTask = nil
+        voicePrewarmTaskID = nil
+        voiceWakeTask?.cancel()
+        voiceWakeTask = nil
+        voiceWakeTaskID = nil
+    }
+
+    private func runBackgroundVoiceWake(
+        client: any AzureTranscriptionTransport,
+        taskID: UUID,
+        expectedEpoch: UInt64
+    ) async {
+        defer {
+            if voiceWakeTaskID == taskID {
+                voiceWakeTask = nil
+                voiceWakeTaskID = nil
+            }
+        }
+        guard !Task.isCancelled,
+              voiceConnectEpoch == expectedEpoch,
+              !voiceTranscriptionStopped,
+              !voiceExplicitlyStopped else {
+            return
+        }
+        _ = await client.wakeIfDormant()
+    }
+
+    private func runBackgroundVoicePrewarm(taskID: UUID, expectedEpoch: UInt64) async {
+        defer {
+            if voicePrewarmTaskID == taskID {
+                voicePrewarmTask = nil
+                voicePrewarmTaskID = nil
+            }
+        }
+        guard !Task.isCancelled,
+              voiceConnectEpoch == expectedEpoch,
+              !voiceTranscriptionStopped,
+              !voiceExplicitlyStopped else {
+            return
+        }
+        if isTranscriptionConnected {
+            _ = await transcriptionClient.wakeIfDormant()
+            return
+        }
+        if transcriptionConnectTask != nil {
+            return
+        }
+        await ensureChildHandlersWired()
+        guard !Task.isCancelled,
+              voiceConnectEpoch == expectedEpoch,
+              !voiceTranscriptionStopped,
+              !voiceExplicitlyStopped,
+              !isTranscriptionConnected,
+              transcriptionConnectTask == nil else {
+            return
+        }
+        if await transcriptionClient.hasActiveOrPendingConnection() {
+            guard !Task.isCancelled,
+                  voiceConnectEpoch == expectedEpoch,
+                  !voiceTranscriptionStopped,
+                  !voiceExplicitlyStopped else {
+                return
+            }
+            _ = await transcriptionClient.wakeIfDormant()
+            guard !Task.isCancelled,
+                  voiceConnectEpoch == expectedEpoch,
+                  !voiceTranscriptionStopped,
+                  !voiceExplicitlyStopped else {
+                return
+            }
+            let clientConnected = await transcriptionClient.connected()
+            guard !Task.isCancelled,
+                  voiceConnectEpoch == expectedEpoch,
+                  !voiceTranscriptionStopped,
+                  !voiceExplicitlyStopped else {
+                return
+            }
+            if clientConnected {
+                isTranscriptionConnected = true
+            }
+            return
+        }
+        do {
+            try await connectVoiceIfNeeded(isBackgroundPrewarm: true, expectedPrewarmEpoch: expectedEpoch)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard voiceConnectEpoch == expectedEpoch,
+                  !voiceTranscriptionStopped,
+                  !voiceExplicitlyStopped else {
+                return
+            }
+            telemetry.logEvent("transcription.prewarm_failed", fields: [
+                "error": error.localizedDescription
+            ])
+        }
     }
 
     /// Prewarms Tier-1 KV Cache (when enabled and not yet warmed/used) and the pooled TLS 1.3 + HTTP/2
@@ -476,42 +669,117 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         backgroundPrewarmTaskID = nil
     }
 
-    /// Lazily establishes the voice transcription WebSocket connection once when voice audio begins.
+    /// Establishes the voice transcription WebSocket connection once (coalescing with any in-flight
+    /// background prewarm and waking a `.dormant` socket if needed).
     public func connectVoiceIfNeeded() async throws {
+        try await connectVoiceIfNeeded(isBackgroundPrewarm: false, expectedPrewarmEpoch: nil)
+    }
+
+    private func canSafelyDisconnectStaleVoiceConnect(expectedStoppedEpoch: UInt64? = nil) -> Bool {
+        guard voiceTranscriptionStopped,
+              transcriptionConnectTask == nil,
+              !isTranscriptionConnected,
+              pendingVoiceChunks.isEmpty else {
+            return false
+        }
+        if let expectedStoppedEpoch {
+            return voiceConnectEpoch == expectedStoppedEpoch
+        }
+        return true
+    }
+
+    private func connectVoiceIfNeeded(
+        isBackgroundPrewarm: Bool,
+        expectedPrewarmEpoch: UInt64?
+    ) async throws {
+        let connectEpoch: UInt64
+        if !isBackgroundPrewarm {
+            if voiceTranscriptionStopped || voiceExplicitlyStopped {
+                voiceConnectEpoch &+= 1
+                voiceTranscriptionStopped = false
+                voiceExplicitlyStopped = false
+            }
+            connectEpoch = voiceConnectEpoch
+            pendingForegroundVoiceConnectCount += 1
+            isVoicePrewarmOnly = false
+        } else {
+            connectEpoch = expectedPrewarmEpoch ?? voiceConnectEpoch
+        }
+        defer {
+            if !isBackgroundPrewarm {
+                pendingForegroundVoiceConnectCount = max(0, pendingForegroundVoiceConnectCount - 1)
+            }
+        }
+
         await ensureChildHandlersWired()
+        guard !Task.isCancelled,
+              voiceConnectEpoch == connectEpoch,
+              !voiceTranscriptionStopped,
+              !voiceExplicitlyStopped else {
+            return
+        }
+        if !isBackgroundPrewarm {
+            isVoicePrewarmOnly = false
+        }
         if isTranscriptionConnected {
+            _ = await transcriptionClient.wakeIfDormant()
             return
         }
         if let existing = transcriptionConnectTask {
-            try await existing.value
+            let epoch = voiceConnectEpoch
+            _ = try await existing.value
+            if voiceConnectEpoch == epoch && !voiceTranscriptionStopped && !isTranscriptionConnected {
+                transcriptionConnectTask = nil
+                isTranscriptionConnected = true
+            }
             return
         }
-        let epoch = voiceConnectEpoch
-        voiceTranscriptionStopped = false
-        // Kick off non-blocking KV Cache + connection warmup alongside lazy voice handshake.
+        let epoch = connectEpoch
+        if !isBackgroundPrewarm {
+            isVoicePrewarmOnly = false
+        } else if pendingForegroundVoiceConnectCount == 0 && pendingVoiceChunks.isEmpty {
+            isVoicePrewarmOnly = true
+        }
+        // Kick off non-blocking KV Cache + connection warmup alongside voice handshake.
         scheduleBackgroundPrewarm(
             includeConnectionPrewarm: true,
             connectionMaxIdleSeconds: 45,
             forceRestart: false
         )
         let client = transcriptionClient
-        let task = Task<Void, Error> {
+        let task = Task<UInt64, Error> {
             try await client.connect()
+            return await client.currentConnectionGeneration()
         }
         transcriptionConnectTask = task
         do {
-            try await task.value
-            if voiceConnectEpoch == epoch {
+            let openedGeneration = try await task.value
+            if voiceConnectEpoch == epoch && !voiceTranscriptionStopped && !Task.isCancelled {
                 transcriptionConnectTask = nil
                 isTranscriptionConnected = true
-            } else if transcriptionConnectTask == nil && !isTranscriptionConnected {
+            } else if voiceConnectEpoch != epoch && canSafelyDisconnectStaleVoiceConnect() {
                 // Voice was stopped while this handshake was in flight and no newer connect superseded it.
-                await client.disconnect()
+                await client.disconnectIfGeneration(openedGeneration)
+            } else if Task.isCancelled && voiceConnectEpoch == epoch && isVoicePrewarmOnly && pendingForegroundVoiceConnectCount == 0 && pendingVoiceChunks.isEmpty {
+                transcriptionConnectTask = nil
+                isTranscriptionConnected = false
+                isVoicePrewarmOnly = false
+                await client.disconnectIfGeneration(openedGeneration)
+                throw CancellationError()
             }
         } catch {
             if voiceConnectEpoch == epoch {
                 transcriptionConnectTask = nil
                 isTranscriptionConnected = false
+                isVoicePrewarmOnly = false
+            } else if canSafelyDisconnectStaleVoiceConnect() {
+                let stoppedEpoch = voiceConnectEpoch
+                if await client.hasActiveOrPendingConnection() {
+                    let generationToClose = await client.currentConnectionGeneration()
+                    if canSafelyDisconnectStaleVoiceConnect(expectedStoppedEpoch: stoppedEpoch) {
+                        await client.disconnectIfGeneration(generationToClose)
+                    }
+                }
             }
             throw error
         }
@@ -526,7 +794,11 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     public func stopVoiceTranscription() async {
         isTranscriptionConnected = false
         voiceTranscriptionStopped = true
+        voiceExplicitlyStopped = true
+        isVoicePrewarmOnly = false
         voiceConnectEpoch &+= 1
+        let stopEpoch = voiceConnectEpoch
+        cancelVoicePrewarmTasks()
         transcriptionConnectTask?.cancel()
         transcriptionConnectTask = nil
         pendingVoiceChunks.removeAll()
@@ -535,6 +807,12 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         lastSpeechStoppedMetricsSlot.clear()
         lastEndpointLatencySlot.clear()
         await responsesClient.discardAllUnpromotedSpeculativeResponses()
+        guard voiceConnectEpoch == stopEpoch,
+              voiceTranscriptionStopped,
+              transcriptionConnectTask == nil,
+              !isTranscriptionConnected else {
+            return
+        }
         await transcriptionClient.disconnect()
     }
 
@@ -542,7 +820,9 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         isConnected = false
         isTranscriptionConnected = false
         voiceTranscriptionStopped = true
+        isVoicePrewarmOnly = false
         voiceConnectEpoch &+= 1
+        cancelVoicePrewarmTasks()
         transcriptionConnectTask?.cancel()
         transcriptionConnectTask = nil
         cancelAllPrewarmTasks()
@@ -561,6 +841,7 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
 
     public func appendAudioPCM16(_ pcmData: Data) async {
         guard !pcmData.isEmpty else { return }
+        isVoicePrewarmOnly = false
         if isTranscriptionConnected && pendingVoiceChunks.isEmpty && !isDrainingPendingVoice {
             await transcriptionClient.appendAudioPCM16(pcmData)
             return
@@ -592,7 +873,9 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
     }
 
     public func commitAudioBuffer() async throws {
+        isVoicePrewarmOnly = false
         try await connectVoiceIfNeeded()
+        guard isTranscriptionConnected else { return }
         await drainPendingVoiceChunks()
         try await transcriptionClient.commitAudioBuffer()
     }
@@ -908,6 +1191,14 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         await responsesClient.setVersionedEventHandler { event, generation in
             continuation.yield(.responses(event, generation))
         }
+
+        if systemWakeObserver == nil && !TelemetryLogger.isRunningUnderXCTest {
+            systemWakeObserver = SystemWakeObserver { [weak self] in
+                Task { [weak self] in
+                    await self?.handleSystemDidWake()
+                }
+            }
+        }
     }
 
     private func handleTranscriptionEvent(
@@ -933,8 +1224,11 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
                   transcriptionConnectTask == nil,
                   !clientConnected else { return }
             let wasVoiceConnected = isTranscriptionConnected
+            let wasPrewarmOnly = isVoicePrewarmOnly
             isTranscriptionConnected = false
+            isVoicePrewarmOnly = false
             voiceConnectEpoch &+= 1
+            cancelVoicePrewarmTasks()
             transcriptionConnectTask?.cancel()
             transcriptionConnectTask = nil
             pendingVoiceChunks.removeAll()
@@ -942,7 +1236,11 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
             lastSpeechStoppedMetrics = nil
             lastSpeechStoppedMetricsSlot.clear()
             lastEndpointLatencySlot.clear()
-            if wasVoiceConnected && isConnected {
+            if wasPrewarmOnly {
+                telemetry.logEvent("transcription.prewarm_failed", fields: [
+                    "error": reason
+                ])
+            } else if wasVoiceConnected && isConnected {
                 isConnected = false
                 emitEvent(.disconnected(reason: "transcription: \(reason)"))
             }
