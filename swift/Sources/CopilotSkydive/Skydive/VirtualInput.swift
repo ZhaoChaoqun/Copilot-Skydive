@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Darwin
 import Foundation
@@ -182,6 +183,14 @@ public enum VirtualInput {
         event.setIntegerValueField(.eventSourceUserData, value: syntheticEventUserData)
     }
 
+    /// Returns an isolated `.privateState` event source (`CGEventSourceCreate(-1)`) so agent-synthesized
+    /// CGEvents never inherit residual modifier flags from `.combinedSessionState` or `.hidSystemState`
+    /// and never contaminate host hardware modifier state.
+    @inline(__always)
+    internal static func makePrivateEventSource() -> CGEventSource? {
+        CGEventSource(stateID: .privateState)
+    }
+
     private static let inputQueue = DispatchQueue(
         label: "com.copilot.skydive.virtual-input",
         qos: .userInteractive
@@ -242,6 +251,23 @@ public enum VirtualInput {
         warpHardwareCursorPositionWithoutEvent(to: point, underXCTest: underXCTest)
     }
 
+    internal static func makeMoveEvent(
+        to point: CGPoint,
+        flags: CGEventFlags = []
+    ) -> CGEvent? {
+        guard let move = CGEvent(
+            mouseEventSource: makePrivateEventSource(),
+            mouseType: .mouseMoved,
+            mouseCursorPosition: point,
+            mouseButton: .left
+        ) else {
+            return nil
+        }
+        tagSyntheticEvent(move)
+        move.flags = flags
+        return move
+    }
+
     public static func warpAndMoveCursor(
         to point: CGPoint,
         flags: CGEventFlags = [],
@@ -262,11 +288,7 @@ public enum VirtualInput {
             return
         }
         disableLocalEventsSuppressionIfLive()
-        let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)
-        if let move {
-            tagSyntheticEvent(move)
-            if !flags.isEmpty { move.flags = flags }
-        }
+        let move = makeMoveEvent(to: point, flags: flags)
         try ExecutionPermit.post(commit: false) {
             if physicalMonitor.conflictsWithPointerMove(isDragging: false, pictureTime: pictureTime) {
                 interrupted = true
@@ -279,6 +301,31 @@ public enum VirtualInput {
         if interrupted {
             throw DesktopControlError.userInputConflict("Pointer move interrupted.")
         }
+    }
+
+    internal static func makeDragEvent(
+        to point: CGPoint,
+        button: SkydiveAppEvent.MouseButton,
+        flags: CGEventFlags = []
+    ) -> CGEvent? {
+        let (dragType, cgBtn): (CGEventType, CGMouseButton) = {
+            switch button {
+            case .left: return (.leftMouseDragged, .left)
+            case .right: return (.rightMouseDragged, .right)
+            case .middle: return (.otherMouseDragged, .center)
+            }
+        }()
+        guard let ev = CGEvent(
+            mouseEventSource: makePrivateEventSource(),
+            mouseType: dragType,
+            mouseCursorPosition: point,
+            mouseButton: cgBtn
+        ) else {
+            return nil
+        }
+        tagSyntheticEvent(ev)
+        ev.flags = flags
+        return ev
     }
 
     public static func postMouseDrag(
@@ -301,19 +348,8 @@ public enum VirtualInput {
             }
             return
         }
-        let (dragType, cgBtn): (CGEventType, CGMouseButton) = {
-            switch button {
-            case .left: return (.leftMouseDragged, .left)
-            case .right: return (.rightMouseDragged, .right)
-            case .middle: return (.otherMouseDragged, .center)
-            }
-        }()
         disableLocalEventsSuppressionIfLive()
-        let ev = CGEvent(mouseEventSource: nil, mouseType: dragType, mouseCursorPosition: point, mouseButton: cgBtn)
-        if let ev {
-            tagSyntheticEvent(ev)
-            if !flags.isEmpty { ev.flags = flags }
-        }
+        let ev = makeDragEvent(to: point, button: button, flags: flags)
         try ExecutionPermit.post(commit: false) {
             if physicalMonitor.conflictsWithPointerMove(isDragging: true, pictureTime: pictureTime) {
                 interrupted = true
@@ -326,6 +362,37 @@ public enum VirtualInput {
         if interrupted {
             throw DesktopControlError.userInputConflict("Pointer drag interrupted.")
         }
+    }
+
+    internal static func makeMouseButtonEvent(
+        _ button: SkydiveAppEvent.MouseButton,
+        down: Bool,
+        at point: CGPoint,
+        clickState: Int = 1,
+        flags: CGEventFlags = []
+    ) -> CGEvent? {
+        let (eventType, cgBtn): (CGEventType, CGMouseButton) = {
+            switch (button, down) {
+            case (.left, true): return (.leftMouseDown, .left)
+            case (.left, false): return (.leftMouseUp, .left)
+            case (.right, true): return (.rightMouseDown, .right)
+            case (.right, false): return (.rightMouseUp, .right)
+            case (.middle, true): return (.otherMouseDown, .center)
+            case (.middle, false): return (.otherMouseUp, .center)
+            }
+        }()
+        guard let ev = CGEvent(
+            mouseEventSource: makePrivateEventSource(),
+            mouseType: eventType,
+            mouseCursorPosition: point,
+            mouseButton: cgBtn
+        ) else {
+            return nil
+        }
+        tagSyntheticEvent(ev)
+        ev.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
+        ev.flags = flags
+        return ev
     }
 
     public static func postMouseButton(
@@ -341,31 +408,18 @@ public enum VirtualInput {
             if down { try ExecutionPermit.post(commit: requiresCommit) {} }
             return
         }
-        let (eventType, cgBtn): (CGEventType, CGMouseButton) = {
-            switch (button, down) {
-            case (.left, true): return (.leftMouseDown, .left)
-            case (.left, false): return (.leftMouseUp, .left)
-            case (.right, true): return (.rightMouseDown, .right)
-            case (.right, false): return (.rightMouseUp, .right)
-            case (.middle, true): return (.otherMouseDown, .center)
-            case (.middle, false): return (.otherMouseUp, .center)
-            }
-        }()
-        guard let ev = CGEvent(mouseEventSource: nil, mouseType: eventType, mouseCursorPosition: point, mouseButton: cgBtn) else {
+        guard let ev = makeMouseButtonEvent(button, down: down, at: point, clickState: clickState, flags: flags) else {
             throw DesktopControlError.cannotCreateMouseEvent
         }
-        tagSyntheticEvent(ev)
-        ev.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
-        if !flags.isEmpty { ev.flags = flags }
         if down { try ExecutionPermit.post(commit: requiresCommit) { ev.post(tap: .cghidEventTap) } }
         else { ev.post(tap: .cghidEventTap) }
     }
 
-    internal static func makeScrollEvent(dy: Int, dx: Int) -> CGEvent? {
+    internal static func makeScrollEvent(dy: Int, dx: Int, flags: CGEventFlags = []) -> CGEvent? {
         let wheelY = Int32(-dy)
         let wheelX = Int32(-dx)
         guard let ev = CGEvent(
-            scrollWheelEvent2Source: nil,
+            scrollWheelEvent2Source: makePrivateEventSource(),
             units: .pixel,
             wheelCount: 2,
             wheel1: wheelY,
@@ -375,12 +429,13 @@ public enum VirtualInput {
             return nil
         }
         tagSyntheticEvent(ev)
+        ev.flags = flags
         return ev
     }
 
-    public static func postScroll(dy: Int, dx: Int, postEvents: Bool = true) {
+    public static func postScroll(dy: Int, dx: Int, flags: CGEventFlags = [], postEvents: Bool = true) {
         guard postEvents else { return }
-        if let ev = makeScrollEvent(dy: dy, dx: dx) {
+        if let ev = makeScrollEvent(dy: dy, dx: dx, flags: flags) {
             ev.post(tap: .cghidEventTap)
         }
     }
@@ -391,10 +446,11 @@ public enum VirtualInput {
         flags: CGEventFlags = [],
         isModifierFlagsChanged: Bool = false
     ) -> CGEvent? {
-        // Use an isolated `.privateState` event source so synthetic modifier flags (e.g. `press cmd+m`)
-        // never contaminate global `.hidSystemState` or `.combinedSessionState` hardware hold state.
-        let source = CGEventSource(stateID: .privateState)
-        guard let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: down) else {
+        guard let ev = CGEvent(
+            keyboardEventSource: makePrivateEventSource(),
+            virtualKey: keyCode,
+            keyDown: down
+        ) else {
             return nil
         }
         tagSyntheticEvent(ev)
@@ -436,8 +492,8 @@ public enum VirtualInput {
 
     internal static func makeUnicodeChunkEvents(_ units: [UniChar]) -> (down: CGEvent, up: CGEvent)? {
         guard !units.isEmpty,
-              let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-              let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
+              let down = CGEvent(keyboardEventSource: makePrivateEventSource(), virtualKey: 0, keyDown: true),
+              let up = CGEvent(keyboardEventSource: makePrivateEventSource(), virtualKey: 0, keyDown: false) else {
             return nil
         }
         tagSyntheticEvent(down)
@@ -447,6 +503,116 @@ public enum VirtualInput {
         down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
         up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
         return (down, up)
+    }
+
+    // MARK: - Dock Application Item Direct `AXPress` (Zero Magnification Drift)
+
+    internal enum DockAXCandidateMatch: Equatable, Sendable {
+        case hit
+        case parent
+        case none
+    }
+
+    internal static let liveDockAXTimeoutSeconds: Float = 0.05
+
+    internal static func isVerifiedApplicationDockItem(
+        _ element: (any UIElementProtocol)?,
+        ownerBundleID: String?,
+        at screenPoint: CGPoint
+    ) -> Bool {
+        guard ownerBundleID == "com.apple.dock",
+              let element,
+              element.role == kAXDockItemRole,
+              element.subrole == kAXApplicationDockItemSubrole,
+              let frame = element.frame,
+              frame.contains(screenPoint) else {
+            return false
+        }
+        return true
+    }
+
+    internal static func resolveApplicationDockItemCandidate(
+        hit: (any UIElementProtocol)?,
+        parent: (any UIElementProtocol)?,
+        ownerBundleID: String?,
+        at screenPoint: CGPoint
+    ) -> DockAXCandidateMatch {
+        if isVerifiedApplicationDockItem(hit, ownerBundleID: ownerBundleID, at: screenPoint) {
+            return .hit
+        }
+        if isVerifiedApplicationDockItem(parent, ownerBundleID: ownerBundleID, at: screenPoint) {
+            return .parent
+        }
+        return .none
+    }
+
+    internal static func shouldProbeLiveDockAX(topmostOwnerBundleID: String?) -> Bool {
+        guard let topmostOwnerBundleID, !topmostOwnerBundleID.isEmpty else {
+            return true
+        }
+        return topmostOwnerBundleID == "com.apple.dock"
+    }
+
+    /// Probes the live macOS Accessibility tree at `screenPoint` (bounded by a 50ms timeout) and
+    /// returns an `AXPress` action closure if the hit element or its immediate parent is a verified
+    /// `com.apple.dock` `AXApplicationDockItem` containing `screenPoint`.
+    /// Intended for off-main execution inside `VirtualInput.performOffMain`.
+    internal static func resolveLiveApplicationDockItemPress(
+        at screenPoint: CGPoint,
+        timeout: Float = liveDockAXTimeoutSeconds
+    ) -> (@Sendable () -> Bool)? {
+        guard !SystemCursorVisibilityGuard.isXCTestEnvironment else { return nil }
+        guard AXIsProcessTrusted() else { return nil }
+        // Fast-skip AX IPC for ordinary clicks inside non-Dock app windows (avoids 5–50ms
+        // Electron/browser AX stalls when the topmost window is clearly not com.apple.dock).
+        if let topmostPID = ActionSafetyPolicy.topmostWindowOwnerPID(at: screenPoint),
+           let topmostBundleID = NSRunningApplication(processIdentifier: topmostPID)?.bundleIdentifier,
+           !shouldProbeLiveDockAX(topmostOwnerBundleID: topmostBundleID) {
+            return nil
+        }
+        let hitElement = SecureInputFocus.withSystemWideAXElement(timeout: timeout) { root -> AXUIElement? in
+            var hit: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(root, Float(screenPoint.x), Float(screenPoint.y), &hit) == .success else {
+                return nil
+            }
+            return hit
+        }
+        guard let hitElement else { return nil }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(hitElement, &pid) == .success, pid > 0,
+              let ownerBundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier,
+              ownerBundleID == "com.apple.dock" else {
+            return nil
+        }
+
+        AXUIElementSetMessagingTimeout(hitElement, timeout)
+        let liveHit = LiveAXUIElement(hitElement, maxChildren: 0)
+        let dockElement: LiveAXUIElement
+        if resolveApplicationDockItemCandidate(hit: liveHit, parent: nil, ownerBundleID: ownerBundleID, at: screenPoint) == .hit {
+            dockElement = liveHit
+        } else {
+            var parentRaw: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(hitElement, kAXParentAttribute as CFString, &parentRaw) == .success,
+                  let parentRef = parentRaw,
+                  CFGetTypeID(parentRef) == AXUIElementGetTypeID() else {
+                return nil
+            }
+            let parentElement = parentRef as! AXUIElement
+            var parentPID: pid_t = 0
+            guard AXUIElementGetPid(parentElement, &parentPID) == .success, parentPID == pid else {
+                return nil
+            }
+            AXUIElementSetMessagingTimeout(parentElement, timeout)
+            let liveParent = LiveAXUIElement(parentElement, maxChildren: 0)
+            guard resolveApplicationDockItemCandidate(hit: liveHit, parent: liveParent, ownerBundleID: ownerBundleID, at: screenPoint) == .parent else {
+                return nil
+            }
+            dockElement = liveParent
+        }
+
+        return {
+            AXUIElementPerformAction(dockElement.element, kAXPressAction as CFString) == .success
+        }
     }
 
     public static func postUnicodeChunk(_ units: [UniChar], interChunkDelayUs: UInt32, postEvents: Bool = true) throws {
