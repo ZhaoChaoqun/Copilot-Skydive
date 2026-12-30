@@ -1659,4 +1659,122 @@ final class VoiceSteeringTests: XCTestCase {
         XCTAssertTrue(text.contains("Also change the subject"))
         XCTAssertEqual(actions.value, ["pending"])
     }
+
+    // MARK: - 4-State CommandReceipt & EffectLedger Tier-2 Renderer
+
+    func testEffectLedgerFourStateCommandReceiptsAccountingAndTier2Rendering() {
+        var ledger = EffectLedger()
+        XCTAssertEqual(ledger.renderCommandReceiptsSummary(), "")
+        XCTAssertFalse(ledger.hasExternalSideEffect)
+        XCTAssertFalse(ledger.hasConfirmedExternalExecution)
+
+        let r1 = ledger.recordReceipt(
+            kind: "move 328,571",
+            status: .succeeded,
+            postedEvents: 1,
+            deliveredUTF16Units: 0,
+            isExternalAction: true,
+            isVisualAction: false
+        )
+        let r2 = ledger.recordReceipt(
+            kind: "text",
+            status: .interrupted,
+            postedEvents: 0,
+            deliveredUTF16Units: 2,
+            isExternalAction: true,
+            isVisualAction: false
+        )
+        let r3 = ledger.recordReceipt(
+            kind: "press enter",
+            status: .skipped,
+            postedEvents: 0,
+            deliveredUTF16Units: 0,
+            isExternalAction: true,
+            isVisualAction: false
+        )
+        let r4 = ledger.recordReceipt(
+            kind: "hotkey spotlight",
+            status: .failed,
+            postedEvents: 0,
+            deliveredUTF16Units: 0,
+            detail: "disabled",
+            isExternalAction: true,
+            isVisualAction: false
+        )
+
+        XCTAssertEqual(r1?.commandID, "#1")
+        XCTAssertEqual(r2?.commandID, "#2")
+        XCTAssertEqual(r3?.commandID, "#3")
+        XCTAssertEqual(r4?.commandID, "#4")
+        XCTAssertEqual(ledger.receipts.map(\.status), [.succeeded, .interrupted, .skipped, .failed])
+        XCTAssertEqual(ledger.confirmedCount, 1)
+        XCTAssertEqual(ledger.cancelledCount, 1)
+        XCTAssertTrue(ledger.hasExternalSideEffect)
+        XCTAssertFalse(
+            ledger.hasConfirmedExternalExecution,
+            "Interrupted external command must keep hasConfirmedExternalExecution == false"
+        )
+
+        let rendered = ledger.renderCommandReceiptsSummary()
+        XCTAssertEqual(
+            rendered,
+            [
+                "#1 move 328,571 -> succeeded (1 event)",
+                "#2 text -> interrupted (delivered 2 utf16 units)",
+                "#3 press enter -> skipped",
+                "#4 hotkey spotlight -> failed (disabled)",
+                "Earlier commands may already have taken effect. Use this picture to decide what to do next. Do not repeat those actions blindly.",
+            ].joined(separator: "\n")
+        )
+    }
+
+    func testEffectLedgerHonestNoteAndUnknownOutcomeMappingInvariants() {
+        // 1. Clean succeeded/failed/skipped receipts NEVER append the interrupted honest note.
+        var cleanLedger = EffectLedger()
+        cleanLedger.recordReceipt(kind: "click 100,200", status: .succeeded, postedEvents: 3)
+        cleanLedger.recordReceipt(kind: "text a", status: .succeeded, postedEvents: 2, deliveredUTF16Units: 1)
+        cleanLedger.recordReceipt(kind: "press tab", status: .failed, detail: "secure input")
+        cleanLedger.recordReceipt(kind: "press enter", status: .skipped)
+        XCTAssertTrue(cleanLedger.hasExternalSideEffect)
+        XCTAssertTrue(cleanLedger.hasConfirmedExternalExecution)
+        let cleanRendered = cleanLedger.renderCommandReceiptsSummary()
+        XCTAssertTrue(cleanRendered.contains("#1 click 100,200 -> succeeded (3 events)"))
+        XCTAssertTrue(cleanRendered.contains("#2 text a -> succeeded (2 events, delivered 1 utf16 unit)"))
+        XCTAssertTrue(cleanRendered.contains("#3 press tab -> failed (secure input)"))
+        XCTAssertTrue(cleanRendered.contains("#4 press enter -> skipped"))
+        XCTAssertFalse(
+            cleanRendered.contains(EffectLedger.interruptedHonestNote),
+            "Clean ledger with no interrupted dispatched output must NOT append honest note"
+        )
+
+        // 2. Interrupted receipt with 0 postedEvents and 0 deliveredUTF16Units does NOT append honest note
+        //    and does NOT trip hasExternalSideEffect.
+        var zeroOutputInterrupted = EffectLedger()
+        zeroOutputInterrupted.recordReceipt(
+            kind: "press enter",
+            status: .interrupted,
+            postedEvents: 0,
+            deliveredUTF16Units: 0,
+            isExternalAction: true,
+            isVisualAction: false
+        )
+        XCTAssertFalse(zeroOutputInterrupted.hasExternalSideEffect)
+        XCTAssertFalse(zeroOutputInterrupted.hasConfirmedExternalExecution)
+        XCTAssertFalse(zeroOutputInterrupted.renderCommandReceiptsSummary().contains(EffectLedger.interruptedHonestNote))
+
+        // 3. Legacy `recordUnknownOutcome` & `recordDispatchedOutcomeUnknown` map cleanly onto
+        //    `.interrupted` with `postedEvents >= 1` -> sets `hasExternalSideEffect == true`,
+        //    `hasConfirmedExternalExecution == false`, and appends the honest note!
+        var legacyUnknown = EffectLedger()
+        legacyUnknown.recordUnknownOutcome("click dock", isExternalAction: true, isVisualAction: false)
+        XCTAssertEqual(legacyUnknown.receipts.count, 1)
+        XCTAssertEqual(legacyUnknown.receipts[0].status, .interrupted)
+        XCTAssertGreaterThanOrEqual(legacyUnknown.receipts[0].postedEvents, 1)
+        XCTAssertEqual(legacyUnknown.unknownOutcomeDescriptions, ["click dock"])
+        XCTAssertTrue(legacyUnknown.hasExternalSideEffect)
+        XCTAssertFalse(legacyUnknown.hasConfirmedExternalExecution)
+        let unknownRendered = legacyUnknown.renderCommandReceiptsSummary()
+        XCTAssertTrue(unknownRendered.contains("#1 click dock -> interrupted (1 event)"))
+        XCTAssertTrue(unknownRendered.contains(EffectLedger.interruptedHonestNote))
+    }
 }

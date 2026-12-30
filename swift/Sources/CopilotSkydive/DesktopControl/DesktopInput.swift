@@ -116,19 +116,25 @@ public enum DesktopInput {
         public let dismissedAnnotation: Bool
         public let telemetryNote: String?
         public let screenPoint: CGPoint?
+        public let postedEvents: Int
+        public let deliveredUTF16Units: Int
 
         public init(
             command: SkydiveAppEvent.Command,
             summary: String,
             dismissedAnnotation: Bool = false,
             telemetryNote: String? = nil,
-            screenPoint: CGPoint? = nil
+            screenPoint: CGPoint? = nil,
+            postedEvents: Int = 0,
+            deliveredUTF16Units: Int = 0
         ) {
             self.command = command
             self.summary = summary
             self.dismissedAnnotation = dismissedAnnotation
             self.telemetryNote = telemetryNote
             self.screenPoint = screenPoint
+            self.postedEvents = max(0, postedEvents)
+            self.deliveredUTF16Units = max(0, deliveredUTF16Units)
         }
     }
 
@@ -354,15 +360,95 @@ public enum DesktopInput {
         }
     }
 
+    /// Lightweight identity of a macOS application observed via Dock AX attributes or `NSWorkspace`.
+    public struct DockAppIdentity: Equatable, Hashable, Sendable {
+        public let bundleID: String?
+        public let bundleURL: URL?
+        public let localizedName: String?
+        public let pid: pid_t?
+
+        public init(
+            bundleID: String? = nil,
+            bundleURL: URL? = nil,
+            localizedName: String? = nil,
+            pid: pid_t? = nil
+        ) {
+            self.bundleID = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.bundleURL = bundleURL?.standardizedFileURL
+            self.localizedName = localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.pid = pid
+        }
+
+        public var isEmpty: Bool {
+            let hasBundleID = !(bundleID?.isEmpty ?? true)
+            let hasURL = bundleURL != nil
+            let hasName = !(localizedName?.isEmpty ?? true)
+            return !hasBundleID && !hasURL && !hasName
+        }
+
+        public func matches(_ other: DockAppIdentity) -> Bool {
+            guard !isEmpty, !other.isEmpty else { return false }
+            if let a = bundleID, !a.isEmpty, let b = other.bundleID, !b.isEmpty {
+                return a.caseInsensitiveCompare(b) == .orderedSame
+            }
+            if let a = bundleURL?.path, !a.isEmpty, let b = other.bundleURL?.path, !b.isEmpty {
+                return a.caseInsensitiveCompare(b) == .orderedSame
+            }
+            if let a = localizedName, !a.isEmpty, let b = other.localizedName, !b.isEmpty {
+                return a.caseInsensitiveCompare(b) == .orderedSame
+            }
+            return false
+        }
+    }
+
+    /// Point-in-time snapshot of frontmost + running macOS applications used to verify whether
+    /// a timed-out Dock `AXPress` (`.cannotComplete`) actually activated or launched its target app.
+    public struct DockWorkspaceSnapshot: Equatable, Sendable {
+        public let frontmost: DockAppIdentity?
+        public let running: [DockAppIdentity]
+
+        public init(
+            frontmost: DockAppIdentity? = nil,
+            running: [DockAppIdentity] = []
+        ) {
+            self.frontmost = frontmost
+            self.running = running
+        }
+
+        public static func live() -> DockWorkspaceSnapshot {
+            let workspace = NSWorkspace.shared
+            let front = workspace.frontmostApplication.flatMap { app -> DockAppIdentity? in
+                guard !app.isTerminated else { return nil }
+                return DockAppIdentity(
+                    bundleID: app.bundleIdentifier,
+                    bundleURL: app.bundleURL,
+                    localizedName: app.localizedName,
+                    pid: app.processIdentifier
+                )
+            }
+            let running = workspace.runningApplications.compactMap { app -> DockAppIdentity? in
+                guard !app.isTerminated else { return nil }
+                return DockAppIdentity(
+                    bundleID: app.bundleIdentifier,
+                    bundleURL: app.bundleURL,
+                    localizedName: app.localizedName,
+                    pid: app.processIdentifier
+                )
+            }
+            return DockWorkspaceSnapshot(frontmost: front, running: running)
+        }
+    }
+
     /// Outcome of attempting `AXPress` on a verified macOS `AXApplicationDockItem`.
     public enum DockAXPressOutcome: Equatable, Sendable {
-        /// `AXPress` returned `.success` — Dock item was activated without posting raw mouse events.
+        /// `AXPress` returned `.success` (or timed out with verified app activation/launch via `NSWorkspace`) —
+        /// Dock item was activated without posting raw mouse events.
         case pressed
         /// Target was not eligible or `AXPress` definitively did not execute (non-timeout AX error);
         /// safe to fall back to the standard `.privateState` `CGEvent` warp + click path.
         case notEligibleOrNoPress
-        /// `AXPress` timed out (`.cannotComplete`) after IPC dispatch — Dock may have already
-        /// begun activating the app, so caller must NOT double-fire a raw `CGEvent` click.
+        /// `AXPress` timed out (`.cannotComplete`) after IPC dispatch without verified app activation
+        /// or launch — Dock may still be handling it, so caller must NOT double-fire a raw `CGEvent` click.
         case pressTimedOut
     }
 
@@ -372,9 +458,9 @@ public enum DesktopInput {
     /// hitboxes and residual modifier flags cannot trigger context menus.
     public struct DockAXBackend: Sendable {
         /// Probes `screenPoint` (with a bounded 50ms timeout in `.live`) and returns a press
-        /// closure (150ms press timeout in `.live`) when the hit element or its immediate parent
-        /// is a verified `com.apple.dock` `AXApplicationDockItem` whose frame contains `screenPoint`;
-        /// returns `nil` otherwise.
+        /// closure (400ms press timeout + `NSWorkspace` activation verification in `.live`) when
+        /// the hit element or its immediate parent is a verified `com.apple.dock`
+        /// `AXApplicationDockItem` whose frame contains `screenPoint`; returns `nil` otherwise.
         public var resolveApplicationDockItemPress: @Sendable (CGPoint) -> (@Sendable () -> DockAXPressOutcome)?
 
         public init(
@@ -392,6 +478,29 @@ public enum DesktopInput {
         public static let noop = DockAXBackend(
             resolveApplicationDockItemPress: { _ in nil }
         )
+
+        /// Builds a `DockAXBackend` whose raw `AXPress` result is verified against
+        /// `workspaceSnapshotProvider` on `.cannotComplete` timeout (same verification path as `.live`).
+        public static func verified(
+            resolveTargetAndPress: @escaping @Sendable (CGPoint) -> (target: DockAppIdentity, press: @Sendable () -> AXError)?,
+            workspaceSnapshotProvider: @escaping @Sendable () -> DockWorkspaceSnapshot = {
+                DockWorkspaceSnapshot.live()
+            }
+        ) -> DockAXBackend {
+            DockAXBackend { screenPoint in
+                guard let resolved = resolveTargetAndPress(screenPoint) else { return nil }
+                return {
+                    let preSnapshot = workspaceSnapshotProvider()
+                    let status = resolved.press()
+                    return VirtualInput.classifyDockAXPressResult(
+                        status,
+                        targetApp: resolved.target,
+                        prePressSnapshot: preSnapshot,
+                        postPressSnapshotProvider: workspaceSnapshotProvider
+                    )
+                }
+            }
+        }
     }
 
     /// Keystroke timing profile for `press` commands.
@@ -642,6 +751,7 @@ public final class CommandExecutor: @unchecked Sendable {
 
     private var _state: DesktopInput.State
     private var _currentPictureMonotonicTime: CFAbsoluteTime?
+    private var _postedEvents: Int = 0
 
     public init(
         target: DesktopInput.Target = .localMac,
@@ -674,6 +784,21 @@ public final class CommandExecutor: @unchecked Sendable {
 
     public var state: DesktopInput.State {
         lock.withLock { _state }
+    }
+
+    /// Cumulative count of real OS input events (`CGEvent` or Dock `AXPress`) dispatched by this executor.
+    public var postedEvents: Int {
+        lock.withLock { _postedEvents }
+    }
+
+    /// Exact count of OS input events posted since `baseline` (safe across thrown mid-command errors).
+    public func postedEventsDelta(since baseline: Int) -> Int {
+        max(0, postedEvents - baseline)
+    }
+
+    private func recordPostedEvents(_ count: Int) {
+        guard count > 0 else { return }
+        lock.withLock { _postedEvents += count }
     }
 
     public var currentPictureMonotonicTime: CFAbsoluteTime? {
@@ -737,10 +862,12 @@ public final class CommandExecutor: @unchecked Sendable {
         case .hold:
             return try await executeHold(command)
         case .release:
+            let postedBefore = postedEvents
             let rel = releaseAllHeldInputs()
             return DesktopInput.CompletedCommand(
                 command: command,
-                summary: "Released \(rel.totalReleased) held input(s)."
+                summary: "Released \(rel.totalReleased) held input(s).",
+                postedEvents: postedEventsDelta(since: postedBefore)
             )
         case .text:
             return try await executeText(command)
@@ -814,6 +941,7 @@ public final class CommandExecutor: @unchecked Sendable {
         if let blocked = delegates.checkSafetyPolicy?(command, targetScreenPt) {
             throw DesktopControlError.safetyBlocked(blocked)
         }
+        let postedBefore = postedEvents
 
         let (startPt, heldButton, heldFlags, postEvents, pictureTime) = lock.withLock {
             let cur = settings.postEvents ? VirtualInput.currentCursor() : _state.cursorPosition
@@ -850,8 +978,9 @@ public final class CommandExecutor: @unchecked Sendable {
                         ) || ExecutionPermit.current?.blocksAllInteractiveDispatches == true
                     },
                     emitStep: { waypoint in
+                        let posted: Int
                         if let btn = heldButton {
-                            try VirtualInput.postMouseDrag(
+                            posted = try VirtualInput.postMouseDrag(
                                 to: waypoint,
                                 button: btn,
                                 flags: heldFlags,
@@ -860,7 +989,7 @@ public final class CommandExecutor: @unchecked Sendable {
                                 pictureTime: pictureTime
                             )
                         } else {
-                            try VirtualInput.warpAndMoveCursor(
+                            posted = try VirtualInput.warpAndMoveCursor(
                                 to: waypoint,
                                 flags: heldFlags,
                                 postEvents: postEvents,
@@ -868,6 +997,7 @@ public final class CommandExecutor: @unchecked Sendable {
                                 pictureTime: pictureTime
                             )
                         }
+                        self.recordPostedEvents(posted)
                         self.lock.withLock {
                             self._state.cursorPosition = waypoint
                             if !self._state.heldButtons.isEmpty {
@@ -902,7 +1032,8 @@ public final class CommandExecutor: @unchecked Sendable {
         return DesktopInput.CompletedCommand(
             command: command,
             summary: String(format: "Moved to (%d, %d) in %d step(s) (%.0fms).", Int(picturePt.x.rounded()), Int(picturePt.y.rounded()), steps, duration * 1000.0),
-            screenPoint: targetScreenPt
+            screenPoint: targetScreenPt,
+            postedEvents: postedEventsDelta(since: postedBefore)
         )
     }
 
@@ -938,6 +1069,7 @@ public final class CommandExecutor: @unchecked Sendable {
             dismissed = delegates.onLeftClickDismissAnnotation?(screenPoint) ?? false
         }
 
+        let postedBefore = postedEvents
         let (pacing, flags, postEvents, preTakeoverPoint, pictureTime) = lock.withLock {
             let cur = settings.postEvents ? VirtualInput.currentCursor() : _state.cursorPosition
             return (settings.clickPacing, _state.activeModifierFlags, settings.postEvents, cur, _currentPictureMonotonicTime)
@@ -995,14 +1127,16 @@ public final class CommandExecutor: @unchecked Sendable {
                     try ExecutionPermit.checkDispatch(commit: requiresBarrier)
                     switch performDockPress() {
                     case .pressed:
+                        self.recordPostedEvents(1)
                         self.lock.withLock { self._state.cursorPosition = screenPoint }
                         self.delegates.onCursorMoved?(screenPoint)
                         self.delegates.onCursorClicked?(screenPoint)
                         if postEvents && pacing.postClickSettleUs > 0 { usleep(pacing.postClickSettleUs) }
                         return .success(.pressed)
                     case .pressTimedOut:
-                        // Dock may already be handling the timed-out AXPress IPC — do NOT fall
-                        // back to a duplicate raw CGEvent click.
+                        // Dock may already be handling the timed-out AXPress IPC — record 1 dispatched
+                        // IPC action and do NOT fall back to a duplicate raw CGEvent click.
+                        self.recordPostedEvents(1)
                         self.lock.withLock { self._state.cursorPosition = screenPoint }
                         self.delegates.onCursorMoved?(screenPoint)
                         self.delegates.onCursorClicked?(screenPoint)
@@ -1013,13 +1147,14 @@ public final class CommandExecutor: @unchecked Sendable {
                 }
 
                 if postEvents {
-                    try VirtualInput.warpAndMoveCursor(
+                    let movePosted = try VirtualInput.warpAndMoveCursor(
                         to: screenPoint,
                         flags: flags,
                         postEvents: true,
                         physicalMonitor: self.physicalMonitor,
                         pictureTime: pictureTime
                     )
+                    self.recordPostedEvents(movePosted)
                     if pacing.preClickSettleUs > 0 { usleep(pacing.preClickSettleUs) }
                 }
                 self.lock.withLock { self._state.cursorPosition = screenPoint }
@@ -1033,11 +1168,13 @@ public final class CommandExecutor: @unchecked Sendable {
                     ) {
                         throw DesktopControlError.userInputConflict(conflict.reason)
                     }
-                    try VirtualInput.postMouseButton(button, down: true, at: screenPoint, clickState: resolvedClickState, flags: flags, postEvents: postEvents)
+                    let downPosted = try VirtualInput.postMouseButton(button, down: true, at: screenPoint, clickState: resolvedClickState, flags: flags, postEvents: postEvents)
+                    self.recordPostedEvents(downPosted)
                     onClickMouseButtonPosted?(button, true, screenPoint, resolvedClickState, flags)
                     postedAnyClick = true
                     if postEvents && pacing.mouseDownHoldUs > 0 { usleep(pacing.mouseDownHoldUs) }
-                    try VirtualInput.postMouseButton(button, down: false, at: screenPoint, clickState: resolvedClickState, flags: flags, postEvents: postEvents)
+                    let upPosted = try VirtualInput.postMouseButton(button, down: false, at: screenPoint, clickState: resolvedClickState, flags: flags, postEvents: postEvents)
+                    self.recordPostedEvents(upPosted)
                     onClickMouseButtonPosted?(button, false, screenPoint, resolvedClickState, flags)
                     if postEvents && pacing.postClickSettleUs > 0 { usleep(pacing.postClickSettleUs) }
                 } else {
@@ -1054,7 +1191,8 @@ public final class CommandExecutor: @unchecked Sendable {
                             throw DesktopControlError.userInputConflict(conflict.reason)
                         }
                         do {
-                            try VirtualInput.postMouseButton(button, down: true, at: screenPoint, clickState: c, flags: flags, postEvents: postEvents)
+                            let downPosted = try VirtualInput.postMouseButton(button, down: true, at: screenPoint, clickState: c, flags: flags, postEvents: postEvents)
+                            self.recordPostedEvents(downPosted)
                             onClickMouseButtonPosted?(button, true, screenPoint, c, flags)
                         } catch let err as DesktopControlError {
                             if postedAnyClick {
@@ -1066,7 +1204,8 @@ public final class CommandExecutor: @unchecked Sendable {
                         }
                         postedAnyClick = true
                         if postEvents && pacing.mouseDownHoldUs > 0 { usleep(pacing.mouseDownHoldUs) }
-                        try VirtualInput.postMouseButton(button, down: false, at: screenPoint, clickState: c, flags: flags, postEvents: postEvents)
+                        let upPosted = try VirtualInput.postMouseButton(button, down: false, at: screenPoint, clickState: c, flags: flags, postEvents: postEvents)
+                        self.recordPostedEvents(upPosted)
                         onClickMouseButtonPosted?(button, false, screenPoint, c, flags)
                         if postEvents {
                             if c < requestedCount && pacing.interClickDelayUs > 0 {
@@ -1114,7 +1253,8 @@ public final class CommandExecutor: @unchecked Sendable {
             summary: baseSummary,
             dismissedAnnotation: dismissed,
             telemetryNote: telemetryNote,
-            screenPoint: screenPoint
+            screenPoint: screenPoint,
+            postedEvents: postedEventsDelta(since: postedBefore)
         )
     }
 
@@ -1123,6 +1263,7 @@ public final class CommandExecutor: @unchecked Sendable {
         if let blocked = delegates.checkSafetyPolicy?(command, nil) {
             throw DesktopControlError.safetyBlocked(blocked)
         }
+        let postedBefore = postedEvents
         let dx = command.scrollDX ?? 0
         let (heldFlags, postEvents, pictureTime) = lock.withLock {
             (_state.activeModifierFlags, settings.postEvents, _currentPictureMonotonicTime)
@@ -1142,6 +1283,7 @@ public final class CommandExecutor: @unchecked Sendable {
                     try ExecutionPermit.post(commit: false) {
                         ev.post(tap: .cghidEventTap)
                     }
+                    self.recordPostedEvents(1)
                 } else {
                     try ExecutionPermit.post(commit: false) {}
                 }
@@ -1153,7 +1295,11 @@ public final class CommandExecutor: @unchecked Sendable {
             }
         }
         try res.get()
-        return DesktopInput.CompletedCommand(command: command, summary: "Scrolled dy=\(dy), dx=\(dx).")
+        return DesktopInput.CompletedCommand(
+            command: command,
+            summary: "Scrolled dy=\(dy), dx=\(dx).",
+            postedEvents: postedEventsDelta(since: postedBefore)
+        )
     }
 
     private func executeAngle(_ command: SkydiveAppEvent.Command) throws -> DesktopInput.CompletedCommand {
@@ -1199,75 +1345,85 @@ public final class CommandExecutor: @unchecked Sendable {
             )
         }
 
+        let postedBefore = postedEvents
         let pacing = DesktopInput.pressPacing(for: chord, activeModifierFlags: currentState.activeModifierFlags)
         let effectiveFlags = chord.modifierFlags.union(currentState.activeModifierFlags)
         let postEvents = lock.withLock { settings.postEvents }
         let injectedSleep: (@Sendable (UInt64) async -> Void)? = delegates.pressPacingSleepAsync ?? (postEvents ? delegates.sleepAsync : nil)
 
         if let asyncSleep = injectedSleep {
+            let tapParams: (keyCode: CGKeyCode, downFlags: CGEventFlags, upFlags: CGEventFlags, isModifierFlagsChanged: Bool)?
             if let standalone = chord.standaloneModifier {
-                let downResult = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
-                    do {
-                        try VirtualInput.postKey(keyCode: standalone.keyCode, down: true, flags: effectiveFlags, isModifierFlagsChanged: true, postEvents: postEvents)
-                        return .success(())
-                    } catch let err as DesktopControlError {
-                        return .failure(err)
-                    } catch {
-                        return .failure(.executionFailed(error.localizedDescription))
-                    }
-                }
-                try downResult.get()
-                await asyncSleep(pacing.keyDownHoldNs)
-                let upResult = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
-                    do {
-                        try VirtualInput.postKey(keyCode: standalone.keyCode, down: false, flags: currentState.activeModifierFlags, isModifierFlagsChanged: true, postEvents: postEvents)
-                        return .success(())
-                    } catch let err as DesktopControlError {
-                        return .failure(err)
-                    } catch {
-                        return .failure(.executionFailed(error.localizedDescription))
-                    }
-                }
-                try upResult.get()
+                tapParams = (standalone.keyCode, effectiveFlags, currentState.activeModifierFlags, true)
             } else if let key = chord.key {
-                let downResult = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
+                tapParams = (key.keyCode, effectiveFlags, effectiveFlags, false)
+            } else {
+                tapParams = nil
+            }
+            if let tapParams {
+                let downResult = await VirtualInput.performOffMain { [self] () -> Result<VirtualInput.PreallocatedKeyTap?, DesktopControlError> in
                     do {
-                        try VirtualInput.postKey(keyCode: key.keyCode, down: true, flags: effectiveFlags, postEvents: postEvents)
-                        return .success(())
+                        let requiresCommit = VoiceCommitRisk.requiresBarrier(keyCode: tapParams.keyCode, flags: tapParams.downFlags)
+                        if !postEvents {
+                            try ExecutionPermit.post(commit: requiresCommit) {}
+                            return .success(nil)
+                        }
+                        guard let pair = VirtualInput.makeKeyTapEvents(
+                            keyCode: tapParams.keyCode,
+                            downFlags: tapParams.downFlags,
+                            upFlags: tapParams.upFlags,
+                            isModifierFlagsChanged: tapParams.isModifierFlagsChanged
+                        ) else {
+                            throw DesktopControlError.cannotCreateKeyboardEvent
+                        }
+                        try ExecutionPermit.post(commit: requiresCommit) {
+                            pair.down.post(tap: .cghidEventTap)
+                        }
+                        self.recordPostedEvents(1)
+                        return .success(VirtualInput.PreallocatedKeyTap(down: pair.down, up: pair.up))
                     } catch let err as DesktopControlError {
                         return .failure(err)
                     } catch {
                         return .failure(.executionFailed(error.localizedDescription))
                     }
                 }
-                try downResult.get()
+                let preallocated = try downResult.get()
                 await asyncSleep(pacing.keyDownHoldNs)
-                let upResult = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
-                    do {
-                        try VirtualInput.postKey(keyCode: key.keyCode, down: false, flags: effectiveFlags, postEvents: postEvents)
-                        return .success(())
-                    } catch let err as DesktopControlError {
-                        return .failure(err)
-                    } catch {
-                        return .failure(.executionFailed(error.localizedDescription))
+                if let preallocated {
+                    await VirtualInput.performOffMain { [self] in
+                        preallocated.up.post(tap: .cghidEventTap)
+                        self.recordPostedEvents(1)
                     }
                 }
-                try upResult.get()
             }
             await asyncSleep(pacing.postKeyUpSettleNs)
-            return DesktopInput.CompletedCommand(command: command, summary: "Pressed \(rawToken).")
+            return DesktopInput.CompletedCommand(
+                command: command,
+                summary: "Pressed \(rawToken).",
+                postedEvents: postedEventsDelta(since: postedBefore)
+            )
         }
 
-        let result = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
+        let result = await VirtualInput.performOffMain { [self] () -> Result<Void, DesktopControlError> in
             do {
                 if let standalone = chord.standaloneModifier {
-                    try VirtualInput.postKey(keyCode: standalone.keyCode, down: true, flags: effectiveFlags, isModifierFlagsChanged: true, postEvents: postEvents)
-                    if postEvents { usleep(pacing.keyDownHoldUs) }
-                    try VirtualInput.postKey(keyCode: standalone.keyCode, down: false, flags: currentState.activeModifierFlags, isModifierFlagsChanged: true, postEvents: postEvents)
+                    let posted = try VirtualInput.postKeyTap(
+                        keyCode: standalone.keyCode,
+                        flags: effectiveFlags,
+                        upFlags: currentState.activeModifierFlags,
+                        isModifierFlagsChanged: true,
+                        holdUs: postEvents ? pacing.keyDownHoldUs : 0,
+                        postEvents: postEvents
+                    )
+                    self.recordPostedEvents(posted)
                 } else if let key = chord.key {
-                    try VirtualInput.postKey(keyCode: key.keyCode, down: true, flags: effectiveFlags, postEvents: postEvents)
-                    if postEvents { usleep(pacing.keyDownHoldUs) }
-                    try VirtualInput.postKey(keyCode: key.keyCode, down: false, flags: effectiveFlags, postEvents: postEvents)
+                    let posted = try VirtualInput.postKeyTap(
+                        keyCode: key.keyCode,
+                        flags: effectiveFlags,
+                        holdUs: postEvents ? pacing.keyDownHoldUs : 0,
+                        postEvents: postEvents
+                    )
+                    self.recordPostedEvents(posted)
                 }
                 if postEvents { usleep(pacing.postKeyUpSettleUs) }
                 return .success(())
@@ -1278,7 +1434,11 @@ public final class CommandExecutor: @unchecked Sendable {
             }
         }
         try result.get()
-        return DesktopInput.CompletedCommand(command: command, summary: "Pressed \(rawToken).")
+        return DesktopInput.CompletedCommand(
+            command: command,
+            summary: "Pressed \(rawToken).",
+            postedEvents: postedEventsDelta(since: postedBefore)
+        )
     }
 
     private func executeHold(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
@@ -1289,6 +1449,7 @@ public final class CommandExecutor: @unchecked Sendable {
         if let blocked = delegates.checkSafetyPolicy?(command, nil) {
             throw DesktopControlError.safetyBlocked(blocked)
         }
+        let postedBefore = postedEvents
 
         if let button = command.button ?? SkydiveAppEvent.MouseButton.parse(token) {
             let current = state
@@ -1316,7 +1477,8 @@ public final class CommandExecutor: @unchecked Sendable {
                     // Release on interruption must see any posted hold before we leave the input queue.
                     // Lock order is strictly `CommandExecutor.lock -> ExecutionPermit.lock`.
                     try lock.withLock {
-                        try VirtualInput.postMouseButton(button, down: true, at: pt, clickState: 1, flags: flags, postEvents: postEvents)
+                        let posted = try VirtualInput.postMouseButton(button, down: true, at: pt, clickState: 1, flags: flags, postEvents: postEvents)
+                        _postedEvents += posted
                         _state.heldButtons.append(DesktopInput.HeldButton(button: button, lastPoint: pt))
                     }
                     return .success(())
@@ -1331,7 +1493,8 @@ public final class CommandExecutor: @unchecked Sendable {
             return DesktopInput.CompletedCommand(
                 command: command,
                 summary: "Holding mouse \(button.rawValue).",
-                screenPoint: postEvents ? pt : nil
+                screenPoint: postEvents ? pt : nil,
+                postedEvents: postedEventsDelta(since: postedBefore)
             )
         }
 
@@ -1353,13 +1516,14 @@ public final class CommandExecutor: @unchecked Sendable {
         let res = await VirtualInput.performOffMain { [self] () -> Result<Void, DesktopControlError> in
             do {
                 try lock.withLock {
-                    try VirtualInput.postKey(
+                    let posted = try VirtualInput.postKey(
                         keyCode: key.keyCode,
                         down: true,
                         flags: newFlags,
                         isModifierFlagsChanged: key.isModifier,
                         postEvents: postEvents
                     )
+                    _postedEvents += posted
                     _state.heldKeys.append(heldEntry)
                 }
                 return .success(())
@@ -1371,7 +1535,11 @@ public final class CommandExecutor: @unchecked Sendable {
         }
         try res.get()
         if ExecutionPermit.current?.isRevoked == true { _ = releaseAllHeldInputs(); throw CancellationError() }
-        return DesktopInput.CompletedCommand(command: command, summary: "Holding \(key.canonicalName).")
+        return DesktopInput.CompletedCommand(
+            command: command,
+            summary: "Holding \(key.canonicalName).",
+            postedEvents: postedEventsDelta(since: postedBefore)
+        )
     }
 
     private func executeText(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {
@@ -1388,6 +1556,7 @@ public final class CommandExecutor: @unchecked Sendable {
         }
         try checkSecureInputIfLive()
 
+        let postedBefore = postedEvents
         let (postEvents, pictureTime) = lock.withLock { (settings.postEvents, _currentPictureMonotonicTime) }
         let inFlightCheck = delegates.checkKeyboardInFlight
         let onChunkPosted = delegates.onUnicodeChunkPosted
@@ -1409,13 +1578,11 @@ public final class CommandExecutor: @unchecked Sendable {
             guard postEvents else { return nil }
             return ExternalAppTracker.shared.resolveLiveTargetApp().bundleID
         }
-        let postTextKey: @Sendable (CGKeyCode, Bool, CGEventFlags, Bool) throws -> Void = postTextKeyOverride ?? { keyCode, down, flags, live in
-            try VirtualInput.postKey(keyCode: keyCode, down: down, flags: flags, postEvents: live)
-        }
 
         struct TextDispatchOutcome: Sendable {
             let usedClipboardPaste: Bool
             let clipboardRestoreFailed: Bool
+            let deliveredUTF16Units: Int
         }
 
         let res = await VirtualInput.performOffMain { [self] () -> Result<TextDispatchOutcome, DesktopControlError> in
@@ -1462,6 +1629,59 @@ public final class CommandExecutor: @unchecked Sendable {
                             )
                         }
                         throw err
+                    }
+                }
+
+                func dispatchTextKeyTap(
+                    keyCode: CGKeyCode,
+                    flags: CGEventFlags,
+                    holdUs: UInt32,
+                    interruptedMessage: String,
+                    keyUpFailureMessage: String? = nil,
+                    onDownDispatched: (() -> Void)? = nil
+                ) throws {
+                    if let postTextKeyOverride {
+                        do {
+                            try postTextKeyOverride(keyCode, true, flags, postEvents)
+                        } catch let err as DesktopControlError {
+                            if postedAnyToken {
+                                throw DesktopControlError.partiallyDispatchedOutcomeUnknown(interruptedMessage)
+                            }
+                            throw err
+                        }
+                        postedAnyToken = true
+                        onDownDispatched?()
+                        onTextKeyPosted?(keyCode, true, flags)
+                        if postEvents { usleep(holdUs) }
+                        do {
+                            try postTextKeyOverride(keyCode, false, flags, postEvents)
+                        } catch {
+                            if let keyUpFailureMessage {
+                                throw DesktopControlError.partiallyDispatchedOutcomeUnknown(keyUpFailureMessage)
+                            }
+                            throw error
+                        }
+                        onTextKeyPosted?(keyCode, false, flags)
+                    } else {
+                        let posted: Int
+                        do {
+                            posted = try VirtualInput.postKeyTap(
+                                keyCode: keyCode,
+                                flags: flags,
+                                holdUs: postEvents ? holdUs : 0,
+                                postEvents: postEvents
+                            )
+                        } catch let err as DesktopControlError {
+                            if postedAnyToken {
+                                throw DesktopControlError.partiallyDispatchedOutcomeUnknown(interruptedMessage)
+                            }
+                            throw err
+                        }
+                        self.recordPostedEvents(posted)
+                        postedAnyToken = true
+                        onDownDispatched?()
+                        onTextKeyPosted?(keyCode, true, flags)
+                        onTextKeyPosted?(keyCode, false, flags)
                     }
                 }
 
@@ -1549,45 +1769,24 @@ public final class CommandExecutor: @unchecked Sendable {
                                 }
                                 try checkPermitForNonCommitStep()
 
-                                do {
-                                    try postTextKey(
-                                        DesktopInput.clipboardPasteKeyCode,
-                                        true,
-                                        .maskCommand,
-                                        postEvents
-                                    )
-                                } catch let err as DesktopControlError {
-                                    if postedAnyToken {
-                                        throw DesktopControlError.partiallyDispatchedOutcomeUnknown(
-                                            "text input interrupted mid-sequence"
-                                        )
+                                try dispatchTextKeyTap(
+                                    keyCode: DesktopInput.clipboardPasteKeyCode,
+                                    flags: .maskCommand,
+                                    holdUs: DesktopInput.clipboardPasteKeyHoldUs,
+                                    interruptedMessage: "text input interrupted mid-sequence",
+                                    keyUpFailureMessage: "clipboard paste keyUp failed after Cmd+V keyDown",
+                                    onDownDispatched: {
+                                        didPostPasteDown = true
+                                        usedClipboardPaste = true
                                     }
-                                    throw err
-                                }
-                                didPostPasteDown = true
-                                postedAnyToken = true
-                                usedClipboardPaste = true
-                                onTextKeyPosted?(DesktopInput.clipboardPasteKeyCode, true, .maskCommand)
-                                if postEvents { usleep(DesktopInput.clipboardPasteKeyHoldUs) }
-                                do {
-                                    try postTextKey(
-                                        DesktopInput.clipboardPasteKeyCode,
-                                        false,
-                                        .maskCommand,
-                                        postEvents
-                                    )
-                                } catch {
-                                    throw DesktopControlError.partiallyDispatchedOutcomeUnknown(
-                                        "clipboard paste keyUp failed after Cmd+V keyDown"
-                                    )
-                                }
-                                onTextKeyPosted?(DesktopInput.clipboardPasteKeyCode, false, .maskCommand)
+                                )
                                 deliveredUTF16Units += seg.utf16.count
                             } else {
                                 for chunk in DesktopText.chunkUTF16(seg, maxUnitsPerChunk: chunkLimit) {
                                     try checkInFlightTarget()
+                                    let posted: Int
                                     do {
-                                        try VirtualInput.postUnicodeChunk(chunk, interChunkDelayUs: chunkDelayUs, postEvents: postEvents)
+                                        posted = try VirtualInput.postUnicodeChunk(chunk, interChunkDelayUs: chunkDelayUs, postEvents: postEvents)
                                     } catch let err as DesktopControlError {
                                         if postedAnyToken {
                                             throw DesktopControlError.partiallyDispatchedOutcomeUnknown(
@@ -1596,6 +1795,7 @@ public final class CommandExecutor: @unchecked Sendable {
                                         }
                                         throw err
                                     }
+                                    self.recordPostedEvents(posted)
                                     postedAnyToken = true
                                     deliveredUTF16Units += chunk.count
                                     onChunkPosted?(chunk)
@@ -1603,47 +1803,30 @@ public final class CommandExecutor: @unchecked Sendable {
                             }
                         case .returnKey:
                             try checkInFlightTarget("multiline Return")
-                            do {
-                                try postTextKey(36, true, [], postEvents)
-                            } catch let err as DesktopControlError {
-                                if postedAnyToken {
-                                    throw DesktopControlError.partiallyDispatchedOutcomeUnknown(
-                                        "multiline text interrupted before Return"
-                                    )
-                                }
-                                throw err
-                            }
-                            postedAnyToken = true
-                            deliveredUTF16Units += 1
-                            onTextKeyPosted?(36, true, [])
-                            if postEvents { usleep(12_000) }
-                            try postTextKey(36, false, [], postEvents)
-                            onTextKeyPosted?(36, false, [])
+                            try dispatchTextKeyTap(
+                                keyCode: 36,
+                                flags: [],
+                                holdUs: 12_000,
+                                interruptedMessage: "multiline text interrupted before Return",
+                                onDownDispatched: { deliveredUTF16Units += 1 }
+                            )
                             if postEvents { usleep(16_000) }
                         case .tabKey:
                             try checkInFlightTarget("Tab")
-                            do {
-                                try postTextKey(48, true, [], postEvents)
-                            } catch let err as DesktopControlError {
-                                if postedAnyToken {
-                                    throw DesktopControlError.partiallyDispatchedOutcomeUnknown(
-                                        "text input interrupted before Tab"
-                                    )
-                                }
-                                throw err
-                            }
-                            postedAnyToken = true
-                            deliveredUTF16Units += 1
-                            onTextKeyPosted?(48, true, [])
-                            if postEvents { usleep(12_000) }
-                            try postTextKey(48, false, [], postEvents)
-                            onTextKeyPosted?(48, false, [])
+                            try dispatchTextKeyTap(
+                                keyCode: 48,
+                                flags: [],
+                                holdUs: 12_000,
+                                interruptedMessage: "text input interrupted before Tab",
+                                onDownDispatched: { deliveredUTF16Units += 1 }
+                            )
                             if postEvents { usleep(16_000) }
                         }
                     }
                     return .success(TextDispatchOutcome(
                         usedClipboardPaste: usedClipboardPaste,
-                        clipboardRestoreFailed: clipboardRestoreFailed
+                        clipboardRestoreFailed: clipboardRestoreFailed,
+                        deliveredUTF16Units: deliveredUTF16Units
                     ))
                 } catch let err as DesktopControlError {
                     return .failure(err)
@@ -1664,7 +1847,9 @@ public final class CommandExecutor: @unchecked Sendable {
         return DesktopInput.CompletedCommand(
             command: command,
             summary: "Typed \(payload.count) character(s).",
-            telemetryNote: telemetryNote
+            telemetryNote: telemetryNote,
+            postedEvents: postedEventsDelta(since: postedBefore),
+            deliveredUTF16Units: outcome.deliveredUTF16Units
         )
     }
 
@@ -1682,6 +1867,7 @@ public final class CommandExecutor: @unchecked Sendable {
         }
         try checkSecureInputIfLive()
 
+        let postedBefore = postedEvents
         let postEvents = lock.withLock { settings.postEvents }
         if hotkey == .showDesktop {
             if !postEvents {
@@ -1706,7 +1892,13 @@ public final class CommandExecutor: @unchecked Sendable {
                     return .failure(.executionFailed(error.localizedDescription))
                 }
             }
-            return DesktopInput.CompletedCommand(command: command, summary: try detail.get())
+            let message = try detail.get()
+            recordPostedEvents(1)
+            return DesktopInput.CompletedCommand(
+                command: command,
+                summary: message,
+                postedEvents: postedEventsDelta(since: postedBefore)
+            )
         }
 
         let binding = SymbolicHotKeyDispatcher.resolveBinding(for: hotkey)
@@ -1714,11 +1906,15 @@ public final class CommandExecutor: @unchecked Sendable {
             throw DesktopControlError.executionFailed("SymbolicHotKey \(hotkey.rawValue) is disabled in macOS settings.")
         }
 
-        let res = await VirtualInput.performOffMain { () -> Result<Void, DesktopControlError> in
+        let res = await VirtualInput.performOffMain { [self] () -> Result<Void, DesktopControlError> in
             do {
-                try VirtualInput.postKey(keyCode: binding.keyCode, down: true, flags: binding.flags, postEvents: postEvents)
-                if postEvents { usleep(18_000) }
-                try VirtualInput.postKey(keyCode: binding.keyCode, down: false, flags: binding.flags, postEvents: postEvents)
+                let posted = try VirtualInput.postKeyTap(
+                    keyCode: binding.keyCode,
+                    flags: binding.flags,
+                    holdUs: postEvents ? 18_000 : 0,
+                    postEvents: postEvents
+                )
+                self.recordPostedEvents(posted)
                 if postEvents { usleep(24_000) }
                 return .success(())
             } catch let err as DesktopControlError {
@@ -1728,7 +1924,11 @@ public final class CommandExecutor: @unchecked Sendable {
             }
         }
         try res.get()
-        return DesktopInput.CompletedCommand(command: command, summary: "Executed hotkey \(hotkey.rawValue).")
+        return DesktopInput.CompletedCommand(
+            command: command,
+            summary: "Executed hotkey \(hotkey.rawValue).",
+            postedEvents: postedEventsDelta(since: postedBefore)
+        )
     }
 
     // MARK: - Timing & Review
@@ -1817,17 +2017,19 @@ public final class CommandExecutor: @unchecked Sendable {
             if let f = m.modifierFlag { remainingModFlags.insert(f) }
         }
 
+        var releasedEvents = 0
         for k in keys.reversed() {
-            try? VirtualInput.postKey(keyCode: k.keyCode, down: false, flags: remainingModFlags, postEvents: postEvents)
+            releasedEvents += (try? VirtualInput.postKey(keyCode: k.keyCode, down: false, flags: remainingModFlags, postEvents: postEvents)) ?? 0
         }
         for b in buttons.reversed() {
             let releasePt = postEvents ? VirtualInput.currentCursor() : b.lastPoint
-            try? VirtualInput.postMouseButton(b.button, down: false, at: releasePt, clickState: 1, flags: remainingModFlags, postEvents: postEvents)
+            releasedEvents += (try? VirtualInput.postMouseButton(b.button, down: false, at: releasePt, clickState: 1, flags: remainingModFlags, postEvents: postEvents)) ?? 0
         }
         for m in modifiers.reversed() {
             if let f = m.modifierFlag { remainingModFlags.remove(f) }
-            try? VirtualInput.postKey(keyCode: m.keyCode, down: false, flags: remainingModFlags, isModifierFlagsChanged: true, postEvents: postEvents)
+            releasedEvents += (try? VirtualInput.postKey(keyCode: m.keyCode, down: false, flags: remainingModFlags, isModifierFlagsChanged: true, postEvents: postEvents)) ?? 0
         }
+        recordPostedEvents(releasedEvents)
 
         return DesktopInput.HeldInputRelease(
             releasedKeyCount: keys.count,

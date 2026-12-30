@@ -534,7 +534,7 @@ final class DesktopInputPrivateEventsAndDockAXTests: XCTestCase {
         XCTAssertEqual(VirtualInput.classifyDockAXPressError(.invalidUIElement), .notEligibleOrNoPress)
         XCTAssertEqual(VirtualInput.classifyDockAXPressError(.apiDisabled), .notEligibleOrNoPress)
         XCTAssertEqual(VirtualInput.liveDockAXTimeoutSeconds, 0.05, accuracy: 0.0001)
-        XCTAssertEqual(VirtualInput.liveDockAXPressTimeoutSeconds, 0.15, accuracy: 0.0001)
+        XCTAssertEqual(VirtualInput.liveDockAXPressTimeoutSeconds, 0.40, accuracy: 0.0001)
 
         let timeoutRecorder = ClickEventRecorder()
         let timeoutBackend = DesktopInput.DockAXBackend { pt in
@@ -721,5 +721,286 @@ final class DesktopInputPrivateEventsAndDockAXTests: XCTestCase {
         XCTAssertEqual(physRecorder.dockPresses, 0, "Physical conflict must prevent AXPress")
         XCTAssertTrue(physRecorder.cursorClicks.isEmpty)
         XCTAssertTrue(physRecorder.postedButtons.isEmpty, "Physical conflict must NOT fall back to CGEvent")
+    }
+
+    // MARK: - 4. Atomic `(down, up)` Key-Event Pre-Allocation (`VirtualInput.postKeyTap`) & `postedEvents` Accounting
+
+    func testAtomicPostKeyTapPreallocatesBothEventsAndPostsZeroWhenUpAllocationFails() throws {
+        // Case 1: Second event source call (upEvent) fails -> throws `.cannotCreateKeyboardEvent`
+        // with ZERO posted events (`down` is never posted).
+        var sourceCallCount = 0
+        var postedEvents: [CGEvent] = []
+        var sleptUs: [UInt32] = []
+        XCTAssertThrowsError(
+            try VirtualInput.postKeyTap(
+                keyCode: CGKeyCode(kVK_Return),
+                flags: [.maskCommand],
+                holdUs: 12_000,
+                postEvents: true,
+                eventSourceProvider: {
+                    sourceCallCount += 1
+                    return sourceCallCount == 1 ? VirtualInput.makePrivateEventSource() : nil
+                },
+                postEvent: { postedEvents.append($0) },
+                sleepUs: { sleptUs.append($0) }
+            )
+        ) { error in
+            XCTAssertEqual(error as? DesktopControlError, .cannotCreateKeyboardEvent)
+        }
+        XCTAssertEqual(sourceCallCount, 2, "Pre-allocation must attempt both down and up sources")
+        XCTAssertTrue(postedEvents.isEmpty, "Failed upEvent allocation must post ZERO events (never leak down)")
+        XCTAssertTrue(sleptUs.isEmpty, "Failed pre-allocation must never sleep")
+
+        // Case 2: Explicit eventFactory fails specifically on `down == false` -> ZERO events posted.
+        var factoryPosted: [CGEvent] = []
+        XCTAssertThrowsError(
+            try VirtualInput.postKeyTap(
+                keyCode: CGKeyCode(kVK_ANSI_A),
+                flags: [],
+                holdUs: 8_000,
+                postEvents: true,
+                eventSourceProvider: VirtualInput.makePrivateEventSource,
+                eventFactory: { keyCode, down, flags, isModifier, provider in
+                    guard down else { return nil }
+                    return VirtualInput.makeKeyEvent(
+                        keyCode: keyCode,
+                        down: true,
+                        flags: flags,
+                        isModifierFlagsChanged: isModifier,
+                        eventSourceProvider: provider
+                    )
+                },
+                postEvent: { factoryPosted.append($0) },
+                sleepUs: { _ in XCTFail("Must not sleep when upEvent allocation fails") }
+            )
+        ) { error in
+            XCTAssertEqual(error as? DesktopControlError, .cannotCreateKeyboardEvent)
+        }
+        XCTAssertTrue(factoryPosted.isEmpty, "downEvent must never be posted when upEvent allocation returns nil")
+
+        // Case 3: Both down and up succeed -> posts down, sleeps holdUs, posts up, returns 2.
+        var okEvents: [CGEvent] = []
+        var okSleeps: [UInt32] = []
+        let count = try VirtualInput.postKeyTap(
+            keyCode: CGKeyCode(kVK_Shift),
+            flags: [.maskShift, .maskCommand],
+            upFlags: [.maskCommand],
+            isModifierFlagsChanged: true,
+            holdUs: 10_000,
+            postEvents: true,
+            eventSourceProvider: VirtualInput.makePrivateEventSource,
+            postEvent: { okEvents.append($0) },
+            sleepUs: { okSleeps.append($0) }
+        )
+        XCTAssertEqual(count, 2)
+        XCTAssertEqual(okEvents.count, 2)
+        XCTAssertEqual(okSleeps, [10_000])
+        XCTAssertEqual(okEvents[0].type, .flagsChanged)
+        XCTAssertEqual(okEvents[1].type, .flagsChanged)
+        XCTAssertEqual(okEvents[0].flags, [.maskShift, .maskCommand])
+        XCTAssertEqual(okEvents[1].flags, [.maskCommand])
+        XCTAssertEqual(okEvents[0].getIntegerValueField(.eventSourceUserData), VirtualInput.syntheticEventUserData)
+        XCTAssertEqual(okEvents[1].getIntegerValueField(.eventSourceUserData), VirtualInput.syntheticEventUserData)
+
+        // Case 4: Held ExecutionPermit withholds commit key before posting down -> 0 posted events.
+        let heldPermit = ExecutionPermit()
+        heldPermit.hold()
+        var withheldEvents: [CGEvent] = []
+        XCTAssertThrowsError(
+            try ExecutionPermit.$current.withValue(heldPermit) {
+                try VirtualInput.postKeyTap(
+                    keyCode: CGKeyCode(kVK_Return),
+                    flags: [],
+                    holdUs: 5_000,
+                    postEvents: true,
+                    eventSourceProvider: VirtualInput.makePrivateEventSource,
+                    postEvent: { withheldEvents.append($0) },
+                    sleepUs: { _ in XCTFail("Must not sleep when permit withholds keyDown") }
+                )
+            }
+        ) { error in
+            XCTAssertEqual(error as? DesktopControlError, .withheldBeforeDispatch)
+        }
+        XCTAssertTrue(withheldEvents.isEmpty)
+    }
+
+    func testDockAXPressTimeoutVerifiesNSWorkspaceActivationAndLaunchState() async throws {
+        let finder = DesktopInput.DockAppIdentity(
+            bundleID: "com.apple.finder",
+            bundleURL: URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app"),
+            localizedName: "Finder",
+            pid: 100
+        )
+        let safari = DesktopInput.DockAppIdentity(
+            bundleID: "com.apple.Safari",
+            bundleURL: URL(fileURLWithPath: "/Applications/Safari.app"),
+            localizedName: "Safari",
+            pid: 200
+        )
+        let notes = DesktopInput.DockAppIdentity(
+            bundleID: "com.apple.Notes",
+            bundleURL: URL(fileURLWithPath: "/System/Applications/Notes.app"),
+            localizedName: "Notes",
+            pid: 300
+        )
+
+        // 1. Target was running in background, AXPress returned `.cannotComplete`, and target
+        //    became frontmost -> classified cleanly as `.pressed` (`succeeded`).
+        let activatedOutcome = VirtualInput.classifyDockAXPressResult(
+            .cannotComplete,
+            targetApp: safari,
+            prePressSnapshot: .init(frontmost: finder, running: [finder, safari]),
+            postPressSnapshotProvider: { .init(frontmost: safari, running: [finder, safari]) }
+        )
+        XCTAssertEqual(activatedOutcome, .pressed)
+
+        // 2. Target was NOT running, AXPress returned `.cannotComplete`, and target newly appeared
+        //    in `runningApplications` while launching -> classified cleanly as `.pressed`.
+        let launchedOutcome = VirtualInput.classifyDockAXPressResult(
+            .cannotComplete,
+            targetApp: notes,
+            prePressSnapshot: .init(frontmost: finder, running: [finder]),
+            postPressSnapshotProvider: { .init(frontmost: finder, running: [finder, notes]) }
+        )
+        XCTAssertEqual(launchedOutcome, .pressed)
+
+        // 3. Negative control: Target was ALREADY running in background, AXPress timed out, and
+        //    target stayed in background (did NOT activate, no new PID) -> stays `.pressTimedOut`.
+        let backgroundUnchanged = VirtualInput.classifyDockAXPressResult(
+            .cannotComplete,
+            targetApp: safari,
+            prePressSnapshot: .init(frontmost: finder, running: [finder, safari]),
+            postPressSnapshotProvider: { .init(frontmost: finder, running: [finder, safari]) }
+        )
+        XCTAssertEqual(backgroundUnchanged, .pressTimedOut)
+
+        // 4. Negative control: Target was NOT running and STILL not running -> `.pressTimedOut`.
+        let notLaunched = VirtualInput.classifyDockAXPressResult(
+            .cannotComplete,
+            targetApp: notes,
+            prePressSnapshot: .init(frontmost: finder, running: [finder]),
+            postPressSnapshotProvider: { .init(frontmost: finder, running: [finder]) }
+        )
+        XCTAssertEqual(notLaunched, .pressTimedOut)
+
+        // 5. Negative control: Target was ALREADY frontmost before press, empty target, or unrelated
+        //    app activated -> fail closed as `.pressTimedOut`.
+        XCTAssertEqual(
+            VirtualInput.classifyDockAXPressResult(
+                .cannotComplete,
+                targetApp: safari,
+                prePressSnapshot: .init(frontmost: safari, running: [finder, safari]),
+                postPressSnapshotProvider: { .init(frontmost: safari, running: [finder, safari]) }
+            ),
+            .pressTimedOut
+        )
+        XCTAssertEqual(
+            VirtualInput.classifyDockAXPressResult(
+                .cannotComplete,
+                targetApp: notes,
+                prePressSnapshot: .init(frontmost: finder, running: [finder]),
+                postPressSnapshotProvider: { .init(frontmost: safari, running: [finder, safari]) }
+            ),
+            .pressTimedOut
+        )
+        XCTAssertEqual(
+            VirtualInput.classifyDockAXPressResult(
+                .cannotComplete,
+                targetApp: DesktopInput.DockAppIdentity(),
+                prePressSnapshot: .init(frontmost: finder, running: [finder]),
+                postPressSnapshotProvider: { .init(frontmost: safari, running: [finder, safari]) }
+            ),
+            .pressTimedOut
+        )
+
+        // 6. Bundle ID takes precedence over spoofed localizedName when both bundle IDs are present.
+        let spoofedSafari = DesktopInput.DockAppIdentity(
+            bundleID: "com.evil.FakeSafari",
+            localizedName: "Safari",
+            pid: 999
+        )
+        XCTAssertFalse(safari.matches(spoofedSafari))
+
+        // 7. End-to-end CommandExecutor verification via `DockAXBackend.verified`:
+        //    (a) Timeout with verified activation resolves to `dock_ax_press` + `postedEvents == 1` + 0 raw buttons.
+        let activatedSnapshotIndex = SharedLockedBox(0)
+        let activatedRecorder = ClickEventRecorder()
+        let activatedBackend = DesktopInput.DockAXBackend.verified(
+            resolveTargetAndPress: { pt in
+                activatedRecorder.recordDockProbe(at: pt)
+                return (
+                    target: DesktopInput.DockAppIdentity(bundleID: "com.apple.Safari", localizedName: "Safari"),
+                    press: {
+                        activatedRecorder.recordDockPress()
+                        return .cannotComplete
+                    }
+                )
+            },
+            workspaceSnapshotProvider: {
+                var idx = 0
+                activatedSnapshotIndex.mutate { val in
+                    idx = val
+                    val += 1
+                }
+                return idx == 0
+                    ? .init(frontmost: finder, running: [finder, safari])
+                    : .init(frontmost: safari, running: [finder, safari])
+            }
+        )
+        let activatedExecutor = makeExecutor(recorder: activatedRecorder, dockBackend: activatedBackend)
+        let clickCmd = SkydiveAppEvent.Command(
+            kind: .click,
+            point: SkydiveAppEvent.Point(x: 756, y: 950),
+            button: .left,
+            clickCount: 1
+        )
+        let activatedCompleted = try await activatedExecutor.execute(clickCmd)
+        XCTAssertEqual(activatedCompleted.telemetryNote, "dock_ax_press")
+        XCTAssertEqual(activatedCompleted.postedEvents, 1)
+        XCTAssertEqual(activatedExecutor.postedEvents, 1)
+        XCTAssertTrue(activatedRecorder.postedButtons.isEmpty)
+
+        //    (b) Timeout WITHOUT activation/launch stays `dock_ax_press_timed_out` + `postedEvents == 1`
+        //        and STILL never double-fires a raw CGEvent click.
+        let timedOutRecorder = ClickEventRecorder()
+        let timedOutBackend = DesktopInput.DockAXBackend.verified(
+            resolveTargetAndPress: { pt in
+                timedOutRecorder.recordDockProbe(at: pt)
+                return (
+                    target: DesktopInput.DockAppIdentity(bundleID: "com.apple.Notes", localizedName: "Notes"),
+                    press: {
+                        timedOutRecorder.recordDockPress()
+                        return .cannotComplete
+                    }
+                )
+            },
+            workspaceSnapshotProvider: {
+                .init(frontmost: finder, running: [finder])
+            }
+        )
+        let timedOutExecutor = makeExecutor(recorder: timedOutRecorder, dockBackend: timedOutBackend)
+        let timedOutCompleted = try await timedOutExecutor.execute(clickCmd)
+        XCTAssertEqual(timedOutCompleted.telemetryNote, "dock_ax_press_timed_out")
+        XCTAssertEqual(timedOutCompleted.postedEvents, 1)
+        XCTAssertEqual(timedOutExecutor.postedEvents, 1)
+        XCTAssertTrue(timedOutRecorder.postedButtons.isEmpty)
+    }
+
+    func testCommandExecutorReportsDeliveredUTF16UnitsAndPostedEventsDelta() async throws {
+        let executor = CommandExecutor(
+            settings: DesktopInput.Settings(postEvents: false),
+            physicalMonitor: makeIsolatedPhysicalMonitor(),
+            periodGuard: PeriodSubstitutionGuard(readEnabled: { nil }, writeEnabled: { _ in })
+        )
+        let baseline = executor.postedEvents
+        XCTAssertEqual(baseline, 0)
+
+        // Surrogate-pair emoji (2 UTF-16 units) + CJK (1) + ASCII (2) + newline Return (1) = 6 UTF-16 units.
+        let textPayload = "hi圣😀\n"
+        let textCompleted = try await executor.execute(SkydiveAppEvent.Command(kind: .text, text: textPayload))
+        XCTAssertEqual(textCompleted.deliveredUTF16Units, textPayload.utf16.count)
+        XCTAssertEqual(textCompleted.deliveredUTF16Units, 6)
+        XCTAssertEqual(textCompleted.postedEvents, 0, "Dry-run (postEvents == false) posts 0 real CGEvents")
+        XCTAssertEqual(executor.postedEventsDelta(since: baseline), 0)
     }
 }

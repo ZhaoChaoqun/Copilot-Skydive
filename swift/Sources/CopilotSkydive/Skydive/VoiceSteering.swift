@@ -230,93 +230,173 @@ struct SteeringFragmentCoalescer {
     }
 }
 
-/// Single entry in the per-turn `EffectLedger` distinguishing confirmed executed actions from
-/// failed, cancelled/unexecuted, or partially-dispatched unknown-outcome actions.
-struct EffectLedgerEntry: Sendable, Equatable {
-    enum Status: String, Sendable, Equatable {
+/// Original-Skydive-aligned 4-state command execution status (`succeeded`, `failed`, `skipped`, `interrupted`).
+public enum CommandExecutionStatus: String, Sendable, Equatable {
+    case succeeded
+    case failed
+    case skipped
+    case interrupted
+}
+
+/// Per-command execution receipt tracking exact dispatched OS events and delivered UTF-16 units
+/// across the 4 canonical execution states.
+public struct CommandReceipt: Sendable, Equatable {
+    public let commandID: String
+    public let kind: String
+    public let status: CommandExecutionStatus
+    public let postedEvents: Int
+    public let deliveredUTF16Units: Int
+    public let detail: String?
+    public let isExternalAction: Bool
+    public let isVisualAction: Bool
+
+    public init(
+        commandID: String,
+        kind: String,
+        status: CommandExecutionStatus,
+        postedEvents: Int = 0,
+        deliveredUTF16Units: Int = 0,
+        detail: String? = nil,
+        isExternalAction: Bool = true,
+        isVisualAction: Bool = false
+    ) {
+        self.commandID = commandID
+        self.kind = kind
+        self.status = status
+        self.postedEvents = max(0, postedEvents)
+        self.deliveredUTF16Units = max(0, deliveredUTF16Units)
+        self.detail = detail
+        self.isExternalAction = isExternalAction
+        self.isVisualAction = isVisualAction
+    }
+
+    /// True whenever at least one real OS event or UTF-16 text unit was dispatched for this command.
+    public var hasDispatchedOutput: Bool {
+        postedEvents > 0 || deliveredUTF16Units > 0
+    }
+}
+
+/// Single entry view in the per-turn `EffectLedger` distinguishing confirmed executed actions from
+/// failed, cancelled/unexecuted, or interrupted/partially-dispatched actions.
+public struct EffectLedgerEntry: Sendable, Equatable {
+    public enum Status: String, Sendable, Equatable {
         case confirmedExecuted = "executed"
         case failed = "failed"
         case cancelledUnexecuted = "cancelled_unexecuted"
         case dispatchedOutcomeUnknown = "dispatched_outcome_unknown"
     }
 
-    let description: String
-    let isExternalAction: Bool
-    let isVisualAction: Bool
-    let status: Status
+    public let description: String
+    public let isExternalAction: Bool
+    public let isVisualAction: Bool
+    public let status: Status
+
+    public init(
+        description: String,
+        isExternalAction: Bool,
+        isVisualAction: Bool,
+        status: Status
+    ) {
+        self.description = description
+        self.isExternalAction = isExternalAction
+        self.isVisualAction = isVisualAction
+        self.status = status
+    }
 }
 
-/// Structured per-turn action ledger. Only confirmed effects are evidence of execution;
-/// prevented or cancelled commands never masquerade as executed, and interrupted multi-step
-/// actions are explicitly marked `dispatchedOutcomeUnknown`.
-/// Confirmed executions and uncertain dispatches are stored independently from
-/// `cancelledUnexecuted`'s eviction cap so cancelled commands can never evict an executed
-/// or uncertain dispatch receipt.
-struct EffectLedger: Sendable, Equatable {
-    static let defaultMaxEntriesPerBucket: Int = 24
+/// Structured per-turn action ledger backed canonically by 4-state `[CommandReceipt]`.
+/// Only confirmed `.succeeded` receipts are evidence of execution; `.skipped` commands never
+/// masquerade as executed, and `.interrupted` commands carry exact `postedEvents` / `deliveredUTF16Units`.
+/// Per-status eviction caps are enforced independently so `.skipped` commands can never evict
+/// earlier `.succeeded`, `.interrupted`, or `.failed` receipts.
+public struct EffectLedger: Sendable, Equatable {
+    public static let defaultMaxEntriesPerBucket: Int = 24
+    public static let interruptedHonestNote =
+        "Earlier commands may already have taken effect. Use this picture to decide what to do next. Do not repeat those actions blindly."
 
-    let maxEntriesPerBucket: Int
-    private(set) var confirmedEntries: [EffectLedgerEntry] = []
-    private(set) var unknownOutcomeEntries: [EffectLedgerEntry] = []
-    private(set) var failedEntries: [EffectLedgerEntry] = []
-    private(set) var cancelledEntries: [EffectLedgerEntry] = []
-    private(set) var confirmedCount: Int = 0
-    private(set) var cancelledCount: Int = 0
-    var executingExternalAction: Bool = false
+    public let maxEntriesPerBucket: Int
+    public private(set) var receipts: [CommandReceipt] = []
+    private var nextCommandSequence: Int = 1
+    public private(set) var confirmedCount: Int = 0
+    public private(set) var cancelledCount: Int = 0
+    public var executingExternalAction: Bool = false
 
-    init(maxEntriesPerBucket: Int = EffectLedger.defaultMaxEntriesPerBucket) {
+    public init(maxEntriesPerBucket: Int = EffectLedger.defaultMaxEntriesPerBucket) {
         self.maxEntriesPerBucket = max(1, maxEntriesPerBucket)
     }
 
-    var isEmpty: Bool {
-        confirmedEntries.isEmpty
-            && unknownOutcomeEntries.isEmpty
-            && failedEntries.isEmpty
-            && cancelledEntries.isEmpty
+    public var isEmpty: Bool {
+        receipts.isEmpty
             && confirmedCount == 0
             && cancelledCount == 0
     }
 
-    var count: Int { confirmedCount }
+    public var count: Int { confirmedCount }
 
-    /// True if any external OS action is executing, confirmed executed, or dispatched with unknown outcome.
+    public var confirmedEntries: [EffectLedgerEntry] {
+        entries(for: .succeeded, mappedTo: .confirmedExecuted)
+    }
+
+    public var unknownOutcomeEntries: [EffectLedgerEntry] {
+        entries(for: .interrupted, mappedTo: .dispatchedOutcomeUnknown)
+    }
+
+    public var failedEntries: [EffectLedgerEntry] {
+        entries(for: .failed, mappedTo: .failed)
+    }
+
+    public var cancelledEntries: [EffectLedgerEntry] {
+        entries(for: .skipped, mappedTo: .cancelledUnexecuted)
+    }
+
+    /// True if any external OS action is executing, confirmed succeeded, or interrupted after
+    /// dispatching output (`postedEvents > 0 || deliveredUTF16Units > 0`).
     /// Used for no-replay safety guards (interrupt prewarm invalidation, steering/barge-in safety).
-    var hasExternalSideEffect: Bool {
+    public var hasExternalSideEffect: Bool {
         executingExternalAction
-            || confirmedEntries.contains(where: \.isExternalAction)
-            || unknownOutcomeEntries.contains(where: \.isExternalAction)
+            || receipts.contains { receipt in
+                guard receipt.isExternalAction else { return false }
+                switch receipt.status {
+                case .succeeded:
+                    return true
+                case .interrupted:
+                    return receipt.hasDispatchedOutput
+                case .failed, .skipped:
+                    return false
+                }
+            }
     }
 
-    /// True ONLY when at least one external OS action has verified confirmed execution AND no
-    /// external OS action ended with an unknown/partial outcome. Used by Early Planner stage
-    /// settlement so partial or uncertain dispatches (even after an earlier confirmed click/move)
-    /// never advance `cumulativeExecutedPrefix` or swallow arriving Final.
-    var hasConfirmedExternalExecution: Bool {
-        confirmedEntries.contains(where: \.isExternalAction)
-            && !unknownOutcomeEntries.contains(where: \.isExternalAction)
+    /// True ONLY when at least one external OS action has verified `.succeeded` execution AND no
+    /// external OS action ended `.interrupted`. Used by Early Planner stage settlement so partial
+    /// or uncertain dispatches (even after an earlier confirmed click/move) never advance
+    /// `cumulativeExecutedPrefix` or swallow arriving Final.
+    public var hasConfirmedExternalExecution: Bool {
+        receipts.contains { $0.isExternalAction && $0.status == .succeeded }
+            && !receipts.contains { $0.isExternalAction && $0.status == .interrupted }
     }
 
-    var confirmedExecutedDescriptions: [String] {
-        confirmedEntries.map(\.description)
+    public var confirmedExecutedDescriptions: [String] {
+        receipts.filter { $0.status == .succeeded }.map(\.kind)
     }
 
-    var confirmedExternalDescriptions: [String] {
-        confirmedEntries.filter(\.isExternalAction).map(\.description)
+    public var confirmedExternalDescriptions: [String] {
+        receipts.filter { $0.status == .succeeded && $0.isExternalAction }.map(\.kind)
     }
 
-    var failedDescriptions: [String] {
-        failedEntries.map(\.description)
+    public var failedDescriptions: [String] {
+        receipts.filter { $0.status == .failed }.map(\.kind)
     }
 
-    var cancelledDescriptions: [String] {
-        cancelledEntries.map(\.description)
+    public var cancelledDescriptions: [String] {
+        receipts.filter { $0.status == .skipped }.map(\.kind)
     }
 
-    var unknownOutcomeDescriptions: [String] {
-        unknownOutcomeEntries.map(\.description)
+    public var unknownOutcomeDescriptions: [String] {
+        receipts.filter { $0.status == .interrupted }.map(\.kind)
     }
 
-    var interruptedExternalSummary: String? {
+    public var interruptedExternalSummary: String? {
         let confirmed = Array(confirmedExternalDescriptions.suffix(5))
         let unknown = Array(unknownOutcomeDescriptions.suffix(3))
         var sections: [String] = []
@@ -330,61 +410,175 @@ struct EffectLedger: Sendable, Equatable {
         return sections.joined(separator: "; ")
     }
 
-    mutating func recordExecuted(_ description: String, isExternalAction: Bool, isVisualAction: Bool) {
-        confirmedCount += 1
-        append(
-            EffectLedgerEntry(
-                description: sanitize(description),
-                isExternalAction: isExternalAction,
-                isVisualAction: isVisualAction,
-                status: .confirmedExecuted
-            ),
-            to: &confirmedEntries
+    /// Records a 4-state `CommandReceipt` into the ledger, assigning a sequential `#N` ID if omitted
+    /// and enforcing independent per-status retention caps.
+    @discardableResult
+    public mutating func recordReceipt(
+        commandID: String? = nil,
+        kind: String,
+        status: CommandExecutionStatus,
+        postedEvents: Int = 0,
+        deliveredUTF16Units: Int = 0,
+        detail: String? = nil,
+        isExternalAction: Bool = true,
+        isVisualAction: Bool = false
+    ) -> CommandReceipt? {
+        let sanitizedKind = sanitize(kind)
+        guard !sanitizedKind.isEmpty else { return nil }
+
+        let sanitizedID = commandID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedID: String
+        if let sanitizedID, !sanitizedID.isEmpty {
+            resolvedID = sanitizedID
+        } else {
+            resolvedID = "#\(nextCommandSequence)"
+        }
+        nextCommandSequence += 1
+
+        let sanitizedDetail = detail.flatMap { raw -> String? in
+            let cleaned = String(raw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
+            return cleaned.isEmpty ? nil : cleaned
+        }
+
+        let receipt = CommandReceipt(
+            commandID: resolvedID,
+            kind: sanitizedKind,
+            status: status,
+            postedEvents: postedEvents,
+            deliveredUTF16Units: deliveredUTF16Units,
+            detail: sanitizedDetail,
+            isExternalAction: isExternalAction,
+            isVisualAction: isVisualAction
         )
+        appendReceipt(receipt)
+        return receipt
     }
 
-    mutating func recordFailed(_ description: String, isExternalAction: Bool, isVisualAction: Bool) {
-        append(
-            EffectLedgerEntry(
-                description: sanitize(description),
-                isExternalAction: isExternalAction,
-                isVisualAction: isVisualAction,
-                status: .failed
-            ),
-            to: &failedEntries
+    public mutating func record(_ receipt: CommandReceipt) {
+        let sanitizedKind = sanitize(receipt.kind)
+        guard !sanitizedKind.isEmpty else { return }
+        let normalizedID = receipt.commandID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedID = normalizedID.isEmpty ? "#\(nextCommandSequence)" : normalizedID
+        nextCommandSequence += 1
+        let normalized = CommandReceipt(
+            commandID: resolvedID,
+            kind: sanitizedKind,
+            status: receipt.status,
+            postedEvents: receipt.postedEvents,
+            deliveredUTF16Units: receipt.deliveredUTF16Units,
+            detail: receipt.detail.flatMap { raw -> String? in
+                let cleaned = String(raw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
+                return cleaned.isEmpty ? nil : cleaned
+            },
+            isExternalAction: receipt.isExternalAction,
+            isVisualAction: receipt.isVisualAction
         )
+        appendReceipt(normalized)
     }
 
-    mutating func recordCancelled(_ description: String, isExternalAction: Bool, isVisualAction: Bool) {
-        cancelledCount += 1
-        append(
-            EffectLedgerEntry(
-                description: sanitize(description),
-                isExternalAction: isExternalAction,
-                isVisualAction: isVisualAction,
-                status: .cancelledUnexecuted
-            ),
-            to: &cancelledEntries
-        )
-    }
-
-    mutating func recordDispatchedOutcomeUnknown(
+    public mutating func recordExecuted(
         _ description: String,
         isExternalAction: Bool,
-        isVisualAction: Bool
+        isVisualAction: Bool,
+        postedEvents: Int = 0,
+        deliveredUTF16Units: Int = 0,
+        detail: String? = nil
     ) {
-        append(
-            EffectLedgerEntry(
-                description: sanitize(description),
-                isExternalAction: isExternalAction,
-                isVisualAction: isVisualAction,
-                status: .dispatchedOutcomeUnknown
-            ),
-            to: &unknownOutcomeEntries
+        _ = recordReceipt(
+            kind: description,
+            status: .succeeded,
+            postedEvents: postedEvents,
+            deliveredUTF16Units: deliveredUTF16Units,
+            detail: detail,
+            isExternalAction: isExternalAction,
+            isVisualAction: isVisualAction
         )
     }
 
-    var summary: String {
+    public mutating func recordFailed(
+        _ description: String,
+        isExternalAction: Bool,
+        isVisualAction: Bool,
+        detail: String? = nil
+    ) {
+        _ = recordReceipt(
+            kind: description,
+            status: .failed,
+            postedEvents: 0,
+            deliveredUTF16Units: 0,
+            detail: detail,
+            isExternalAction: isExternalAction,
+            isVisualAction: isVisualAction
+        )
+    }
+
+    public mutating func recordCancelled(
+        _ description: String,
+        isExternalAction: Bool,
+        isVisualAction: Bool,
+        detail: String? = nil
+    ) {
+        _ = recordReceipt(
+            kind: description,
+            status: .skipped,
+            postedEvents: 0,
+            deliveredUTF16Units: 0,
+            detail: detail,
+            isExternalAction: isExternalAction,
+            isVisualAction: isVisualAction
+        )
+    }
+
+    public mutating func recordDispatchedOutcomeUnknown(
+        _ description: String,
+        isExternalAction: Bool,
+        isVisualAction: Bool,
+        postedEvents: Int = 1,
+        deliveredUTF16Units: Int = 0,
+        detail: String? = nil
+    ) {
+        _ = recordReceipt(
+            kind: description,
+            status: .interrupted,
+            postedEvents: max(1, postedEvents),
+            deliveredUTF16Units: deliveredUTF16Units,
+            detail: detail,
+            isExternalAction: isExternalAction,
+            isVisualAction: isVisualAction
+        )
+    }
+
+    public mutating func recordUnknownOutcome(
+        _ description: String,
+        isExternalAction: Bool,
+        isVisualAction: Bool,
+        postedEvents: Int = 1,
+        deliveredUTF16Units: Int = 0,
+        detail: String? = nil
+    ) {
+        recordDispatchedOutcomeUnknown(
+            description,
+            isExternalAction: isExternalAction,
+            isVisualAction: isVisualAction,
+            postedEvents: postedEvents,
+            deliveredUTF16Units: deliveredUTF16Units,
+            detail: detail
+        )
+    }
+
+    /// Crisp Tier-2 renderer formatting per-command 4-state receipts chronologically and appending
+    /// Original Skydive's honest note whenever any `.interrupted` receipt dispatched OS events or
+    /// UTF-16 text units.
+    public func renderCommandReceiptsSummary() -> String {
+        guard !receipts.isEmpty else { return "" }
+        var lines = receipts.map(Self.formatReceiptLine)
+        if receipts.contains(where: { $0.status == .interrupted && $0.hasDispatchedOutput }) {
+            lines.append(Self.interruptedHonestNote)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    public var summary: String {
         let confirmed = Array(confirmedExecutedDescriptions.suffix(8))
         let unknown = Array(unknownOutcomeDescriptions.suffix(6))
         let failed = Array(failedDescriptions.suffix(6))
@@ -409,15 +603,58 @@ struct EffectLedger: Sendable, Equatable {
         return "[EffectLedger] " + parts.joined(separator: ". ") + ". Only confirmed effects are evidence of execution."
     }
 
+    private static func formatReceiptLine(_ receipt: CommandReceipt) -> String {
+        var metadata: [String] = []
+        if receipt.postedEvents > 0 {
+            let noun = receipt.postedEvents == 1 ? "event" : "events"
+            metadata.append("\(receipt.postedEvents) \(noun)")
+        }
+        if receipt.deliveredUTF16Units > 0 {
+            let noun = receipt.deliveredUTF16Units == 1 ? "unit" : "units"
+            metadata.append("delivered \(receipt.deliveredUTF16Units) utf16 \(noun)")
+        }
+        if let detail = receipt.detail, !detail.isEmpty {
+            metadata.append(detail)
+        }
+        let suffix = metadata.isEmpty ? "" : " (\(metadata.joined(separator: ", ")))"
+        return "\(receipt.commandID) \(receipt.kind) -> \(receipt.status.rawValue)\(suffix)"
+    }
+
+    private func entries(
+        for status: CommandExecutionStatus,
+        mappedTo legacyStatus: EffectLedgerEntry.Status
+    ) -> [EffectLedgerEntry] {
+        receipts.compactMap { receipt in
+            guard receipt.status == status else { return nil }
+            return EffectLedgerEntry(
+                description: receipt.kind,
+                isExternalAction: receipt.isExternalAction,
+                isVisualAction: receipt.isVisualAction,
+                status: legacyStatus
+            )
+        }
+    }
+
     private func sanitize(_ description: String) -> String {
         String(description.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
     }
 
-    private func append(_ entry: EffectLedgerEntry, to bucket: inout [EffectLedgerEntry]) {
-        guard !entry.description.isEmpty else { return }
-        bucket.append(entry)
-        if bucket.count > maxEntriesPerBucket {
-            bucket.removeFirst(bucket.count - maxEntriesPerBucket)
+    private mutating func appendReceipt(_ receipt: CommandReceipt) {
+        switch receipt.status {
+        case .succeeded:
+            confirmedCount += 1
+        case .skipped:
+            cancelledCount += 1
+        case .failed, .interrupted:
+            break
+        }
+        receipts.append(receipt)
+        let statusCount = receipts.reduce(into: 0) { count, item in
+            if item.status == receipt.status { count += 1 }
+        }
+        if statusCount > maxEntriesPerBucket,
+           let oldestIndex = receipts.firstIndex(where: { $0.status == receipt.status }) {
+            receipts.remove(at: oldestIndex)
         }
     }
 }

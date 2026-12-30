@@ -270,13 +270,14 @@ public enum VirtualInput {
         return move
     }
 
+    @discardableResult
     public static func warpAndMoveCursor(
         to point: CGPoint,
         flags: CGEventFlags = [],
         postEvents: Bool = true,
         physicalMonitor: PhysicalInputMonitor = .shared,
         pictureTime: CFAbsoluteTime? = nil
-    ) throws {
+    ) throws -> Int {
         var interrupted = false
         if !postEvents {
             try ExecutionPermit.post(commit: false) {
@@ -287,10 +288,11 @@ public enum VirtualInput {
             if interrupted {
                 throw DesktopControlError.userInputConflict("Pointer move interrupted.")
             }
-            return
+            return 0
         }
         disableLocalEventsSuppressionIfLive()
         let move = makeMoveEvent(to: point, flags: flags)
+        var posted = 0
         try ExecutionPermit.post(commit: false) {
             if physicalMonitor.conflictsWithPointerMove(isDragging: false, pictureTime: pictureTime) {
                 interrupted = true
@@ -298,11 +300,15 @@ public enum VirtualInput {
             }
             physicalMonitor.recordProgrammaticWarp(to: point)
             CGWarpMouseCursorPosition(point)
-            move?.post(tap: .cghidEventTap)
+            if let move {
+                move.post(tap: .cghidEventTap)
+                posted = 1
+            }
         }
         if interrupted {
             throw DesktopControlError.userInputConflict("Pointer move interrupted.")
         }
+        return posted
     }
 
     internal static func makeDragEvent(
@@ -332,6 +338,7 @@ public enum VirtualInput {
         return ev
     }
 
+    @discardableResult
     public static func postMouseDrag(
         to point: CGPoint,
         button: SkydiveAppEvent.MouseButton,
@@ -339,7 +346,7 @@ public enum VirtualInput {
         postEvents: Bool = true,
         physicalMonitor: PhysicalInputMonitor = .shared,
         pictureTime: CFAbsoluteTime? = nil
-    ) throws {
+    ) throws -> Int {
         var interrupted = false
         if !postEvents {
             try ExecutionPermit.post(commit: false) {
@@ -350,10 +357,11 @@ public enum VirtualInput {
             if interrupted {
                 throw DesktopControlError.userInputConflict("Pointer drag interrupted.")
             }
-            return
+            return 0
         }
         disableLocalEventsSuppressionIfLive()
         let ev = makeDragEvent(to: point, button: button, flags: flags)
+        var posted = 0
         try ExecutionPermit.post(commit: false) {
             if physicalMonitor.conflictsWithPointerMove(isDragging: true, pictureTime: pictureTime) {
                 interrupted = true
@@ -361,11 +369,15 @@ public enum VirtualInput {
             }
             physicalMonitor.recordProgrammaticWarp(to: point)
             CGWarpMouseCursorPosition(point)
-            ev?.post(tap: .cghidEventTap)
+            if let ev {
+                ev.post(tap: .cghidEventTap)
+                posted = 1
+            }
         }
         if interrupted {
             throw DesktopControlError.userInputConflict("Pointer drag interrupted.")
         }
+        return posted
     }
 
     internal static func makeMouseButtonEvent(
@@ -401,6 +413,7 @@ public enum VirtualInput {
         return ev
     }
 
+    @discardableResult
     public static func postMouseButton(
         _ button: SkydiveAppEvent.MouseButton,
         down: Bool,
@@ -408,17 +421,18 @@ public enum VirtualInput {
         clickState: Int = 1,
         flags: CGEventFlags = [],
         postEvents: Bool = true
-    ) throws {
+    ) throws -> Int {
         let requiresCommit = VoiceCommitRisk.requiresBarrier(mouseButton: button)
         if !postEvents {
             if down { try ExecutionPermit.post(commit: requiresCommit) {} }
-            return
+            return 0
         }
         guard let ev = makeMouseButtonEvent(button, down: down, at: point, clickState: clickState, flags: flags) else {
             throw DesktopControlError.cannotCreateMouseEvent
         }
         if down { try ExecutionPermit.post(commit: requiresCommit) { ev.post(tap: .cghidEventTap) } }
         else { ev.post(tap: .cghidEventTap) }
+        return 1
     }
 
     internal static func makeScrollEvent(
@@ -445,11 +459,14 @@ public enum VirtualInput {
         return ev
     }
 
-    public static func postScroll(dy: Int, dx: Int, flags: CGEventFlags = [], postEvents: Bool = true) {
-        guard postEvents else { return }
+    @discardableResult
+    public static func postScroll(dy: Int, dx: Int, flags: CGEventFlags = [], postEvents: Bool = true) -> Int {
+        guard postEvents else { return 0 }
         if let ev = makeScrollEvent(dy: dy, dx: dx, flags: flags) {
             ev.post(tap: .cghidEventTap)
+            return 1
         }
+        return 0
     }
 
     internal static func makeKeyEvent(
@@ -475,17 +492,53 @@ public enum VirtualInput {
         return ev
     }
 
+    /// Pre-allocates both key-down and key-up events from isolated `.privateState` sources before
+    /// posting either one, preventing half-dispatched stuck keys if `up` allocation fails.
+    internal static func makeKeyTapEvents(
+        keyCode: CGKeyCode,
+        downFlags: CGEventFlags = [],
+        upFlags: CGEventFlags? = nil,
+        isModifierFlagsChanged: Bool = false,
+        eventSourceProvider: () -> CGEventSource? = makePrivateEventSource
+    ) -> (down: CGEvent, up: CGEvent)? {
+        guard let down = makeKeyEvent(
+                  keyCode: keyCode,
+                  down: true,
+                  flags: downFlags,
+                  isModifierFlagsChanged: isModifierFlagsChanged,
+                  eventSourceProvider: eventSourceProvider
+              ),
+              let up = makeKeyEvent(
+                  keyCode: keyCode,
+                  down: false,
+                  flags: upFlags ?? downFlags,
+                  isModifierFlagsChanged: isModifierFlagsChanged,
+                  eventSourceProvider: eventSourceProvider
+              ) else {
+            return nil
+        }
+        return (down, up)
+    }
+
+    /// Sendable container carrying a pre-allocated `(down, up)` keyboard event pair across
+    /// an async hold sleep on `CommandExecutor` without risking key-up allocation failure.
+    internal struct PreallocatedKeyTap: @unchecked Sendable {
+        let down: CGEvent
+        let up: CGEvent
+    }
+
+    @discardableResult
     public static func postKey(
         keyCode: CGKeyCode,
         down: Bool,
         flags: CGEventFlags = [],
         isModifierFlagsChanged: Bool = false,
         postEvents: Bool = true
-    ) throws {
+    ) throws -> Int {
         let requiresCommit = VoiceCommitRisk.requiresBarrier(keyCode: keyCode, flags: flags)
         if !postEvents {
             if down { try ExecutionPermit.post(commit: requiresCommit) {} }
-            return
+            return 0
         }
         guard let ev = makeKeyEvent(
             keyCode: keyCode,
@@ -502,6 +555,83 @@ public enum VirtualInput {
         } else {
             ev.post(tap: .cghidEventTap)
         }
+        return 1
+    }
+
+    /// Atomically pre-allocates BOTH `down` and `up` keyboard events before posting either one.
+    /// If either event fails to allocate, throws `DesktopControlError.cannotCreateKeyboardEvent`
+    /// with 0 events posted. Returns the exact count of real CGEvents posted (`2` when live, `0` when dry-run).
+    @discardableResult
+    public static func postKeyTap(
+        keyCode: CGKeyCode,
+        flags: CGEventFlags = [],
+        upFlags: CGEventFlags? = nil,
+        isModifierFlagsChanged: Bool = false,
+        holdUs: UInt32 = 0,
+        postEvents: Bool = true
+    ) throws -> Int {
+        try postKeyTap(
+            keyCode: keyCode,
+            flags: flags,
+            upFlags: upFlags,
+            isModifierFlagsChanged: isModifierFlagsChanged,
+            holdUs: holdUs,
+            postEvents: postEvents,
+            eventSourceProvider: makePrivateEventSource,
+            eventFactory: nil,
+            postEvent: { $0.post(tap: .cghidEventTap) },
+            sleepUs: { usleep($0) }
+        )
+    }
+
+    @discardableResult
+    internal static func postKeyTap(
+        keyCode: CGKeyCode,
+        flags: CGEventFlags = [],
+        upFlags: CGEventFlags? = nil,
+        isModifierFlagsChanged: Bool = false,
+        holdUs: UInt32 = 0,
+        postEvents: Bool = true,
+        eventSourceProvider: () -> CGEventSource?,
+        eventFactory: ((CGKeyCode, Bool, CGEventFlags, Bool, () -> CGEventSource?) -> CGEvent?)? = nil,
+        postEvent: (CGEvent) -> Void,
+        sleepUs: (UInt32) -> Void = { usleep($0) }
+    ) throws -> Int {
+        let requiresCommit = VoiceCommitRisk.requiresBarrier(keyCode: keyCode, flags: flags)
+        if !postEvents {
+            try ExecutionPermit.post(commit: requiresCommit) {}
+            return 0
+        }
+        let down: CGEvent?
+        let up: CGEvent?
+        if let eventFactory {
+            down = eventFactory(keyCode, true, flags, isModifierFlagsChanged, eventSourceProvider)
+            up = eventFactory(keyCode, false, upFlags ?? flags, isModifierFlagsChanged, eventSourceProvider)
+        } else if let pair = makeKeyTapEvents(
+            keyCode: keyCode,
+            downFlags: flags,
+            upFlags: upFlags,
+            isModifierFlagsChanged: isModifierFlagsChanged,
+            eventSourceProvider: eventSourceProvider
+        ) {
+            down = pair.down
+            up = pair.up
+        } else {
+            down = nil
+            up = nil
+        }
+        guard let down, let up else {
+            throw DesktopControlError.cannotCreateKeyboardEvent
+        }
+        try ExecutionPermit.post(commit: requiresCommit) {
+            postEvent(down)
+        }
+        if holdUs > 0 {
+            sleepUs(holdUs)
+        }
+        // Never gate key-up on ExecutionPermit: cancellation must always release a posted down event.
+        postEvent(up)
+        return 2
     }
 
     internal static func makeUnicodeChunkEvents(
@@ -533,7 +663,7 @@ public enum VirtualInput {
     }
 
     internal static let liveDockAXTimeoutSeconds: Float = 0.05
-    internal static let liveDockAXPressTimeoutSeconds: Float = 0.15
+    internal static let liveDockAXPressTimeoutSeconds: Float = 0.40
 
     internal static func classifyDockAXPressError(_ error: AXError) -> DesktopInput.DockAXPressOutcome {
         switch error {
@@ -541,6 +671,80 @@ public enum VirtualInput {
             return .pressed
         case .cannotComplete:
             return .pressTimedOut
+        default:
+            return .notEligibleOrNoPress
+        }
+    }
+
+    internal static func extractDockItemTargetIdentity(from element: AXUIElement) -> DesktopInput.DockAppIdentity {
+        var urlRaw: CFTypeRef?
+        var appURL: URL?
+        if AXUIElementCopyAttributeValue(element, kAXURLAttribute as CFString, &urlRaw) == .success {
+            if let url = urlRaw as? URL {
+                appURL = url
+            } else if let str = urlRaw as? String, let url = URL(string: str) {
+                appURL = url
+            }
+        }
+        let bundleID = appURL.flatMap { Bundle(url: $0)?.bundleIdentifier }
+        var titleRaw: CFTypeRef?
+        var title: String?
+        if AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &titleRaw) == .success {
+            title = titleRaw as? String
+        }
+        return DesktopInput.DockAppIdentity(
+            bundleID: bundleID,
+            bundleURL: appURL,
+            localizedName: title
+        )
+    }
+
+    internal static func didTargetAppActivateOrLaunch(
+        targetApp: DesktopInput.DockAppIdentity,
+        pre: DesktopInput.DockWorkspaceSnapshot?,
+        post: DesktopInput.DockWorkspaceSnapshot
+    ) -> Bool {
+        guard !targetApp.isEmpty else { return false }
+
+        let postFrontmostMatches = post.frontmost.map { targetApp.matches($0) } ?? false
+        let preFrontmostMatches = pre?.frontmost.map { targetApp.matches($0) } ?? false
+        if postFrontmostMatches && !preFrontmostMatches {
+            return true
+        }
+
+        let postMatchingRunning = post.running.filter { targetApp.matches($0) }
+        guard !postMatchingRunning.isEmpty, let pre else {
+            return false
+        }
+        let preMatchingRunning = pre.running.filter { targetApp.matches($0) }
+        if preMatchingRunning.isEmpty {
+            return true
+        }
+        let prePIDs = Set(preMatchingRunning.compactMap(\.pid))
+        let postPIDs = Set(postMatchingRunning.compactMap(\.pid))
+        return !postPIDs.isEmpty && !postPIDs.subtracting(prePIDs).isEmpty
+    }
+
+    /// Classifies an `AXPress` result on a verified `AXApplicationDockItem`, verifying `.cannotComplete`
+    /// timeouts against `NSWorkspace` activation/launch state so a slow Dock launch animation that
+    /// actually succeeded resolves cleanly to `.pressed` while genuine timeouts stay `.pressTimedOut`.
+    internal static func classifyDockAXPressResult(
+        _ error: AXError,
+        targetApp: DesktopInput.DockAppIdentity?,
+        prePressSnapshot: DesktopInput.DockWorkspaceSnapshot?,
+        postPressSnapshotProvider: () -> DesktopInput.DockWorkspaceSnapshot
+    ) -> DesktopInput.DockAXPressOutcome {
+        switch error {
+        case .success:
+            return .pressed
+        case .cannotComplete:
+            guard let targetApp, !targetApp.isEmpty else {
+                return .pressTimedOut
+            }
+            let postSnapshot = postPressSnapshotProvider()
+            return didTargetAppActivateOrLaunch(targetApp: targetApp, pre: prePressSnapshot, post: postSnapshot)
+                ? .pressed
+                : .pressTimedOut
         default:
             return .notEligibleOrNoPress
         }
@@ -585,13 +789,17 @@ public enum VirtualInput {
     }
 
     /// Probes the live macOS Accessibility tree at `screenPoint` (bounded by a 50ms probe timeout)
-    /// and returns an `AXPress` action closure (using a 150ms press timeout) if the hit element or
-    /// its immediate parent is a verified `com.apple.dock` `AXApplicationDockItem` containing `screenPoint`.
+    /// and returns an `AXPress` action closure (using a 400ms press timeout + `NSWorkspace`
+    /// activation/launch verification on `.cannotComplete`) if the hit element or its immediate
+    /// parent is a verified `com.apple.dock` `AXApplicationDockItem` containing `screenPoint`.
     /// Intended for off-main execution inside `VirtualInput.performOffMain`.
     internal static func resolveLiveApplicationDockItemPress(
         at screenPoint: CGPoint,
         probeTimeout: Float = liveDockAXTimeoutSeconds,
-        pressTimeout: Float = liveDockAXPressTimeoutSeconds
+        pressTimeout: Float = liveDockAXPressTimeoutSeconds,
+        workspaceSnapshotProvider: @escaping @Sendable () -> DesktopInput.DockWorkspaceSnapshot = {
+            DesktopInput.DockWorkspaceSnapshot.live()
+        }
     ) -> (@Sendable () -> DesktopInput.DockAXPressOutcome)? {
         guard !SystemCursorVisibilityGuard.isXCTestEnvironment else { return nil }
         guard AXIsProcessTrusted() else { return nil }
@@ -642,18 +850,29 @@ public enum VirtualInput {
             dockElement = liveParent
         }
 
+        // Capture target identity upfront while Dock responds to hit-test so a `.cannotComplete`
+        // timeout can verify activation/launch strictly via `NSWorkspace` without re-querying Dock AX.
+        let targetIdentity = extractDockItemTargetIdentity(from: dockElement.element)
+
         return {
+            let preSnapshot = workspaceSnapshotProvider()
             AXUIElementSetMessagingTimeout(dockElement.element, pressTimeout)
             let status = AXUIElementPerformAction(dockElement.element, kAXPressAction as CFString)
-            return classifyDockAXPressError(status)
+            return classifyDockAXPressResult(
+                status,
+                targetApp: targetIdentity,
+                prePressSnapshot: preSnapshot,
+                postPressSnapshotProvider: workspaceSnapshotProvider
+            )
         }
     }
 
-    public static func postUnicodeChunk(_ units: [UniChar], interChunkDelayUs: UInt32, postEvents: Bool = true) throws {
-        guard !units.isEmpty else { return }
+    @discardableResult
+    public static func postUnicodeChunk(_ units: [UniChar], interChunkDelayUs: UInt32, postEvents: Bool = true) throws -> Int {
+        guard !units.isEmpty else { return 0 }
         if !postEvents {
             try ExecutionPermit.post(commit: false) {}
-            return
+            return 0
         }
         guard let (down, up) = makeUnicodeChunkEvents(units) else {
             throw DesktopControlError.cannotCreateKeyboardEvent
@@ -664,6 +883,7 @@ public enum VirtualInput {
         if interChunkDelayUs > 0 {
             usleep(interChunkDelayUs)
         }
+        return 2
     }
 
     // MARK: - CoreDock `show_desktop` Fast Path + AppKit Fallback
