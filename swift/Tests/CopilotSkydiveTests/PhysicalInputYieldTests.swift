@@ -387,12 +387,13 @@ final class PhysicalInputYieldTests: XCTestCase {
             "Continuation must include EffectLedger accounting: \(nackPrompt)"
         )
         XCTAssertTrue(
-            nackPrompt.contains("Confirmed executed (1): press left"),
+            nackPrompt.contains("press left -> succeeded"),
             "EffectLedger must record confirmed executed press left: \(nackPrompt)"
         )
-        XCTAssertTrue(
-            nackPrompt.contains("Cancelled/unexecuted: 3"),
-            "EffectLedger must record all 3 skipped tail commands as cancelled: \(nackPrompt)"
+        XCTAssertEqual(
+            nackPrompt.components(separatedBy: "-> skipped").count - 1,
+            3,
+            "EffectLedger must record all 3 skipped tail commands as skipped: \(nackPrompt)"
         )
         XCTAssertTrue(
             nackPrompt.contains("Active goal (context only): \"Keep sliding tiles\""),
@@ -521,7 +522,7 @@ final class PhysicalInputYieldTests: XCTestCase {
         let nackPrompt = await transport.userTexts[1].text
         XCTAssertTrue(nackPrompt.contains("[User input interruption] NACK user-input scope=click"))
         XCTAssertTrue(nackPrompt.contains("picture=500.800"))
-        XCTAssertTrue(nackPrompt.contains("Cancelled/unexecuted: 2"))
+        XCTAssertEqual(nackPrompt.components(separatedBy: "-> skipped").count - 1, 2)
         XCTAssertTrue(nackPrompt.contains("do not repeat actions blindly"))
     }
 

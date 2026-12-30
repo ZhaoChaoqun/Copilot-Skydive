@@ -735,6 +735,9 @@ public final class CommandExecutor: @unchecked Sendable {
         /// Internal test seam for injecting hardware key-posting failures (e.g. `Cmd+V` keyUp failure)
         /// while preserving the real `VirtualInput.postKey` default in production and ordinary tests.
         internal var postTextKeyOverride: (@Sendable (CGKeyCode, Bool, CGEventFlags, Bool) throws -> Void)?
+        /// Internal test seam for observing/injecting pointer move/drag waypoint dispatch counts
+        /// without warping the developer machine's live cursor during deterministic unit tests.
+        internal var postPointerStepOverride: (@Sendable (CGPoint, SkydiveAppEvent.MouseButton?, CGEventFlags, Bool) throws -> Int)?
         public var sleepAsync: (@Sendable (UInt64) async -> Void)?
         public var sleepWithModeAsync: (@Sendable (UInt64, Bool) async -> DesktopSession.SleepExecutionOutcome?)?
         public var pressPacingSleepAsync: (@Sendable (UInt64) async -> Void)?
@@ -752,9 +755,24 @@ public final class CommandExecutor: @unchecked Sendable {
     public let clickStateTracker: ClickStateTracker
     public var delegates: Delegates
 
+    public struct DispatchProgress: Sendable, Equatable {
+        public let postedEvents: Int
+        public let deliveredUTF16Units: Int
+
+        public init(postedEvents: Int = 0, deliveredUTF16Units: Int = 0) {
+            self.postedEvents = max(0, postedEvents)
+            self.deliveredUTF16Units = max(0, deliveredUTF16Units)
+        }
+
+        public var hasDispatchedOutput: Bool {
+            postedEvents > 0 || deliveredUTF16Units > 0
+        }
+    }
+
     private var _state: DesktopInput.State
     private var _currentPictureMonotonicTime: CFAbsoluteTime?
     private var _postedEvents: Int = 0
+    private var _deliveredUTF16Units: Int = 0
 
     public init(
         target: DesktopInput.Target = .localMac,
@@ -794,14 +812,46 @@ public final class CommandExecutor: @unchecked Sendable {
         lock.withLock { _postedEvents }
     }
 
+    /// Cumulative count of UTF-16 text units delivered by `executeText` (including partial deliveries before throw).
+    public var deliveredUTF16Units: Int {
+        lock.withLock { _deliveredUTF16Units }
+    }
+
     /// Exact count of OS input events posted since `baseline` (safe across thrown mid-command errors).
     public func postedEventsDelta(since baseline: Int) -> Int {
         max(0, postedEvents - baseline)
     }
 
+    /// Exact count of UTF-16 text units delivered since `baseline` (safe across thrown mid-command errors).
+    public func deliveredUTF16UnitsDelta(since baseline: Int) -> Int {
+        max(0, deliveredUTF16Units - baseline)
+    }
+
+    /// Captures an atomic `(postedEvents, deliveredUTF16Units)` baseline prior to executing a command.
+    public func captureDispatchProgressBaseline() -> DispatchProgress {
+        lock.withLock {
+            DispatchProgress(postedEvents: _postedEvents, deliveredUTF16Units: _deliveredUTF16Units)
+        }
+    }
+
+    /// Computes exact `(postedEvents, deliveredUTF16Units)` delta dispatched since `baseline` (even on throw).
+    public func dispatchProgressDelta(since baseline: DispatchProgress) -> DispatchProgress {
+        lock.withLock {
+            DispatchProgress(
+                postedEvents: max(0, _postedEvents - baseline.postedEvents),
+                deliveredUTF16Units: max(0, _deliveredUTF16Units - baseline.deliveredUTF16Units)
+            )
+        }
+    }
+
     private func recordPostedEvents(_ count: Int) {
         guard count > 0 else { return }
         lock.withLock { _postedEvents += count }
+    }
+
+    private func recordDeliveredUTF16Units(_ count: Int) {
+        guard count > 0 else { return }
+        lock.withLock { _deliveredUTF16Units += count }
     }
 
     public var currentPictureMonotonicTime: CFAbsoluteTime? {
@@ -965,7 +1015,9 @@ public final class CommandExecutor: @unchecked Sendable {
             throw DesktopControlError.userInputConflict(conflict.reason)
         }
 
+        let postPointerStepOverride = delegates.postPointerStepOverride
         let execResult = await VirtualInput.performOffMain { [self] () -> Result<(Int, Double, Bool), DesktopControlError> in
+            var emittedSteps = 0
             do {
                 try ExecutionPermit.checkDispatch(commit: false)
                 let res = try self.pointerController.executeMove(
@@ -982,7 +1034,9 @@ public final class CommandExecutor: @unchecked Sendable {
                     },
                     emitStep: { waypoint in
                         let posted: Int
-                        if let btn = heldButton {
+                        if let override = postPointerStepOverride {
+                            posted = try override(waypoint, heldButton, heldFlags, postEvents)
+                        } else if let btn = heldButton {
                             posted = try VirtualInput.postMouseDrag(
                                 to: waypoint,
                                 button: btn,
@@ -1001,6 +1055,7 @@ public final class CommandExecutor: @unchecked Sendable {
                             )
                         }
                         self.recordPostedEvents(posted)
+                        emittedSteps += 1
                         self.lock.withLock {
                             self._state.cursorPosition = waypoint
                             if !self._state.heldButtons.isEmpty {
@@ -1013,6 +1068,11 @@ public final class CommandExecutor: @unchecked Sendable {
                     }
                 )
                 return .success(res)
+            } catch DesktopControlError.userInputConflict(let reason) {
+                if emittedSteps > 0 {
+                    return .failure(.userInputConflict("Pointer \(heldButton != nil ? "drag" : "move") interrupted after \(emittedSteps) step(s): \(reason)"))
+                }
+                return .failure(.userInputConflict(reason))
             } catch let err as DesktopControlError {
                 return .failure(err)
             } catch {
@@ -1026,6 +1086,9 @@ public final class CommandExecutor: @unchecked Sendable {
         let (steps, duration, cancelled) = try execResult.get()
         if cancelled {
             _ = releaseAllHeldInputs()
+            if steps > 0 {
+                throw DesktopControlError.userInputConflict("Pointer \(heldButton != nil ? "drag" : "move") interrupted after \(steps) step(s).")
+            }
             throw DesktopControlError.userInputConflict("Pointer move interrupted.")
         }
 
@@ -1652,6 +1715,7 @@ public final class CommandExecutor: @unchecked Sendable {
                             }
                             throw err
                         }
+                        if postEvents { self.recordPostedEvents(1) }
                         postedAnyToken = true
                         onDownDispatched?()
                         onTextKeyPosted?(keyCode, true, flags)
@@ -1664,6 +1728,7 @@ public final class CommandExecutor: @unchecked Sendable {
                             }
                             throw error
                         }
+                        if postEvents { self.recordPostedEvents(1) }
                         onTextKeyPosted?(keyCode, false, flags)
                     } else {
                         let posted: Int
@@ -1781,9 +1846,10 @@ public final class CommandExecutor: @unchecked Sendable {
                                     onDownDispatched: {
                                         didPostPasteDown = true
                                         usedClipboardPaste = true
+                                        deliveredUTF16Units += seg.utf16.count
+                                        self.recordDeliveredUTF16Units(seg.utf16.count)
                                     }
                                 )
-                                deliveredUTF16Units += seg.utf16.count
                             } else {
                                 for chunk in DesktopText.chunkUTF16(seg, maxUnitsPerChunk: chunkLimit) {
                                     try checkInFlightTarget()
@@ -1801,6 +1867,7 @@ public final class CommandExecutor: @unchecked Sendable {
                                     self.recordPostedEvents(posted)
                                     postedAnyToken = true
                                     deliveredUTF16Units += chunk.count
+                                    self.recordDeliveredUTF16Units(chunk.count)
                                     onChunkPosted?(chunk)
                                 }
                             }
@@ -1811,7 +1878,10 @@ public final class CommandExecutor: @unchecked Sendable {
                                 flags: [],
                                 holdUs: 12_000,
                                 interruptedMessage: "multiline text interrupted before Return",
-                                onDownDispatched: { deliveredUTF16Units += 1 }
+                                onDownDispatched: {
+                                    deliveredUTF16Units += 1
+                                    self.recordDeliveredUTF16Units(1)
+                                }
                             )
                             if postEvents { usleep(16_000) }
                         case .tabKey:
@@ -1821,7 +1891,10 @@ public final class CommandExecutor: @unchecked Sendable {
                                 flags: [],
                                 holdUs: 12_000,
                                 interruptedMessage: "text input interrupted before Tab",
-                                onDownDispatched: { deliveredUTF16Units += 1 }
+                                onDownDispatched: {
+                                    deliveredUTF16Units += 1
+                                    self.recordDeliveredUTF16Units(1)
+                                }
                             )
                             if postEvents { usleep(16_000) }
                         }

@@ -284,6 +284,27 @@ final class VoiceSteeringTests: XCTestCase {
 
     // MARK: - Shared Session Builder
 
+    private final class SteeringRedirectTestRouter: LocalDecisionPredicting, @unchecked Sendable {
+        func warmUp() async {}
+        func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
+        func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
+            if input.state == .running && input.speechConfirmed {
+                let segments = ActiveTurnBargeInGuard.normalizedSegments(from: input.text)
+                if LlamaGemmaDecisionSidecar.isPureEmergencyBrake(input.text)
+                    || ActiveTurnBargeInGuard.isStandaloneBrake(segments) {
+                    return VoiceRouterVerdict(decision: .stop, probabilities: [.stop: 1.0], latencyMs: 0.0, shortCircuitedReason: "brake_only")
+                }
+                return VoiceRouterVerdict(
+                    decision: .redirect,
+                    probabilities: [.redirect: 0.96],
+                    latencyMs: 1.0,
+                    shortCircuitedReason: "fallback:test_steering"
+                )
+            }
+            return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "steering_test")
+        }
+    }
+
     @MainActor
     private func start(
         _ transport: SharedMockRealtimeTransport,
@@ -315,7 +336,8 @@ final class VoiceSteeringTests: XCTestCase {
                 textAction: textHook ?? { text in actions.mutate { $0.append(text) }; return (true, nil) },
                 pressKeysAction: pressHook ?? { key, _ in actions.mutate { $0.append(key) }; return true },
                 postActionSleep: { _ in }
-            )
+            ),
+            voiceRouter: SteeringRedirectTestRouter()
         )
         session.frontmostWindowIDProviderForTesting = { (_: pid_t) in frontmostWindow.value }
         session.activeDisplayIDProviderForTesting = { activeDisplay.value }
@@ -642,16 +664,14 @@ final class VoiceSteeringTests: XCTestCase {
         XCTAssertEqual(sent, 2)
     }
 
-    // MARK: - G4: Suspended Speculative Promotion While B Starts Speaking -> Buffered Enter Stays Blocked
+    // MARK: - G4: Overlapping Speech B Hold While Turn A Runs -> Buffered Enter Stays Blocked Until Soft Brake
 
     @MainActor
-    func testG4SuspendedSpeculativePromotionPreservesOverlappingSpeechHoldOnBufferedEnter() async {
+    func testG4OverlappingSpeechHoldBlocksBufferedEnterUntilSoftBrakeRevokes() async {
         _ = NSApplication.shared
         let frame = makeSharedSyntheticFrame()
         let actions = SharedLockedBox<[String]>([])
-        let transport = SuspendedSpeculativeMockTransport(bufferedDeltas: ["text draft\npress enter\n"])
-        let promotionEntered = expectation(description: "Speculative promotion suspended")
-        await transport.setPromoteEnteredHandler { promotionEntered.fulfill() }
+        let transport = SharedMockRealtimeTransport()
 
         let state = AppState()
         state.isVoiceActive = true
@@ -659,7 +679,6 @@ final class VoiceSteeringTests: XCTestCase {
             state: state,
             config: .init(values: [
                 "SKYDIVE_POINTER_MARKER": "0",
-                "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1",
                 "SKYDIVE_VOICE_HOLD_ENABLED": "1",
             ]),
             realtime: transport,
@@ -676,33 +695,27 @@ final class VoiceSteeringTests: XCTestCase {
         session.frontmostWindowIDProviderForTesting = { _ in 5555 }
         session.activeDisplayIDProviderForTesting = { 42 }
 
-        // Utterance A launches speculation on speechStopped.
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "spec-a")
-        session.dispatchEventForTesting(.stablePartialTranscript("Send draft", utteranceMetrics: metrics(0.06), itemID: "item-a"), telemetryUtteranceID: "spec-a")
-        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "spec-a")
-        let specStarted = await waitUntil { await transport.hasStartedSpeculative() }
-        XCTAssertTrue(specStarted)
+        // Utterance A Final dispatches Turn A cleanly through unified TranscriptFeed.
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "utt-a")
+        session.dispatchEventForTesting(.userTranscript("Send draft", isFinal: true, utteranceMetrics: metrics(0.06), itemID: "item-a"), telemetryUtteranceID: "utt-a")
+        let sentA = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(sentA)
 
-        // Utterance A Final arrives -> starts promotion and suspends inside `promoteSpeculativeResponse`.
-        session.dispatchEventForTesting(.userTranscript("Send draft", isFinal: true, utteranceMetrics: metrics(0.06), itemID: "item-a"), telemetryUtteranceID: "spec-a")
-        await fulfillment(of: [promotionEntered], timeout: 2)
-
-        // While promotion is suspended, Utterance B starts speaking!
+        // While Turn A is in-flight, Utterance B starts speaking!
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "overlap-b")
 
-        // Now promotion finishes and replays buffered `"text draft\npress enter\n"`.
-        await transport.finishPromotion(responseGeneration: 201)
-
-        // `text draft` (low-risk) executes, while buffered `press enter` MUST stay blocked by B's hold!
+        // Turn A streams `"text draft\npress enter\n"`: low-risk `text draft` executes, while `press enter` stays blocked by B's hold!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("text draft\npress enter\n"))
         let parked = await waitUntil {
             actions.value == ["draft"] && session.replyState.executingCommandKind == .press
         }
-        XCTAssertTrue(parked, "Buffered low-risk text runs while buffered Enter parks on B's hold")
+        XCTAssertTrue(parked, "Low-risk text runs while Enter parks on B's hold")
         XCTAssertTrue(session.executionPermit.isHeld)
         try? await Task.sleep(nanoseconds: 60_000_000)
         XCTAssertEqual(actions.value, ["draft"], "Buffered Enter must remain strictly blocked while B is speaking")
 
-        // Soft brake from B revokes Enter permanently.
+        // Soft brake from B revokes Enter permanently at 0ms.
         session.dispatchEventForTesting(.userTranscript("别发", isFinal: false, utteranceMetrics: metrics(0.020)), telemetryUtteranceID: "overlap-b")
         XCTAssertTrue(session.executionPermit.isRevoked)
         let drained = await waitUntil { !session.isCommandRunnerActive }
@@ -750,7 +763,8 @@ final class VoiceSteeringTests: XCTestCase {
                 frontmostAppProvider: { AppIdentity(name: "CanvasApp", bundleID: "test.canvas", pid: 888) },
                 pressKeysAction: { key, _ in actions.mutate { $0.append(key) }; return true },
                 postActionSleep: { _ in }
-            )
+            ),
+            voiceRouter: SteeringRedirectTestRouter()
         )
         defer { session.interrupt(playCue: false) }
         session.frontmostWindowIDProviderForTesting = { (_: pid_t) in 8888 }
@@ -1354,7 +1368,8 @@ final class VoiceSteeringTests: XCTestCase {
                 },
                 pressKeysAction: { key, _ in actions.mutate { $0.append(key) }; return true },
                 postActionSleep: { _ in }
-            )
+            ),
+            voiceRouter: SteeringRedirectTestRouter()
         )
         defer { session.interrupt(playCue: false) }
         session.frontmostWindowIDProviderForTesting = { (_: pid_t) in 4321 }
@@ -1387,6 +1402,7 @@ final class VoiceSteeringTests: XCTestCase {
 
         // Steering C arrives -> `yieldingToSteering == true`, `activeResponseGeneration` cleared.
         session.dispatchEventForTesting(.userTranscript("Steering C", isFinal: true, utteranceMetrics: metrics(0.06)), telemetryUtteranceID: "steer-c")
+        await session.awaitVoiceRouterDrainForTesting()
         XCTAssertEqual(session.steeringInbox.pending.map(\.id), ["steer-c"])
 
         // Stale gen1 AND untagged (nil) terminal events MUST NOT falsely acknowledge versioned Steering B (genB)!
@@ -1558,19 +1574,24 @@ final class VoiceSteeringTests: XCTestCase {
         let requests = await transport.userTexts
         let followup = try XCTUnwrap(requests.last)
         XCTAssertTrue(followup.hasJPEG)
-        XCTAssertTrue(followup.text.contains("[EffectLedger] Confirmed executed (1): text draft"))
-        XCTAssertTrue(followup.text.contains("Cancelled/unexecuted: 3 (click; stop; press enter)")
-                      || followup.text.contains("Cancelled/unexecuted: 3"))
-        XCTAssertTrue(followup.text.contains("Change recipient\nAdd a greeting"))
+        XCTAssertTrue(followup.text.contains("[EffectLedger]"), followup.text)
+        XCTAssertTrue(followup.text.contains("text draft -> succeeded"), followup.text)
+        // Restored #189 exact 3 cancelled commands assertion (click, stop, AND permit-barrier parked press enter!).
+        XCTAssertEqual(session.effectLedger.cancelledCount, 3, "All 3 unexecuted commands (click, stop, permit-barrier press enter) must record .skipped")
+        XCTAssertTrue(followup.text.contains("click left -> skipped"), followup.text)
+        XCTAssertTrue(followup.text.contains("stop -> skipped"), followup.text)
+        XCTAssertTrue(followup.text.contains("press enter -> skipped"), followup.text)
+        XCTAssertTrue(followup.text.contains(EffectLedger.continuationLedgerNote), followup.text)
+        XCTAssertTrue(followup.text.contains("Change recipient") && followup.text.contains("Add a greeting"), followup.text)
         XCTAssertFalse(followup.text.contains("Duplicate"))
         XCTAssertFalse(followup.text.contains("Earlier unexecuted voice"))
         XCTAssertEqual(actions.value, ["draft"])
         XCTAssertEqual(captures.value.dropFirst(count), [true])
-        XCTAssertEqual(session.turnEpoch, epoch)
+        XCTAssertEqual(session.turnEpoch, epoch + 1, ".redirect 0ms fuse must bump turnEpoch")
         XCTAssertEqual(session.activeTurnRound, 2)
         XCTAssertEqual(completions, 0)
         let cancels = await transport.cancelResponseCount
-        XCTAssertEqual(cancels, 0)
+        XCTAssertGreaterThanOrEqual(cancels, 1, ".redirect 0ms fuse must cancel old in-flight SSE stream")
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
         session.dispatchEventForTesting(.responseDone)
@@ -1592,10 +1613,11 @@ final class VoiceSteeringTests: XCTestCase {
         let entered = await waitUntil { gate.value != nil }
         XCTAssertTrue(entered)
         session.dispatchEventForTesting(.userTranscript("Add another line", isFinal: true), telemetryUtteranceID: "update")
+        await session.awaitVoiceRouterDrainForTesting()
         XCTAssertEqual(session.steeringInbox.pending.count, 1)
         session.dispatchEventForTesting(.userTranscript("cancel", isFinal: true), telemetryUtteranceID: "cancel")
         gate.value?.resume()
-        let cancelled = await waitUntil { await transport.cancelResponseCount == 1 }
+        let cancelled = await waitUntil { await transport.cancelResponseCount >= 1 }
         XCTAssertTrue(cancelled)
         XCTAssertTrue(session.steeringInbox.isEmpty)
         XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
@@ -1616,8 +1638,10 @@ final class VoiceSteeringTests: XCTestCase {
         let sent = await waitUntil { await transport.userTexts.count == 2 }
         XCTAssertTrue(sent)
         let header = await transport.userTexts.last?.text ?? ""
-        XCTAssertTrue(header.contains("Confirmed executed (1): press left"), header)
-        XCTAssertTrue(header.contains("Failed: text rejected"), header)
+        XCTAssertTrue(header.contains("[EffectLedger]"), header)
+        XCTAssertTrue(header.contains("press left -> succeeded"), header)
+        XCTAssertTrue(header.contains("text rejected -> failed"), header)
+        XCTAssertTrue(header.contains(EffectLedger.continuationLedgerNote), header)
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("press right\n"))
         session.dispatchEventForTesting(.responseDone)
@@ -1648,6 +1672,7 @@ final class VoiceSteeringTests: XCTestCase {
         session.dispatchEventForTesting(.userTranscript("嗯", isFinal: true), telemetryUtteranceID: "a")
         XCTAssertTrue(session.executionPermit.isHeld)
         session.dispatchEventForTesting(.userTranscript("Also change the subject", isFinal: true), telemetryUtteranceID: "b")
+        await session.awaitVoiceRouterDrainForTesting()
         let count = await transport.userTexts.count
         XCTAssertEqual(count, 1)
         XCTAssertEqual(session.steeringInbox.pending.map(\.id), ["b"])
@@ -1776,5 +1801,37 @@ final class VoiceSteeringTests: XCTestCase {
         let unknownRendered = legacyUnknown.renderCommandReceiptsSummary()
         XCTAssertTrue(unknownRendered.contains("#1 click dock -> interrupted (1 event)"))
         XCTAssertTrue(unknownRendered.contains(EffectLedger.interruptedHonestNote))
+
+        // 4. 4-state invariant: `.failed` with postedEvents > 0 OR deliveredUTF16Units > 0 MUST
+        //    normalize to `.interrupted` in both `recordReceipt` and `record(_:)` so partial
+        //    external side effects can never bypass `hasExternalSideEffect` no-replay protection.
+        var normalizedLedger = EffectLedger()
+        let rPosted = normalizedLedger.recordReceipt(
+            kind: "press enter",
+            status: .failed,
+            postedEvents: 1,
+            deliveredUTF16Units: 0,
+            detail: "mid-dispatch fail"
+        )
+        XCTAssertEqual(rPosted?.status, .interrupted)
+        XCTAssertEqual(rPosted?.postedEvents, 1)
+        normalizedLedger.record(
+            CommandReceipt(
+                commandID: "#2",
+                kind: "text hello",
+                status: .failed,
+                postedEvents: 0,
+                deliveredUTF16Units: 3,
+                detail: "focus drift after 3/5"
+            )
+        )
+        XCTAssertEqual(normalizedLedger.receipts.count, 2)
+        XCTAssertEqual(normalizedLedger.receipts[0].status, .interrupted)
+        XCTAssertEqual(normalizedLedger.receipts[1].status, .interrupted)
+        XCTAssertEqual(normalizedLedger.receipts[1].deliveredUTF16Units, 3)
+        XCTAssertTrue(normalizedLedger.hasExternalSideEffect)
+        XCTAssertFalse(normalizedLedger.hasConfirmedExternalExecution)
+        XCTAssertTrue(normalizedLedger.failedDescriptions.isEmpty)
+        XCTAssertTrue(normalizedLedger.renderCommandReceiptsSummary().contains(EffectLedger.interruptedHonestNote))
     }
 }

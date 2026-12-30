@@ -1057,6 +1057,7 @@ public actor CloudDecisionSidecarClient {
     }
 
     private var lastWarmOrUsedAt: TimeInterval = -.infinity
+    private var lastCloudRouteStartedAt: TimeInterval = -.infinity
     private var physicalInFlight: Bool = false
     private var physicalFlightToken: UUID?
     // A hard timeout releases the scheduler token, but an uncancellable model may still be running.
@@ -1304,6 +1305,465 @@ public actor CloudDecisionSidecarClient {
             taskIDLock.withLock { $0 = task.taskIdentifier }
             task.resume()
         }
+    }
+
+    // MARK: - 5-Class Single-Track Semantic Router Bridge
+
+    /// Warms up the 1-slot 5-class semantic router (`id_slot=0` for local Gemma, HTTP/2 keepalive for cloud).
+    public func warmUpRouter() async {
+        guard mode != .off else { return }
+        switch backend {
+        case .invalid:
+            return
+        case .local:
+            await localModel?.warmUpRouter()
+        case .cloud:
+            await warmUp()
+        }
+    }
+
+    /// Unified 5-class semantic router (`wait / ambient / run / redirect / stop`) across all 3 session
+    /// states (`idle`, `running`, `confirm_pending`). Delegates to local 1-slot Gemma when active,
+    /// maps cloud SystemOne scores onto the same 5-class contract when configured for `.cloud`,
+    /// and degrades cleanly through `deterministicFallbackRoute` when unavailable or disabled.
+    public func route(
+        _ input: VoiceRouterInput,
+        frontmostApp: String = ""
+    ) async -> VoiceRouterVerdict {
+        if Task.isCancelled {
+            return VoiceRouterVerdict(
+                decision: .wait,
+                probabilities: [:],
+                latencyMs: 0.0,
+                shortCircuitedReason: "cancelled"
+            )
+        }
+
+        let trimmed = input.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return VoiceRouterVerdict(
+                decision: .wait,
+                probabilities: [.wait: 1.0, .ambient: 0.0, .run: 0.0, .redirect: 0.0, .stop: 0.0],
+                latencyMs: 0.0,
+                shortCircuitedReason: "empty_input"
+            )
+        }
+
+        // 0ms deterministic pure emergency brake FIRST — overrides .other, .overlap, model & fallback.
+        if LlamaGemmaDecisionSidecar.isPureEmergencyBrake(trimmed) {
+            return VoiceRouterVerdict(
+                decision: .stop,
+                probabilities: [.wait: 0.0, .ambient: 0.0, .run: 0.0, .redirect: 0.0, .stop: 1.0],
+                latencyMs: 0.0,
+                shortCircuitedReason: "brake_only"
+            )
+        }
+
+        // 0ms high-confidence non-owner short-circuit to .ambient.
+        if input.liveSpeaker == .other {
+            return VoiceRouterVerdict(
+                decision: .ambient,
+                probabilities: [.wait: 0.0, .ambient: 1.0, .run: 0.0, .redirect: 0.0, .stop: 0.0],
+                latencyMs: 0.0,
+                shortCircuitedReason: "speaker_other"
+            )
+        }
+
+        guard mode == .active else {
+            return Self.deterministicFallbackRoute(input, reason: "router_disabled")
+        }
+
+        switch backend {
+        case .invalid:
+            return Self.deterministicFallbackRoute(input, reason: "invalid_backend")
+
+        case .local:
+            guard let localModel else {
+                return Self.deterministicFallbackRoute(input, reason: "local_model_missing")
+            }
+            return await localModel.route(input)
+
+        case .cloud:
+            return await routeViaCloudSystemOne(input, frontmostApp: frontmostApp)
+        }
+    }
+
+    private func routeViaCloudSystemOne(
+        _ input: VoiceRouterInput,
+        frontmostApp: String
+    ) async -> VoiceRouterVerdict {
+        let trimmed = input.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Confirm Gate stays strictly deterministic/fail-closed on cloud backend (never approve partial).
+        if input.state == .confirmPending {
+            return Self.deterministicFallbackRoute(input, reason: "cloud_confirm_gate")
+        }
+        if input.liveSpeaker == .overlap {
+            return VoiceRouterVerdict(
+                decision: .wait,
+                probabilities: [:],
+                latencyMs: 0.0,
+                shortCircuitedReason: "speaker_overlap"
+            )
+        }
+
+        // Single-flight throttle: never stack concurrent cloud HTTP calls while a physical flight is active.
+        guard canStartFlight else {
+            return Self.deterministicFallbackRoute(input, reason: "cloud_in_flight")
+        }
+
+        let startedAt = monotonicNowProvider()
+        // Cadence throttle for streaming partials (`speechConfirmed == false`); Finals bypass cadence
+        // so authoritative completions never stall behind a recent partial.
+        if !input.speechConfirmed,
+           cadenceMs > 0,
+           lastCloudRouteStartedAt.isFinite,
+           (startedAt - lastCloudRouteStartedAt) * 1000.0 < cadenceMs {
+            return VoiceRouterVerdict(
+                decision: .wait,
+                probabilities: [:],
+                latencyMs: 0.0,
+                shortCircuitedReason: "cloud_cadence_throttle"
+            )
+        }
+
+        guard let endpointURL = resolvedEndpointURL,
+              endpointURL.scheme?.lowercased() == "https" else {
+            return Self.deterministicFallbackRoute(input, reason: "missing_or_insecure_endpoint")
+        }
+
+        let flightToken = UUID()
+        physicalInFlight = true
+        physicalFlightToken = flightToken
+        lastCloudRouteStartedAt = startedAt
+
+        let releaseFlightIfOwned: () -> Void = {
+            if self.physicalFlightToken == flightToken {
+                self.physicalInFlight = false
+                self.physicalFlightToken = nil
+            }
+        }
+
+        let headers: [String: String]
+        do {
+            headers = try await resolveAuthHeaders()
+        } catch {
+            releaseFlightIfOwned()
+            return Self.deterministicFallbackRoute(input, reason: "auth_failed")
+        }
+
+        let bodyData: Data
+        do {
+            bodyData = try Self.encodePayload(
+                model: deployment,
+                userPartialTranscript: trimmed,
+                frontmostApp: frontmostApp,
+                activeTurnStatus: input.state == .running ? "active" : "idle"
+            )
+        } catch {
+            releaseFlightIfOwned()
+            return Self.deterministicFallbackRoute(input, reason: "encode_failed")
+        }
+
+        var request = URLRequest(url: endpointURL)
+        request.httpMethod = "POST"
+        request.timeoutInterval = Self.hardRequestTimeoutSeconds
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
+        request.httpBody = bodyData
+
+        let httpOutcome = await sendPostWithLogicalTimeout(
+            request: request,
+            logicalTimeoutMs: timeoutMs,
+            onShieldedPhysicalComplete: { [weak self] in
+                Task { await self?.releaseCloudRoutePhysicalFlight(token: flightToken) }
+            }
+        )
+        let latencyMs = max(0.0, (monotonicNowProvider() - startedAt) * 1000.0)
+
+        switch httpOutcome {
+        case .logicalTimeout:
+            // Keep `physicalInFlight == true` until the shielded physical URLSessionDataTask finishes!
+            return Self.deterministicFallbackRoute(input, reason: "cloud_timeout", latencyMs: latencyMs)
+        case .transportError(let reason, _):
+            releaseFlightIfOwned()
+            return Self.deterministicFallbackRoute(input, reason: "cloud_\(reason)", latencyMs: latencyMs)
+        case .response(let statusCode, let data, _):
+            releaseFlightIfOwned()
+            guard statusCode == 200, let scores = Self.decodeScores(from: data) else {
+                return Self.deterministicFallbackRoute(input, reason: "cloud_http_\(statusCode)", latencyMs: latencyMs)
+            }
+            lastWarmOrUsedAt = monotonicNowProvider()
+            let pCancel = min(1.0, max(0.0, scores.isCancelOrCorrection))
+            let pStart = min(1.0, max(0.0, scores.canStartNow))
+            if pCancel >= Self.minCancelScoreForCorrection {
+                if input.state == .running {
+                    let isBrakeOnly: Bool = {
+                        if case .brakeOnly = VoiceBrakeClassifier.classifyBrakeIntent(trimmed) { return true }
+                        return false
+                    }()
+                    let decision: VoiceRouteDecision = isBrakeOnly ? .stop : .redirect
+                    return VoiceRouterVerdict(
+                        decision: decision,
+                        probabilities: [decision: pCancel, .run: pStart],
+                        latencyMs: latencyMs,
+                        shortCircuitedReason: "cloud_cancel_or_correction"
+                    )
+                }
+                if ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(trimmed) {
+                    return VoiceRouterVerdict(
+                        decision: .stop,
+                        probabilities: [.stop: pCancel, .run: pStart],
+                        latencyMs: latencyMs,
+                        shortCircuitedReason: "cloud_idle_cancel"
+                    )
+                }
+            }
+            if pStart >= threshold && pCancel <= Self.maxCancelScoreForDispatch {
+                return VoiceRouterVerdict(
+                    decision: .run,
+                    probabilities: [.run: pStart, .stop: pCancel],
+                    latencyMs: latencyMs,
+                    shortCircuitedReason: nil
+                )
+            }
+            // Restrict `final_anti_drop_convergence` strictly to `input.state == .idle`:
+            // while `.running`, low-start non-cancel Finals stay `.ambient` (or `.wait` for hold phrases),
+            // NEVER forcing `.run` or aborting the active turn!
+            if input.state == .idle
+                && input.speechConfirmed
+                && !LlamaGemmaDecisionSidecar.isExplicitHoldPhrase(trimmed) {
+                return VoiceRouterVerdict(
+                    decision: .run,
+                    probabilities: [.run: pStart, .stop: pCancel],
+                    latencyMs: latencyMs,
+                    shortCircuitedReason: "final_anti_drop_convergence"
+                )
+            }
+            if input.state == .running
+                && input.speechConfirmed
+                && !LlamaGemmaDecisionSidecar.isExplicitHoldPhrase(trimmed) {
+                return VoiceRouterVerdict(
+                    decision: .ambient,
+                    probabilities: [.ambient: max(0.0, 1.0 - pStart), .run: pStart, .stop: pCancel],
+                    latencyMs: latencyMs,
+                    shortCircuitedReason: "cloud_running_low_start_ambient"
+                )
+            }
+            return VoiceRouterVerdict(
+                decision: .wait,
+                probabilities: [.wait: max(0.0, 1.0 - pStart), .run: pStart, .stop: pCancel],
+                latencyMs: latencyMs,
+                shortCircuitedReason: nil
+            )
+        }
+    }
+
+    private func releaseCloudRoutePhysicalFlight(token: UUID) {
+        if physicalFlightToken == token {
+            physicalInFlight = false
+            physicalFlightToken = nil
+        }
+    }
+
+    /// Deterministic 5-class fallback preserving all safety invariants when local Gemma is disabled
+    /// (`SKYDIVE_CLOUD_DECISION_MODE=off`) or cloud scoring is unavailable.
+    public static func deterministicFallbackRoute(
+        _ input: VoiceRouterInput,
+        reason: String = "router_disabled",
+        latencyMs: Double = 0.0
+    ) -> VoiceRouterVerdict {
+        let trimmed = input.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return VoiceRouterVerdict(
+                decision: .wait,
+                probabilities: [.wait: 1.0, .ambient: 0.0, .run: 0.0, .redirect: 0.0, .stop: 0.0],
+                latencyMs: latencyMs,
+                shortCircuitedReason: "empty_input"
+            )
+        }
+        if LlamaGemmaDecisionSidecar.isPureEmergencyBrake(trimmed) {
+            return VoiceRouterVerdict(
+                decision: .stop,
+                probabilities: [.wait: 0.0, .ambient: 0.0, .run: 0.0, .redirect: 0.0, .stop: 1.0],
+                latencyMs: latencyMs,
+                shortCircuitedReason: "brake_only"
+            )
+        }
+        if input.liveSpeaker == .other {
+            return VoiceRouterVerdict(
+                decision: .ambient,
+                probabilities: [.wait: 0.0, .ambient: 1.0, .run: 0.0, .redirect: 0.0, .stop: 0.0],
+                latencyMs: latencyMs,
+                shortCircuitedReason: "speaker_other"
+            )
+        }
+
+        if input.state == .confirmPending {
+            if !input.speechConfirmed {
+                if ActionReviewVoiceMatcher.shouldCancelOnPartial(trimmed) {
+                    return VoiceRouterVerdict(
+                        decision: .stop,
+                        probabilities: [:],
+                        latencyMs: latencyMs,
+                        shortCircuitedReason: "fallback:confirm_partial_cancel"
+                    )
+                }
+                return VoiceRouterVerdict(
+                    decision: .wait,
+                    probabilities: [:],
+                    latencyMs: latencyMs,
+                    shortCircuitedReason: "fallback:confirm_partial_wait"
+                )
+            }
+            switch ActionReviewVoiceMatcher.evaluateFinalTranscript(trimmed) {
+            case .cancel:
+                return VoiceRouterVerdict(
+                    decision: .stop,
+                    probabilities: [:],
+                    latencyMs: latencyMs,
+                    shortCircuitedReason: "fallback:confirm_final_cancel"
+                )
+            case .approve:
+                return VoiceRouterVerdict(
+                    decision: .run,
+                    probabilities: [:],
+                    latencyMs: latencyMs,
+                    shortCircuitedReason: "fallback:confirm_final_approve"
+                )
+            case .none:
+                return VoiceRouterVerdict(
+                    decision: .run,
+                    probabilities: [:],
+                    latencyMs: latencyMs,
+                    shortCircuitedReason: "fallback:confirm_final_correction"
+                )
+            }
+        }
+
+        if input.liveSpeaker == .overlap {
+            return VoiceRouterVerdict(
+                decision: .wait,
+                probabilities: [:],
+                latencyMs: latencyMs,
+                shortCircuitedReason: "speaker_overlap"
+            )
+        }
+
+        let segments = ActiveTurnBargeInGuard.normalizedSegments(from: trimmed)
+        if input.state == .running {
+            if !input.speechConfirmed {
+                if ActiveTurnBargeInGuard.isStandaloneBrake(segments) {
+                    return VoiceRouterVerdict(
+                        decision: .stop,
+                        probabilities: [:],
+                        latencyMs: latencyMs,
+                        shortCircuitedReason: "fallback:partial_brake"
+                    )
+                }
+                return VoiceRouterVerdict(
+                    decision: .wait,
+                    probabilities: [:],
+                    latencyMs: latencyMs,
+                    shortCircuitedReason: "fallback:\(reason)"
+                )
+            }
+            switch VoiceBrakeClassifier.classifyBrakeIntent(trimmed) {
+            case .brakeOnly:
+                return VoiceRouterVerdict(
+                    decision: .stop,
+                    probabilities: [:],
+                    latencyMs: latencyMs,
+                    shortCircuitedReason: "fallback:final_brake"
+                )
+            case .brakeAndSteer:
+                return VoiceRouterVerdict(
+                    decision: .redirect,
+                    probabilities: [:],
+                    latencyMs: latencyMs,
+                    shortCircuitedReason: "fallback:brake_and_redirect"
+                )
+            case .none:
+                if ActiveTurnBargeInGuard.isStandaloneBrake(segments) {
+                    return VoiceRouterVerdict(
+                        decision: .stop,
+                        probabilities: [:],
+                        latencyMs: latencyMs,
+                        shortCircuitedReason: "fallback:final_brake"
+                    )
+                }
+                if LlamaGemmaDecisionSidecar.isExplicitHoldPhrase(trimmed) {
+                    return VoiceRouterVerdict(
+                        decision: .wait,
+                        probabilities: [:],
+                        latencyMs: latencyMs,
+                        shortCircuitedReason: "fallback:explicit_hold"
+                    )
+                }
+                // Under disabled/offline fallback while running, ordinary non-brake speech MUST NOT
+                // default to `.redirect` (which would abort/rollback the active turn on casual remarks
+                // like #183 "他也不是很稳定啊"), nor silently drop real follow-ups like "再打开 Safari".
+                // In single-track v2, `.run` while running keeps the in-flight SSE alive (zero preemption)
+                // and cleanly drains any updated goal once the current round completes.
+                return VoiceRouterVerdict(
+                    decision: .run,
+                    probabilities: [:],
+                    latencyMs: latencyMs,
+                    shortCircuitedReason: "fallback:\(reason)"
+                )
+            }
+        }
+
+        // state == .idle
+        guard input.speechConfirmed else {
+            return VoiceRouterVerdict(
+                decision: .wait,
+                probabilities: [:],
+                latencyMs: latencyMs,
+                shortCircuitedReason: "fallback:\(reason)"
+            )
+        }
+        switch VoiceBrakeClassifier.classifyBrakeIntent(trimmed) {
+        case .brakeAndSteer:
+            // Compound correction Final in `.idle` (e.g. "别发，改成明天下午再发" arriving right after
+            // a partial `.stop`/cancel ended the prior turn) carries a replacement goal -> `.run`!
+            return VoiceRouterVerdict(
+                decision: .run,
+                probabilities: [:],
+                latencyMs: latencyMs,
+                shortCircuitedReason: "fallback:idle_compound_redirect"
+            )
+        case .brakeOnly:
+            return VoiceRouterVerdict(
+                decision: .stop,
+                probabilities: [:],
+                latencyMs: latencyMs,
+                shortCircuitedReason: "fallback:idle_cancel"
+            )
+        case .none:
+            break
+        }
+        if ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(trimmed) {
+            return VoiceRouterVerdict(
+                decision: .stop,
+                probabilities: [:],
+                latencyMs: latencyMs,
+                shortCircuitedReason: "fallback:idle_cancel"
+            )
+        }
+        if LlamaGemmaDecisionSidecar.isExplicitHoldPhrase(trimmed) {
+            return VoiceRouterVerdict(
+                decision: .wait,
+                probabilities: [:],
+                latencyMs: latencyMs,
+                shortCircuitedReason: "fallback:explicit_hold"
+            )
+        }
+        return VoiceRouterVerdict(
+            decision: .run,
+            probabilities: [:],
+            latencyMs: latencyMs,
+            shortCircuitedReason: "fallback:\(reason)"
+        )
     }
 
     // MARK: - Lifecycle Controls
@@ -2558,9 +3018,6 @@ public actor CloudDecisionSidecarClient {
 /// for optional Tier-2 read-only background context without mutating Tier-1 KV prefixes.
 /// Enforces hard caps on entry count (`maxEntries = 3`), total characters (`maxTotalChars = 200`),
 /// and entry age (`ttlSeconds = 90.0`).
-///
-/// Named `RouterRecentAmbientBuffer` so it coexists cleanly with the legacy 15s `final class RecentAmbientBuffer`
-/// in `VoiceAdmissionPolicy.swift` until Wave 2 migrates `DesktopSession.swift`.
 public struct RouterRecentAmbientBuffer: Sendable, Equatable {
     public static let defaultMaxEntries: Int = 3
     public static let defaultMaxTotalChars: Int = 200
@@ -2570,11 +3027,18 @@ public struct RouterRecentAmbientBuffer: Sendable, Equatable {
         public let text: String
         public let speaker: LiveSpeakerHint
         public let capturedAt: TimeInterval
+        public let utteranceID: String?
 
-        public init(text: String, speaker: LiveSpeakerHint, capturedAt: TimeInterval) {
+        public init(
+            text: String,
+            speaker: LiveSpeakerHint,
+            capturedAt: TimeInterval,
+            utteranceID: String? = nil
+        ) {
             self.text = text
             self.speaker = speaker
             self.capturedAt = capturedAt
+            self.utteranceID = (utteranceID?.isEmpty == false) ? utteranceID : nil
         }
     }
 
@@ -2606,9 +3070,14 @@ public struct RouterRecentAmbientBuffer: Sendable, Equatable {
     public var isEmpty: Bool { entries.isEmpty }
     public var count: Int { entries.count }
 
-    /// Appends a sanitized ambient utterance at `now`, evicting expired entries first and enforcing
-    /// both `maxEntries` and `maxTotalChars` FIFO caps.
-    public mutating func append(_ text: String, speaker: LiveSpeakerHint, at now: TimeInterval) {
+    /// Appends a sanitized ambient utterance at `now`, evicting expired entries first, deduplicating
+    /// partial->final revisions with the same `utteranceID`, and enforcing `maxEntries` and `maxTotalChars`.
+    public mutating func append(
+        _ text: String,
+        speaker: LiveSpeakerHint,
+        utteranceID: String? = nil,
+        at now: TimeInterval
+    ) {
         pruneExpired(at: now)
         let sanitized = Self.sanitize(text)
         guard !sanitized.isEmpty else { return }
@@ -2617,7 +3086,14 @@ public struct RouterRecentAmbientBuffer: Sendable, Equatable {
             ? String(sanitized.prefix(maxTotalChars))
             : sanitized
 
-        entries.append(Entry(text: boundedText, speaker: speaker, capturedAt: now))
+        let normalizedUID = (utteranceID?.isEmpty == false) ? utteranceID : nil
+        let entry = Entry(text: boundedText, speaker: speaker, capturedAt: now, utteranceID: normalizedUID)
+        if let normalizedUID,
+           let existingIdx = entries.lastIndex(where: { $0.utteranceID == normalizedUID }) {
+            entries[existingIdx] = entry
+        } else {
+            entries.append(entry)
+        }
 
         if entries.count > maxEntries {
             entries.removeFirst(entries.count - maxEntries)
@@ -2631,8 +3107,8 @@ public struct RouterRecentAmbientBuffer: Sendable, Equatable {
     }
 
     /// Convenience overload reading the injected monotonic clock.
-    public mutating func append(_ text: String, speaker: LiveSpeakerHint) {
-        append(text, speaker: speaker, at: clock())
+    public mutating func append(_ text: String, speaker: LiveSpeakerHint, utteranceID: String? = nil) {
+        append(text, speaker: speaker, utteranceID: utteranceID, at: clock())
     }
 
     /// Returns all non-expired entries visible at `now` in chronological order (guarding `now < capturedAt`).

@@ -1014,28 +1014,23 @@ final class ResponseTerminalContractTests: XCTestCase {
         await session.wireRealtimeEventsForTesting()
         _ = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
 
+        // Subcase 8B: Live voice turn receives native refusal containing fake DSL "click\n" -> preserves typed .refused, 0 clicks, clean history!
         state.isVoiceActive = true
         state.phase = .listening
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_spec_prom")
-        session.dispatchEventForTesting(.userTranscript("帮我点一下", isFinal: false), telemetryUtteranceID: "u_spec_prom")
-        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_spec_prom")
-        let spec2Started = await waitUntil { await recorder.count() == 2 }
-        XCTAssertTrue(spec2Started)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_refusal_live")
+        session.dispatchEventForTesting(.userTranscript("帮我点一下", isFinal: true), telemetryUtteranceID: "u_refusal_live")
+        let req2Started = await waitUntil { await recorder.count() == 2 }
+        XCTAssertTrue(req2Started)
 
         let rawHSpec2 = await recorder.handle(at: 1)
         let hSpec2 = try XCTUnwrap(rawHSpec2)
         await hSpec2.yieldSSE(
             "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_spec_prom_ref\"}}\n\n"
         )
-        let spec2Created = await waitUntil { await client.hasActiveSpeculativeResponseCreatedForTesting() }
-        XCTAssertTrue(spec2Created)
+        let req2Responding = await waitUntil { state.phase == .responding }
+        XCTAssertTrue(req2Responding)
 
-        // Matching Final promotes the in-flight stream!
-        session.dispatchEventForTesting(.userTranscript("帮我点一下", isFinal: true), telemetryUtteranceID: "u_spec_prom")
-        let spec2Promoted = await waitUntil { state.phase == .responding || state.phase == .thinking }
-        XCTAssertTrue(spec2Promoted)
-
-        // Now deliver native refusal containing fake DSL "click\n" on the live promoted stream.
+        // Now deliver native refusal containing fake DSL "click\n" on the live stream.
         await hSpec2.yieldSSE(
             "event: response.refusal.delta\ndata: {\"type\":\"response.refusal.delta\",\"delta\":\"click\\n\"}\n\n" +
             "event: response.refusal.done\ndata: {\"type\":\"response.refusal.done\",\"refusal\":\"click\\n\"}\n\n" +
@@ -1045,7 +1040,7 @@ final class ResponseTerminalContractTests: XCTestCase {
 
         let spec2Done = await waitUntil { state.phase == .listening }
         XCTAssertTrue(spec2Done)
-        XCTAssertEqual(clickCount.value, 0, "Promoted refusal must never execute DSL")
+        XCTAssertEqual(clickCount.value, 0, "Refusal must never execute DSL")
         XCTAssertEqual(session.lastResponseTerminalMetadata?.outcome, .refused(reason: "model_refusal"))
         XCTAssertEqual(state.streamingAnswer, DesktopSession.safetyFilteredNoticeZH)
 
@@ -1053,106 +1048,6 @@ final class ResponseTerminalContractTests: XCTestCase {
         let records = try readTelemetryRecords(at: telemetryURL)
         let turnEnd = try XCTUnwrap(records.last { ($0["name"] as? String) == "turn.end" })
         XCTAssertEqual(turnEnd["status"] as? String, "refused")
-
-        // Subcase 8C: Pre-promotion content_filter routed through DesktopSession -> emits typed speculative.outcome
-        // + response.terminal + turn.end(status: "filtered") with ZERO duplicate fallback request!
-        let reqCountBefore8C = await recorder.count()
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_spec_pre_filt")
-        session.dispatchEventForTesting(.userTranscript("帮我查一下", isFinal: false), telemetryUtteranceID: "u_spec_pre_filt")
-        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_spec_pre_filt")
-        let spec3Started = await waitUntil { await recorder.count() == reqCountBefore8C + 1 }
-        XCTAssertTrue(spec3Started)
-
-        let rawHSpec3 = await recorder.handle(at: reqCountBefore8C)
-        let hSpec3 = try XCTUnwrap(rawHSpec3)
-        await hSpec3.yieldSSE(
-            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_spec_pre_filt\"}}\n\n" +
-            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"I'm sorry, but I cannot assist with that request.\"}\n\n" +
-            "event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_spec_pre_filt\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"},\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n"
-        )
-        await hSpec3.finish()
-        let spec3Completed = await waitUntil { await client.isActiveSpeculativeCompletedForTesting() }
-        XCTAssertTrue(spec3Completed)
-
-        session.dispatchEventForTesting(.userTranscript("帮我查一下", isFinal: true), telemetryUtteranceID: "u_spec_pre_filt")
-        let spec3Finalized = await waitUntil {
-            telemetry.flush()
-            let recs = (try? self.readTelemetryRecords(at: telemetryURL)) ?? []
-            return recs.contains {
-                ($0["name"] as? String) == "speculative.outcome" && ($0["utterance_id"] as? String) == "u_spec_pre_filt"
-            } && recs.last(where: { ($0["name"] as? String) == "turn.end" })?["status"] as? String == "filtered"
-        }
-        XCTAssertTrue(spec3Finalized)
-
-        let reqCountAfter8C = await recorder.count()
-        XCTAssertEqual(
-            reqCountAfter8C,
-            reqCountBefore8C + 1,
-            "Pre-promotion content_filter must NOT auto-replay a duplicate fallback request"
-        )
-        XCTAssertEqual(session.lastResponseTerminalMetadata?.outcome, .filtered(reason: "content_filter"))
-        XCTAssertEqual(state.streamingAnswer, DesktopSession.safetyFilteredNoticeZH)
-
-        telemetry.flush()
-        let recordsAfter8C = try readTelemetryRecords(at: telemetryURL)
-        let specOutcomes = recordsAfter8C.filter {
-            ($0["name"] as? String) == "speculative.outcome" && ($0["utterance_id"] as? String) == "u_spec_pre_filt"
-        }
-        XCTAssertEqual(specOutcomes.count, 1)
-        XCTAssertEqual(specOutcomes[0]["reason"] as? String, "speculative_filtered")
-        XCTAssertEqual(specOutcomes[0]["terminal_outcome"] as? String, "filtered")
-        let lastTurnEnd = try XCTUnwrap(recordsAfter8C.last { ($0["name"] as? String) == "turn.end" })
-        XCTAssertEqual(lastTurnEnd["status"] as? String, "filtered")
-
-        // Subcase 8D: Foreground app drifts DURING `await realtime.promoteSpeculativeResponse(id:)` while
-        // the speculative response returned `.filtered` -> MUST still halt without falling through to fallback!
-        let driftProxy = TerminalContractPromoteHookProxy(inner: client) {
-            frontBox.value = AppIdentity(name: "OtherApp", bundleID: "com.example.other", pid: 999)
-        }
-        let driftSession = DesktopSession(
-            state: state,
-            config: cfg,
-            realtime: driftProxy,
-            telemetry: telemetry,
-            environment: DesktopEnvironment(
-                captureFrame: { _ in frame },
-                frontmostAppProvider: { frontBox.value },
-                postActionSleep: { _ in }
-            )
-        )
-        await driftSession.wireRealtimeEventsForTesting()
-        _ = await driftSession.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
-
-        let reqCountBefore8D = await recorder.count()
-        frontBox.value = AppIdentity(name: "App", bundleID: "com.example.app", pid: 107)
-        driftSession.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_spec_post_drift")
-        driftSession.dispatchEventForTesting(.userTranscript("再查一下", isFinal: false), telemetryUtteranceID: "u_spec_post_drift")
-        driftSession.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_spec_post_drift")
-        let spec4Started = await waitUntil { await recorder.count() == reqCountBefore8D + 1 }
-        XCTAssertTrue(spec4Started)
-        let rawHSpec4 = await recorder.handle(at: reqCountBefore8D)
-        let hSpec4 = try XCTUnwrap(rawHSpec4)
-        await hSpec4.yieldSSE(
-            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_spec_drift\"}}\n\n" +
-            "event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_spec_drift\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"},\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n"
-        )
-        await hSpec4.finish()
-        let spec4Completed = await waitUntil { await client.isActiveSpeculativeCompletedForTesting() }
-        XCTAssertTrue(spec4Completed)
-
-        driftSession.dispatchEventForTesting(.userTranscript("再查一下", isFinal: true), telemetryUtteranceID: "u_spec_post_drift")
-        let spec4Finalized = await waitUntil {
-            telemetry.flush()
-            let recs = (try? self.readTelemetryRecords(at: telemetryURL)) ?? []
-            return recs.contains {
-                ($0["name"] as? String) == "speculative.outcome"
-                    && ($0["utterance_id"] as? String) == "u_spec_post_drift"
-                    && ($0["reason"] as? String) == "speculative_filtered"
-            }
-        }
-        XCTAssertTrue(spec4Finalized, "Post-await foreground drift during .filtered promote MUST still halt as speculative_filtered")
-        let reqCountAfter8D = await recorder.count()
-        XCTAssertEqual(reqCountAfter8D, reqCountBefore8D + 1, "Must NEVER auto-replay fallback on post-await drift after .filtered")
     }
 
     // MARK: - 9. Tier-1 / Tier-2 Voice Steering Phrasing Neutralization
@@ -1483,6 +1378,13 @@ final class ResponseTerminalContractTests: XCTestCase {
             localModel: TerminalContractFakeLocalDecision { _ in .scores(start: 0.96, cancel: 0.01) },
             monotonicNowProvider: { clockBox.value }
         )
+        struct AlwaysRunRouter: LocalDecisionPredicting {
+            func warmUp() async {}
+            func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
+            func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
+                VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.98], latencyMs: 1.0)
+            }
+        }
         let session = DesktopSession(
             state: state,
             config: cfg,
@@ -1493,7 +1395,8 @@ final class ResponseTerminalContractTests: XCTestCase {
                 frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 204) },
                 postActionSleep: { _ in }
             ),
-            cloudDecisionSidecar: sidecar
+            cloudDecisionSidecar: sidecar,
+            voiceRouter: AlwaysRunRouter()
         )
         session.monotonicNowProvider = { clockBox.value }
         await session.wireRealtimeEventsForTesting()
@@ -1515,25 +1418,17 @@ final class ResponseTerminalContractTests: XCTestCase {
         )
         await h1.finish()
 
-        let earlySettled = await waitUntil { !session.isEarlyPlannerTurnRunningForTesting && state.phase == .listening }
+        let earlySettled = await waitUntil { !session.singleTrackPlan.isActive && state.phase == .listening }
         XCTAssertTrue(earlySettled)
 
-        // Non-empty additive Final on the SAME refused chain MUST ALSO be blocked (`additive_refusal_noop`),
-        // never silently re-dispatching a refused prefix!
+        // Non-empty Final on the SAME refused utterance MUST be suppressed by `singleTrackPlan.lastCompletedAnchor.hadHardRefusal`,
+        // never silently re-dispatching a refused utterance!
         clockBox.value += 0.2
         session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_early_filt")
         session.dispatchEventForTesting(.userTranscript("切到张三的聊天窗口发条问候", isFinal: true), telemetryUtteranceID: "u_early_filt")
-        let handoffLogged = await waitUntil {
-            telemetry.flush()
-            let recs = (try? self.readTelemetryRecords(at: telemetryURL)) ?? []
-            return recs.contains {
-                ($0["name"] as? String) == "voice.early_turn_final_handoff"
-                    && ($0["branch"] as? String) == "additive_refusal_noop"
-            }
-        }
-        XCTAssertTrue(handoffLogged, "Non-empty additive Final after early-planner content_filter must take additive_refusal_noop")
+        await session.awaitVoiceRouterDrainForTesting()
         let countAfterFinal = await recorder.count()
-        XCTAssertEqual(countAfterFinal, 1, "Refused early-planner turn MUST NOT re-dispatch on additive Final")
+        XCTAssertEqual(countAfterFinal, 1, "Refused partial turn MUST NOT re-dispatch on Final for the same utterance")
 
         // Brand-new independent utterance still dispatches cleanly!
         clockBox.value += 2.0

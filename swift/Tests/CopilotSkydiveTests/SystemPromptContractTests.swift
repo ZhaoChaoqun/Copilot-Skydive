@@ -267,9 +267,6 @@ final class SystemPromptContractTests: XCTestCase {
         // Live-partial headers must not collide with non-destructive `confirm MS X,Y`.
         XCTAssertTrue(DesktopSession.livePartialTier2Header.contains("submit/send/delete/pay/approve"))
         XCTAssertFalse(DesktopSession.livePartialTier2Header.contains("submit/send/delete/pay/confirm"))
-        let relayHeader = DesktopSession.earlyRelayStageTier2Header(earlierExecutedPrefix: "open", stageIndex: 2)
-        XCTAssertTrue(relayHeader.contains("submit/send/delete/pay/approve"))
-        XCTAssertFalse(relayHeader.contains("submit/send/delete/pay/confirm"))
 
         // Tier-3 errors align with parser & fail-closed review policy.
         XCTAssertEqual(
@@ -624,7 +621,7 @@ final class SystemPromptContractTests: XCTestCase {
         await fulfillment(of: [enteredText], timeout: 2.0)
 
         // Trigger voice steering yield while `text` is mid-flight, then finish `text` with `.partiallyDelivered`.
-        yieldSession.dispatchEventForTesting(.userTranscript("改一下内容", isFinal: true))
+        yieldSession.dispatchEventForTesting(.userTranscript("别发，改一下内容", isFinal: true))
         try await waitUntil { yieldSession.yieldingToSteering }
         unblockText.value?.resume(
             throwing: DesktopControlError.keyboardTargetBlocked(
@@ -776,9 +773,48 @@ final class SystemPromptContractTests: XCTestCase {
             )
         }
 
-        // 1. Normal error path: `text` activates `activeKeyboardTransaction`, then coupled commit key
-        //    `press enter` fails mid-dispatch (e.g., keyDown succeeded, keyUp failed with `.cannotCreateKeyboardEvent`).
-        //    Must resolve `.submissionUncertain` BEFORE recording to `effectLedger` -> `unknownOutcomeEntries`, NOT `failedEntries`!
+        // 1a. Pre-dispatch atomic key-pair pre-allocation failure (`.cannotCreateKeyboardEvent`, 0 posted events):
+        //     PR #189 pre-allocates BOTH down & up BEFORE posting either event, so coupled Enter failing
+        //     with `.cannotCreateKeyboardEvent` and 0 posted events MUST record `.failed` (`0 events`),
+        //     NEVER synthetic `1 event` / `.interrupted`!
+        let preAllocTransport = SharedMockRealtimeTransport()
+        let preAllocSession = DesktopSession(
+            state: AppState(),
+            realtime: preAllocTransport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { notesIdentity },
+                dockCheck: { _ in false },
+                postActionSleep: { _ in }
+            ),
+            physicalMonitor: makeIsolatedPhysicalMonitor()
+        )
+        defer { preAllocSession.interrupt(playCue: false) }
+        preAllocSession.keyboardTargetGuardProbes = makeProbes()
+        preAllocSession.executeCommandOverrideForTesting = { cmd in
+            if cmd.kind == .press && (cmd.keyToken == "enter" || cmd.keyToken == "return") {
+                throw DesktopControlError.cannotCreateKeyboardEvent
+            }
+            return DesktopInput.CompletedCommand(command: cmd, summary: "Typed hello.", postedEvents: 2, deliveredUTF16Units: 5)
+        }
+
+        preAllocSession.submitTextPrompt("Type and submit")
+        try await waitUntil { await !preAllocTransport.userTexts.isEmpty }
+        preAllocSession.dispatchEventForTesting(.responseCreated)
+        preAllocSession.dispatchEventForTesting(.assistantTextDelta("text hello\npress enter\n"))
+        preAllocSession.dispatchEventForTesting(.responseDone)
+        try await waitUntil { await preAllocTransport.userTexts.count >= 2 }
+
+        let failedEnterReceipt = try XCTUnwrap(
+            preAllocSession.effectLedger.receipts.first(where: { $0.kind.contains("press enter") })
+        )
+        XCTAssertEqual(failedEnterReceipt.status, .failed, "Pre-allocation failure with 0 events must record .failed")
+        XCTAssertEqual(failedEnterReceipt.postedEvents, 0, "Pre-allocation failure must NEVER synthesize 1 posted event")
+        XCTAssertTrue(preAllocSession.effectLedger.unknownOutcomeDescriptions.isEmpty)
+
+        // 1b. True mid-dispatch uncertain failure (`.partiallyDispatchedOutcomeUnknown` after Enter keyDown):
+        //     Must record as `.interrupted` (`unknownOutcomeEntries`), NOT `.failed`!
         let normalTransport = SharedMockRealtimeTransport()
         let normalSession = DesktopSession(
             state: AppState(),
@@ -796,7 +832,7 @@ final class SystemPromptContractTests: XCTestCase {
         normalSession.keyboardTargetGuardProbes = makeProbes()
         normalSession.executeCommandOverrideForTesting = { cmd in
             if cmd.kind == .press && (cmd.keyToken == "enter" || cmd.keyToken == "return") {
-                throw DesktopControlError.cannotCreateKeyboardEvent
+                throw DesktopControlError.partiallyDispatchedOutcomeUnknown("Enter keyUp failed after keyDown")
             }
             return DesktopInput.CompletedCommand(command: cmd, summary: "Typed hello.")
         }
@@ -810,14 +846,14 @@ final class SystemPromptContractTests: XCTestCase {
 
         XCTAssertTrue(
             normalSession.effectLedger.unknownOutcomeDescriptions.contains(where: { $0.contains("press enter") }),
-            "Coupled commit key failure after text must record as unknown (.submissionUncertain); unknown=\(normalSession.effectLedger.unknownOutcomeDescriptions) failed=\(normalSession.effectLedger.failedDescriptions)"
+            "Mid-dispatch uncertain commit key failure must record as interrupted; unknown=\(normalSession.effectLedger.unknownOutcomeDescriptions) failed=\(normalSession.effectLedger.failedDescriptions)"
         )
         XCTAssertFalse(
             normalSession.effectLedger.failedDescriptions.contains(where: { $0.contains("press enter") }),
-            ".submissionUncertain commit key failure must NOT be misclassified as .failed"
+            "Mid-dispatch uncertain commit key failure must NOT be misclassified as .failed"
         )
 
-        // 2. Yield error path: same `press enter` throws `.cannotCreateKeyboardEvent` while steering yield
+        // 2. Yield error path: same `press enter` throws `.partiallyDispatchedOutcomeUnknown` while steering yield
         //    is active -> must ALSO record as `unknownOutcomeEntries`, NEVER `cancelledEntries`!
         let yieldTransport = SharedMockRealtimeTransport()
         let yieldSession = DesktopSession(
@@ -854,18 +890,18 @@ final class SystemPromptContractTests: XCTestCase {
 
         yieldSession.dispatchEventForTesting(.userTranscript("别发，改一下", isFinal: true))
         try await waitUntil { yieldSession.yieldingToSteering }
-        unblockEnter.value?.resume(throwing: DesktopControlError.cannotCreateKeyboardEvent)
+        unblockEnter.value?.resume(throwing: DesktopControlError.partiallyDispatchedOutcomeUnknown("Enter keyUp failed during yield"))
         try await waitUntil {
             yieldSession.effectLedger.unknownOutcomeDescriptions.contains(where: { $0.contains("press enter") })
         }
 
         XCTAssertTrue(
             yieldSession.effectLedger.unknownOutcomeDescriptions.contains(where: { $0.contains("press enter") }),
-            "Yielding .submissionUncertain commit key failure must record as unknown"
+            "Yielding mid-dispatch uncertain commit key failure must record as interrupted"
         )
         XCTAssertFalse(
             yieldSession.effectLedger.cancelledDescriptions.contains(where: { $0.contains("press enter") }),
-            "Yielding .submissionUncertain commit key failure must NOT be misclassified as Cancelled/unexecuted"
+            "Yielding mid-dispatch uncertain commit key failure must NOT be misclassified as Cancelled/unexecuted"
         )
     }
 
@@ -926,7 +962,7 @@ final class SystemPromptContractTests: XCTestCase {
     }
 
     @MainActor
-    func testSpeculativeFrameOverrideUsesItsOwnCapturedTimestamp() async throws {
+    func testFreshVoiceTurnFrameUsesItsOwnCapturedTimestamp() async throws {
         let initialFrame = try makeSolidFrame(
             displayID: 101,
             screenRect: CGRect(x: 0, y: 0, width: 1280, height: 720),
@@ -934,7 +970,7 @@ final class SystemPromptContractTests: XCTestCase {
             imageHeight: 720,
             capturedAtMonotonic: 100.250
         )
-        let speculativeFrame = try makeSolidFrame(
+        let freshFrame = try makeSolidFrame(
             displayID: 101,
             screenRect: CGRect(x: 0, y: 0, width: 1280, height: 720),
             imageWidth: 1280,
@@ -942,41 +978,11 @@ final class SystemPromptContractTests: XCTestCase {
             capturedAtMonotonic: 234.567
         )
         let nextFrameBox = SharedLockedBox<CapturedFrame?>(initialFrame)
-        let speculativeHeaderBox = SharedLockedBox<String?>(nil)
-        actor SpecCaptureTransport: RealtimeTransport {
-            nonisolated var supportsSpeculativeResponses: Bool { true }
-            var handler: (@Sendable (RealtimeEvent) -> Void)?
-            let onSpec: @Sendable (String) -> Void
-            init(onSpec: @escaping @Sendable (String) -> Void) { self.onSpec = onSpec }
-            func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async { self.handler = handler }
-            func connect() async throws {}
-            func disconnect() async {}
-            func connected() async -> Bool { true }
-            func appendAudioPCM16(_ pcmData: Data) async {}
-            func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {}
-            func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
-            func createResponse() async throws {}
-            func cancelResponse() async {}
-            func startSpeculativeResponse(
-                _ text: String,
-                attachedImages: [ScreenImageAttachment],
-                utteranceID: String?,
-                attempt: SpeculativeAttemptState?
-            ) async -> UUID? {
-                guard attempt?.tryMarkDispatched() ?? true else { return nil }
-                onSpec(text)
-                return UUID()
-            }
-        }
-        let specTransport = SpecCaptureTransport(onSpec: { text in speculativeHeaderBox.value = text })
-        let cfg = EnvConfig(values: [
-            "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1",
-        ])
+        let transport = SharedMockRealtimeTransport()
         let state = AppState()
         let session = DesktopSession(
             state: state,
-            config: cfg,
-            realtime: specTransport,
+            realtime: transport,
             telemetry: TelemetryLogger(enabledOverride: false),
             environment: DesktopEnvironment(
                 captureFrame: { _ in nextFrameBox.value },
@@ -988,18 +994,17 @@ final class SystemPromptContractTests: XCTestCase {
 
         // Seed stale `lastFrameMonotonicSeconds = 100.250` via initial capture.
         _ = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
-        // Swap next capture to speculative frame carrying 234.567 and launch speculative partial on speechStopped.
-        nextFrameBox.value = speculativeFrame
+        // Swap next capture to fresh frame carrying 234.567 and dispatch Final voice turn.
+        nextFrameBox.value = freshFrame
         state.isVoiceActive = true
         state.phase = .listening
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "spec-ts-1")
-        session.dispatchEventForTesting(.userTranscript("打开备忘录", isFinal: false), telemetryUtteranceID: "spec-ts-1")
-        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "spec-ts-1")
-        try await waitUntil { speculativeHeaderBox.value != nil }
+        session.dispatchEventForTesting(.userTranscript("打开备忘录", isFinal: true), telemetryUtteranceID: "voice-ts-1")
+        try await waitUntil { await !transport.userTexts.isEmpty }
 
-        let specText = try XCTUnwrap(speculativeHeaderBox.value)
-        XCTAssertTrue(specText.contains("Frame time: 234.567"), "Speculative header must carry frameOverride.capturedAtMonotonic, got:\n\(specText)")
-        XCTAssertFalse(specText.contains("Frame time: 100.250"))
+        let firstSentText = await transport.userTexts.first?.text
+        let sentText = try XCTUnwrap(firstSentText)
+        XCTAssertTrue(sentText.contains("Frame time: 234.567"), "Voice turn header must carry fresh frame.capturedAtMonotonic, got:\n\(sentText)")
+        XCTAssertFalse(sentText.contains("Frame time: 100.250"))
     }
 
     // MARK: - Helpers

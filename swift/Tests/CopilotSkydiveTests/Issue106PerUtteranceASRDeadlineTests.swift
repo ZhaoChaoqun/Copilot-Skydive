@@ -476,16 +476,13 @@ final class Issue106PerUtteranceASRDeadlineTests: XCTestCase {
             "Disabled ASR deadline (0) must NOT arm legacy 5s fallback watchdog"
         )
 
-        // Subcase A: Foreground utterance u001 stops -> launches speculative turn -> typed .asrCommitTimedOut arrives for u001
-        // MUST discard pendingSpeculativeTurn with reason "asr_final_timeout", cancel HUD watchdog, and reset HUD!
+        // Subcase A: Foreground utterance u001 stops -> typed .asrCommitTimedOut arrives for u001
+        // MUST clear pending TranscriptFeed, cancel HUD watchdog, and reset HUD back to listening!
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u001")
         session.dispatchEventForTesting(.userTranscript("打开日历", isFinal: false, itemID: "item_1"), telemetryUtteranceID: "u001")
         session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u001")
 
-        let spec1Launched = await waitUntil {
-            await transport.startedSpeculativeIDs.count == 1 && session.hasPendingSpeculativeTurnForTesting
-        }
-        XCTAssertTrue(spec1Launched)
+        XCTAssertTrue(session.isAwaitingVoiceFinalForTesting)
         XCTAssertEqual(state.transcriptFeedback.phase, .transcribing)
 
         session.dispatchEventForTesting(
@@ -493,23 +490,19 @@ final class Issue106PerUtteranceASRDeadlineTests: XCTestCase {
             telemetryUtteranceID: "u001"
         )
 
-        let spec1Discarded = await waitUntil { await transport.discardedSpeculativeIDs.count == 1 }
-        XCTAssertTrue(spec1Discarded, "Foreground .asrCommitTimedOut must discard pendingSpeculativeTurn")
-        XCTAssertFalse(session.hasPendingSpeculativeTurnForTesting)
+        XCTAssertFalse(session.isAwaitingVoiceFinalForTesting, "Foreground .asrCommitTimedOut must clear awaitingVoiceUtteranceFinal")
+        XCTAssertTrue(session.transcriptFeed.isEmpty, "Foreground .asrCommitTimedOut must clear TranscriptFeed")
         XCTAssertFalse(session.isSpeechStoppedWatchdogArmedForTesting)
         XCTAssertEqual(state.phase, .listening)
         XCTAssertEqual(state.statusText, "正在聆听…")
         XCTAssertEqual(state.transcriptFeedback.phase, .hidden)
 
-        // Subcase B: Newer foreground utterance u002 stops with active speculation -> stale/mismatched/nil timeouts MUST NEVER clobber u002!
+        // Subcase B: Newer foreground utterance u002 stops -> stale/mismatched/nil timeouts MUST NEVER clobber u002!
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u002")
         session.dispatchEventForTesting(.userTranscript("打开备忘录", isFinal: false, itemID: "item_2"), telemetryUtteranceID: "u002")
         session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u002")
 
-        let spec2Launched = await waitUntil {
-            await transport.startedSpeculativeIDs.count == 2 && session.hasPendingSpeculativeTurnForTesting
-        }
-        XCTAssertTrue(spec2Launched)
+        XCTAssertTrue(session.isAwaitingVoiceFinalForTesting)
         XCTAssertEqual(state.transcriptFeedback.phase, .transcribing)
 
         // 1) Older u001 timeout
@@ -534,10 +527,8 @@ final class Issue106PerUtteranceASRDeadlineTests: XCTestCase {
         )
         try await Task.sleep(nanoseconds: 40_000_000)
 
-        XCTAssertTrue(session.hasPendingSpeculativeTurnForTesting, "Background or mismatched .asrCommitTimedOut must NEVER discard foreground u002 speculation")
+        XCTAssertTrue(session.isAwaitingVoiceFinalForTesting, "Background or mismatched .asrCommitTimedOut must NEVER clear foreground u002 wait")
         XCTAssertEqual(state.transcriptFeedback.phase, .transcribing, "Background or mismatched .asrCommitTimedOut must NEVER clobber foreground u002 HUD")
-        let discardsStillOne = await transport.discardedSpeculativeIDs.count
-        XCTAssertEqual(discardsStillOne, 1)
 
         // Clean up u002 before Subcase C.
         session.interrupt(playCue: false)
@@ -561,10 +552,9 @@ final class Issue106PerUtteranceASRDeadlineTests: XCTestCase {
 
         telemetry.flush()
         let records = try readTelemetryRecords(at: eventsURL)
-        let specOutcomes = records.filter { ($0["name"] as? String) == "speculative.outcome" }
         XCTAssertTrue(
-            specOutcomes.contains { ($0["reason"] as? String) == "asr_final_timeout" && ($0["utterance_id"] as? String) == "u001" },
-            "Discarded foreground speculative turn must log reason=asr_final_timeout"
+            records.contains { ($0["name"] as? String) == "voice.deferred_fragments_flushed" && ($0["reason"] as? String) == "asr_final_timeout" },
+            "Expected voice.deferred_fragments_flushed with reason=asr_final_timeout"
         )
     }
 

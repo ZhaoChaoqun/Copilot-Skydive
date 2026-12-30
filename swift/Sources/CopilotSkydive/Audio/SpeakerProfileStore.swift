@@ -463,6 +463,13 @@ public final class SpeakerProfileStore: @unchecked Sendable {
 
     // MARK: - Inspection
 
+    /// Returns whether at least one Owner prototype is enrolled on any device bucket.
+    public var hasAnyPrototypes: Bool {
+        stateLock.withLock {
+            deviceProfiles.values.contains { $0.bucket != .unknown && !$0.prototypes.isEmpty }
+        }
+    }
+
     /// Returns whether at least one Owner prototype is enrolled for `deviceBucket`.
     public func isCalibrated(for deviceBucket: AudioDeviceBucket) -> Bool {
         guard deviceBucket != .unknown else { return false }

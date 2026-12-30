@@ -780,6 +780,21 @@ final class TelemetryReplayLineageTests: XCTestCase {
         let state = AppState()
         state.isVoiceActive = true
         state.phase = .listening
+        final class LineageRedirectRouter: LocalDecisionPredicting, @unchecked Sendable {
+            func warmUp() async {}
+            func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
+            func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
+                if input.state == .running && input.speechConfirmed {
+                    return VoiceRouterVerdict(
+                        decision: .redirect,
+                        probabilities: [.redirect: 0.95],
+                        latencyMs: 1.0,
+                        shortCircuitedReason: "fallback:test_lineage"
+                    )
+                }
+                return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "test")
+            }
+        }
         let session = DesktopSession(
             state: state,
             config: cfg,
@@ -791,7 +806,8 @@ final class TelemetryReplayLineageTests: XCTestCase {
                 captureFrame: { _ in frame },
                 audioStart: {},
                 postActionSleep: { _ in }
-            )
+            ),
+            voiceRouter: LineageRedirectRouter()
         )
         await session.wireRealtimeEventsForTesting()
         try await transport.connect()
@@ -915,6 +931,21 @@ final class TelemetryReplayLineageTests: XCTestCase {
         state.isVoiceActive = true
         state.phase = .listening
 
+        final class UnactedBargeInRouter: LocalDecisionPredicting, @unchecked Sendable {
+            func warmUp() async {}
+            func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
+            func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
+                if input.state == .running && input.speechConfirmed {
+                    return VoiceRouterVerdict(
+                        decision: .redirect,
+                        probabilities: [.redirect: 0.95],
+                        latencyMs: 1.0,
+                        shortCircuitedReason: "fallback:test_unacted"
+                    )
+                }
+                return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "test")
+            }
+        }
         let session = DesktopSession(
             state: state,
             config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
@@ -926,7 +957,8 @@ final class TelemetryReplayLineageTests: XCTestCase {
                 captureFrame: { _ in frame },
                 audioStart: {},
                 postActionSleep: { _ in }
-            )
+            ),
+            voiceRouter: UnactedBargeInRouter()
         )
         session.monotonicNowProvider = { clock.now }
         await session.wireRealtimeEventsForTesting()
@@ -941,6 +973,7 @@ final class TelemetryReplayLineageTests: XCTestCase {
                 .userTranscript(word, isFinal: true, utteranceMetrics: nearField, itemID: "item_\(idx + 1)"),
                 telemetryUtteranceID: uid
             )
+            await session.awaitVoiceRouterDrainForTesting()
             clock.advance(ms: 1000.0) // +1s per barge-in (t = 100, 101, 102, 103, 104, 105 -> now 106)
         }
 
@@ -954,6 +987,7 @@ final class TelemetryReplayLineageTests: XCTestCase {
             .userTranscript("eta", isFinal: true, utteranceMetrics: nearField, itemID: "item_7"),
             telemetryUtteranceID: "u007"
         )
+        await session.awaitVoiceRouterDrainForTesting()
 
         // Advance +16.0s of silence (>15.0s default window) so ALL prior fragments expire cleanly.
         clock.advance(ms: 16_000.0)
@@ -963,6 +997,7 @@ final class TelemetryReplayLineageTests: XCTestCase {
             .userTranscript("theta", isFinal: true, utteranceMetrics: nearField, itemID: "item_8"),
             telemetryUtteranceID: "u008"
         )
+        await session.awaitVoiceRouterDrainForTesting()
 
         logger.flush()
 
@@ -996,143 +1031,6 @@ final class TelemetryReplayLineageTests: XCTestCase {
 
     // MARK: - 8. P1-4: Speculative completion cancelled/muted BEFORE adoption never pollutes next unrelated Turn usage
 
-    @MainActor
-    func testDiscardedSpeculativeCompletionNeverPollutesNextUnrelatedTurnUsage() async throws {
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("skydive-lineage-speculative-usage-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-        let eventsURL = tmpDir.appendingPathComponent("events.jsonl")
-        let cfg = EnvConfig(values: [
-            "SKYDIVE_TELEMETRY": "1",
-            "SKYDIVE_POINTER_MARKER": "0",
-            "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1",
-            "AZURE_OPENAI_ENDPOINT": "https://example.cognitiveservices.azure.com",
-            "AZURE_OPENAI_API_KEY": "test-key",
-        ])
-        let logger = TelemetryLogger(
-            config: cfg,
-            enabledOverride: true,
-            keepTextOverride: true,
-            saveScreenshotsOverride: false,
-            eventsFileURL: eventsURL
-        )
-
-        actor SpecUsageSSEScript {
-            private(set) var callCount = 0
-
-            func nextResponse() -> ResponsesHTTPStreamResponse {
-                callCount += 1
-                let idx = callCount
-                let (rid, inputTokens, outputTokens) = idx == 1
-                    ? ("resp_spec_discarded", 9999, 77)
-                    : ("resp_real_turn_1", 1234, 15)
-                let sse =
-                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"\(rid)\"}}\n\n" +
-                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"stop\\n\"}\n\n" +
-                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"\(rid)\",\"status\":\"completed\",\"usage\":{\"input_tokens\":\(inputTokens),\"output_tokens\":\(outputTokens),\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n" +
-                    "data: [DONE]\n\n"
-                let stream = AsyncThrowingStream<Data, Error> { cont in
-                    cont.yield(Data(sse.utf8))
-                    cont.finish()
-                }
-                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
-            }
-        }
-
-        let script = SpecUsageSSEScript()
-        let responsesClient = ResponsesClient(
-            config: cfg,
-            model: "gpt-4.1",
-            sessionID: "lineage-spec-usage",
-            telemetry: logger,
-            headersProviderOverride: { ["api-key": "test-key"] },
-            streamExecutorOverride: { _ in
-                await script.nextResponse()
-            }
-        )
-        let proxy = LineagePromoteGateTransport(inner: responsesClient)
-        let frame = try makeTestFrame(pictureW: 1056, pictureH: 594, encodedH: 594)
-        let state = AppState()
-        state.isVoiceActive = true
-        state.phase = .listening
-
-        let session = DesktopSession(
-            state: state,
-            config: cfg,
-            realtime: proxy,
-            audio: AudioCaptureEngine(),
-            telemetry: logger,
-            actionGate: ActionGate(),
-            environment: DesktopEnvironment(
-                captureFrame: { _ in frame },
-                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 901) },
-                postActionSleep: { _ in }
-            )
-        )
-        await session.wireRealtimeEventsForTesting()
-        _ = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
-
-        final class FlagBox: @unchecked Sendable {
-            private let lock = NSLock()
-            private var value = false
-            func set() { lock.withLock { value = true } }
-            func get() -> Bool { lock.withLock { value } }
-        }
-        let promotePaused = FlagBox()
-        await proxy.setOnPromotePaused { promotePaused.set() }
-
-        // 1) Trigger speculative inference that completes BEFORE Final arrives (usage = 9999 / 77).
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u001")
-        session.dispatchEventForTesting(.userTranscript("open safari", isFinal: false), telemetryUtteranceID: "u001")
-        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u001")
-
-        let specRequested = await waitUntil { await script.callCount == 1 }
-        XCTAssertTrue(specRequested)
-        // Give the pre-completed SSE stream a moment to buffer its response.completed + usage on SpeculativeEntry.
-        try? await Task.sleep(nanoseconds: 60_000_000)
-
-        // 2) Deliver matching Final -> enters promoteSpeculativeResponse and pauses inside proxy.
-        session.dispatchEventForTesting(.userTranscript("open safari", isFinal: true), telemetryUtteranceID: "u001")
-        let reachedPromotePause = await waitUntil { promotePaused.get() }
-        XCTAssertTrue(reachedPromotePause)
-
-        // 3) Mute BEFORE adoption, then release promote so DesktopSession hits its cancel/mute adoption guard!
-        session.toggleMute()
-        await proxy.releasePromote()
-        try? await Task.sleep(nanoseconds: 60_000_000)
-
-        // 4) Unmute and submit an unrelated formal Turn 1 (usage = 1234 / 15).
-        session.toggleMute()
-        session.submitTextPrompt("unrelated formal turn")
-        let turn1Completed = await waitUntil(timeoutSeconds: 4.0) {
-            let calls = await script.callCount
-            return calls == 2 && !session.isCommandRunnerActive && state.phase == .listening
-        }
-        XCTAssertTrue(turn1Completed)
-        logger.flush()
-
-        let records = try readRecords(from: eventsURL)
-        let usageEvents = records.filter { ($0["name"] as? String) == "responses.usage" }
-
-        // Discarded speculative usage must NEVER be stamped onto turn 1 / t001-r01!
-        let discardedSpecUsage = try XCTUnwrap(usageEvents.first { ($0["input_tokens"] as? Int) == 9999 })
-        XCTAssertEqual(discardedSpecUsage["turn"] as? Int, 0, "Discarded speculative usage must never attach to turn 1")
-        XCTAssertEqual(discardedSpecUsage["speculative"] as? Bool, true)
-        XCTAssertEqual(discardedSpecUsage["promoted"] as? Bool, false)
-        XCTAssertNil(discardedSpecUsage["call_id"], "Unpromoted speculative usage must not claim a turn call_id")
-
-        // Formal Turn 1 must have ONLY its own fresh usage (1234 / 15) bound to (turn: 1, round: 1, call_id: t001-r01)!
-        let turn1Usages = usageEvents.filter { ($0["turn"] as? Int) == 1 }
-        XCTAssertEqual(turn1Usages.count, 1, "Unrelated Turn 1 must receive strictly its own single usage record")
-        XCTAssertEqual(turn1Usages[0]["input_tokens"] as? Int, 1234)
-        XCTAssertEqual(turn1Usages[0]["output_tokens"] as? Int, 15)
-        XCTAssertEqual(turn1Usages[0]["round"] as? Int, 1)
-        XCTAssertEqual(turn1Usages[0]["call_id"] as? String, "t001-r01")
-
-        session.interrupt(playCue: false)
-    }
 
     // MARK: - 9. P1-5: Suspended syncPictureGeometry preempted by new Turn never saves screenshot or allocates Round #1 on new Turn
 
@@ -1456,206 +1354,4 @@ final class TelemetryReplayLineageTests: XCTestCase {
 
     // MARK: - 11. P1-4 (Round-2 residual): In-flight promoted SSE completing before DesktopSession adoption binds exact Turn & call_id
 
-    @MainActor
-    func testInFlightPromotedSpeculativeCompletionBeforeAdoptionBindsExactTurnAndCallID() async throws {
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("skydive-lineage-inflight-spec-usage-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-        let eventsURL = tmpDir.appendingPathComponent("events.jsonl")
-        let cfg = EnvConfig(values: [
-            "SKYDIVE_TELEMETRY": "1",
-            "SKYDIVE_POINTER_MARKER": "0",
-            "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1",
-            "AZURE_OPENAI_ENDPOINT": "https://example.cognitiveservices.azure.com",
-            "AZURE_OPENAI_API_KEY": "test-key",
-        ])
-        let logger = TelemetryLogger(
-            config: cfg,
-            enabledOverride: true,
-            keepTextOverride: true,
-            saveScreenshotsOverride: false,
-            eventsFileURL: eventsURL
-        )
-
-        actor InFlightSpecStreamController {
-            private(set) var callCount = 0
-            private var heldStreams: [Int: AsyncThrowingStream<Data, Error>.Continuation] = [:]
-
-            func openResponse() -> ResponsesHTTPStreamResponse {
-                callCount += 1
-                let idx = callCount
-                if idx == 1 {
-                    // Turn 1: regular formal turn completes immediately (1111 / 11).
-                    let sse =
-                        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_t1\"}}\n\n" +
-                        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"stop\\n\"}\n\n" +
-                        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_t1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1111,\"output_tokens\":11,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n" +
-                        "data: [DONE]\n\n"
-                    let stream = AsyncThrowingStream<Data, Error> { cont in
-                        cont.yield(Data(sse.utf8))
-                        cont.finish()
-                    }
-                    return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
-                }
-
-                // Call 2 (adopted in-flight) & Call 3 (aborted in-flight): stay OPEN after response.created + delta.
-                var captured: AsyncThrowingStream<Data, Error>.Continuation!
-                let stream = AsyncThrowingStream<Data, Error> { cont in
-                    captured = cont
-                }
-                heldStreams[idx] = captured
-                let rid = idx == 2 ? "resp_spec_inflight_adopt" : "resp_spec_inflight_abort"
-                let opening =
-                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"\(rid)\"}}\n\n" +
-                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"stop\\n\"}\n\n"
-                captured.yield(Data(opening.utf8))
-                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
-            }
-
-            func completeHeld(callIndex: Int, responseID: String, inputTokens: Int, outputTokens: Int) {
-                guard let cont = heldStreams.removeValue(forKey: callIndex) else { return }
-                let tail =
-                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"\(responseID)\",\"status\":\"completed\",\"usage\":{\"input_tokens\":\(inputTokens),\"output_tokens\":\(outputTokens),\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n" +
-                    "data: [DONE]\n\n"
-                cont.yield(Data(tail.utf8))
-                cont.finish()
-            }
-        }
-
-        final class CounterFlag: @unchecked Sendable {
-            private let lock = NSLock()
-            private var count = 0
-            func increment() { lock.withLock { count += 1 } }
-            func value() -> Int { lock.withLock { count } }
-        }
-
-        let ctrl = InFlightSpecStreamController()
-        let responsesClient = ResponsesClient(
-            config: cfg,
-            model: "gpt-4.1",
-            sessionID: "lineage-inflight-spec",
-            telemetry: logger,
-            headersProviderOverride: { ["api-key": "test-key"] },
-            streamExecutorOverride: { _ in
-                await ctrl.openResponse()
-            }
-        )
-        let proxy = LineagePromoteGateTransport(inner: responsesClient)
-        let pauseCounter = CounterFlag()
-        await proxy.setOnPromotePaused { pauseCounter.increment() }
-
-        let frame = try makeTestFrame(pictureW: 1056, pictureH: 594, encodedH: 594)
-        let state = AppState()
-        state.isVoiceActive = true
-        state.phase = .listening
-
-        let session = DesktopSession(
-            state: state,
-            config: cfg,
-            realtime: proxy,
-            audio: AudioCaptureEngine(),
-            telemetry: logger,
-            actionGate: ActionGate(),
-            environment: DesktopEnvironment(
-                captureFrame: { _ in frame },
-                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 902) },
-                postActionSleep: { _ in }
-            )
-        )
-        await session.wireRealtimeEventsForTesting()
-
-        // 1) Run formal Turn 1 so telemetry.currentTurn == 1 (stale turn that an unbuffered race would pollute).
-        session.submitTextPrompt("First formal turn")
-        let turn1Done = await waitUntil(timeoutSeconds: 4.0) {
-            let calls = await ctrl.callCount
-            return calls == 1 && !session.isCommandRunnerActive && state.phase == .listening
-        }
-        XCTAssertTrue(turn1Done)
-
-        // 2) Launch in-flight speculative request (Call 2) and deliver matching Final -> pauses inside proxy AFTER promote returns in-flight!
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u001")
-        session.dispatchEventForTesting(.userTranscript("open notes", isFinal: false), telemetryUtteranceID: "u001")
-        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u001")
-        let spec2Launched = await waitUntil { await ctrl.callCount == 2 }
-        XCTAssertTrue(spec2Launched)
-        try? await Task.sleep(nanoseconds: 40_000_000)
-
-        session.dispatchEventForTesting(.userTranscript("open notes", isFinal: true), telemetryUtteranceID: "u001")
-        let pausedForAdopt = await waitUntil { pauseCounter.value() == 1 }
-        XCTAssertTrue(pausedForAdopt)
-
-        // 3) Fire SSE `response.completed` (2222 / 22) WHILE DesktopSession has NOT yet called newTurn / beginLLMRound!
-        await ctrl.completeHeld(callIndex: 2, responseID: "resp_spec_inflight_adopt", inputTokens: 2222, outputTokens: 22)
-        let serverDone2 = await waitUntil {
-            await responsesClient.currentServerResponseID() == "resp_spec_inflight_adopt"
-        }
-        XCTAssertTrue(serverDone2, "In-flight SSE response.completed must finish before DesktopSession adopts")
-
-        // Verify usage is buffered and NOT prematurely logged onto stale Turn 1.
-        logger.flush()
-        let midRecords = try readRecords(from: eventsURL)
-        let midUsages = midRecords.filter { ($0["name"] as? String) == "responses.usage" }
-        XCTAssertEqual(midUsages.count, 1, "Buffered in-flight promoted usage must NOT log onto stale Turn 1 before adoption")
-
-        // 4) Release promote -> DesktopSession adopts Turn 2 and flushes buffered usage bound strictly to (turn: 2, call_id: t002-r01)!
-        await proxy.releasePromote()
-        let turn2Done = await waitUntil(timeoutSeconds: 4.0) {
-            logger.currentTurn == 2 && !session.isCommandRunnerActive && state.phase == .listening
-        }
-        XCTAssertTrue(turn2Done)
-
-        // 5) Bonus: verify in-flight promoted completion aborted by mute before adoption flushes cleanly as unpromoted (turn: 0).
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u002")
-        session.dispatchEventForTesting(.userTranscript("open calendar", isFinal: false), telemetryUtteranceID: "u002")
-        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u002")
-        let spec3Launched = await waitUntil { await ctrl.callCount == 3 }
-        XCTAssertTrue(spec3Launched)
-        try? await Task.sleep(nanoseconds: 40_000_000)
-
-        session.dispatchEventForTesting(.userTranscript("open calendar", isFinal: true), telemetryUtteranceID: "u002")
-        let pausedForAbort = await waitUntil { pauseCounter.value() == 2 }
-        XCTAssertTrue(pausedForAbort)
-
-        await ctrl.completeHeld(callIndex: 3, responseID: "resp_spec_inflight_abort", inputTokens: 3333, outputTokens: 33)
-        let serverDone3 = await waitUntil {
-            await responsesClient.currentServerResponseID() == "resp_spec_inflight_abort"
-        }
-        XCTAssertTrue(serverDone3)
-
-        session.toggleMute()
-        await proxy.releasePromote()
-        try? await Task.sleep(nanoseconds: 60_000_000)
-        logger.flush()
-
-        let records = try readRecords(from: eventsURL)
-        let usageEvents = records.filter { ($0["name"] as? String) == "responses.usage" }
-
-        // Turn 1: still ONLY its own 1111/11 usage.
-        let t1Usages = usageEvents.filter { ($0["turn"] as? Int) == 1 }
-        XCTAssertEqual(t1Usages.count, 1)
-        XCTAssertEqual(t1Usages[0]["input_tokens"] as? Int, 1111)
-        XCTAssertEqual(t1Usages[0]["call_id"] as? String, "t001-r01")
-
-        // Turn 2: adopted in-flight promoted usage (2222/22) logged EXACTLY ONCE with turn: 2, round: 1, call_id: t002-r01!
-        let adoptUsages = usageEvents.filter { ($0["input_tokens"] as? Int) == 2222 }
-        XCTAssertEqual(adoptUsages.count, 1, "Adopted in-flight promoted usage must be logged exactly once")
-        XCTAssertEqual(adoptUsages[0]["turn"] as? Int, 2)
-        XCTAssertEqual(adoptUsages[0]["round"] as? Int, 1)
-        XCTAssertEqual(adoptUsages[0]["call_id"] as? String, "t002-r01")
-        XCTAssertEqual(adoptUsages[0]["output_tokens"] as? Int, 22)
-        XCTAssertEqual(adoptUsages[0]["speculative"] as? Bool, true)
-        XCTAssertEqual(adoptUsages[0]["promoted"] as? Bool, true)
-
-        // Aborted in-flight promoted usage (3333/33): logged EXACTLY ONCE as unpromoted turn: 0, never polluting Turn 2!
-        let abortUsages = usageEvents.filter { ($0["input_tokens"] as? Int) == 3333 }
-        XCTAssertEqual(abortUsages.count, 1, "Aborted in-flight promoted usage must be logged exactly once as unpromoted")
-        XCTAssertEqual(abortUsages[0]["turn"] as? Int, 0)
-        XCTAssertNil(abortUsages[0]["call_id"])
-        XCTAssertEqual(abortUsages[0]["speculative"] as? Bool, true)
-        XCTAssertEqual(abortUsages[0]["promoted"] as? Bool, false)
-
-        session.interrupt(playCue: false)
-    }
 }
