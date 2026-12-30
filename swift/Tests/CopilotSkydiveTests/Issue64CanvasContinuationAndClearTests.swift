@@ -1220,7 +1220,7 @@ final class Issue64CanvasContinuationAndClearTests: XCTestCase {
             XCTAssertFalse(header.contains("[Earlier unexecuted voice]"), line)
             XCTAssertTrue(header.contains("Visual commands applied: 1 (latest: \(record.name)"), line)
             XCTAssertFalse(header.contains("Drawing paused."), line)
-            XCTAssertFalse(header.contains("Interrupted prior turn executed:"), line)
+            XCTAssertFalse(header.contains("Prior actions:") || header.contains("Interrupted prior turn executed:"), line)
             XCTAssertEqual(session.lastExternalActionAt, 0, line)
         }
         session.interrupt(playCue: false)

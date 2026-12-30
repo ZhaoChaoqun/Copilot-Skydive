@@ -280,10 +280,20 @@ struct EffectLedger: Sendable, Equatable {
     var count: Int { confirmedCount }
 
     /// True if any external OS action is executing, confirmed executed, or dispatched with unknown outcome.
+    /// Used for no-replay safety guards (interrupt prewarm invalidation, steering/barge-in safety).
     var hasExternalSideEffect: Bool {
         executingExternalAction
             || confirmedEntries.contains(where: \.isExternalAction)
             || unknownOutcomeEntries.contains(where: \.isExternalAction)
+    }
+
+    /// True ONLY when at least one external OS action has verified confirmed execution AND no
+    /// external OS action ended with an unknown/partial outcome. Used by Early Planner stage
+    /// settlement so partial or uncertain dispatches (even after an earlier confirmed click/move)
+    /// never advance `cumulativeExecutedPrefix` or swallow arriving Final.
+    var hasConfirmedExternalExecution: Bool {
+        confirmedEntries.contains(where: \.isExternalAction)
+            && !unknownOutcomeEntries.contains(where: \.isExternalAction)
     }
 
     var confirmedExecutedDescriptions: [String] {
@@ -307,12 +317,17 @@ struct EffectLedger: Sendable, Equatable {
     }
 
     var interruptedExternalSummary: String? {
-        var parts = Array(confirmedExternalDescriptions.suffix(5))
-        for unknown in unknownOutcomeDescriptions.suffix(3) {
-            parts.append("unknown outcome: \(unknown)")
+        let confirmed = Array(confirmedExternalDescriptions.suffix(5))
+        let unknown = Array(unknownOutcomeDescriptions.suffix(3))
+        var sections: [String] = []
+        if !confirmed.isEmpty {
+            sections.append("confirmed: \(confirmed.joined(separator: ", "))")
         }
-        guard !parts.isEmpty else { return nil }
-        return parts.joined(separator: ", ")
+        if !unknown.isEmpty {
+            sections.append("unknown outcome: \(unknown.joined(separator: ", "))")
+        }
+        guard !sections.isEmpty else { return nil }
+        return sections.joined(separator: "; ")
     }
 
     mutating func recordExecuted(_ description: String, isExternalAction: Bool, isVisualAction: Bool) {

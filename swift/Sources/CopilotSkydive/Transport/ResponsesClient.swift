@@ -2115,19 +2115,10 @@ public actor ResponsesClient: RealtimeTransport {
         lastSyncedPictureHeight = pictureHeight
         lastSyncedPointsPerPixel = displayPointsPerPixel
         lastSyncedCursorSpeedPreset = cursorSpeedPreset
-        let updated = SkydiveSystemPrompt.buildSessionPrompt(
-            config: SkydiveSystemPrompt.SessionConfiguration(
-                cursorSpeedPreset: cursorSpeedPreset,
-                displayPointsPerPixel: displayPointsPerPixel,
-                pictureWidth: pictureWidth,
-                pictureHeight: pictureHeight,
-                userCustomInstructions: userCustomInstructions,
-                memorySnapshot: frozenMemorySnapshot,
-                replyActionOrder: config.replyActionOrder
-            )
-        )
-        setInstructions(updated)
-        return updated.count
+        // Tier-1 instructions are immutable across display geometry and cursor speed preset changes
+        // to preserve Azure Prompt Cache hits and the `previous_response_id` delta chain. Dynamic
+        // frame geometry and non-default cursor speed live in Tier-2 `TurnState` headers.
+        return conversationWindow.instructions.count
     }
 
     public func matchesSyncedPictureGeometry(

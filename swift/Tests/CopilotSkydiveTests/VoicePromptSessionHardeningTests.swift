@@ -329,8 +329,9 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
                 "Expected universal shortest-visible-path guidance in \(format.rawValue) prompt"
             )
             XCTAssertTrue(
-                prompt.contains("Dock-first app launch: when launching or switching to an app whose icon is clearly visible on the Dock, prefer clicking its Dock icon directly in 1 step rather than opening Spotlight."),
-                "Expected concise Dock-first app launch preference in \(format.rawValue) prompt"
+                prompt.contains("Dock-first app launch: when launching or switching to an app that is not frontmost and whose icon is clearly visible on the Dock, click its Dock icon directly in 1 step")
+                    && prompt.contains("NEVER also queue Spotlight in the same batch"),
+                "Expected concise mutually-exclusive Dock-first app launch preference in \(format.rawValue) prompt"
             )
             XCTAssertFalse(
                 prompt.contains("open_app"),

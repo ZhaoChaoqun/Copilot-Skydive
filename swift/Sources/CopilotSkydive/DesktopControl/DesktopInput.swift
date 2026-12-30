@@ -624,7 +624,7 @@ public final class CommandExecutor: @unchecked Sendable {
         /// while preserving the real `VirtualInput.postKey` default in production and ordinary tests.
         internal var postTextKeyOverride: (@Sendable (CGKeyCode, Bool, CGEventFlags, Bool) throws -> Void)?
         public var sleepAsync: (@Sendable (UInt64) async -> Void)?
-        public var sleepWithModeAsync: (@Sendable (UInt64, Bool) async -> Void)?
+        public var sleepWithModeAsync: (@Sendable (UInt64, Bool) async -> DesktopSession.SleepExecutionOutcome?)?
         public var pressPacingSleepAsync: (@Sendable (UInt64) async -> Void)?
 
         public init() {}
@@ -896,9 +896,12 @@ public final class CommandExecutor: @unchecked Sendable {
             throw DesktopControlError.userInputConflict("Pointer move interrupted.")
         }
 
+        let picturePt = lock.withLock {
+            CoordinateResolver.cgPointToFramePixel(targetScreenPt, in: coordinateSpace)
+        }
         return DesktopInput.CompletedCommand(
             command: command,
-            summary: String(format: "Moved to (%.0f, %.0f) in %d step(s) (%.0fms).", targetScreenPt.x, targetScreenPt.y, steps, duration * 1000.0),
+            summary: String(format: "Moved to (%d, %d) in %d step(s) (%.0fms).", Int(picturePt.x.rounded()), Int(picturePt.y.rounded()), steps, duration * 1000.0),
             screenPoint: targetScreenPt
         )
     }
@@ -1083,6 +1086,11 @@ public final class CommandExecutor: @unchecked Sendable {
         }
         let dockAXOutcome = try clickResult.get()
 
+        let picturePt = lock.withLock {
+            CoordinateResolver.cgPointToFramePixel(screenPoint, in: coordinateSpace)
+        }
+        let px = Int(picturePt.x.rounded())
+        let py = Int(picturePt.y.rounded())
         let baseSummary: String
         let telemetryNote: String?
         if dismissed {
@@ -1091,13 +1099,13 @@ public final class CommandExecutor: @unchecked Sendable {
         } else {
             switch dockAXOutcome {
             case .pressed:
-                baseSummary = String(format: "Activated Dock item via AXPress at (%.0f, %.0f).", screenPoint.x, screenPoint.y)
+                baseSummary = "Activated Dock item via AXPress at (\(px), \(py))."
                 telemetryNote = "dock_ax_press"
             case .pressTimedOut:
-                baseSummary = String(format: "Dock AXPress timed out at (%.0f, %.0f); outcome uncertain (skipped duplicate click).", screenPoint.x, screenPoint.y)
+                baseSummary = "Dock AXPress timed out at (\(px), \(py)); outcome uncertain (skipped duplicate click)."
                 telemetryNote = "dock_ax_press_timed_out"
             case .notEligibleOrNoPress:
-                baseSummary = String(format: "Clicked %@ (x%d) at (%.0f, %.0f).", button.rawValue, resolvedClickState, screenPoint.x, screenPoint.y)
+                baseSummary = "Clicked \(button.rawValue) (x\(resolvedClickState)) at (\(px), \(py))."
                 telemetryNote = nil
             }
         }
@@ -1731,17 +1739,47 @@ public final class CommandExecutor: @unchecked Sendable {
         let clampedMs = min(ms, 60_000.0)
         let hard = command.hardSleep
         let ns = UInt64(clampedMs * 1_000_000.0)
+        let outcome: DesktopSession.SleepExecutionOutcome?
         if let sleepWithMode = delegates.sleepWithModeAsync {
-            await sleepWithMode(ns, hard)
-        } else if clampedMs > 0 {
-            if let customSleep = delegates.sleepAsync {
-                await customSleep(ns)
-            } else {
-                try? await Task.sleep(nanoseconds: ns)
+            outcome = await sleepWithMode(ns, hard)
+        } else {
+            let start = CFAbsoluteTimeGetCurrent()
+            if clampedMs > 0 {
+                if let customSleep = delegates.sleepAsync {
+                    await customSleep(ns)
+                } else {
+                    try? await Task.sleep(nanoseconds: ns)
+                }
             }
+            let elapsedMs = max(0.0, (CFAbsoluteTimeGetCurrent() - start) * 1000.0)
+            outcome = DesktopSession.SleepExecutionOutcome(
+                requestedMs: clampedMs,
+                actualMs: delegates.sleepAsync != nil ? clampedMs : elapsedMs,
+                requestedHard: hard,
+                effectiveHard: hard,
+                earlyExited: false,
+                exitReason: Task.isCancelled ? .cancelled : .completed
+            )
         }
         let modeSuffix = hard ? " (hard)" : ""
-        return DesktopInput.CompletedCommand(command: command, summary: String(format: "Slept %.0fms%@.", clampedMs, modeSuffix))
+        let summary: String
+        if let outcome {
+            let actualMs = max(0.0, outcome.actualMs)
+            if outcome.earlyExited {
+                if let trigger = outcome.exitTrigger, !trigger.isEmpty {
+                    summary = String(format: "Waited %.0fms (early exit: %@).", actualMs, trigger)
+                } else {
+                    summary = String(format: "Waited %.0fms (early exit).", actualMs)
+                }
+            } else if outcome.exitReason == .cancelled {
+                summary = String(format: "Waited %.0fms (cancelled).", actualMs)
+            } else {
+                summary = String(format: "Waited %.0fms%@.", actualMs, modeSuffix)
+            }
+        } else {
+            summary = String(format: "Waited %.0fms%@.", clampedMs, modeSuffix)
+        }
+        return DesktopInput.CompletedCommand(command: command, summary: summary)
     }
 
     private func executeConfirm(_ command: SkydiveAppEvent.Command) async throws -> DesktopInput.CompletedCommand {

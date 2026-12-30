@@ -415,7 +415,7 @@ final class Issue27And29ReliabilityTests: XCTestCase {
         XCTAssertTrue(turn3Sent)
         let turn3 = await transport.sentTurns[2]
         XCTAssertFalse(
-            turn3.text.contains("Interrupted prior turn executed:") || turn3.text.contains("[EffectLedger]"),
+            turn3.text.contains("Prior actions:") || turn3.text.contains("Interrupted prior turn executed:") || turn3.text.contains("[EffectLedger]"),
             "Interrupted action summary must only appear once on the immediately following turn"
         )
     }
@@ -533,7 +533,7 @@ final class Issue27And29ReliabilityTests: XCTestCase {
         XCTAssertNil(session.prewarmedFrame, "interrupt() must clear prewarmedFrame after external action")
         XCTAssertNil(session.speechOnsetTask, "interrupt() must leave speechOnsetTask cleared after external action")
         XCTAssertNil(session.speechOnsetSnapshot?.prewarmedFrame, "interrupt() must clear speechOnsetSnapshot's prewarmed frame")
-        XCTAssertEqual(session.lastInterruptedActionSummary, "hotkey spotlight")
+        XCTAssertEqual(session.lastInterruptedActionSummary, "confirmed: hotkey spotlight")
 
         // Ensure no background capture repopulates prewarmedFrame after interrupt().
         try? await Task.sleep(nanoseconds: 150_000_000)
@@ -719,7 +719,7 @@ final class Issue27And29ReliabilityTests: XCTestCase {
         XCTAssertEqual(captureCalls.value, capturesBeforeTurn2 + 1, "Interrupting Turn 2 must capture fresh once")
         let turn2 = await transport.sentTurns[1]
         XCTAssertFalse(
-            turn2.text.contains("Interrupted prior turn executed:"),
+            turn2.text.contains("Prior actions:") || turn2.text.contains("Interrupted prior turn executed:"),
             "Overlay-only interrupt must not inject external-action Tier-2 note"
         )
     }

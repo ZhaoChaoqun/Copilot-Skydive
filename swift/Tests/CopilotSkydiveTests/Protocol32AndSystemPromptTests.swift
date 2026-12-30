@@ -278,7 +278,7 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
             (.confirmRequiresPositiveDuration, "Use confirm MILLISECONDS X,Y with a positive duration."),
             (.confirmRequiresAbsoluteCoordinates, "Use confirm MILLISECONDS X,Y with absolute picture coordinates."),
             (.reviewPending, "A review is pending. Click or press a key when ready, or use confirm cancel to dismiss it."),
-            (.clearTakesNoArguments, "clear takes no arguments."),
+            (.clearTakesNoArguments, "Use clear or clear id NAME [canvas CID]."),
             (.inspectTakesNoArguments, "inspect takes no arguments."),
             (.invalidTaskID, "Invalid task ID."),
             (.invalidFontName, "Use an installed font family or PostScript name without quotes, colons, or control characters."),
@@ -354,18 +354,17 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
         )
         let retinaPrompt = SkydiveSystemPrompt.buildSessionPrompt(config: retinaConfig)
 
-        // Dynamic scaling at 0.5 pt/px -> pxPerPt = 2.0 (default text1 baseline = 20pt -> 40px)
-        XCTAssertTrue(retinaPrompt.contains("Picture: 2880x1800 picture pixels (`display_points_per_pixel`: 0.5)"))
-        XCTAssertTrue(retinaPrompt.contains("Stroke=4px, platter padding=28px, composer gap=32px, Default text1 SIZE=40px"))
+        // Tier-1 is strictly immutable across display geometry, scale, and cursor speed presets (KV cache safe).
         XCTAssertTrue(retinaPrompt.contains("Final visual answers (no TTS): default to `ink text1"))
         XCTAssertTrue(retinaPrompt.contains("auto-fading bottom narration capsule"))
         XCTAssertTrue(retinaPrompt.contains("ink text1 black"))
         XCTAssertTrue(retinaPrompt.contains("ink text1 white"))
-        XCTAssertTrue(retinaPrompt.contains("largetitle=52/64px"))
-        XCTAssertTrue(retinaPrompt.contains("title1=44/52px"))
-        XCTAssertTrue(retinaPrompt.contains("body=26/32px"))
-        XCTAssertTrue(retinaPrompt.contains("caption2=20/26px"))
-        // Spotlight launch & raw-command contract
+        XCTAssertTrue(retinaPrompt.contains("largetitle=26/32pt"))
+        XCTAssertTrue(retinaPrompt.contains("title1=22/26pt"))
+        XCTAssertTrue(retinaPrompt.contains("body=13/16pt"))
+        XCTAssertTrue(retinaPrompt.contains("caption2=10/13pt"))
+        XCTAssertFalse(retinaPrompt.contains("2880x1800"), "Dynamic display dimensions must live in Tier-2, never Tier-1")
+        // Spotlight fallback & raw-command contract
         XCTAssertTrue(retinaPrompt.contains("hotkey spotlight"))
         XCTAssertTrue(retinaPrompt.contains("NEVER wrap commands in backticks"))
 
@@ -379,13 +378,13 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
             XCTAssertTrue(retinaPrompt.contains(hk.rawValue), "Missing hotkey \(hk.rawValue)")
         }
 
-        // Preset, default save folder, local Mac drag guidance, custom instructions
-        XCTAssertTrue(retinaPrompt.contains("preset=`balanced` (1200 pt/s @ 600pt log curve)"))
+        // Default save folder, local Mac drag guidance, fenced custom instructions
         XCTAssertTrue(retinaPrompt.contains("Default save folder: ~/Documents/SkydiveExports"))
         XCTAssertTrue(retinaPrompt.contains("Skydive interpolates the path."))
-        XCTAssertTrue(retinaPrompt.contains("## User instructions\nAlways confirm destructive clicks."))
+        XCTAssertTrue(retinaPrompt.contains("## User instructions\n"))
+        XCTAssertTrue(retinaPrompt.contains("<user_instructions>\nAlways confirm destructive clicks.\n</user_instructions>"))
 
-        // 1.0 pt/px non-Retina scaling + deliberate preset + appAction format + non-local Mac
+        // appAction format + non-local Mac + disabled hotkeys
         let standardConfig = SkydiveSystemPrompt.SessionConfiguration(
             commandFormat: .appAction,
             cursorSpeedPreset: .deliberate,
@@ -396,18 +395,44 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
             symbolicHotkeysEnabled: false
         )
         let standardPrompt = SkydiveSystemPrompt.buildSessionPrompt(config: standardConfig)
-        XCTAssertTrue(standardPrompt.contains("Stroke=2px, platter padding=14px, composer gap=16px"))
-        XCTAssertTrue(standardPrompt.contains("largetitle=26/32px"))
-        XCTAssertTrue(standardPrompt.contains("preset=`deliberate` (650 pt/s @ 600pt log curve)"))
+        XCTAssertTrue(standardPrompt.contains("largetitle=26/32pt"))
         XCTAssertTrue(standardPrompt.contains("Output contract (`appAction` / `skydive_v1`):"))
         XCTAssertTrue(standardPrompt.contains("enabled: no"))
         XCTAssertFalse(standardPrompt.contains("Skydive interpolates the path."))
 
-        // Fast preset check
+        // Cursor speed preset & display geometry belong in Tier-2, NOT Tier-1
         let fastPrompt = SkydiveSystemPrompt.buildSessionPrompt(
             config: SkydiveSystemPrompt.SessionConfiguration(cursorSpeedPreset: .fast)
         )
-        XCTAssertTrue(fastPrompt.contains("preset=`fast` (instant jump"))
+        let balancedPrompt = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(cursorSpeedPreset: .balanced)
+        )
+        XCTAssertEqual(fastPrompt, balancedPrompt, "Tier-1 prompt must remain byte-identical across cursor speed presets")
+
+        let deliberateHeader = SkydiveSystemPrompt.buildTurnHeader(
+            SkydiveSystemPrompt.TurnState(
+                dateString: "2026-12-30",
+                timeString: "10:00:00",
+                monotonicSeconds: 10.0,
+                frameTimestampSeconds: 9.9,
+                pictureWidth: 2880,
+                pictureHeight: 1800,
+                displayPointsPerPixel: 0.5,
+                cursorSpeedPreset: .deliberate
+            )
+        )
+        XCTAssertTrue(deliberateHeader.contains("Picture: 2880x1800 px (points_per_pixel: 0.5, default_text1_px: 40)"))
+        XCTAssertTrue(deliberateHeader.contains("Cursor speed: deliberate"))
+        let fastDefaultHeader = SkydiveSystemPrompt.buildTurnHeader(
+            SkydiveSystemPrompt.TurnState(
+                dateString: "2026-12-30",
+                timeString: "10:00:00",
+                monotonicSeconds: 10.0,
+                frameTimestampSeconds: 9.9,
+                cursorSpeedPreset: .fast
+            )
+        )
+        XCTAssertFalse(fastDefaultHeader.contains("Cursor speed:"), "Default `.fast` preset should be omitted from Tier-2")
     }
 
     func testTier1TreatsVisibleDrawingsAsFeedbackRatherThanClickTargets() {
@@ -423,8 +448,8 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
     }
 
     func testTier1SessionPromptIncludesAppAgnosticPinyinContactSearchFallback() {
-        let expectedRule = #"When searching for a person or contact by a Chinese/non-Latin name returns no results, retry with romanized Pinyin (e.g., "Given Family" or "Family Given")."#
-        let expectedDockRule = "Dock-first app launch: when launching or switching to an app whose icon is clearly visible on the Dock, prefer clicking its Dock icon directly in 1 step rather than opening Spotlight."
+        let expectedRule = #"After an observed zero-match search for a person or contact by a Chinese/non-Latin name, retry with romanized Pinyin (e.g., "Given Family" or "Family Given")."#
+        let expectedDockRule = "Dock-first app launch: when launching or switching to an app that is not frontmost and whose icon is clearly visible on the Dock, click its Dock icon directly in 1 step"
         let disallowedAppNames = ["Teams", "Slack", "Outlook", "WeChat", "Messages", "WhatsApp"]
 
         for format in [SkydiveSystemPrompt.CommandFormat.reply, .appAction] {
@@ -462,15 +487,15 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
             XCTAssertTrue(guidance.contains("waiting does not verify success"))
             XCTAssertTrue(guidance.contains("try another appropriate route"))
             XCTAssertTrue(guidance.contains("clears a non-empty query; a second closes Spotlight"))
+            XCTAssertTrue(guidance.contains("clears an already-focused Spotlight query box, and otherwise toggles Spotlight"))
+            XCTAssertFalse(guidance.contains("sleep 800"), "Generic mandatory sleep 800 nudge must be absent from \(format.rawValue)")
             switch format {
             case .reply:
                 XCTAssertTrue(guidance.contains("NEVER pair trailing `sleep` with `stop`"))
-                XCTAssertTrue(guidance.contains("`sleep 800`"))
                 XCTAssertTrue(guidance.contains("one `press esc`"))
-                XCTAssertTrue(guidance.contains("use `hotkey spotlight` (opens or clears)"))
+                XCTAssertTrue(guidance.contains("`hotkey spotlight` clears an already-focused Spotlight query box"))
             case .appAction:
                 XCTAssertTrue(guidance.contains(#"omit `{"command":"stop"}` until you see the result"#))
-                XCTAssertTrue(guidance.contains(#"`{"command":"sleep","milliseconds":800}`"#))
                 XCTAssertTrue(guidance.contains(#"`{"command":"press","key":"esc"}`"#))
                 XCTAssertTrue(guidance.contains(#"`{"command":"hotkey","name":"spotlight"}`"#))
                 for lineCommand in ["`sleep 800`", "`press esc`", "`hotkey spotlight`"] {
@@ -486,13 +511,12 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
                         try DesktopCommandSyntax.parseAppActionJSON(Data(line.utf8), pictureBounds: defaultBounds)
                     }
                 }
-                let transitions = batches.filter { $0.last?.kind == .sleep && $0.last?.durationMs == 800 }
-                XCTAssertEqual(transitions.compactMap { $0.dropLast().last?.kind }, [.press, .click, .text])
-                XCTAssertTrue(transitions.allSatisfy { !$0.contains(where: { $0.kind == .stop }) })
+                let openEnded = batches.filter { !$0.contains(where: { $0.kind == .stop }) && !$0.contains(where: { $0.hardSleep }) }
+                XCTAssertEqual(openEnded.compactMap { $0.last?.kind }, [.click, .click, .text])
                 XCTAssertTrue(batches.contains { $0.map(\.kind) == [.press, .stop] })
                 continue
             }
-            for transition in ["press enter", "click", "text SearchTerm"] {
+            for transition in ["click", "text SearchTerm"] {
                 XCTAssertTrue(
                     examples.contains { example in
                         guard !example.contains("\nstop") else { return false }
@@ -504,14 +528,12 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
                             }
                             return line
                         }
-                        return commandLines.count >= 2
-                            && commandLines[commandLines.count - 2] == transition
-                            && commandLines[commandLines.count - 1] == "sleep 800"
+                        return commandLines.last == transition
                     },
                     "Missing open-ended \(transition) example for \(format.rawValue)"
                 )
             }
-            XCTAssertFalse(examples.contains { $0.contains("\nsleep 800\nstop") })
+            XCTAssertFalse(examples.contains { $0.contains("sleep 800") })
             XCTAssertTrue(examples.contains { $0.hasSuffix("\npress up\nstop") })
         }
     }
@@ -631,7 +653,7 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
             composerPictureRect: projected
         )
         let header = SkydiveSystemPrompt.buildTurnHeader(turn)
-        XCTAssertTrue(header.contains("Composer rect: 508,32,772,73 (hidden from screenshot; keep platters/labels clear + composer gap)"))
+        XCTAssertTrue(header.contains("Composer rect: 508,32,772,73 (hidden from screenshot; keep ink text1/platters/labels clear + composer gap)"))
     }
 
     // MARK: - 6. All 34 SymbolicHotKey Cases & DesktopText Key/Unicode Coverage
@@ -1644,23 +1666,22 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
             )
         )
 
-        // Action-Before-Reply bullet & post-action example
+        // Action-Before-Reply bullet & 1-step Dock click example (no Spotlight, no trailing narration)
         XCTAssertTrue(actionFirstPrompt.contains("- Action-first & brief progress narration:"))
         XCTAssertTrue(actionFirstPrompt.contains("NEVER emit natural-language narration before the first action command"))
-        XCTAssertTrue(actionFirstPrompt.contains("hotkey spotlight\nsleep 250\ntext AppName\npress enter\nsleep 800\nOpening the app."))
+        XCTAssertTrue(actionFirstPrompt.contains("Launch a visible Dock app (1-step Dock click — no `stop`):\nmove 312,571\nclick"))
         XCTAssertFalse(actionFirstPrompt.contains("- Brief progress narration: put any brief natural-language progress narration"))
-        XCTAssertFalse(actionFirstPrompt.contains("Opening the app.\nhotkey spotlight"))
+        XCTAssertFalse(actionFirstPrompt.contains("Opening the app."))
 
-        // Reply-Before-Action bullet & pre-action example
+        // Reply-Before-Action bullet & pre-action Dock click example
         XCTAssertTrue(replyFirstPrompt.contains(#"- Brief progress narration: put any brief natural-language progress narration on its own separate line followed by a newline (`\n`) before the first command (e.g., `Checking the window.`) — it streams into the auto-fading bottom narration capsule. NEVER place a command on the same line as narration; keep it to one short sentence, never multi-paragraph prose."#))
-        XCTAssertTrue(replyFirstPrompt.contains("Launch a known app (continue — no `stop`):\nOpening the app.\nhotkey spotlight\nsleep 250\ntext AppName\npress enter\nsleep 800"))
+        XCTAssertTrue(replyFirstPrompt.contains("Launch a visible Dock app (1-step Dock click — no `stop`):\nOpening the app.\nmove 312,571\nclick"))
         XCTAssertFalse(replyFirstPrompt.contains("- Action-first & brief progress narration:"))
-        XCTAssertFalse(replyFirstPrompt.contains("sleep 800\nOpening the app."))
 
         // Both modes MUST retain PR #167 RT22 multiline `ink text1` and PR #173 Dock-first guidance
         let rt22Rule = "emit ONE `ink text1` command for BOTH single-line and multi-line visual answers"
         let rt22Example = "Multi-line reply or list (one `ink text1` with escaped `\\n`):"
-        let dockFirstRule = "Dock-first app launch: when launching or switching to an app whose icon is clearly visible on the Dock, prefer clicking its Dock icon directly in 1 step rather than opening Spotlight."
+        let dockFirstRule = "Dock-first app launch: when launching or switching to an app that is not frontmost and whose icon is clearly visible on the Dock, click its Dock icon directly in 1 step"
         for prompt in [actionFirstPrompt, replyFirstPrompt] {
             XCTAssertTrue(prompt.contains(rt22Rule))
             XCTAssertTrue(prompt.contains(rt22Example))

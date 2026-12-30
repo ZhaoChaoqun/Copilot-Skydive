@@ -999,11 +999,28 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
         CursorSpeedPreset.deliberate.save(defaults: defaults)
         XCTAssertEqual(CursorSpeedPreset.loadSaved(defaults: defaults), .deliberate)
 
+        let baselinePrompt = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(cursorSpeedPreset: .balanced)
+        )
         for preset in CursorSpeedPreset.allCases {
             let prompt = SkydiveSystemPrompt.buildSessionPrompt(
                 config: SkydiveSystemPrompt.SessionConfiguration(cursorSpeedPreset: preset)
             )
-            XCTAssertTrue(prompt.contains("preset=`\(preset.rawValue)`"))
+            XCTAssertEqual(prompt, baselinePrompt, "Tier-1 must stay byte-identical across cursor speed presets")
+            let header = SkydiveSystemPrompt.buildTurnHeader(
+                SkydiveSystemPrompt.TurnState(
+                    dateString: "2026-12-30",
+                    timeString: "10:00:00",
+                    monotonicSeconds: 1.0,
+                    frameTimestampSeconds: 1.0,
+                    cursorSpeedPreset: preset
+                )
+            )
+            if preset == .fast {
+                XCTAssertFalse(header.contains("Cursor speed:"))
+            } else {
+                XCTAssertTrue(header.contains("Cursor speed: \(preset.rawValue)"))
+            }
         }
     }
 

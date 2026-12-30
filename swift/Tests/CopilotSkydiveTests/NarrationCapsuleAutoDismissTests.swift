@@ -826,12 +826,18 @@ final class NarrationCapsuleAutoDismissTests: XCTestCase {
         XCTAssertTrue(prompt.contains("own separate line followed by a newline"))
         XCTAssertTrue(prompt.contains("NEVER place a command on the same line as narration"))
         XCTAssertTrue(
-            prompt.contains("hotkey spotlight\nsleep 250\ntext AppName\npress enter\nsleep 800\nOpening the app."),
-            "Expected action-first Spotlight launch commands followed by optional separate-line narration in ## Examples"
+            prompt.contains("Launch a visible Dock app (1-step Dock click — no `stop`):\nmove 312,571\nclick"),
+            "Expected action-first 1-step Dock click example with zero Spotlight fallback or narration noise"
         )
         XCTAssertFalse(
-            prompt.contains("Opening the app.\nhotkey spotlight"),
-            "Prompt must not teach putting progress narration before the first executable action command"
+            prompt.contains("Opening the app.\nmove 312,571"),
+            "Action-first prompt must not teach putting progress narration before the first executable action command"
+        )
+        let replyFirst = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(commandFormat: .reply, replyActionOrder: .replyBeforeAction)
+        )
+        XCTAssertTrue(
+            replyFirst.contains("Launch a visible Dock app (1-step Dock click — no `stop`):\nOpening the app.\nmove 312,571\nclick")
         )
 
         let disallowedAppNames = ["Teams", "Slack", "Outlook", "WeChat", "Messages", "WhatsApp"]
