@@ -888,13 +888,26 @@ final class ArchitectureContractTests: XCTestCase {
             "scrollWheelEvent2Source: nil",
             "keyboardEventSource: nil",
             "if !flags.isEmpty",
+            "mouseEventSource: makePrivateEventSource()",
+            "scrollWheelEvent2Source: makePrivateEventSource()",
+            "keyboardEventSource: makePrivateEventSource()",
         ]
         for forbidden in forbiddenVirtualInputPatterns {
             XCTAssertFalse(
                 virtualInputSource.contains(forbidden),
-                "VirtualInput.swift must never contain '\(forbidden)' (Issue #176: synthetic events must use .privateState and unconditionally assign ev.flags)"
+                "VirtualInput.swift must never contain '\(forbidden)' (Issue #176: synthetic events must unwrap a non-nil .privateState source and unconditionally assign ev.flags)"
             )
         }
+
+        // Fail-closed runtime invariant: all 6 synthetic CGEvent factories MUST return nil if
+        // private event-source creation fails, never silently falling back to source: nil.
+        let pt = CGPoint(x: 100, y: 100)
+        XCTAssertNil(VirtualInput.makeMoveEvent(to: pt, eventSourceProvider: { nil }))
+        XCTAssertNil(VirtualInput.makeDragEvent(to: pt, button: .left, eventSourceProvider: { nil }))
+        XCTAssertNil(VirtualInput.makeMouseButtonEvent(.left, down: true, at: pt, eventSourceProvider: { nil }))
+        XCTAssertNil(VirtualInput.makeScrollEvent(dy: -120, dx: 0, eventSourceProvider: { nil }))
+        XCTAssertNil(VirtualInput.makeKeyEvent(keyCode: 0, down: true, eventSourceProvider: { nil }))
+        XCTAssertNil(VirtualInput.makeUnicodeChunkEvents(Array("a".utf16), eventSourceProvider: { nil }))
 
         // Whitespace-tolerant scan across every production Swift file so no synthetic CGEvent
         // can reintroduce a nil event source anywhere under Sources/CopilotSkydive.

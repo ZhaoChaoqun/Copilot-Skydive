@@ -217,6 +217,29 @@ final class DesktopInputPrivateEventsAndDockAXTests: XCTestCase {
         XCTAssertEqual(unicodePair.up.getIntegerValueField(.eventSourceUserData), VirtualInput.syntheticEventUserData)
     }
 
+    func testAllVirtualInputSyntheticEventFactoriesFailClosedWhenPrivateEventSourceIsNil() {
+        let pt = CGPoint(x: 756.5, y: 950.0)
+        let nilSource: () -> CGEventSource? = { nil }
+
+        XCTAssertNil(VirtualInput.makeMoveEvent(to: pt, eventSourceProvider: nilSource))
+        XCTAssertNil(VirtualInput.makeMoveEvent(to: pt, flags: [.maskShift], eventSourceProvider: nilSource))
+        XCTAssertNil(VirtualInput.makeDragEvent(to: pt, button: .left, eventSourceProvider: nilSource))
+        XCTAssertNil(VirtualInput.makeDragEvent(to: pt, button: .right, flags: [.maskCommand], eventSourceProvider: nilSource))
+        XCTAssertNil(VirtualInput.makeMouseButtonEvent(.left, down: true, at: pt, eventSourceProvider: nilSource))
+        XCTAssertNil(VirtualInput.makeMouseButtonEvent(.right, down: false, at: pt, flags: [.maskControl], eventSourceProvider: nilSource))
+        XCTAssertNil(VirtualInput.makeScrollEvent(dy: -120, dx: 20, eventSourceProvider: nilSource))
+        XCTAssertNil(VirtualInput.makeKeyEvent(keyCode: CGKeyCode(kVK_ANSI_A), down: true, eventSourceProvider: nilSource))
+        XCTAssertNil(VirtualInput.makeUnicodeChunkEvents(Array("hello".utf16), eventSourceProvider: nilSource))
+
+        // Partial failure on the second source call in makeUnicodeChunkEvents must also fail closed.
+        var callCount = 0
+        let secondNilSource: () -> CGEventSource? = {
+            callCount += 1
+            return callCount == 1 ? VirtualInput.makePrivateEventSource() : nil
+        }
+        XCTAssertNil(VirtualInput.makeUnicodeChunkEvents(Array("hello".utf16), eventSourceProvider: secondNilSource))
+    }
+
     // MARK: - 2. Dock AXApplicationDockItem Candidate Verification
 
     func testResolveApplicationDockItemCandidateVerifiesHitParentOwnerSubroleAndFrame() {
@@ -332,7 +355,7 @@ final class DesktopInputPrivateEventsAndDockAXTests: XCTestCase {
             recorder.recordDockProbe(at: pt)
             return {
                 recorder.recordDockPress()
-                return true
+                return .pressed
             }
         }
         let executor = makeExecutor(recorder: recorder, dockBackend: backend)
@@ -366,7 +389,7 @@ final class DesktopInputPrivateEventsAndDockAXTests: XCTestCase {
             recorder.recordDockProbe(at: pt)
             return {
                 recorder.recordDockPress()
-                return true
+                return .pressed
             }
         }
         let executor = makeExecutor(recorder: recorder, dockBackend: backend)
@@ -418,7 +441,7 @@ final class DesktopInputPrivateEventsAndDockAXTests: XCTestCase {
                 dismissRecorder.recordDockProbe(at: pt)
                 return {
                     dismissRecorder.recordDockPress()
-                    return true
+                    return .pressed
                 }
             },
             onLeftClickDismissAnnotation: { _ in true }
@@ -440,7 +463,7 @@ final class DesktopInputPrivateEventsAndDockAXTests: XCTestCase {
                 consecutiveRecorder.recordDockProbe(at: p)
                 return {
                     consecutiveRecorder.recordDockPress()
-                    return true
+                    return .pressed
                 }
             }
         )
@@ -458,13 +481,14 @@ final class DesktopInputPrivateEventsAndDockAXTests: XCTestCase {
     }
 
     func testFailedDockAXPressAndNonDockTargetFallBackCleanlyToCGEventClickWithoutDuplicateVisualRipple() async throws {
-        // Case A: AXPress returns false -> seamless fallback with single cursor move/click callback.
+        // Case A: AXPress definitively did not execute (`.notEligibleOrNoPress`) -> seamless fallback
+        // with single cursor move/click callback.
         let failRecorder = ClickEventRecorder()
         let failBackend = DesktopInput.DockAXBackend { pt in
             failRecorder.recordDockProbe(at: pt)
             return {
                 failRecorder.recordDockPress()
-                return false
+                return .notEligibleOrNoPress
             }
         }
         let failExecutor = makeExecutor(recorder: failRecorder, dockBackend: failBackend)
@@ -485,7 +509,7 @@ final class DesktopInputPrivateEventsAndDockAXTests: XCTestCase {
         XCTAssertEqual(failRecorder.cursorMoves.count, 1, "Fallback must not emit duplicate onCursorMoved")
         XCTAssertEqual(failRecorder.cursorClicks.count, 1, "Fallback must not emit duplicate onCursorClicked")
 
-        // Case B: AX probe returns nil (non-Dock element / timeout) -> standard CGEvent click path.
+        // Case B: AX probe returns nil (non-Dock element / pre-probe timeout) -> standard CGEvent click path.
         let missRecorder = ClickEventRecorder()
         let missBackend = DesktopInput.DockAXBackend { pt in
             missRecorder.recordDockProbe(at: pt)
@@ -500,6 +524,100 @@ final class DesktopInputPrivateEventsAndDockAXTests: XCTestCase {
         XCTAssertEqual(missRecorder.postedButtons.count, 2)
         XCTAssertEqual(missRecorder.cursorMoves.count, 1)
         XCTAssertEqual(missRecorder.cursorClicks.count, 1)
+    }
+
+    func testDockAXPressTimeoutSurfacesUncertainWithoutDoubleFiringRawCGEventClick() async throws {
+        // Verify AXError classification distinguishes timeout (.cannotComplete) from non-press errors.
+        XCTAssertEqual(VirtualInput.classifyDockAXPressError(.success), .pressed)
+        XCTAssertEqual(VirtualInput.classifyDockAXPressError(.cannotComplete), .pressTimedOut)
+        XCTAssertEqual(VirtualInput.classifyDockAXPressError(.actionUnsupported), .notEligibleOrNoPress)
+        XCTAssertEqual(VirtualInput.classifyDockAXPressError(.invalidUIElement), .notEligibleOrNoPress)
+        XCTAssertEqual(VirtualInput.classifyDockAXPressError(.apiDisabled), .notEligibleOrNoPress)
+        XCTAssertEqual(VirtualInput.liveDockAXTimeoutSeconds, 0.05, accuracy: 0.0001)
+        XCTAssertEqual(VirtualInput.liveDockAXPressTimeoutSeconds, 0.15, accuracy: 0.0001)
+
+        let timeoutRecorder = ClickEventRecorder()
+        let timeoutBackend = DesktopInput.DockAXBackend { pt in
+            timeoutRecorder.recordDockProbe(at: pt)
+            return {
+                timeoutRecorder.recordDockPress()
+                return .pressTimedOut
+            }
+        }
+        let executor = makeExecutor(recorder: timeoutRecorder, dockBackend: timeoutBackend)
+        let cmd = SkydiveAppEvent.Command(
+            kind: .click,
+            point: SkydiveAppEvent.Point(x: 756, y: 950),
+            button: .left,
+            clickCount: 1
+        )
+
+        let completed = try await executor.execute(cmd)
+
+        XCTAssertEqual(completed.telemetryNote, "dock_ax_press_timed_out")
+        XCTAssertTrue(completed.summary.localizedCaseInsensitiveContains("timed out"))
+        XCTAssertEqual(timeoutRecorder.dockProbes.count, 1)
+        XCTAssertEqual(timeoutRecorder.dockPresses, 1)
+        XCTAssertTrue(
+            timeoutRecorder.postedButtons.isEmpty,
+            ".pressTimedOut must NEVER fall back to a duplicate raw CGEvent click"
+        )
+        XCTAssertEqual(timeoutRecorder.cursorMoves, [CGPoint(x: 756, y: 950)])
+        XCTAssertEqual(timeoutRecorder.cursorClicks, [CGPoint(x: 756, y: 950)])
+    }
+
+    func testDockAXPressDoesNotHoldExecutionPermitLockDuringSyncAXIPC() async throws {
+        let enteredPress = DispatchSemaphore(value: 0)
+        let allowPressFinish = DispatchSemaphore(value: 0)
+        let recorder = ClickEventRecorder()
+        let backend = DesktopInput.DockAXBackend { pt in
+            recorder.recordDockProbe(at: pt)
+            return {
+                recorder.recordDockPress()
+                enteredPress.signal()
+                _ = allowPressFinish.wait(timeout: .now() + 2.0)
+                return .pressed
+            }
+        }
+        let executor = makeExecutor(recorder: recorder, dockBackend: backend)
+        let permit = ExecutionPermit()
+        let cmd = SkydiveAppEvent.Command(
+            kind: .click,
+            point: SkydiveAppEvent.Point(x: 756, y: 950),
+            button: .left,
+            clickCount: 1
+        )
+
+        let clickTask = Task {
+            try await ExecutionPermit.$current.withValue(permit) {
+                try await executor.execute(cmd)
+            }
+        }
+
+        // Wait until performDockPress() is actively blocked simulating synchronous AX IPC.
+        let entered: Bool = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: enteredPress.wait(timeout: .now() + 2.0) == .success)
+            }
+        }
+        XCTAssertTrue(entered, "Expected executeClick to enter performDockPress")
+
+        // If ExecutionPermit's lock were held across AX IPC, permit.revoke() would block here
+        // until allowPressFinish timed out!
+        let revokedImmediately: Bool = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let start = CFAbsoluteTimeGetCurrent()
+                permit.revoke()
+                cont.resume(returning: (CFAbsoluteTimeGetCurrent() - start) < 0.25)
+            }
+        }
+        XCTAssertTrue(revokedImmediately, "permit.revoke() must remain 0ms non-blocking while Dock AXPress IPC is in flight")
+        XCTAssertTrue(permit.isRevoked)
+
+        allowPressFinish.signal()
+        let completed = try await clickTask.value
+        XCTAssertEqual(completed.telemetryNote, "dock_ax_press")
+        XCTAssertTrue(recorder.postedButtons.isEmpty)
     }
 
     func testDockAXPressStrictlyRespectsExecutionPermitAndPhysicalInputMonitorGuards() async {
@@ -518,7 +636,7 @@ final class DesktopInputPrivateEventsAndDockAXTests: XCTestCase {
                 heldRecorder.recordDockProbe(at: pt)
                 return {
                     heldRecorder.recordDockPress()
-                    return true
+                    return .pressed
                 }
             }
         )
@@ -549,7 +667,7 @@ final class DesktopInputPrivateEventsAndDockAXTests: XCTestCase {
                 midRevokePermit.revoke()
                 return {
                     midRevokeRecorder.recordDockPress()
-                    return true
+                    return .pressed
                 }
             }
         )
@@ -582,7 +700,7 @@ final class DesktopInputPrivateEventsAndDockAXTests: XCTestCase {
                 monitor.recordObservedMouseEvent(at: CGPoint(x: 100, y: 100), isMouseButtonDown: true)
                 return {
                     physRecorder.recordDockPress()
-                    return true
+                    return .pressed
                 }
             },
             physicalMonitor: monitor

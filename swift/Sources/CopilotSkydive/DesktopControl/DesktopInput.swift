@@ -354,19 +354,31 @@ public enum DesktopInput {
         }
     }
 
+    /// Outcome of attempting `AXPress` on a verified macOS `AXApplicationDockItem`.
+    public enum DockAXPressOutcome: Equatable, Sendable {
+        /// `AXPress` returned `.success` — Dock item was activated without posting raw mouse events.
+        case pressed
+        /// Target was not eligible or `AXPress` definitively did not execute (non-timeout AX error);
+        /// safe to fall back to the standard `.privateState` `CGEvent` warp + click path.
+        case notEligibleOrNoPress
+        /// `AXPress` timed out (`.cannotComplete`) after IPC dispatch — Dock may have already
+        /// begun activating the app, so caller must NOT double-fire a raw `CGEvent` click.
+        case pressTimedOut
+    }
+
     /// Injectable Accessibility fast-path for plain unmodified single left-clicks on verified
     /// macOS Dock application icons (`AXDockItem` / `AXApplicationDockItem`), pressing directly
     /// via `AXPress` before `CGWarpMouseCursorPosition` so Dock magnification cannot shift target
     /// hitboxes and residual modifier flags cannot trigger context menus.
     public struct DockAXBackend: Sendable {
         /// Probes `screenPoint` (with a bounded 50ms timeout in `.live`) and returns a press
-        /// closure when the hit element or its immediate parent is a verified `com.apple.dock`
-        /// `AXApplicationDockItem` whose frame contains `screenPoint`; returns `nil` otherwise.
-        /// Returning `true` from the press closure indicates `AXPress` returned `.success`.
-        public var resolveApplicationDockItemPress: @Sendable (CGPoint) -> (@Sendable () -> Bool)?
+        /// closure (150ms press timeout in `.live`) when the hit element or its immediate parent
+        /// is a verified `com.apple.dock` `AXApplicationDockItem` whose frame contains `screenPoint`;
+        /// returns `nil` otherwise.
+        public var resolveApplicationDockItemPress: @Sendable (CGPoint) -> (@Sendable () -> DockAXPressOutcome)?
 
         public init(
-            resolveApplicationDockItemPress: @escaping @Sendable (CGPoint) -> (@Sendable () -> Bool)?
+            resolveApplicationDockItemPress: @escaping @Sendable (CGPoint) -> (@Sendable () -> DockAXPressOutcome)?
         ) {
             self.resolveApplicationDockItemPress = resolveApplicationDockItemPress
         }
@@ -952,7 +964,7 @@ public final class CommandExecutor: @unchecked Sendable {
             throw DesktopControlError.userInputConflict(conflict.reason)
         }
 
-        let clickResult = await VirtualInput.performOffMain { [self] () -> Result<Bool, DesktopControlError> in
+        let clickResult = await VirtualInput.performOffMain { [self] () -> Result<DesktopInput.DockAXPressOutcome, DesktopControlError> in
             let requiresBarrier = VoiceCommitRisk.requiresBarrier(mouseButton: button)
             var postedAnyClick = false
             do {
@@ -975,16 +987,25 @@ public final class CommandExecutor: @unchecked Sendable {
                     ) {
                         throw DesktopControlError.userInputConflict(conflict.reason)
                     }
-                    var dockPressed = false
-                    try ExecutionPermit.post(commit: requiresBarrier) {
-                        dockPressed = performDockPress()
-                    }
-                    if dockPressed {
+                    // Check permit immediately before sync AX IPC WITHOUT holding ExecutionPermit's
+                    // lock across Mach IPC so voice.brake / permit revocation stays 0ms non-blocking.
+                    try ExecutionPermit.checkDispatch(commit: requiresBarrier)
+                    switch performDockPress() {
+                    case .pressed:
                         self.lock.withLock { self._state.cursorPosition = screenPoint }
                         self.delegates.onCursorMoved?(screenPoint)
                         self.delegates.onCursorClicked?(screenPoint)
                         if postEvents && pacing.postClickSettleUs > 0 { usleep(pacing.postClickSettleUs) }
-                        return .success(true)
+                        return .success(.pressed)
+                    case .pressTimedOut:
+                        // Dock may already be handling the timed-out AXPress IPC — do NOT fall
+                        // back to a duplicate raw CGEvent click.
+                        self.lock.withLock { self._state.cursorPosition = screenPoint }
+                        self.delegates.onCursorMoved?(screenPoint)
+                        self.delegates.onCursorClicked?(screenPoint)
+                        return .success(.pressTimedOut)
+                    case .notEligibleOrNoPress:
+                        break
                     }
                 }
 
@@ -1053,28 +1074,38 @@ public final class CommandExecutor: @unchecked Sendable {
                         }
                     }
                 }
-                return .success(false)
+                return .success(.notEligibleOrNoPress)
             } catch let err as DesktopControlError {
                 return .failure(err)
             } catch {
                 return .failure(.executionFailed(error.localizedDescription))
             }
         }
-        let usedDockAXPress = try clickResult.get()
+        let dockAXOutcome = try clickResult.get()
 
         let baseSummary: String
+        let telemetryNote: String?
         if dismissed {
             baseSummary = "Dismissed annotation."
-        } else if usedDockAXPress {
-            baseSummary = String(format: "Activated Dock item via AXPress at (%.0f, %.0f).", screenPoint.x, screenPoint.y)
+            telemetryNote = nil
         } else {
-            baseSummary = String(format: "Clicked %@ (x%d) at (%.0f, %.0f).", button.rawValue, resolvedClickState, screenPoint.x, screenPoint.y)
+            switch dockAXOutcome {
+            case .pressed:
+                baseSummary = String(format: "Activated Dock item via AXPress at (%.0f, %.0f).", screenPoint.x, screenPoint.y)
+                telemetryNote = "dock_ax_press"
+            case .pressTimedOut:
+                baseSummary = String(format: "Dock AXPress timed out at (%.0f, %.0f); outcome uncertain (skipped duplicate click).", screenPoint.x, screenPoint.y)
+                telemetryNote = "dock_ax_press_timed_out"
+            case .notEligibleOrNoPress:
+                baseSummary = String(format: "Clicked %@ (x%d) at (%.0f, %.0f).", button.rawValue, resolvedClickState, screenPoint.x, screenPoint.y)
+                telemetryNote = nil
+            }
         }
         return DesktopInput.CompletedCommand(
             command: command,
             summary: baseSummary,
             dismissedAnnotation: dismissed,
-            telemetryNote: usedDockAXPress ? "dock_ax_press" : nil,
+            telemetryNote: telemetryNote,
             screenPoint: screenPoint
         )
     }

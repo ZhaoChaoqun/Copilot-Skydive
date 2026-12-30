@@ -253,14 +253,16 @@ public enum VirtualInput {
 
     internal static func makeMoveEvent(
         to point: CGPoint,
-        flags: CGEventFlags = []
+        flags: CGEventFlags = [],
+        eventSourceProvider: () -> CGEventSource? = makePrivateEventSource
     ) -> CGEvent? {
-        guard let move = CGEvent(
-            mouseEventSource: makePrivateEventSource(),
-            mouseType: .mouseMoved,
-            mouseCursorPosition: point,
-            mouseButton: .left
-        ) else {
+        guard let source = eventSourceProvider(),
+              let move = CGEvent(
+                  mouseEventSource: source,
+                  mouseType: .mouseMoved,
+                  mouseCursorPosition: point,
+                  mouseButton: .left
+              ) else {
             return nil
         }
         tagSyntheticEvent(move)
@@ -306,7 +308,8 @@ public enum VirtualInput {
     internal static func makeDragEvent(
         to point: CGPoint,
         button: SkydiveAppEvent.MouseButton,
-        flags: CGEventFlags = []
+        flags: CGEventFlags = [],
+        eventSourceProvider: () -> CGEventSource? = makePrivateEventSource
     ) -> CGEvent? {
         let (dragType, cgBtn): (CGEventType, CGMouseButton) = {
             switch button {
@@ -315,12 +318,13 @@ public enum VirtualInput {
             case .middle: return (.otherMouseDragged, .center)
             }
         }()
-        guard let ev = CGEvent(
-            mouseEventSource: makePrivateEventSource(),
-            mouseType: dragType,
-            mouseCursorPosition: point,
-            mouseButton: cgBtn
-        ) else {
+        guard let source = eventSourceProvider(),
+              let ev = CGEvent(
+                  mouseEventSource: source,
+                  mouseType: dragType,
+                  mouseCursorPosition: point,
+                  mouseButton: cgBtn
+              ) else {
             return nil
         }
         tagSyntheticEvent(ev)
@@ -369,7 +373,8 @@ public enum VirtualInput {
         down: Bool,
         at point: CGPoint,
         clickState: Int = 1,
-        flags: CGEventFlags = []
+        flags: CGEventFlags = [],
+        eventSourceProvider: () -> CGEventSource? = makePrivateEventSource
     ) -> CGEvent? {
         let (eventType, cgBtn): (CGEventType, CGMouseButton) = {
             switch (button, down) {
@@ -381,12 +386,13 @@ public enum VirtualInput {
             case (.middle, false): return (.otherMouseUp, .center)
             }
         }()
-        guard let ev = CGEvent(
-            mouseEventSource: makePrivateEventSource(),
-            mouseType: eventType,
-            mouseCursorPosition: point,
-            mouseButton: cgBtn
-        ) else {
+        guard let source = eventSourceProvider(),
+              let ev = CGEvent(
+                  mouseEventSource: source,
+                  mouseType: eventType,
+                  mouseCursorPosition: point,
+                  mouseButton: cgBtn
+              ) else {
             return nil
         }
         tagSyntheticEvent(ev)
@@ -415,17 +421,23 @@ public enum VirtualInput {
         else { ev.post(tap: .cghidEventTap) }
     }
 
-    internal static func makeScrollEvent(dy: Int, dx: Int, flags: CGEventFlags = []) -> CGEvent? {
+    internal static func makeScrollEvent(
+        dy: Int,
+        dx: Int,
+        flags: CGEventFlags = [],
+        eventSourceProvider: () -> CGEventSource? = makePrivateEventSource
+    ) -> CGEvent? {
         let wheelY = Int32(-dy)
         let wheelX = Int32(-dx)
-        guard let ev = CGEvent(
-            scrollWheelEvent2Source: makePrivateEventSource(),
-            units: .pixel,
-            wheelCount: 2,
-            wheel1: wheelY,
-            wheel2: wheelX,
-            wheel3: 0
-        ) else {
+        guard let source = eventSourceProvider(),
+              let ev = CGEvent(
+                  scrollWheelEvent2Source: source,
+                  units: .pixel,
+                  wheelCount: 2,
+                  wheel1: wheelY,
+                  wheel2: wheelX,
+                  wheel3: 0
+              ) else {
             return nil
         }
         tagSyntheticEvent(ev)
@@ -444,13 +456,15 @@ public enum VirtualInput {
         keyCode: CGKeyCode,
         down: Bool,
         flags: CGEventFlags = [],
-        isModifierFlagsChanged: Bool = false
+        isModifierFlagsChanged: Bool = false,
+        eventSourceProvider: () -> CGEventSource? = makePrivateEventSource
     ) -> CGEvent? {
-        guard let ev = CGEvent(
-            keyboardEventSource: makePrivateEventSource(),
-            virtualKey: keyCode,
-            keyDown: down
-        ) else {
+        guard let source = eventSourceProvider(),
+              let ev = CGEvent(
+                  keyboardEventSource: source,
+                  virtualKey: keyCode,
+                  keyDown: down
+              ) else {
             return nil
         }
         tagSyntheticEvent(ev)
@@ -490,10 +504,15 @@ public enum VirtualInput {
         }
     }
 
-    internal static func makeUnicodeChunkEvents(_ units: [UniChar]) -> (down: CGEvent, up: CGEvent)? {
+    internal static func makeUnicodeChunkEvents(
+        _ units: [UniChar],
+        eventSourceProvider: () -> CGEventSource? = makePrivateEventSource
+    ) -> (down: CGEvent, up: CGEvent)? {
         guard !units.isEmpty,
-              let down = CGEvent(keyboardEventSource: makePrivateEventSource(), virtualKey: 0, keyDown: true),
-              let up = CGEvent(keyboardEventSource: makePrivateEventSource(), virtualKey: 0, keyDown: false) else {
+              let downSource = eventSourceProvider(),
+              let upSource = eventSourceProvider(),
+              let down = CGEvent(keyboardEventSource: downSource, virtualKey: 0, keyDown: true),
+              let up = CGEvent(keyboardEventSource: upSource, virtualKey: 0, keyDown: false) else {
             return nil
         }
         tagSyntheticEvent(down)
@@ -514,6 +533,18 @@ public enum VirtualInput {
     }
 
     internal static let liveDockAXTimeoutSeconds: Float = 0.05
+    internal static let liveDockAXPressTimeoutSeconds: Float = 0.15
+
+    internal static func classifyDockAXPressError(_ error: AXError) -> DesktopInput.DockAXPressOutcome {
+        switch error {
+        case .success:
+            return .pressed
+        case .cannotComplete:
+            return .pressTimedOut
+        default:
+            return .notEligibleOrNoPress
+        }
+    }
 
     internal static func isVerifiedApplicationDockItem(
         _ element: (any UIElementProtocol)?,
@@ -553,14 +584,15 @@ public enum VirtualInput {
         return topmostOwnerBundleID == "com.apple.dock"
     }
 
-    /// Probes the live macOS Accessibility tree at `screenPoint` (bounded by a 50ms timeout) and
-    /// returns an `AXPress` action closure if the hit element or its immediate parent is a verified
-    /// `com.apple.dock` `AXApplicationDockItem` containing `screenPoint`.
+    /// Probes the live macOS Accessibility tree at `screenPoint` (bounded by a 50ms probe timeout)
+    /// and returns an `AXPress` action closure (using a 150ms press timeout) if the hit element or
+    /// its immediate parent is a verified `com.apple.dock` `AXApplicationDockItem` containing `screenPoint`.
     /// Intended for off-main execution inside `VirtualInput.performOffMain`.
     internal static func resolveLiveApplicationDockItemPress(
         at screenPoint: CGPoint,
-        timeout: Float = liveDockAXTimeoutSeconds
-    ) -> (@Sendable () -> Bool)? {
+        probeTimeout: Float = liveDockAXTimeoutSeconds,
+        pressTimeout: Float = liveDockAXPressTimeoutSeconds
+    ) -> (@Sendable () -> DesktopInput.DockAXPressOutcome)? {
         guard !SystemCursorVisibilityGuard.isXCTestEnvironment else { return nil }
         guard AXIsProcessTrusted() else { return nil }
         // Fast-skip AX IPC for ordinary clicks inside non-Dock app windows (avoids 5–50ms
@@ -570,7 +602,7 @@ public enum VirtualInput {
            !shouldProbeLiveDockAX(topmostOwnerBundleID: topmostBundleID) {
             return nil
         }
-        let hitElement = SecureInputFocus.withSystemWideAXElement(timeout: timeout) { root -> AXUIElement? in
+        let hitElement = SecureInputFocus.withSystemWideAXElement(timeout: probeTimeout) { root -> AXUIElement? in
             var hit: AXUIElement?
             guard AXUIElementCopyElementAtPosition(root, Float(screenPoint.x), Float(screenPoint.y), &hit) == .success else {
                 return nil
@@ -585,7 +617,7 @@ public enum VirtualInput {
             return nil
         }
 
-        AXUIElementSetMessagingTimeout(hitElement, timeout)
+        AXUIElementSetMessagingTimeout(hitElement, probeTimeout)
         let liveHit = LiveAXUIElement(hitElement, maxChildren: 0)
         let dockElement: LiveAXUIElement
         if resolveApplicationDockItemCandidate(hit: liveHit, parent: nil, ownerBundleID: ownerBundleID, at: screenPoint) == .hit {
@@ -602,7 +634,7 @@ public enum VirtualInput {
             guard AXUIElementGetPid(parentElement, &parentPID) == .success, parentPID == pid else {
                 return nil
             }
-            AXUIElementSetMessagingTimeout(parentElement, timeout)
+            AXUIElementSetMessagingTimeout(parentElement, probeTimeout)
             let liveParent = LiveAXUIElement(parentElement, maxChildren: 0)
             guard resolveApplicationDockItemCandidate(hit: liveHit, parent: liveParent, ownerBundleID: ownerBundleID, at: screenPoint) == .parent else {
                 return nil
@@ -611,7 +643,9 @@ public enum VirtualInput {
         }
 
         return {
-            AXUIElementPerformAction(dockElement.element, kAXPressAction as CFString) == .success
+            AXUIElementSetMessagingTimeout(dockElement.element, pressTimeout)
+            let status = AXUIElementPerformAction(dockElement.element, kAXPressAction as CFString)
+            return classifyDockAXPressError(status)
         }
     }
 
