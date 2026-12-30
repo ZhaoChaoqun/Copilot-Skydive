@@ -7555,7 +7555,8 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertEqual(verdictB.decision, .run)
         XCTAssertEqual(completionInFlight.withLock { $0.peak }, 1, "Concurrent scoreRouter() calls must serialize on Slot-0")
 
-        // Legacy classify() touching slot 0 must invalidate routerWarmed so warmUpRouter() re-warms Slot-0.
+        // Legacy classify() touching slot 0 must invalidate routerWarmed so warmUpRouter() re-warms Slot-0,
+        // and must also serialize against concurrent route() calls on Slot-0.
         let routerRewarmCompletions = OSAllocatedUnfairLock(initialState: 0)
         MockDecisionHTTPProtocol.reset { req in
             if req.url.path == "/completion",
@@ -7570,6 +7571,29 @@ final class CloudDecisionSidecarTests: XCTestCase {
         _ = await concurrentSidecar.classify(partial("open Safari"))
         await concurrentSidecar.warmUpRouter()
         XCTAssertEqual(routerRewarmCompletions.withLock { $0 }, 1, "Legacy classify() on Slot-0 must invalidate routerWarmed")
+
+        // Negative control: malformed 1-token completion response missing the other 4 semantic labels must be rejected.
+        MockDecisionHTTPProtocol.reset { req in
+            if req.url.path == "/completion" {
+                return .json(
+                    statusCode: 200,
+                    body: #"{"tokens_predicted":1,"completion_probabilities":[{"top_probs":[{"id":4503,"prob":1.0}]}]}"#
+                )
+            }
+            return Self.gemmaRouterReply(req)
+        }
+        let malformedSidecar = LlamaGemmaDecisionSidecar(
+            config: EnvConfig(values: [:]),
+            protocolClasses: [MockDecisionHTTPProtocol.self]
+        )
+        let malformedVerdict = await malformedSidecar.route(VoiceRouterInput(
+            state: .idle,
+            speechConfirmed: false,
+            text: "打开 Teams"
+        ))
+        XCTAssertEqual(malformedVerdict.decision, .wait)
+        XCTAssertTrue(malformedVerdict.isFallback)
+        XCTAssertEqual(malformedVerdict.shortCircuitedReason, "fallback:invalid_local_completion")
 
         // 7. Verify RT32 bilingual few-shot anchors are present in the router system prompt.
         let prompt = LlamaGemmaDecisionSidecar.routerSystemPrompt

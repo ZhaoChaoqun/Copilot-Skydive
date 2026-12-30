@@ -820,8 +820,19 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
         state: String,
         forWarmUp: Bool = false
     ) async throws -> Double {
+        let holdsRouterSlot0 = (slot == Self.routerSlot)
+        if holdsRouterSlot0 {
+            try await acquireRouterSlot0()
+        }
+        defer {
+            if holdsRouterSlot0 {
+                releaseRouterSlot0()
+            }
+        }
+        try Task.checkCancellation()
+
         let parts = slot == 0 ? setup.start : setup.cancel
-        if slot == Self.routerSlot {
+        if holdsRouterSlot0 {
             routerWarmed = false
         }
         let reply: Completion
@@ -1169,7 +1180,8 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
 
         guard reply.tokens_predicted == 1,
               reply.completion_probabilities.count == 1,
-              let topProbs = reply.completion_probabilities.first?.top_probs else {
+              let topProbs = reply.completion_probabilities.first?.top_probs,
+              topProbs.count == VoiceRouteDecision.allCases.count else {
             throw Failure.completion
         }
 
@@ -1177,8 +1189,11 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
         var total = 0.0
         for decision in VoiceRouteDecision.allCases {
             guard let tokenID = setup.tokenIDs[decision] else { throw Failure.labels }
-            let prob = topProbs.first(where: { $0.id == tokenID })?.prob ?? 0.0
-            guard prob.isFinite, (0.0...1.0).contains(prob) else { throw Failure.completion }
+            guard let prob = topProbs.first(where: { $0.id == tokenID })?.prob,
+                  prob.isFinite,
+                  (0.0...1.0).contains(prob) else {
+                throw Failure.completion
+            }
             raw[decision] = prob
             total += prob
         }
