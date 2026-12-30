@@ -632,11 +632,65 @@ public enum EarlyTurnFinalClassification: Equatable, Sendable {
                 : .additiveContinuation
         }
 
+        // 6. 0ms leading speaker-subject / polite lead-in stripping (e.g. `"我们打开 teams 。"` ->
+        // `"打开 teams 给玉玲发一条下午好。"`, `"帮我打开浏览器"` -> `"打开浏览器查一下明天天气"`),
+        // strictly case-preserving and boundary-aligned for prefix comparison only.
+        let leadInPartial = stripLeadingSpokenLeadIns(trimmedPartial)
+        let leadInFinal = stripLeadingSpokenLeadIns(trimmedFinal)
+        if (leadInPartial != trimmedPartial || leadInFinal != trimmedFinal),
+           !leadInPartial.isEmpty,
+           !leadInFinal.isEmpty {
+            let leadInPartialNoEnd = leadInPartial.trimmingCharacters(in: trailingCJKSentencePunct)
+            let leadInFinalNoEnd = leadInFinal.trimmingCharacters(in: trailingCJKSentencePunct)
+            if !leadInPartialNoEnd.isEmpty && leadInPartialNoEnd == leadInFinalNoEnd {
+                return .identical
+            }
+            if CloudDecisionSidecarClient.hasBoundaryAlignedPrefix(leadInFinal, prefix: leadInPartial)
+                && leadInFinal.count > leadInPartial.count {
+                let tail = String(leadInFinal.dropFirst(leadInPartial.count))
+                return VoiceBrakeClassifier.containsNegationOrCancel(tail)
+                    ? .contradictionOrCancel(reason: "tail_negation", isPureCancel: false)
+                    : .additiveContinuation
+            }
+            let compactLeadInPartial = stripSeparators(leadInPartial)
+            let compactLeadInFinal = stripSeparators(leadInFinal)
+            if !compactLeadInPartial.isEmpty
+                && CloudDecisionSidecarClient.hasBoundaryAlignedPrefix(compactLeadInFinal, prefix: compactLeadInPartial)
+                && compactLeadInFinal.count > compactLeadInPartial.count {
+                let tail = String(compactLeadInFinal.dropFirst(compactLeadInPartial.count))
+                return VoiceBrakeClassifier.containsNegationOrCancel(tail)
+                    ? .contradictionOrCancel(reason: "tail_negation", isPureCancel: false)
+                    : .additiveContinuation
+            }
+        }
+
         let mismatchKind = PartialASRShadowEvaluator.classifySpeculativeMismatchKind(
             partial: dispatchedPartial,
             final: trimmedFinal
         )
         return .contradictionOrCancel(reason: mismatchKind.rawValue, isPureCancel: false)
+    }
+
+    private static let leadingSpokenLeadInRegex: NSRegularExpression = try! NSRegularExpression(
+        pattern: "^(?:(?:(?:嗯|呃|啊|那个|um|uh)[，,、\\s]+)*)(?:我们(?!的)|我(?!的|们)|帮我|请(?!问)|(?:hey|please|let's)(?=[\\s,，、]))[，,、\\s]*",
+        options: [.caseInsensitive]
+    )
+
+    private static func stripLeadingSpokenLeadIns(_ text: String) -> String {
+        var current = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        while !current.isEmpty {
+            let range = NSRange(current.startIndex..<current.endIndex, in: current)
+            guard let match = leadingSpokenLeadInRegex.firstMatch(in: current, options: [], range: range),
+                  match.range.location == 0,
+                  match.range.length > 0,
+                  let swiftRange = Range(match.range, in: current) else {
+                break
+            }
+            let next = String(current[swiftRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if next == current { break }
+            current = next
+        }
+        return current
     }
 
     /// Returns `true` only when `self` fell through to the non-cancel structural mismatch fallback
@@ -1528,15 +1582,6 @@ public actor CloudDecisionSidecarClient {
         "and then", "after that", "then", "and", "next", "also",
     ]
 
-    private static let irreversibleCJKRegex: NSRegularExpression = try! NSRegularExpression(
-        pattern: "发送|发出|发出去|发给|发[一两]?[条封个段]?消息|发[一两]?[封个]?邮件|发微信|发短信|群发|提交|删除|删掉|彻底清除|清空|支付|付款|转账|确认(?:支付|付款|下单|发送|提交|删除|购买)|立即下单|下单购买|下单|购买|发布"
-    )
-
-    private static let irreversibleEnglishRegex: NSRegularExpression = try! NSRegularExpression(
-        pattern: "(?:\\b(?:send|sending|submit|submitting|delete|deleting|erase|wipe|pay|paying|purchase|purchasing|checkout|confirm)\\b|(?:^|[,;.]\\s*|\\b(?:and|then)\\s+)email\\s+\\S)",
-        options: [.caseInsensitive]
-    )
-
     private static func trimmingLeadingSeparators(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         var idx = trimmed.unicodeScalars.startIndex
@@ -1625,20 +1670,6 @@ public actor CloudDecisionSidecarClient {
         guard !trimmed.isEmpty else { return false }
         return extractCJKScalars(from: trimmed).count >= 2
             || !extractLatinWords(from: trimmed).isEmpty
-    }
-
-    /// Red Line 3: returns `true` when ANY part of the candidate early-dispatch text requests an
-    /// irreversible high-risk commit (`send / email / submit / delete / pay / confirm / 发送 / 发出 /
-    /// 发消息 / 删除 / 确认支付 / 提交`), ensuring compound utterances such as
-    /// `"打开 Teams 给张三发消息说..."` never early-dispatch an irreversible send portion before `Final`.
-    public static func containsIrreversibleAction(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
-        if irreversibleCJKRegex.firstMatch(in: trimmed, options: [], range: range) != nil {
-            return true
-        }
-        return irreversibleEnglishRegex.firstMatch(in: trimmed, options: [], range: range) != nil
     }
 
     // MARK: - 5-Gate ~2.5 Hz Evaluation & Single-Flight Dedup
@@ -2231,19 +2262,11 @@ public actor CloudDecisionSidecarClient {
                 )
             }
 
-            // Red Line 3: Never early-dispatch irreversible high-risk actions across the entire candidate.
-            let blockedByRedLine3 = !correction && wouldDispatch
-                && Self.containsIrreversibleAction(plan.textToScore)
-
-            let effectiveWouldDispatch = wouldDispatch && !blockedByRedLine3
             let outcome: CloudDecisionOutcome
-            let holdReason: String?
             if correction {
                 outcome = .cancelOrCorrection
-                holdReason = nil
-            } else if effectiveWouldDispatch {
+            } else if wouldDispatch {
                 outcome = .dispatchEarly
-                holdReason = nil
                 var stageState = chainStageStateByChain[chainID] ?? ChainStageState()
                 // Tentatively mark in-flight (Red Line 1) until DesktopSession accepts or releases it.
                 stageState.inFlight = true
@@ -2253,7 +2276,6 @@ public actor CloudDecisionSidecarClient {
                 if pendingFollowUp?.snapshot.speechChainID == chainID { pendingFollowUp = nil }
             } else {
                 outcome = .hold
-                holdReason = blockedByRedLine3 ? "irreversible_high_risk" : nil
             }
 
             return (
@@ -2269,13 +2291,13 @@ public actor CloudDecisionSidecarClient {
                     outcome: outcome,
                     canStartNow: scores?.canStartNow,
                     isCancelOrCorrection: scores?.isCancelOrCorrection,
-                    wouldDispatch: effectiveWouldDispatch,
+                    wouldDispatch: !correction && wouldDispatch,
                     elapsedMs: elapsedMs,
                     deltaChars: deltaChars,
                     latencyMs: latencyMs,
                     networkProtocol: metrics?.networkProtocol,
                     connectionReused: metrics?.connectionReused,
-                    abstainReason: holdReason
+                    abstainReason: nil
                 ),
                 flightToken
             )
@@ -2388,10 +2410,10 @@ public actor CloudDecisionSidecarClient {
             "questions": [
                 "can_start_now": [
                     "type": "noul",
-                    "instructions": "Can a desktop assistant safely start one concrete leading step in user_partial_transcript now? Judge the first step, not whether the sentence is complete. 首步明确即可，不必等整句说完。",
+                    "instructions": "Can a desktop assistant safely start one concrete, reversible leading step in user_partial_transcript now? Judge the first step, not whether the sentence is complete. 首步明确且安全可逆即可，不必等整句说完。",
                     "criteria": [
-                        "true": "Action and target are clear: open an app/page, find a contact/file or search a stated query. 打开 Teams 然后…、去 Chrome 搜一下…、打开微信找… (open the app only), 帮我开一局 2048… (open the game).",
-                        "false": "Filler, bare lead-in or incomplete target (呃、帮我、打开、然后、打开微…、open the…). Never guess a missing target or query.",
+                        "true": "Action and target are clear for a reversible step (open/switch an app or page, view/check/search a stated query, zoom/resize/move window, draw, play a game). 打开 Teams 然后…、去 Chrome 搜一下…、帮我开一局 2048…、把字体调大一点、画一朵花、Can you go to 2048.",
+                        "false": "Filler, bare lead-in, incomplete/truncated verb or target (呃、帮我、打开、打开微…、把那个仓库删、open the…), pure how/why advisory question (怎么…、为什么…、如何…、how do I…), or direct irreversible commit/destructive action with no earlier navigation step (删除/清空/发送消息/给某人发/发邮件/支付/delete/send/pay/submit). Never guess a missing target or query.",
                     ],
                 ],
                 "is_cancel_or_correction": [
