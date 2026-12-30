@@ -615,6 +615,8 @@ final class ResponsesClientTests: XCTestCase {
                 dones.append(full)
             case .responseDone:
                 responseDoneCount += 1
+            case .responseTerminal(let meta) where meta.outcome == .completed:
+                responseDoneCount += 1
             case .error(let msg):
                 XCTFail("Unexpected error event: \(msg)")
             default:
@@ -684,8 +686,8 @@ final class ResponsesClientTests: XCTestCase {
 
         let events = await collector.events
         for ev in events {
-            if case .responseDone = ev {
-                XCTFail("Cancelled response must not emit .responseDone")
+            if ev.responseTerminalMetadata != nil {
+                XCTFail("Cancelled response must not emit terminal event")
             }
             if case .error(let msg) = ev {
                 XCTFail("Cancelled response must not emit spurious .error(\(msg))")

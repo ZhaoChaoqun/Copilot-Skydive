@@ -26,6 +26,7 @@ public final class MenuBarController: NSObject {
     private var previewClickEffectMenuItem: NSMenuItem?
     private var displaySubmenu: NSMenu?
     private var supportSubmenu: NSMenu?
+    private var endpointDiagnosticMenuItem: NSMenuItem?
     private var followsDisplaysMenuItem: NSMenuItem?
     private var autoMultiDisplayMenuItem: NSMenuItem?
     private var lockedDisplayItems: [CGDirectDisplayID: NSMenuItem] = [:]
@@ -74,6 +75,9 @@ public final class MenuBarController: NSObject {
 
     @MainActor
     internal var supportSubmenuForTesting: NSMenu? { supportSubmenu }
+
+    @MainActor
+    internal var endpointDiagnosticMenuTitleForTesting: String? { endpointDiagnosticMenuItem?.title }
 
     @MainActor
     public func refreshHotKeyTapIfNeeded() {
@@ -366,6 +370,18 @@ public final class MenuBarController: NSObject {
         )
         resetTCCItem.target = self
         supportMenu.addItem(resetTCCItem)
+
+        supportMenu.addItem(NSMenuItem.separator())
+
+        let endpointDisplay = config.resolvedEndpointHost ?? "未配置"
+        let endpointItem = NSMenuItem(
+            title: "服务端点：\(endpointDisplay)",
+            action: nil,
+            keyEquivalent: ""
+        )
+        endpointItem.isEnabled = false
+        endpointDiagnosticMenuItem = endpointItem
+        supportMenu.addItem(endpointItem)
 
         supportSubmenu = supportMenu
         supportRootItem.submenu = supportMenu

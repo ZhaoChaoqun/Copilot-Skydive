@@ -241,51 +241,236 @@ public struct VoiceHotkeySpec: Equatable, Sendable {
     }
 }
 
-/// Loads runtime configuration from process environment and `.env` files
-/// (current working directory, project root next to app bundle, or ~/Library/Application Support/CopilotSkydive/.env).
+/// Loads runtime configuration using a deterministic 3-tier model:
+/// 1. `ProcessInfo.processInfo.environment` (explicit per-launch CLI/CI overrides)
+/// 2. User runtime `.env`: `SKYDIVE_ENV_FILE` when set (non-empty) in process env, otherwise
+///    `~/Library/Application Support/CopilotSkydive/.env`
+/// 3. Optional bundled non-secret defaults: `Bundle.main.resourceURL/.env` (lowest-priority fallback)
 public struct EnvConfig: Sendable {
+    public struct OverrideConflict: Sendable, Equatable {
+        public let key: String
+        public let winningSource: String
+        public let overriddenSources: [String]
+
+        public init(key: String, winningSource: String, overriddenSources: [String]) {
+            self.key = key
+            self.winningSource = winningSource
+            self.overriddenSources = overriddenSources
+        }
+    }
+
     public static let shared: EnvConfig = EnvConfig.load()
 
-    public let values: [String: String]
+    /// Paired endpoint -> API key mappings guarded against cross-source credential splicing.
+    /// If a higher-priority layer overrides an endpoint without also supplying its matching API key,
+    /// any inherited lower-priority API key is cleared rather than spliced onto the new resource.
+    private static let endpointToApiKeyPairs: [(endpointKey: String, apiKey: String)] = [
+        ("AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_API_KEY"),
+        ("AZURE_OPENAI_BASE_URL", "AZURE_OPENAI_API_KEY"),
+        ("SKYDIVE_RESPONSES_ENDPOINT", "AZURE_OPENAI_API_KEY"),
+        ("SKYDIVE_DECISION_ENDPOINT", "SKYDIVE_DECISION_API_KEY"),
+    ]
 
-    public init(values: [String: String]) {
+    public let values: [String: String]
+    /// Non-secret key provenance mapping each present key to a redacted source label
+    /// (`process_env`, `explicit_env_file`, `app_support_dotenv`, `custom_dotenv_N`).
+    public let sources: [String: String]
+    /// Keys defined in a `.env` file that were overridden by a higher-priority `.env` file or `process_env`
+    /// (key names and redacted source labels only — never secret values or filesystem paths).
+    public let overrideConflicts: [OverrideConflict]
+    /// Sorted list of inherited lower-priority API key names cleared because a higher-priority source
+    /// overrode the paired endpoint without supplying a matching API key (key names only — never values).
+    public let clearedInheritedKeys: [String]
+
+    public init(
+        values: [String: String],
+        sources: [String: String] = [:],
+        overrideConflicts: [OverrideConflict] = [],
+        clearedInheritedKeys: [String] = []
+    ) {
         self.values = values
+        self.sources = sources
+        self.overrideConflicts = overrideConflicts
+        self.clearedInheritedKeys = clearedInheritedKeys
+    }
+
+    /// Returns the redacted source label for `key`, or `nil` when the key is unset/empty.
+    public func source(forKey key: String) -> String? {
+        guard self[key] != nil else { return nil }
+        return sources[key] ?? "in_memory"
+    }
+
+    /// Redacted host-only representation of the resolved primary Responses endpoint
+    /// (strips scheme, path, query, and any accidental userinfo/keys).
+    public var resolvedEndpointHost: String? {
+        if let url = try? ResponsesClient.resolveEndpointURL(config: self),
+           let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !host.isEmpty {
+            return host
+        }
+        return nil
+    }
+
+    /// Redacted provenance label for the key that determined `resolvedEndpointHost`.
+    public var resolvedEndpointSource: String? {
+        if let rawAzure = azureEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines), !rawAzure.isEmpty {
+            return source(forKey: "AZURE_OPENAI_ENDPOINT")
+        }
+        if openAIApiKey != nil {
+            return source(forKey: "OPENAI_API_KEY")
+        }
+        return nil
     }
 
     public static func load(searchPaths: [URL] = defaultEnvPaths()) -> EnvConfig {
+        load(searchPaths: searchPaths, environment: ProcessInfo.processInfo.environment)
+    }
+
+    public static func load(
+        searchPaths: [URL]? = nil,
+        environment: [String: String]
+    ) -> EnvConfig {
+        let resolvedPaths = searchPaths ?? defaultEnvPaths(environment: environment)
+        let labeledPaths = labelSearchPaths(resolvedPaths, environment: environment)
+
         var merged: [String: String] = [:]
-        // Lower-priority files first so higher-priority / process env win
-        for url in searchPaths.reversed() {
-            if let text = try? String(contentsOf: url, encoding: .utf8) {
-                for (k, v) in parseDotEnv(text) {
-                    merged[k] = v
+        var keySources: [String: String] = [:]
+        // Track all `.env` source labels that defined a non-empty value for each key (lowest -> highest).
+        var dotEnvDefiningSources: [String: [String]] = [:]
+        var clearedKeySet: Set<String> = []
+
+        func applyLayer(_ layerValues: [String: String], label: String, isDotEnv: Bool) {
+            // Identify paired endpoints actively set to non-empty values in this layer.
+            for pair in endpointToApiKeyPairs {
+                if let epVal = layerValues[pair.endpointKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !epVal.isEmpty {
+                    let layerKeyVal = layerValues[pair.apiKey]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if layerKeyVal.isEmpty,
+                       let existingKey = merged[pair.apiKey],
+                       !existingKey.isEmpty,
+                       keySources[pair.apiKey] != label {
+                        merged.removeValue(forKey: pair.apiKey)
+                        keySources.removeValue(forKey: pair.apiKey)
+                        clearedKeySet.insert(pair.apiKey)
+                    }
+                }
+            }
+
+            for (k, v) in layerValues {
+                merged[k] = v
+                if v.isEmpty {
+                    keySources.removeValue(forKey: k)
+                } else {
+                    keySources[k] = label
+                    clearedKeySet.remove(k)
+                    if isDotEnv {
+                        dotEnvDefiningSources[k, default: []].append(label)
+                    }
                 }
             }
         }
-        for (k, v) in ProcessInfo.processInfo.environment {
-            merged[k] = v
+
+        // Lower-priority files first so higher-priority files and process env win.
+        for entry in labeledPaths.reversed() {
+            if let text = try? String(contentsOf: entry.url, encoding: .utf8) {
+                applyLayer(parseDotEnv(text), label: entry.label, isDotEnv: true)
+            }
         }
-        return EnvConfig(values: merged)
+        applyLayer(environment, label: "process_env", isDotEnv: false)
+
+        // Build non-secret conflict records for any key defined in a `.env` file that was shadowed
+        // by either a higher-priority `.env` file or `process_env`.
+        var conflicts: [OverrideConflict] = []
+        for (key, dotEnvSourcesAscending) in dotEnvDefiningSources {
+            guard let winner = keySources[key] else { continue }
+            var overridden: [String] = []
+            if winner == "process_env" {
+                overridden = dotEnvSourcesAscending.reversed()
+            } else if dotEnvSourcesAscending.count > 1 {
+                // Highest-priority `.env` is last in ascending order; all earlier ones were overridden.
+                overridden = Array(dotEnvSourcesAscending.dropLast().reversed())
+            }
+            if !overridden.isEmpty {
+                conflicts.append(OverrideConflict(
+                    key: key,
+                    winningSource: winner,
+                    overriddenSources: overridden
+                ))
+            }
+        }
+        conflicts.sort { $0.key < $1.key }
+
+        return EnvConfig(
+            values: merged,
+            sources: keySources,
+            overrideConflicts: conflicts,
+            clearedInheritedKeys: clearedKeySet.sorted()
+        )
     }
 
-    public static func defaultEnvPaths() -> [URL] {
+    public static func defaultEnvPaths(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [URL] {
         var paths: [URL] = []
-        let fm = FileManager.default
-        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
-        paths.append(cwd.appendingPathComponent(".env"))
-        paths.append(cwd.deletingLastPathComponent().appendingPathComponent(".env"))
-
-        if let resPath = Bundle.main.resourceURL {
-            paths.append(resPath.appendingPathComponent(".env"))
+        if let explicitPath = explicitEnvFileURL(from: environment) {
+            paths.append(explicitPath)
+        } else if let appSupport = appSupportEnvFileURL() {
+            paths.append(appSupport)
         }
-        if let projectDir = Bundle.main.object(forInfoDictionaryKey: "CopilotSkydiveProjectDir") as? String,
-           !projectDir.isEmpty {
-            paths.append(URL(fileURLWithPath: projectDir).appendingPathComponent(".env"))
-        }
-        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            paths.append(appSupport.appendingPathComponent("CopilotSkydive/.env"))
+        if let bundleRes = bundleResourcesEnvFileURL() {
+            paths.append(bundleRes)
         }
         return paths
+    }
+
+    private static func explicitEnvFileURL(from environment: [String: String]) -> URL? {
+        guard let raw = environment["SKYDIVE_ENV_FILE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        let expanded = (raw as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: expanded)
+    }
+
+    private static func appSupportEnvFileURL() -> URL? {
+        FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first?
+            .appendingPathComponent("CopilotSkydive/.env")
+    }
+
+    private static func bundleResourcesEnvFileURL() -> URL? {
+        Bundle.main.resourceURL?.appendingPathComponent(".env")
+    }
+
+    private static func labelSearchPaths(
+        _ paths: [URL],
+        environment: [String: String]
+    ) -> [(url: URL, label: String)] {
+        let explicitStandardized = explicitEnvFileURL(from: environment)?.standardizedFileURL.path
+        let appSupportStandardized = appSupportEnvFileURL()?.standardizedFileURL.path
+        let bundleResStandardized = bundleResourcesEnvFileURL()?.standardizedFileURL.path
+
+        var seenPaths: Set<String> = []
+        var result: [(url: URL, label: String)] = []
+        var customIndex = 0
+        for url in paths {
+            let stdPath = url.standardizedFileURL.path
+            guard seenPaths.insert(stdPath).inserted else { continue }
+            let label: String
+            if let explicitStandardized, stdPath == explicitStandardized {
+                label = "explicit_env_file"
+            } else if let appSupportStandardized, stdPath == appSupportStandardized {
+                label = "app_support_dotenv"
+            } else if let bundleResStandardized, stdPath == bundleResStandardized {
+                label = "bundle_resources_dotenv"
+            } else {
+                label = "custom_dotenv_\(customIndex)"
+                customIndex += 1
+            }
+            result.append((url: url, label: label))
+        }
+        return result
     }
 
     public static func parseDotEnv(_ content: String) -> [String: String] {

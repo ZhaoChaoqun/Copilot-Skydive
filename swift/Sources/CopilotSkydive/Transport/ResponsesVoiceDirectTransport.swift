@@ -837,6 +837,10 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         await responsesClient.compactAfterCompletedTurn()
     }
 
+    public func rollbackLastAssistantOutput(forGeneration generation: UInt64?) async {
+        await responsesClient.rollbackLastAssistantOutput(forGeneration: generation)
+    }
+
     public func resetConversation(rotateCacheKey: Bool) async {
         resetPartialTranscriptState(clearSpeechActive: true)
         await responsesClient.setReasoningEffort(baseReasoningEffort)
@@ -1176,6 +1180,9 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
 
         case .responseIncomplete:
             emitEvent(.responseIncomplete, responseGeneration: responseGeneration)
+
+        case .responseTerminal(let metadata):
+            emitEvent(.responseTerminal(metadata), responseGeneration: responseGeneration)
 
         case .speechStarted,
              .speechStopped,

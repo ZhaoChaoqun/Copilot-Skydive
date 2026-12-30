@@ -840,9 +840,32 @@ public final class DesktopSession {
     private var activeTurnLastMilestoneMs: Double = 0.0
     private var activeTurnLoggedTTFAcknowledge = false
     private var activeTurnLoggedTTFMeaningful = false
+    private var pendingStreamedProseTTFMeaningfulMs: Double? = nil
     private var activeTurnLoggedTTFAction = false
+    public private(set) var lastResponseTerminalMetadata: ResponseTerminalMetadata? = nil
     private var awaitingVoiceUtteranceFinal = false
     private var voiceUtteranceActive = false
+
+    internal nonisolated static let safetyFilteredNoticeZH =
+        "这项请求未能通过服务的安全检查，当前步骤已暂停；此前已完成的操作不会重复。"
+    internal nonisolated static let incompleteResponseNoticeZH =
+        "本次响应未完整结束，当前步骤已暂停；此前已完成的操作不会重复。"
+
+    private nonisolated static func localizedNonCompletedNotice(for outcome: ResponseOutcome) -> String {
+        switch outcome {
+        case .filtered, .refused:
+            return safetyFilteredNoticeZH
+        case .incompleteUnknown, .outputLimit, .failed, .cancelled, .completed:
+            return incompleteResponseNoticeZH
+        }
+    }
+
+    private nonisolated static func nonCompletedErrorDetail(for outcome: ResponseOutcome) -> String {
+        if let reason = outcome.reasonDetail, !reason.isEmpty {
+            return "\(outcome.telemetryStatus): \(reason)"
+        }
+        return outcome.telemetryStatus
+    }
     public nonisolated static let defaultSpeechStoppedFinalTimeoutSeconds: TimeInterval = 5.0
 
     /// Aligns `DesktopSession`'s fallback foreground HUD watchdog with `SKYDIVE_ASR_FINAL_TIMEOUT_SECONDS`
@@ -7209,7 +7232,8 @@ public final class DesktopSession {
         requestDispatched: Bool,
         expectedEpoch: UInt64,
         mismatchKind: PartialASRStrictDiffKind? = nil,
-        semanticResult: SemanticHandoffVerificationResult? = nil
+        semanticResult: SemanticHandoffVerificationResult? = nil,
+        terminalOutcome: ResponseOutcome? = nil
     ) {
         let resolvedUID = (utteranceID?.isEmpty == false ? utteranceID : nil) ?? activeVoiceTelemetryUtteranceID
         if expectedEpoch == turnEpoch {
@@ -7243,6 +7267,12 @@ public final class DesktopSession {
             fields["semantic_outcome"] = semanticResult.outcomeLabel
             if let prob = semanticResult.sameProbability {
                 fields["semantic_same_prob"] = (prob * 10000.0).rounded() / 10000.0
+            }
+        }
+        if let terminalOutcome {
+            fields["terminal_outcome"] = terminalOutcome.telemetryStatus
+            if let reasonDetail = terminalOutcome.reasonDetail, !reasonDetail.isEmpty {
+                fields["terminal_outcome_reason"] = reasonDetail
             }
         }
         if let resolvedUID, !resolvedUID.isEmpty {
@@ -8757,14 +8787,66 @@ public final class DesktopSession {
         }
 
         switch promotionResult {
-        case .failed(let failReason):
+        case .failed(let failReason, let outcome, let metadata):
             isReplayingPromotedSpeculative = false
             deferredPostPromoteEvents.removeAll()
             let postAwaitContextMiss = verifySpeculativeContextInvariants(resolved)
             recordSpeculativeMiss(
                 reason: postAwaitContextMiss ?? failReason, utteranceID: resolvedUID,
-                requestDispatched: resolved.attempt.cancelAndQueryDispatched(), expectedEpoch: resolved.turnEpoch
+                requestDispatched: resolved.attempt.cancelAndQueryDispatched(), expectedEpoch: resolved.turnEpoch,
+                terminalOutcome: outcome
             )
+            if postAwaitContextMiss == nil, let outcome, outcome.isFilteredOrRefused {
+                let terminalMeta = metadata ?? ResponseTerminalMetadata(outcome: outcome)
+                lastResponseTerminalMetadata = terminalMeta
+                invalidatePrewarmedFrames()
+                var refusedUIDs = Set(resolved.fragments.entries.compactMap(\.telemetryUtteranceID).filter { !$0.isEmpty })
+                if let resolvedUID, !resolvedUID.isEmpty {
+                    refusedUIDs.insert(resolvedUID)
+                }
+                removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs: refusedUIDs)
+                let isYoungerVoiceActive = (activeVoiceTelemetryUtteranceID != nil && activeVoiceTelemetryUtteranceID != resolvedUID)
+                if !isYoungerVoiceActive {
+                    cancelSpeechStoppedWatchdog()
+                    awaitingVoiceUtteranceFinal = false
+                    voiceUtteranceActive = false
+                    state.transcriptFeedback.clear()
+                }
+                state.blossomStatus.clearTaskTitle()
+                let adoptedTurn = telemetry.newTurn(
+                    source: "voice",
+                    prompt: finalPrompt,
+                    frontmostApp: currentFrontmostIdentity().name,
+                    generation: epochCoordinator.currentEpoch,
+                    utteranceIDs: resolvedUID.map { [$0] } ?? []
+                )
+                let callCtx = telemetry.beginLLMRound(turnOverride: adoptedTurn)
+                telemetry.logResponseTerminal(
+                    terminalMeta,
+                    round: callCtx.round,
+                    callID: callCtx.callID,
+                    turnOverride: adoptedTurn,
+                    executedCommands: 0
+                )
+                let notice = Self.localizedNonCompletedNotice(for: outcome)
+                latestAssistantReply = notice
+                publishProseNarrationWithBackdropContrast(notice, isStreaming: false)
+                state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
+                state.statusText = "已安全暂停"
+                let errDetail = Self.nonCompletedErrorDetail(for: outcome)
+                telemetry.finishTurn(
+                    status: outcome.telemetryStatus,
+                    interrupted: false,
+                    error: errDetail,
+                    generation: epochCoordinator.currentEpoch,
+                    turnOverride: adoptedTurn
+                )
+                if activeTurnAwaitingCompletion {
+                    activeTurnAwaitingCompletion = false
+                    onTurnCompleted?(notice, errDetail)
+                }
+                return
+            }
             submitVoiceFallback(
                 finalPrompt,
                 onset: postAwaitContextMiss != nil ? nil : safeFallbackOnset,
@@ -9055,7 +9137,13 @@ public final class DesktopSession {
                     promoted: true
                 )
             }
-            processRealtimeEventDirect(snapshot.isIncomplete ? .responseIncomplete : .responseDone)
+            let replayTerminal: RealtimeEvent
+            if let meta = snapshot.terminalMetadata {
+                replayTerminal = .responseTerminal(meta)
+            } else {
+                replayTerminal = snapshot.isIncomplete ? .responseIncomplete : .responseDone
+            }
+            processRealtimeEventDirect(replayTerminal, responseGeneration: snapshot.responseGeneration)
         }
 
         isReplayingPromotedSpeculative = false
@@ -9069,7 +9157,7 @@ public final class DesktopSession {
             if let gen = entry.responseGeneration, gen != activeResponseGeneration { continue }
             if case .responseCreated = entry.event, replayedCreated { continue }
             if case .responseCreated = entry.event { replayedCreated = true }
-            processRealtimeEventDirect(entry.event)
+            processRealtimeEventDirect(entry.event, responseGeneration: entry.responseGeneration)
         }
     }
 
@@ -9086,7 +9174,17 @@ public final class DesktopSession {
             // already committed that generation in history — acknowledge it so committed steering
             // updates and visual handoffs are never redelivered.
             switch event {
-            case .responseDone, .responseIncomplete:
+            case .responseDone, .responseIncomplete, .responseTerminal:
+                if let meta = event.responseTerminalMetadata {
+                    lastResponseTerminalMetadata = meta
+                    telemetry.logResponseTerminal(
+                        meta,
+                        round: activeTurnRound > 0 ? activeTurnRound : nil,
+                        callID: activeTurnCallID,
+                        executedCommands: replyState.executedCommands.count,
+                        superseded: true
+                    )
+                }
                 if let gen = responseGeneration {
                     if gen == yieldingResponseGeneration {
                         activeTurnDeliveredVisualSummary = nil
@@ -9113,6 +9211,7 @@ public final class DesktopSession {
                  .assistantTextDone,
                  .responseDone,
                  .responseIncomplete,
+                 .responseTerminal,
                  .error:
                 deferredPostPromoteEvents.append((event: event, responseGeneration: responseGeneration))
                 return
@@ -9134,6 +9233,7 @@ public final class DesktopSession {
                  .assistantTextDone,
                  .responseDone,
                  .responseIncomplete,
+                 .responseTerminal,
                  .error:
                 guard hasActiveTurn, gen == activeResponseGeneration else { return }
             case .connected,
@@ -9169,8 +9269,27 @@ public final class DesktopSession {
                     backend: backend,
                     model: config.responsesModel,
                     voiceHotkey: config.voiceHotkeyDisplayLabel,
-                    replyActionOrder: config.replyActionOrder
+                    replyActionOrder: config.replyActionOrder,
+                    endpointHost: config.resolvedEndpointHost,
+                    endpointSource: config.resolvedEndpointSource
                 )
+                if !config.overrideConflicts.isEmpty || !config.clearedInheritedKeys.isEmpty {
+                    let conflictPayload: [[String: Any]] = config.overrideConflicts.map { conflict in
+                        [
+                            "key": conflict.key,
+                            "winning_source": conflict.winningSource,
+                            "overridden_sources": conflict.overriddenSources,
+                        ]
+                    }
+                    var overrideFields: [String: Any] = [
+                        "conflict_count": config.overrideConflicts.count,
+                        "conflicts": conflictPayload,
+                    ]
+                    if !config.clearedInheritedKeys.isEmpty {
+                        overrideFields["cleared_inherited_keys"] = config.clearedInheritedKeys
+                    }
+                    telemetry.logEvent("config.override_applied", fields: overrideFields)
+                }
             }
             telemetry.logWSEvent(direction: "in", eventType: "connected", fields: ["backend": backend])
 
@@ -10167,7 +10286,10 @@ public final class DesktopSession {
                 round: activeTurnRound > 0 ? activeTurnRound : nil,
                 callID: activeTurnCallID
             )
-            finalizeCurrentResponse(incomplete: false, responseGeneration: responseGeneration)
+            finalizeCurrentResponse(
+                metadata: ResponseTerminalMetadata(outcome: .completed, responseStatus: "completed"),
+                responseGeneration: responseGeneration
+            )
 
         case .responseIncomplete:
             activePromotedSpeculativeID = nil
@@ -10177,7 +10299,26 @@ public final class DesktopSession {
                 round: activeTurnRound > 0 ? activeTurnRound : nil,
                 callID: activeTurnCallID
             )
-            finalizeCurrentResponse(incomplete: true, responseGeneration: responseGeneration)
+            finalizeCurrentResponse(
+                metadata: ResponseTerminalMetadata(outcome: .incompleteUnknown(reason: nil), responseStatus: "incomplete"),
+                responseGeneration: responseGeneration
+            )
+
+        case .responseTerminal(let metadata):
+            activePromotedSpeculativeID = nil
+            let wsEventType = (metadata.outcome == .completed) ? "response.done" : "response.incomplete"
+            var wsFields: [String: Any] = ["outcome": metadata.outcome.telemetryStatus]
+            if let reason = metadata.outcome.reasonDetail, !reason.isEmpty {
+                wsFields["reason"] = reason
+            }
+            telemetry.logWSEvent(
+                direction: "in",
+                eventType: wsEventType,
+                fields: wsFields,
+                round: activeTurnRound > 0 ? activeTurnRound : nil,
+                callID: activeTurnCallID
+            )
+            finalizeCurrentResponse(metadata: metadata, responseGeneration: responseGeneration)
 
         case .error(let message):
             telemetry.logWSEvent(direction: "in", eventType: "error", fields: ["message": message])
@@ -10339,7 +10480,13 @@ public final class DesktopSession {
             let committedPrefix = replyState.proseLines.joined(separator: "\n")
             latestAssistantReply = committedPrefix.isEmpty ? trimmed : "\(committedPrefix)\n\(trimmed)"
             publishProseNarrationWithBackdropContrast(trimmed, isStreaming: true)
-            emitTurnTTFMeaningfulIfNeeded(kind: "prose", streamed: true)
+            state.transcriptFeedback.clearIfAcknowledged()
+            // Capture the exact first-visible-glyph timestamp with zero streaming delay, but defer
+            // emitting `turn.ttf_meaningful(kind: "prose")` until the line commits (`\n`) or a normal
+            // `.completed` response ends so single-delta safety refusals never log `ttf_meaningful`.
+            if !activeTurnLoggedTTFMeaningful && pendingStreamedProseTTFMeaningfulMs == nil {
+                pendingStreamedProseTTFMeaningfulMs = monotonicTurnElapsedMs()
+            }
         }
     }
 
@@ -10348,6 +10495,7 @@ public final class DesktopSession {
         activeTurnLastMilestoneMs = 0.0
         activeTurnLoggedTTFAcknowledge = false
         activeTurnLoggedTTFMeaningful = false
+        pendingStreamedProseTTFMeaningfulMs = nil
         activeTurnLoggedTTFAction = false
     }
 
@@ -10381,10 +10529,14 @@ public final class DesktopSession {
         telemetry.logEvent("turn.ttf_acknowledge", fields: fields)
     }
 
-    private func emitTurnTTFMeaningfulIfNeeded(kind: String, streamed: Bool) {
+    private func emitTurnTTFMeaningfulIfNeeded(
+        kind: String,
+        streamed: Bool,
+        overrideMs: Double? = nil
+    ) {
         guard !activeTurnLoggedTTFMeaningful else { return }
         activeTurnLoggedTTFMeaningful = true
-        let ms = monotonicTurnElapsedMs()
+        let ms = overrideMs ?? monotonicTurnElapsedMs()
         state.transcriptFeedback.clearIfAcknowledged()
         telemetry.logEvent("turn.ttf_meaningful", fields: [
             "first_visible_glyph_ms": ms,
@@ -10503,6 +10655,8 @@ public final class DesktopSession {
         // the single-line narration capsule cleanly instead of stacking into a multi-line banner.
         let previouslyStreamed = replyState.streamedPartialProse
         replyState.streamedPartialProse = nil
+        let recordedStreamedMs = pendingStreamedProseTTFMeaningfulMs
+        pendingStreamedProseTTFMeaningfulMs = nil
         let trimmedLine = line.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedLine.isEmpty {
             replyState.proseLines.append(line)
@@ -10514,7 +10668,11 @@ public final class DesktopSession {
             if !alreadyPublishedIdentically {
                 publishProseNarrationWithBackdropContrast(trimmedLine, isStreaming: true)
             }
-            emitTurnTTFMeaningfulIfNeeded(kind: "prose", streamed: previouslyStreamed != nil)
+            emitTurnTTFMeaningfulIfNeeded(
+                kind: "prose",
+                streamed: previouslyStreamed != nil || recordedStreamedMs != nil,
+                overrideMs: recordedStreamedMs
+            )
         }
     }
 
@@ -11746,14 +11904,19 @@ public final class DesktopSession {
     }
 
     private func finalizeCurrentResponse(
-        incomplete: Bool = false,
+        metadata: ResponseTerminalMetadata,
         responseGeneration: UInt64? = nil
     ) {
-        // Both terminal events commit the input in ResponsesClient. A later continuation
+        let effectiveGeneration = responseGeneration ?? activeResponseGeneration
+        lastResponseTerminalMetadata = metadata
+        let isIncompleteStream = (metadata.outcome != .completed)
+
+        // Terminal events commit user input in ResponsesClient. A later continuation
         // can roll back its own request, but not this already-delivered handoff.
         activeTurnDeliveredVisualSummary = nil
-        acknowledgeSteering(forGeneration: responseGeneration ?? activeResponseGeneration)
-        if incomplete {
+        acknowledgeSteering(forGeneration: effectiveGeneration)
+        if isIncompleteStream {
+            pendingStreamedProseTTFMeaningfulMs = nil
             cancelActiveStreamingInkTextPreviewIfAny()
             if let discarded = replyState.parser.discardIncompleteTrailingBuffer() {
                 let preview = telemetry.keepText
@@ -11763,6 +11926,13 @@ public final class DesktopSession {
                     "discarded_chars": discarded.count,
                     "discarded_preview": preview,
                 ])
+            }
+            if metadata.outcome.isFilteredOrRefused {
+                // Immediately replace any streamed refusal text in the narration capsule on the
+                // same MainActor tick so raw English refusal prose never lingers on screen.
+                let notice = Self.localizedNonCompletedNotice(for: metadata.outcome)
+                latestAssistantReply = notice
+                publishProseNarrationWithBackdropContrast(notice, isStreaming: false)
             }
         } else {
             let trailing = replyState.parser.finish()
@@ -11774,12 +11944,13 @@ public final class DesktopSession {
 
         let rawOutput = replyState.rawAssistantText.trimmingCharacters(in: .whitespacesAndNewlines)
         let roundForLog = activeTurnRound > 0 ? activeTurnRound : nil
+        let callIDForLog = activeTurnCallID
         if !rawOutput.isEmpty {
-            telemetry.logAssistantRawWire(rawOutput, round: roundForLog, callID: activeTurnCallID)
+            telemetry.logAssistantRawWire(rawOutput, round: roundForLog, callID: callIDForLog)
         }
         let proseReply = replyState.proseLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !proseReply.isEmpty {
-            telemetry.logAssistantReply(proseReply, round: roundForLog, callID: activeTurnCallID)
+        if !proseReply.isEmpty && !metadata.outcome.isFilteredOrRefused {
+            telemetry.logAssistantReply(proseReply, round: roundForLog, callID: callIDForLog)
         }
 
         let epoch = turnEpoch
@@ -11810,6 +11981,36 @@ public final class DesktopSession {
                   epoch == self.turnEpoch,
                   !self.yieldingToSteering,
                   !self.yieldingToPhysicalInput else { return }
+
+            let executedCount = self.replyState.executedCommands.count
+            self.telemetry.logResponseTerminal(
+                metadata,
+                round: roundForLog,
+                callID: callIDForLog,
+                executedCommands: executedCount
+            )
+
+            let executedAnyActionInRound = executedCount > 0 || !self.replyState.patchSummaries.isEmpty
+            let shouldFinalizeAsNonCompleted: Bool = {
+                switch metadata.outcome {
+                case .filtered, .refused, .failed, .cancelled:
+                    return true
+                case .incompleteUnknown, .outputLimit:
+                    return !executedAnyActionInRound
+                case .completed:
+                    return false
+                }
+            }()
+
+            if shouldFinalizeAsNonCompleted {
+                self.responseInFlight = false
+                await self.finalizeNonCompletedActiveTurn(
+                    epoch: epoch,
+                    metadata: metadata,
+                    responseGeneration: effectiveGeneration
+                )
+                return
+            }
 
             // Clean Soft Review (`confirm MS X,Y` with no batch error): pause continuation while the
             // hollow countdown ring is visible until user presses Tab/Esc or deadline elapses, then
@@ -12284,13 +12485,12 @@ public final class DesktopSession {
         }
         if steering {
             let request = steeringItems.map(\.text).joined(separator: "\n")
+            header += "\nUpdate: voice_steering"
             header += "\n" + effectLedger.summary
-            header += "\n[Voice steering] Continue compatible work or redirect according to the latest user input. "
-                + "Ignore any unexecuted tail of the previous plan. Check the fresh screen; never blindly repeat a send or submission."
             if activeTurnDeliveredVisualSummary == nil {
                 header += "\nPrior goal (context only): \(String(activeTurnUserPrompt.prefix(320)).debugDescription)"
             }
-            header += "\nUser request:\n\(request)"
+            header += "\nLatest user request:\n\(request)"
             activeTurnVisualProgress = VisualProgress(request: request)
             activeTurnRawVoicePrompt = request
             activeTurnRawVoiceUtteranceID = steeringItems.last?.id
@@ -12449,6 +12649,145 @@ public final class DesktopSession {
         } catch {
             guard !Task.isCancelled, epoch == turnEpoch else { return }
             failActiveTurn(error.localizedDescription)
+        }
+    }
+
+    /// Generation-scoped finalization for non-completed terminal outcomes (`.filtered`, `.refused`,
+    /// zero-command `.incompleteUnknown`, zero-command `.outputLimit`).
+    ///
+    /// Crucially differs from `failActiveTurn(_:)`:
+    /// - Never wipes younger active voice utterances (`voiceUtteranceActive`, `awaitingVoiceUtteranceFinal`,
+    ///   `activeUtteranceID`, `speechChainTracker`, `transcriptBuffer`, `voiceUtteranceLedger`).
+    /// - Never auto-retries or replays prompts (turns may already have executed external OS actions).
+    /// - Rolls back any remaining refusal/incomplete assistant item so history is never poisoned.
+    /// - Surfaces a clean localized Chinese notice in the narration capsule instead of raw English refusal,
+    ///   and records an explicit non-`"completed"` `turn.end` status without saving refusal prose to notes/memory.
+    private func finalizeNonCompletedActiveTurn(
+        epoch: UInt64,
+        metadata: ResponseTerminalMetadata,
+        responseGeneration: UInt64?
+    ) async {
+        await realtime.rollbackLastAssistantOutput(forGeneration: responseGeneration)
+        guard !Task.isCancelled, epoch == turnEpoch else { return }
+
+        _ = handleInterruptedExternalActionsIfNeeded()
+
+        let notice = Self.localizedNonCompletedNotice(for: metadata.outcome)
+        let errorDetail = Self.nonCompletedErrorDetail(for: metadata.outcome)
+        latestAssistantReply = notice
+        publishProseNarrationWithBackdropContrast(notice, isStreaming: false)
+
+        if var early = activeEarlyPlannerTurn, early.turnEpoch == epoch {
+            let executedExternal = effectLedger.hasExternalSideEffect
+            early.isRunning = false
+            early.completedAtMonotonic = monotonicNowProvider()
+            early.lastStageExecutedExternalActions = executedExternal
+            activeEarlyPlannerTurn = early
+            speechChainTracker.markEarlyPlannerStageSettled(
+                chainID: early.speechChainID,
+                settledPrefix: early.dispatchedPartialText,
+                executedExternalActions: executedExternal
+            )
+        }
+
+        let hasYoungerActiveVoice = voiceUtteranceActive
+            || awaitingVoiceUtteranceFinal
+            || !voiceHolds.isEmpty
+            || !activeTurnFollowUpSpeechUIDs.isEmpty
+        let pendingCoalescedSteer = takePendingSteerCoalesceWithoutCancelling()
+        clearActiveTurnFollowUpSpeech()
+        preActionSleepBaselineLock.withLock { $0 = PreActionSleepBaseline() }
+        resetSteering(discardSpeech: false)
+        releaseVoiceHolds(discard: false)
+        executionPermit = ExecutionPermit()
+        softReviewClosedGeneration = nil
+        lastReviewExecutionBlock = nil
+        partialCancelledReviewUtterances.removeAll()
+        invalidatePendingReviewForLifecycle(reason: "turn_\(metadata.outcome.telemetryStatus)")
+        hasActiveTurn = false
+        responseInFlight = false
+        activePromotedSpeculativeID = nil
+        activeTurnRound = 0
+        activeTurnCallID = nil
+        activeTurnRawVoiceUtteranceID = nil
+        telemetry.clearActiveLLMRound()
+        activeResponseGeneration = realtime.reserveResponseGeneration()
+
+        let scopedUnactedUIDs = activeTurnScopedUnactedUtteranceIDs
+        activeTurnScopedUnactedUtteranceIDs = nil
+        if let early = activeEarlyPlannerTurn, early.turnEpoch == epoch {
+            var earlyUIDs = scopedUnactedUIDs ?? Set<String>()
+            for uid in early.utteranceIDs where !uid.isEmpty { earlyUIDs.insert(uid) }
+            for entry in early.committedDeferredEntries { earlyUIDs.insert(entry.utteranceID) }
+            removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs: earlyUIDs)
+        } else if let scopedUnactedUIDs {
+            removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs: scopedUnactedUIDs)
+        } else if !hasYoungerActiveVoice {
+            unactedVoiceBuffer.clear()
+            hasDeferredPreemptedVoiceFragments = false
+        }
+
+        activeTurnRawVoicePrompt = nil
+        activeTurnStartedAt = nil
+        activeTurnAppliedAnyVFSPatch = false
+        checkedTransitions.removeAll()
+        stopErrorSelfHealUsedInTurn = false
+        replyState.awaitingSpotlightVerification = false
+        replyState.preHotkeySpotlightSnapshot = nil
+        replyState.activeKeyboardTransaction = nil
+        replyState.spotlightHotReuseState = nil
+        spotlightOpenedByCurrentTurn = nil
+        revokedSpotlightRecoveryCandidate = nil
+        expectedKeyboardTarget = nil
+        replyState.activeStreamingInkText = nil
+        replyState.dismissedStreamingText1 = false
+        replyState.streamedPartialProse = nil
+        cancelAllStreamingInkTexts()
+        finishVisualActions(interrupted: true)
+        resetTurnLatencyMilestones()
+        _ = commandExecutor.releaseAllHeldInputs()
+        state.isStreamingAnswer = false
+        if !hasYoungerActiveVoice {
+            state.transcriptFeedback.clear()
+        }
+        state.blossomStatus.clearTaskTitle()
+        let wasPhysicalTakeover = physicalMonitor.isInterrupted()
+        dismissAgentCursor(physicalTakeover: wasPhysicalTakeover)
+        physicalMonitor.reset()
+        state.phase = state.isVoiceActive ? (state.isMuted ? .muted : .listening) : .idle
+        state.statusText = metadata.outcome.isFilteredOrRefused ? "已安全暂停" : "响应未完整结束"
+
+        // Never write refused/filtered/incomplete prose into session notes or trigger successful memory consolidation.
+        if !activeTurnExecutedMemoryCommands.isEmpty {
+            recordActiveTurnTrajectoryIfNonEmpty(interrupted: true)
+        } else {
+            activeTurnUserPrompt = ""
+            activeTurnFrontmostApps.removeAll()
+            activeTurnExecutedMemoryCommands.removeAll()
+            activeTurnAppliedLongTermMemoryPatch = false
+        }
+
+        telemetry.finishTurn(
+            status: metadata.outcome.telemetryStatus,
+            interrupted: false,
+            error: errorDetail,
+            generation: epochCoordinator.currentEpoch
+        )
+
+        if activeTurnAwaitingCompletion {
+            activeTurnAwaitingCompletion = false
+            onTurnCompleted?(notice, errorDetail)
+        }
+
+        if let handoff = pendingCoalescedSteer,
+           !state.isMuted,
+           !hasActiveTurn,
+           !isPromotingSpeculative {
+            telemetry.logEvent("voice.steer_coalesce_handoff", fields: [
+                "utterance_id": handoff.utteranceID ?? "",
+                "source": "turn_\(metadata.outcome.telemetryStatus)",
+            ])
+            submitPrompt(handoff.text, source: "voice", speechOnset: nil, utteranceID: handoff.utteranceID)
         }
     }
 

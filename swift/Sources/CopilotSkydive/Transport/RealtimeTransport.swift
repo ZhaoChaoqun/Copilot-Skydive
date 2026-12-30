@@ -73,6 +73,177 @@ public struct SpeculativeUsageSnapshot: Sendable, Equatable {
     }
 }
 
+/// Single typed terminal outcome for a Responses API turn across formal, speculative,
+/// promoted, and mock transports.
+public enum ResponseOutcome: Sendable, Equatable {
+    case completed
+    case refused(reason: String?)
+    case filtered(reason: String?)
+    case outputLimit
+    case incompleteUnknown(reason: String?)
+    case failed(message: String)
+    case cancelled
+
+    /// Stable machine-readable telemetry status label.
+    public var telemetryStatus: String {
+        switch self {
+        case .completed: return "completed"
+        case .refused: return "refused"
+        case .filtered: return "filtered"
+        case .outputLimit: return "output_limit"
+        case .incompleteUnknown: return "incomplete"
+        case .failed: return "error"
+        case .cancelled: return "cancelled"
+        }
+    }
+
+    public var reasonDetail: String? {
+        switch self {
+        case .refused(let reason), .filtered(let reason), .incompleteUnknown(let reason):
+            return reason
+        case .outputLimit:
+            return "max_output_tokens"
+        case .failed(let message):
+            return message
+        case .completed, .cancelled:
+            return nil
+        }
+    }
+
+    public var isFilteredOrRefused: Bool {
+        switch self {
+        case .refused, .filtered:
+            return true
+        case .completed, .outputLimit, .incompleteUnknown, .failed, .cancelled:
+            return false
+        }
+    }
+
+    public var isIncompleteOutput: Bool {
+        switch self {
+        case .outputLimit, .incompleteUnknown, .filtered:
+            return true
+        case .completed, .refused, .failed, .cancelled:
+            return false
+        }
+    }
+}
+
+/// Redacted summary of a single Azure `response.content_filters` entry.
+/// Never stores or logs raw filtered text snippets or user PII.
+public struct ResponseContentFilterSummary: Sendable, Equatable {
+    public let blocked: Bool?
+    public let sourceType: String?
+    public let filteredCategories: [String]
+
+    public init(
+        blocked: Bool? = nil,
+        sourceType: String? = nil,
+        filteredCategories: [String] = []
+    ) {
+        self.blocked = blocked
+        self.sourceType = sourceType
+        self.filteredCategories = filteredCategories
+    }
+
+    public var isFilteredOrBlocked: Bool {
+        blocked == true || !filteredCategories.isEmpty
+    }
+
+    public func telemetryDictionary() -> [String: Any] {
+        var dict: [String: Any] = [:]
+        if let blocked { dict["blocked"] = blocked }
+        if let sourceType, !sourceType.isEmpty { dict["source_type"] = sourceType }
+        if !filteredCategories.isEmpty { dict["filtered_categories"] = filteredCategories }
+        return dict
+    }
+}
+
+/// Full redacted Azure Responses v1 diagnostic metadata captured across HTTP headers and SSE terminal frames.
+public struct ResponseTerminalMetadata: Sendable, Equatable {
+    public var outcome: ResponseOutcome
+    public var responseID: String?
+    public var responseStatus: String?
+    public var incompleteReason: String?
+    public var httpStatusCode: Int?
+    public var requestID: String?
+    public var contentFilters: [ResponseContentFilterSummary]
+    public var outputContentTypes: [String]
+    public var hasRefusalContent: Bool
+    public var usagePresent: Bool
+    public var inputTokensPresent: Bool
+    public var outputTokensPresent: Bool
+    public var inputTokens: Int?
+    public var outputTokens: Int?
+    public var cachedTokens: Int?
+    public var reasoningTokens: Int?
+    public var firstDeltaChars: Int
+    public var deltaCount: Int
+    public var totalTextChars: Int
+    public var refusalChars: Int
+    public var usedPreviousResponseID: Bool
+    public var transmittedImageCount: Int
+    public var retainedImageCount: Int
+
+    public init(
+        outcome: ResponseOutcome = .completed,
+        responseID: String? = nil,
+        responseStatus: String? = nil,
+        incompleteReason: String? = nil,
+        httpStatusCode: Int? = nil,
+        requestID: String? = nil,
+        contentFilters: [ResponseContentFilterSummary] = [],
+        outputContentTypes: [String] = [],
+        hasRefusalContent: Bool = false,
+        usagePresent: Bool = false,
+        inputTokensPresent: Bool = false,
+        outputTokensPresent: Bool = false,
+        inputTokens: Int? = nil,
+        outputTokens: Int? = nil,
+        cachedTokens: Int? = nil,
+        reasoningTokens: Int? = nil,
+        firstDeltaChars: Int = 0,
+        deltaCount: Int = 0,
+        totalTextChars: Int = 0,
+        refusalChars: Int = 0,
+        usedPreviousResponseID: Bool = false,
+        transmittedImageCount: Int = 0,
+        retainedImageCount: Int = 0
+    ) {
+        self.outcome = outcome
+        self.responseID = responseID
+        self.responseStatus = responseStatus
+        self.incompleteReason = incompleteReason
+        self.httpStatusCode = httpStatusCode
+        self.requestID = requestID
+        self.contentFilters = contentFilters
+        self.outputContentTypes = outputContentTypes
+        self.hasRefusalContent = hasRefusalContent
+        self.usagePresent = usagePresent
+        self.inputTokensPresent = inputTokensPresent
+        self.outputTokensPresent = outputTokensPresent
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cachedTokens = cachedTokens
+        self.reasoningTokens = reasoningTokens
+        self.firstDeltaChars = firstDeltaChars
+        self.deltaCount = deltaCount
+        self.totalTextChars = totalTextChars
+        self.refusalChars = refusalChars
+        self.usedPreviousResponseID = usedPreviousResponseID
+        self.transmittedImageCount = transmittedImageCount
+        self.retainedImageCount = retainedImageCount
+    }
+
+    public var isZeroUsageSignature: Bool {
+        usagePresent
+            && inputTokensPresent
+            && outputTokensPresent
+            && inputTokens == 0
+            && outputTokens == 0
+    }
+}
+
 /// Buffered SSE snapshot handed off atomically when an isolated speculative response
 /// passes the Final Verification Gate and promotes into the active formal turn.
 public struct SpeculativePromotionSnapshot: Sendable, Equatable {
@@ -87,6 +258,8 @@ public struct SpeculativePromotionSnapshot: Sendable, Equatable {
     public let responseGeneration: UInt64?
     /// Usage payload recorded if the speculative response already finished before promotion.
     public let completedUsage: SpeculativeUsageSnapshot?
+    /// Full typed terminal metadata captured if the speculative response already finished before promotion.
+    public let terminalMetadata: ResponseTerminalMetadata?
 
     public init(
         id: UUID,
@@ -96,7 +269,8 @@ public struct SpeculativePromotionSnapshot: Sendable, Equatable {
         isCompleted: Bool,
         isIncomplete: Bool = false,
         responseGeneration: UInt64? = nil,
-        completedUsage: SpeculativeUsageSnapshot? = nil
+        completedUsage: SpeculativeUsageSnapshot? = nil,
+        terminalMetadata: ResponseTerminalMetadata? = nil
     ) {
         self.id = id
         self.receivedResponseCreated = receivedResponseCreated
@@ -106,6 +280,14 @@ public struct SpeculativePromotionSnapshot: Sendable, Equatable {
         self.isIncomplete = isIncomplete
         self.responseGeneration = responseGeneration
         self.completedUsage = completedUsage
+        self.terminalMetadata = terminalMetadata
+    }
+
+    public var outcome: ResponseOutcome {
+        if let terminalMetadata {
+            return terminalMetadata.outcome
+        }
+        return isIncomplete ? .incompleteUnknown(reason: nil) : .completed
     }
 
     public var bufferedCharCount: Int {
@@ -118,7 +300,7 @@ public struct SpeculativePromotionSnapshot: Sendable, Equatable {
 /// Result of attempting to promote an isolated speculative response into the formal turn.
 public enum SpeculativePromotionResult: Sendable, Equatable {
     case promoted(SpeculativePromotionSnapshot)
-    case failed(reason: String)
+    case failed(reason: String, outcome: ResponseOutcome? = nil, metadata: ResponseTerminalMetadata? = nil)
 }
 
 /// Classifies why a started speech utterance ended without a final transcript so `DesktopSession`
@@ -156,7 +338,23 @@ public enum RealtimeEvent: Sendable {
     case assistantTextDone(String)
     case responseDone
     case responseIncomplete
+    case responseTerminal(ResponseTerminalMetadata)
     case error(String)
+
+    /// Uniformly extracts typed terminal metadata for `.responseTerminal`, legacy `.responseDone`,
+    /// and legacy `.responseIncomplete` events.
+    public var responseTerminalMetadata: ResponseTerminalMetadata? {
+        switch self {
+        case .responseTerminal(let metadata):
+            return metadata
+        case .responseDone:
+            return ResponseTerminalMetadata(outcome: .completed, responseStatus: "completed")
+        case .responseIncomplete:
+            return ResponseTerminalMetadata(outcome: .incompleteUnknown(reason: nil), responseStatus: "incomplete")
+        default:
+            return nil
+        }
+    }
 
     public static let transcriptionErrorPrefix = "Transcription error:"
     public static let transcriptionConnectErrorPrefix = "Transcription connect error:"
@@ -259,6 +457,10 @@ public protocol RealtimeTransport: Sendable {
     func clearVoiceAudioBuffer() async
     /// Compacts committed history at the end of a user turn, after all continuations.
     func compactAfterCompletedTurn() async
+    /// Rolls back the unsynced assistant output item from the given response generation when
+    /// a turn ends in refusal, content filtering, or zero-command incomplete termination so
+    /// refusal prose never poisons subsequent turns after server chain reset.
+    func rollbackLastAssistantOutput(forGeneration generation: UInt64?) async
     /// Runs an isolated, non-mutating visual KV Prompt Cache warmup for a static speech-start
     /// screenshot (`store: false`, exact prefix alignment through `input_image`).
     @discardableResult
@@ -362,6 +564,7 @@ public extension RealtimeTransport {
     func stopVoiceTranscription() async {}
     func clearVoiceAudioBuffer() async {}
     func compactAfterCompletedTurn() async {}
+    func rollbackLastAssistantOutput(forGeneration generation: UInt64?) async {}
     @discardableResult
     func prewarmVisualKVCache(jpegData: Data, frameHash: String?) async -> ResponsesKVWarmupOutcome {
         .skippedDisabled

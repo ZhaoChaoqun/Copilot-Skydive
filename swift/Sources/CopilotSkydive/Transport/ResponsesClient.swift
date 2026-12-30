@@ -475,6 +475,8 @@ public enum ResponsesParsedEvent: Sendable, Equatable {
     case responseCreated(responseID: String?)
     case assistantTextDelta(String)
     case assistantTextDone(String)
+    case assistantRefusalDelta(String)
+    case assistantRefusalDone(String)
     case responseCompleted(usage: ResponsesUsage?)
     case responseIncomplete(usage: ResponsesUsage?)
     case error(String)
@@ -482,9 +484,47 @@ public enum ResponsesParsedEvent: Sendable, Equatable {
 
     fileprivate var hasAssistantOutput: Bool {
         switch self {
-        case .assistantTextDelta(let text), .assistantTextDone(let text): return !text.isEmpty
-        default: return false
+        case .assistantTextDelta(let text),
+             .assistantTextDone(let text),
+             .assistantRefusalDelta(let text),
+             .assistantRefusalDone(let text):
+            return !text.isEmpty
+        default:
+            return false
         }
+    }
+}
+
+/// Usage presence breakdown parsed from Azure `/openai/v1/responses` terminal payloads so
+/// missing `usage`, empty/malformed `usage: {}`, and explicit `0/0` usage are never conflated.
+public struct ResponsesParsedUsageInfo: Sendable, Equatable {
+    public let usagePresent: Bool
+    public let inputTokensPresent: Bool
+    public let outputTokensPresent: Bool
+    public let inputTokens: Int?
+    public let outputTokens: Int?
+    public let cachedTokens: Int?
+    public let reasoningTokens: Int?
+    public let usage: ResponsesUsage?
+
+    public init(
+        usagePresent: Bool = false,
+        inputTokensPresent: Bool = false,
+        outputTokensPresent: Bool = false,
+        inputTokens: Int? = nil,
+        outputTokens: Int? = nil,
+        cachedTokens: Int? = nil,
+        reasoningTokens: Int? = nil,
+        usage: ResponsesUsage? = nil
+    ) {
+        self.usagePresent = usagePresent
+        self.inputTokensPresent = inputTokensPresent
+        self.outputTokensPresent = outputTokensPresent
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cachedTokens = cachedTokens
+        self.reasoningTokens = reasoningTokens
+        self.usage = usage
     }
 }
 
@@ -503,9 +543,17 @@ public struct ResponsesSSEParser: Sendable {
 
     private var accumulatedText = ""
     private var emittedTextDone = false
+    private var accumulatedRefusalText = ""
+    private var emittedRefusalDone = false
     private var emittedResponseCompleted = false
+    private var deltaCount = 0
+    private var firstDeltaChars = 0
+    private var totalTextChars = 0
+    private var refusalChars = 0
+    private var hasRefusalContent = false
     public private(set) var lastResponseID: String?
     public private(set) var lastResponseWasIncomplete = false
+    public private(set) var lastTerminalMetadata = ResponseTerminalMetadata()
 
     public init() {}
 
@@ -620,54 +668,162 @@ public struct ResponsesSSEParser: Sendable {
 
         case "response.output_text.delta":
             guard let delta = json["delta"] as? String, !delta.isEmpty else { return [] }
+            deltaCount += 1
+            if deltaCount == 1 {
+                firstDeltaChars = delta.count
+            }
+            totalTextChars += delta.count
             accumulatedText += delta
             emittedTextDone = false
             return [.assistantTextDelta(delta)]
 
         case "response.output_text.done":
             let text = (json["text"] as? String) ?? accumulatedText
+            if deltaCount == 0 && !text.isEmpty {
+                totalTextChars = max(totalTextChars, text.count)
+            }
             accumulatedText = ""
             emittedTextDone = true
             return [.assistantTextDone(text)]
 
+        case "response.refusal.delta":
+            guard let delta = json["delta"] as? String, !delta.isEmpty else { return [] }
+            hasRefusalContent = true
+            accumulatedRefusalText += delta
+            refusalChars += delta.count
+            emittedRefusalDone = false
+            return [.assistantRefusalDelta(delta)]
+
+        case "response.refusal.done":
+            let refusal = (json["refusal"] as? String)
+                ?? (json["text"] as? String)
+                ?? accumulatedRefusalText
+            hasRefusalContent = true
+            if refusalChars == 0 && !refusal.isEmpty {
+                refusalChars = refusal.count
+            }
+            accumulatedRefusalText = ""
+            emittedRefusalDone = true
+            return [.assistantRefusalDone(refusal)]
+
         case "response.completed", "response.incomplete":
             var events: [ResponsesParsedEvent] = []
-            if let responseObj = json["response"] as? [String: Any] {
-                if let rid = responseObj["id"] as? String, !rid.isEmpty {
-                    lastResponseID = rid
+            let responseObj = json["response"] as? [String: Any]
+            if let rid = responseObj?["id"] as? String, !rid.isEmpty {
+                lastResponseID = rid
+            }
+            let responseStatus = (responseObj?["status"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            lastResponseWasIncomplete = (eventType == "response.incomplete") || (responseStatus == "incomplete")
+
+            let incompleteReason = Self.extractIncompleteReason(from: json, responseObj: responseObj)
+            let contentFilters = Self.parseContentFilters(from: json, responseObj: responseObj)
+            let outputInspection = Self.inspectOutputContent(from: responseObj)
+            if outputInspection.hasRefusal {
+                hasRefusalContent = true
+                if let fallbackRefusal = outputInspection.fallbackRefusalText, !fallbackRefusal.isEmpty {
+                    refusalChars = max(refusalChars, fallbackRefusal.count)
                 }
-                let status = (responseObj["status"] as? String)?.lowercased()
-                lastResponseWasIncomplete = (eventType == "response.incomplete") || (status == "incomplete")
-            } else {
-                lastResponseWasIncomplete = (eventType == "response.incomplete")
+            }
+            if let fallbackOutput = outputInspection.fallbackOutputText, !fallbackOutput.isEmpty, deltaCount == 0 {
+                totalTextChars = max(totalTextChars, fallbackOutput.count)
             }
 
-            // Flush any text deltas if the stream omitted `response.output_text.done`.
+            let usageInfo = Self.parseUsageInfo(from: json)
+            let outcome = Self.classifyOutcome(
+                isIncomplete: lastResponseWasIncomplete,
+                incompleteReason: incompleteReason,
+                contentFilters: contentFilters,
+                hasRefusalContent: hasRefusalContent
+            )
+
+            // Emit refusal done strictly via refusal channel (never into text/DSL).
+            if !emittedRefusalDone {
+                if !accumulatedRefusalText.isEmpty {
+                    events.append(.assistantRefusalDone(accumulatedRefusalText))
+                    accumulatedRefusalText = ""
+                    emittedRefusalDone = true
+                } else if let fallbackRefusal = outputInspection.fallbackRefusalText, !fallbackRefusal.isEmpty {
+                    events.append(.assistantRefusalDone(fallbackRefusal))
+                    emittedRefusalDone = true
+                }
+            }
+
+            // Flush any text deltas if the stream omitted `response.output_text.done`,
+            // while refusing to inject fallback refusal/filtered text into assistant text output.
             if !emittedTextDone && !accumulatedText.isEmpty {
-                events.append(.assistantTextDone(accumulatedText))
+                if !outcome.isFilteredOrRefused {
+                    events.append(.assistantTextDone(accumulatedText))
+                }
                 accumulatedText = ""
                 emittedTextDone = true
             } else if !emittedTextDone,
-                      let responseObj = json["response"] as? [String: Any],
-                      let fallbackText = Self.extractFallbackOutputText(from: responseObj),
+                      !outcome.isFilteredOrRefused,
+                      let fallbackText = outputInspection.fallbackOutputText,
                       !fallbackText.isEmpty {
                 events.append(.assistantTextDone(fallbackText))
                 emittedTextDone = true
             }
 
-            let usage = Self.parseUsage(from: json)
+            lastTerminalMetadata = ResponseTerminalMetadata(
+                outcome: outcome,
+                responseID: lastResponseID,
+                responseStatus: responseStatus ?? (lastResponseWasIncomplete ? "incomplete" : "completed"),
+                incompleteReason: incompleteReason,
+                contentFilters: contentFilters,
+                outputContentTypes: outputInspection.contentTypes,
+                hasRefusalContent: hasRefusalContent,
+                usagePresent: usageInfo.usagePresent,
+                inputTokensPresent: usageInfo.inputTokensPresent,
+                outputTokensPresent: usageInfo.outputTokensPresent,
+                inputTokens: usageInfo.inputTokens,
+                outputTokens: usageInfo.outputTokens,
+                cachedTokens: usageInfo.cachedTokens,
+                reasoningTokens: usageInfo.reasoningTokens,
+                firstDeltaChars: firstDeltaChars,
+                deltaCount: deltaCount,
+                totalTextChars: totalTextChars,
+                refusalChars: refusalChars
+            )
+
             if !emittedResponseCompleted {
                 emittedResponseCompleted = true
                 if lastResponseWasIncomplete {
-                    events.append(.responseIncomplete(usage: usage))
+                    events.append(.responseIncomplete(usage: usageInfo.usage))
                 } else {
-                    events.append(.responseCompleted(usage: usage))
+                    events.append(.responseCompleted(usage: usageInfo.usage))
                 }
             }
             return events
 
         case "response.failed":
+            let responseObj = json["response"] as? [String: Any]
+            if let rid = responseObj?["id"] as? String, !rid.isEmpty {
+                lastResponseID = rid
+            }
             let msg = Self.extractErrorMessage(from: json) ?? "Response failed"
+            let contentFilters = Self.parseContentFilters(from: json, responseObj: responseObj)
+            let usageInfo = Self.parseUsageInfo(from: json)
+            lastTerminalMetadata = ResponseTerminalMetadata(
+                outcome: .failed(message: msg),
+                responseID: lastResponseID,
+                responseStatus: (responseObj?["status"] as? String)?.lowercased() ?? "failed",
+                incompleteReason: Self.extractIncompleteReason(from: json, responseObj: responseObj),
+                contentFilters: contentFilters,
+                hasRefusalContent: hasRefusalContent,
+                usagePresent: usageInfo.usagePresent,
+                inputTokensPresent: usageInfo.inputTokensPresent,
+                outputTokensPresent: usageInfo.outputTokensPresent,
+                inputTokens: usageInfo.inputTokens,
+                outputTokens: usageInfo.outputTokens,
+                cachedTokens: usageInfo.cachedTokens,
+                reasoningTokens: usageInfo.reasoningTokens,
+                firstDeltaChars: firstDeltaChars,
+                deltaCount: deltaCount,
+                totalTextChars: totalTextChars,
+                refusalChars: refusalChars
+            )
             return [.error(msg)]
 
         case "error":
@@ -732,7 +888,25 @@ public struct ResponsesSSEParser: Sendable {
 
     // MARK: - JSON extraction helpers
 
-    public static func parseUsage(from json: [String: Any]) -> ResponsesUsage? {
+    private static func parseStrictInt(_ raw: Any?) -> Int? {
+        guard let raw else { return nil }
+        // Guard pure Swift Bool literals via exact metatype check (`is Bool` must NEVER be used here
+        // because Objective-C `__NSCFNumber(0)` / `__NSCFNumber(1)` from JSONSerialization bridge to Bool).
+        if type(of: raw) == Bool.self {
+            return nil
+        }
+        if let num = raw as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return nil
+            }
+            let doubleVal = num.doubleValue
+            guard doubleVal.isFinite, doubleVal == floor(doubleVal) else { return nil }
+            return num.intValue
+        }
+        return nil
+    }
+
+    public static func parseUsageInfo(from json: [String: Any]) -> ResponsesParsedUsageInfo {
         let usageObj: [String: Any]?
         if let response = json["response"] as? [String: Any],
            let u = response["usage"] as? [String: Any] {
@@ -742,21 +916,204 @@ public struct ResponsesSSEParser: Sendable {
         } else {
             usageObj = nil
         }
-        guard let usageObj else { return nil }
+        guard let usageObj else {
+            return ResponsesParsedUsageInfo(usagePresent: false)
+        }
 
-        let inputTokens = (usageObj["input_tokens"] as? NSNumber)?.intValue ?? 0
-        let outputTokens = (usageObj["output_tokens"] as? NSNumber)?.intValue ?? 0
+        let inputTokens = parseStrictInt(usageObj["input_tokens"])
+        let outputTokens = parseStrictInt(usageObj["output_tokens"])
         let inputDetails = usageObj["input_tokens_details"] as? [String: Any]
         let outputDetails = usageObj["output_tokens_details"] as? [String: Any]
-        let cachedTokens = (inputDetails?["cached_tokens"] as? NSNumber)?.intValue ?? 0
-        let reasoningTokens = (outputDetails?["reasoning_tokens"] as? NSNumber)?.intValue ?? 0
+        let cachedTokens = parseStrictInt(inputDetails?["cached_tokens"])
+        let reasoningTokens = parseStrictInt(outputDetails?["reasoning_tokens"])
 
-        return ResponsesUsage(
+        let hasAnyValidCount = (inputTokens != nil || outputTokens != nil)
+        let usage: ResponsesUsage? = hasAnyValidCount
+            ? ResponsesUsage(
+                inputTokens: inputTokens ?? 0,
+                outputTokens: outputTokens ?? 0,
+                cachedTokens: cachedTokens ?? 0,
+                reasoningTokens: reasoningTokens ?? 0
+            )
+            : nil
+
+        return ResponsesParsedUsageInfo(
+            usagePresent: true,
+            inputTokensPresent: inputTokens != nil,
+            outputTokensPresent: outputTokens != nil,
             inputTokens: inputTokens,
             outputTokens: outputTokens,
             cachedTokens: cachedTokens,
-            reasoningTokens: reasoningTokens
+            reasoningTokens: reasoningTokens,
+            usage: usage
         )
+    }
+
+    public static func parseUsage(from json: [String: Any]) -> ResponsesUsage? {
+        parseUsageInfo(from: json).usage
+    }
+
+    private static func extractIncompleteReason(
+        from json: [String: Any],
+        responseObj: [String: Any]?
+    ) -> String? {
+        let nested = (responseObj?["incomplete_details"] as? [String: Any])?["reason"] as? String
+        let top = (json["incomplete_details"] as? [String: Any])?["reason"] as? String
+        let raw = (nested ?? top)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return (raw?.isEmpty == false) ? raw : nil
+    }
+
+    /// Parses redacted Azure `content_filters` metadata without ever retaining raw text snippets.
+    public static func parseContentFilters(
+        from json: [String: Any],
+        responseObj: [String: Any]? = nil
+    ) -> [ResponseContentFilterSummary] {
+        var summaries: [ResponseContentFilterSummary] = []
+
+        func appendFromValue(_ rawValue: Any?) {
+            if let array = rawValue as? [[String: Any]] {
+                for entry in array {
+                    if let summary = parseSingleContentFilterDict(entry) {
+                        summaries.append(summary)
+                    }
+                }
+            } else if let dict = rawValue as? [String: Any] {
+                if let summary = parseSingleContentFilterDict(dict) {
+                    summaries.append(summary)
+                }
+            }
+        }
+
+        appendFromValue(responseObj?["content_filters"])
+        if summaries.isEmpty {
+            appendFromValue(json["content_filters"])
+        }
+        if let output = responseObj?["output"] as? [[String: Any]] {
+            for item in output {
+                appendFromValue(item["content_filters"])
+            }
+        }
+        return summaries
+    }
+
+    private static func parseSingleContentFilterDict(_ dict: [String: Any]) -> ResponseContentFilterSummary? {
+        let blocked = dict["blocked"] as? Bool
+        let sourceType = (dict["source_type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var categories = Set<String>()
+
+        func collectCategories(from container: [String: Any]) {
+            for (key, value) in container {
+                if key == "blocked" || key == "source_type" || key == "text" || key == "snippet" {
+                    continue
+                }
+                if let catDict = value as? [String: Any] {
+                    let isFiltered = (catDict["filtered"] as? Bool) == true
+                        || (catDict["detected"] as? Bool) == true
+                        || (catDict["blocked"] as? Bool) == true
+                    if isFiltered {
+                        categories.insert(key)
+                    }
+                }
+            }
+        }
+
+        if let nested = dict["content_filter_results"] as? [String: Any] {
+            collectCategories(from: nested)
+        }
+        if let results = dict["results"] as? [String: Any] {
+            collectCategories(from: results)
+        }
+        collectCategories(from: dict)
+
+        let cleanSource = (sourceType?.isEmpty == false) ? sourceType : nil
+        guard blocked != nil || cleanSource != nil || !categories.isEmpty else {
+            return nil
+        }
+        return ResponseContentFilterSummary(
+            blocked: blocked,
+            sourceType: cleanSource,
+            filteredCategories: categories.sorted()
+        )
+    }
+
+    private struct OutputContentInspection {
+        let contentTypes: [String]
+        let hasRefusal: Bool
+        let fallbackOutputText: String?
+        let fallbackRefusalText: String?
+    }
+
+    private static func inspectOutputContent(from responseObj: [String: Any]?) -> OutputContentInspection {
+        guard let output = responseObj?["output"] as? [[String: Any]] else {
+            return OutputContentInspection(
+                contentTypes: [],
+                hasRefusal: false,
+                fallbackOutputText: nil,
+                fallbackRefusalText: nil
+            )
+        }
+        var contentTypes: [String] = []
+        var textPieces: [String] = []
+        var refusalPieces: [String] = []
+        var hasRefusal = false
+        for item in output {
+            let itemType = item["type"] as? String
+            if let content = item["content"] as? [[String: Any]] {
+                for part in content {
+                    guard let partType = (part["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !partType.isEmpty else {
+                        continue
+                    }
+                    contentTypes.append(partType)
+                    if partType == "output_text", itemType == "message",
+                       let text = part["text"] as? String, !text.isEmpty {
+                        textPieces.append(text)
+                    } else if partType == "refusal" {
+                        hasRefusal = true
+                        let refText = (part["refusal"] as? String) ?? (part["text"] as? String)
+                        if let refText, !refText.isEmpty {
+                            refusalPieces.append(refText)
+                        }
+                    }
+                }
+            } else if let itemType, !itemType.isEmpty {
+                contentTypes.append(itemType)
+            }
+        }
+        return OutputContentInspection(
+            contentTypes: contentTypes,
+            hasRefusal: hasRefusal,
+            fallbackOutputText: textPieces.isEmpty ? nil : textPieces.joined(),
+            fallbackRefusalText: refusalPieces.isEmpty ? nil : refusalPieces.joined()
+        )
+    }
+
+    public static func classifyOutcome(
+        isIncomplete: Bool,
+        incompleteReason: String?,
+        contentFilters: [ResponseContentFilterSummary],
+        hasRefusalContent: Bool
+    ) -> ResponseOutcome {
+        if let reason = incompleteReason, reason == "content_filter" || reason.contains("content_filter") {
+            return .filtered(reason: reason)
+        }
+        if let filteredEntry = contentFilters.first(where: \.isFilteredOrBlocked) {
+            let detail = incompleteReason
+                ?? filteredEntry.filteredCategories.first
+                ?? filteredEntry.sourceType
+                ?? "content_filter"
+            return .filtered(reason: detail)
+        }
+        if hasRefusalContent {
+            return .refused(reason: incompleteReason ?? "model_refusal")
+        }
+        if isIncomplete {
+            if incompleteReason == "max_output_tokens" {
+                return .outputLimit
+            }
+            return .incompleteUnknown(reason: incompleteReason)
+        }
+        return .completed
     }
 
     public static func extractErrorMessage(from json: [String: Any]) -> String? {
@@ -770,24 +1127,6 @@ public struct ResponsesSSEParser: Sendable {
         }
         return nil
     }
-
-    private static func extractFallbackOutputText(from responseObj: [String: Any]) -> String? {
-        guard let output = responseObj["output"] as? [[String: Any]] else { return nil }
-        var pieces: [String] = []
-        for item in output {
-            guard (item["type"] as? String) == "message",
-                  let content = item["content"] as? [[String: Any]] else {
-                continue
-            }
-            for part in content {
-                if (part["type"] as? String) == "output_text",
-                   let text = part["text"] as? String, !text.isEmpty {
-                    pieces.append(text)
-                }
-            }
-        }
-        return pieces.isEmpty ? nil : pieces.joined()
-    }
 }
 
 // MARK: - Streaming HTTP Transport Abstraction
@@ -797,11 +1136,31 @@ public struct ResponsesHTTPStreamResponse: Sendable {
     public let statusCode: Int
     public let chunks: AsyncThrowingStream<Data, Error>
     public let retryAfter: TimeInterval?
+    public let requestID: String?
 
-    public init(statusCode: Int, chunks: AsyncThrowingStream<Data, Error>, retryAfter: TimeInterval? = nil) {
+    public init(
+        statusCode: Int,
+        chunks: AsyncThrowingStream<Data, Error>,
+        retryAfter: TimeInterval? = nil,
+        requestID: String? = nil
+    ) {
         self.statusCode = statusCode
         self.chunks = chunks
         self.retryAfter = retryAfter
+        self.requestID = requestID
+    }
+
+    /// Case-insensitive Azure / APIM request-ID extraction (`apim-request-id` > `x-request-id` > `x-ms-request-id`).
+    public static func extractRequestID(from response: HTTPURLResponse?) -> String? {
+        guard let response else { return nil }
+        for header in ["apim-request-id", "x-request-id", "x-ms-request-id"] {
+            if let raw = response.value(forHTTPHeaderField: header)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty {
+                return raw
+            }
+        }
+        return nil
     }
 }
 
@@ -1001,13 +1360,15 @@ private final class ResponsesURLSessionStreamBridge: NSObject, URLSessionDataDel
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let httpResponse = response as? HTTPURLResponse
+        let status = httpResponse?.statusCode ?? 0
         let (cont, stream) = takeResponseContinuation(forTaskID: dataTask.taskIdentifier)
         if let cont, let stream {
             cont.resume(returning: ResponsesHTTPStreamResponse(
                 statusCode: status,
                 chunks: stream,
-                retryAfter: ResponsesRateLimitGate.retryAfter(response as? HTTPURLResponse)
+                retryAfter: ResponsesRateLimitGate.retryAfter(httpResponse),
+                requestID: ResponsesHTTPStreamResponse.extractRequestID(from: httpResponse)
             ))
         }
         completionHandler(.allow)
@@ -1152,12 +1513,18 @@ public actor ResponsesClient: RealtimeTransport {
         let prePrunePrefix: (window: ResponsesConversationWindow, responseID: String)?
     }
 
+    private struct RequestDiagnosticContext: Sendable {
+        let usedPreviousResponseID: Bool
+        let transmittedImageCount: Int
+    }
+
     private final class SpeculativeEntry {
         let id: UUID
         let userText: String
         let attachedImages: [ScreenImageAttachment]
         let baseVersion: UInt64
         let turnPrefixKey: KVWarmupPrefixKey
+        let requestContext: RequestDiagnosticContext
         let utteranceID: String?
         let attempt: SpeculativeAttemptState
         var task: Task<Void, Never>?
@@ -1169,10 +1536,15 @@ public actor ResponsesClient: RealtimeTransport {
         var receivedResponseCreated: Bool = false
         var emittedOutput = false
         var responseID: String?
+        var httpStatusCode: Int?
+        var requestID: String?
         var bufferedDeltas: [String] = []
         var fullAssistantTextIfNoDeltas: String?
         var finalAssistantTextForWindow: String?
+        var promotedAssistantAppendedIndices: [Int] = []
+        var promotedAssistantText: String?
         var usage: ResponsesUsage?
+        var terminalMetadata: ResponseTerminalMetadata?
         var isCompleted: Bool = false
         var isIncomplete: Bool = false
         var sawError: Bool = false
@@ -1184,6 +1556,7 @@ public actor ResponsesClient: RealtimeTransport {
             attachedImages: [ScreenImageAttachment],
             baseVersion: UInt64,
             turnPrefixKey: KVWarmupPrefixKey,
+            requestContext: RequestDiagnosticContext,
             utteranceID: String? = nil,
             attempt: SpeculativeAttemptState = SpeculativeAttemptState()
         ) {
@@ -1192,10 +1565,13 @@ public actor ResponsesClient: RealtimeTransport {
             self.attachedImages = attachedImages
             self.baseVersion = baseVersion
             self.turnPrefixKey = turnPrefixKey
+            self.requestContext = requestContext
             self.utteranceID = utteranceID
             self.attempt = attempt
         }
     }
+
+    private var lastRollbackableAssistantItem: (generation: UInt64, index: Int)? = nil
 
     private var kvWarmupWaiters: Set<UUID> = []
     private var kvWarmupLastWarmedAt: [KVWarmupPrefixKey: CFAbsoluteTime] = [:]
@@ -1677,6 +2053,7 @@ public actor ResponsesClient: RealtimeTransport {
         committedItemCount = 0
         completedRealTurnInConversation = false
         inFlightResponseAppendedIndices.removeAll()
+        lastRollbackableAssistantItem = nil
         resetServerChain()
         if rotateCacheKey,
            let inFlight = kvWarmupInFlightPrefix,
@@ -1799,6 +2176,30 @@ public actor ResponsesClient: RealtimeTransport {
         conversationWindow
     }
 
+    public func rollbackLastAssistantOutput(forGeneration generation: UInt64?) async {
+        guard let candidate = lastRollbackableAssistantItem else { return }
+        if let generation, candidate.generation != generation {
+            return
+        }
+        lastRollbackableAssistantItem = nil
+        guard candidate.index >= 0,
+              candidate.index == conversationWindow.items.count - 1,
+              case .message(let role, _) = conversationWindow.items[candidate.index],
+              role == .assistant else {
+            return
+        }
+        let removed = conversationWindow.removeItems(at: [candidate.index])
+        guard removed > 0 else { return }
+        conversationStateVersion &+= 1
+        committedItemCount = min(committedItemCount, conversationWindow.items.count)
+        resetServerChain()
+        telemetry.logEvent("responses.refusal_history_rollback", fields: [
+            "rolled_back_items": removed,
+            "retained_items": conversationWindow.items.count,
+            "source": "session_zero_command",
+        ])
+    }
+
     // MARK: - Request Construction
 
     public func buildRequestPayload() throws -> [String: Any] {
@@ -1807,7 +2208,7 @@ public actor ResponsesClient: RealtimeTransport {
 
     private func buildRequestPayloadWithChain(
         forceFullWindow: Bool
-    ) throws -> (payload: [String: Any], previousResponseID: String?) {
+    ) throws -> (payload: [String: Any], previousResponseID: String?, transmittedImageCount: Int) {
         Self.buildRequestPayload(
             window: conversationWindow,
             model: model,
@@ -1821,6 +2222,18 @@ public actor ResponsesClient: RealtimeTransport {
         )
     }
 
+    private static func countInputImages(in serializedInput: [[String: Any]]) -> Int {
+        var count = 0
+        for item in serializedInput {
+            if let content = item["content"] as? [[String: Any]] {
+                for part in content where (part["type"] as? String) == "input_image" {
+                    count += 1
+                }
+            }
+        }
+        return count
+    }
+
     private static func buildRequestPayload(
         window: ResponsesConversationWindow,
         model: String,
@@ -1831,7 +2244,7 @@ public actor ResponsesClient: RealtimeTransport {
         syncedPrunedScreenshotCount: Int,
         syncedPrunedItemCount: Int,
         forceFullWindow: Bool
-    ) -> (payload: [String: Any], previousResponseID: String?) {
+    ) -> (payload: [String: Any], previousResponseID: String?, transmittedImageCount: Int) {
         let appendOnlyIntact = syncedItemCount <= window.items.count
             && syncedPrunedScreenshotCount == window.prunedScreenshotCount
             && syncedPrunedItemCount == window.prunedItemCount
@@ -1853,6 +2266,8 @@ public actor ResponsesClient: RealtimeTransport {
             serializedInput = window.serializedInput()
         }
 
+        let transmittedImageCount = countInputImages(in: serializedInput)
+
         var payload: [String: Any] = [
             "model": model,
             "instructions": window.instructions,
@@ -1873,7 +2288,7 @@ public actor ResponsesClient: RealtimeTransport {
             payload["max_output_tokens"] = maxOutputTokens
         }
 
-        return (payload, usedPreviousResponseID)
+        return (payload, usedPreviousResponseID, transmittedImageCount)
     }
 
     public func buildURLRequest() async throws -> URLRequest {
@@ -1882,12 +2297,17 @@ public actor ResponsesClient: RealtimeTransport {
 
     private func buildURLRequestWithChain(
         forceFullWindow: Bool
-    ) async throws -> (request: URLRequest, previousResponseID: String?, prefixKey: KVWarmupPrefixKey) {
+    ) async throws -> (
+        request: URLRequest,
+        previousResponseID: String?,
+        prefixKey: KVWarmupPrefixKey,
+        requestContext: RequestDiagnosticContext
+    ) {
         let endpoint = try Self.resolveEndpointURL(config: config, explicitURL: explicitEndpointURL)
         let authHeaders = try await resolveAuthHeaders()
         // Capture `prefixKey` synchronously alongside the serialized payload AFTER `resolveAuthHeaders()`
         // so prefix accounting matches the exact instructions/cache key sent over the wire.
-        let (payload, previousResponseID) = try buildRequestPayloadWithChain(forceFullWindow: forceFullWindow)
+        let (payload, previousResponseID, transmittedImageCount) = try buildRequestPayloadWithChain(forceFullWindow: forceFullWindow)
         let prefixKey = currentKVWarmupPrefixKey()
         let body = try JSONSerialization.data(withJSONObject: payload, options: [])
 
@@ -1900,7 +2320,11 @@ public actor ResponsesClient: RealtimeTransport {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.httpBody = body
-        return (request, previousResponseID, prefixKey)
+        let requestContext = RequestDiagnosticContext(
+            usedPreviousResponseID: previousResponseID != nil,
+            transmittedImageCount: transmittedImageCount
+        )
+        return (request, previousResponseID, prefixKey, requestContext)
     }
 
     private func resolveAuthHeaders() async throws -> [String: String] {
@@ -2341,7 +2765,7 @@ public actor ResponsesClient: RealtimeTransport {
         let snapshotSyncedPrunedScreenshots = snapshotDidPrune ? 0 : syncedPrunedScreenshotCount
         let snapshotSyncedPrunedItems = snapshotDidPrune ? 0 : syncedPrunedItemCount
 
-        var (payload, _) = Self.buildRequestPayload(
+        var (payload, _, _) = Self.buildRequestPayload(
             window: snapshotWindow,
             model: model,
             reasoningEffort: reasoningEffort,
@@ -2938,6 +3362,7 @@ public actor ResponsesClient: RealtimeTransport {
             await cancelResponse()
         }
         let previousWindow = conversationWindow
+        lastRollbackableAssistantItem = nil
         conversationWindow.appendUserMessage(
             text: text,
             images: attachedImages,
@@ -3114,7 +3539,7 @@ public actor ResponsesClient: RealtimeTransport {
         let snapshotSyncedPrunedScreenshots = snapshotDidPrune ? 0 : syncedPrunedScreenshotCount
         let snapshotSyncedPrunedItems = snapshotDidPrune ? 0 : syncedPrunedItemCount
 
-        let (payload, _) = Self.buildRequestPayload(
+        let (payload, specPrevID, specTransmittedImages) = Self.buildRequestPayload(
             window: snapshotWindow,
             model: model,
             reasoningEffort: reasoningEffort,
@@ -3134,6 +3559,10 @@ public actor ResponsesClient: RealtimeTransport {
             attachedImages: attachedImages,
             baseVersion: conversationStateVersion,
             turnPrefixKey: currentKVWarmupPrefixKey(),
+            requestContext: RequestDiagnosticContext(
+                usedPreviousResponseID: specPrevID != nil,
+                transmittedImageCount: specTransmittedImages
+            ),
             utteranceID: utteranceID,
             attempt: attempt ?? SpeculativeAttemptState()
         )
@@ -3159,15 +3588,43 @@ public actor ResponsesClient: RealtimeTransport {
             if activeSpeculativeEntry?.id == id {
                 activeSpeculativeEntry = nil
             }
-            return .failed(reason: "cancelled")
+            return .failed(reason: "cancelled", outcome: .cancelled)
         }
-        if entry.sawError || entry.isIncomplete {
-            let reason = entry.sawError ? "speculative_failed" : "speculative_incomplete"
+        if entry.sawError {
+            let outcome = entry.terminalMetadata?.outcome ?? .failed(message: entry.errorMessage ?? "speculative_failed")
+            let meta = entry.terminalMetadata
             entry.isDiscarded = true
             entry.task?.cancel()
             logDiscardedSpeculativeUsageIfNeeded(entry)
             activeSpeculativeEntry = nil
-            return .failed(reason: reason)
+            return .failed(reason: "speculative_failed", outcome: outcome, metadata: meta)
+        }
+        if entry.isCompleted || entry.isIncomplete {
+            let outcome = entry.terminalMetadata?.outcome
+                ?? (entry.isIncomplete ? .incompleteUnknown(reason: nil) : .completed)
+            if outcome != .completed {
+                let reason: String
+                switch outcome {
+                case .filtered:
+                    reason = "speculative_filtered"
+                case .refused:
+                    reason = "speculative_refused"
+                case .outputLimit, .incompleteUnknown:
+                    reason = "speculative_incomplete"
+                case .failed:
+                    reason = "speculative_failed"
+                case .cancelled:
+                    reason = "cancelled"
+                case .completed:
+                    reason = "speculative_failed"
+                }
+                let meta = entry.terminalMetadata
+                entry.isDiscarded = true
+                entry.task?.cancel()
+                logDiscardedSpeculativeUsageIfNeeded(entry)
+                activeSpeculativeEntry = nil
+                return .failed(reason: reason, outcome: outcome, metadata: meta)
+            }
         }
         guard entry.baseVersion == conversationStateVersion,
               !isExplicitlyDisconnected,
@@ -3183,6 +3640,7 @@ public actor ResponsesClient: RealtimeTransport {
         // Snapshot pre-promote formal state inside `promotedUsageGate` so `confirmPromotedSpeculativeAdoption`
         // immediately releases it and `abortSpeculativePromotion` can undo all mutations strictly before confirm.
         let previousWindow = conversationWindow
+        lastRollbackableAssistantItem = nil
         let promotedGeneration = generationCounter.next()
         let rollbackSnapshot = PromotedSpeculativeRollbackSnapshot(
             id: entry.id,
@@ -3224,6 +3682,12 @@ public actor ResponsesClient: RealtimeTransport {
             entry.usage = nil
         }
 
+        var completedMetadata = entry.terminalMetadata
+        if var meta = completedMetadata {
+            meta.retainedImageCount = conversationWindow.retainedScreenshotCount
+            completedMetadata = meta
+        }
+
         let snapshot = SpeculativePromotionSnapshot(
             id: entry.id,
             receivedResponseCreated: entry.receivedResponseCreated,
@@ -3232,7 +3696,8 @@ public actor ResponsesClient: RealtimeTransport {
             isCompleted: entry.isCompleted,
             isIncomplete: entry.isIncomplete,
             responseGeneration: promotedGeneration,
-            completedUsage: completedUsageSnapshot
+            completedUsage: completedUsageSnapshot,
+            terminalMetadata: completedMetadata
         )
         entry.bufferedDeltas.removeAll()
         entry.fullAssistantTextIfNoDeltas = nil
@@ -3278,6 +3743,8 @@ public actor ResponsesClient: RealtimeTransport {
             conversationWindow.appendAssistantText(assistantText)
             if conversationWindow.items.count > idx {
                 appendedIndices.append(idx)
+                entry.promotedAssistantAppendedIndices.append(idx)
+                entry.promotedAssistantText = assistantText
             }
             entry.finalAssistantTextForWindow = nil
         }
@@ -3447,7 +3914,8 @@ public actor ResponsesClient: RealtimeTransport {
         }
         do {
             try await handleRateLimit(
-                message: message, response: response, request: request, turnPrefixKey: entry.turnPrefixKey,
+                message: message, response: response, request: request,
+                requestContext: entry.requestContext, turnPrefixKey: entry.turnPrefixKey,
                 generation: generation, executor: executor, emittedOutput: entry.emittedOutput
             )
         } catch {
@@ -3516,6 +3984,8 @@ public actor ResponsesClient: RealtimeTransport {
             return
         }
         lastConnectionActivityAt = nowProvider()
+        entry.httpStatusCode = streamResponse.statusCode
+        entry.requestID = streamResponse.requestID
         if streamResponse.statusCode == 429 {
             if entry.isPromoted, let gen = entry.promotedGeneration, activeStreamGeneration == gen {
                 rateLimitedGeneration = gen
@@ -3561,6 +4031,22 @@ public actor ResponsesClient: RealtimeTransport {
         var turnCompletedCleanly = false
         var turnReceivedTerminalEvent = false
         var turnSawError = false
+        var turnAssistantAppendedIndices: [Int] = []
+        var turnAssistantText: String? = nil
+        var syncedPromotedAssistant = false
+
+        func syncPromotedAssistantIfNeeded() {
+            guard !syncedPromotedAssistant, entry.isPromoted else { return }
+            syncedPromotedAssistant = true
+            if !entry.promotedAssistantAppendedIndices.isEmpty {
+                turnAssistantAppendedIndices.append(contentsOf: entry.promotedAssistantAppendedIndices)
+                entry.promotedAssistantAppendedIndices.removeAll()
+            }
+            if turnAssistantText == nil, let promotedText = entry.promotedAssistantText {
+                turnAssistantText = promotedText
+                entry.promotedAssistantText = nil
+            }
+        }
 
         do {
             for try await chunk in streamResponse.chunks {
@@ -3574,13 +4060,19 @@ public actor ResponsesClient: RealtimeTransport {
                     if event.hasAssistantOutput { entry.emittedOutput = true }
                     if entry.isPromoted {
                         guard let gen = entry.promotedGeneration, activeStreamGeneration == gen else { return }
+                        syncPromotedAssistantIfNeeded()
                         if turnResponseID == nil { turnResponseID = entry.responseID }
                         try handleParsedEvent(
                             event,
                             parser: parser,
+                            requestContext: entry.requestContext,
+                            httpStatusCode: streamResponse.statusCode,
+                            requestID: streamResponse.requestID,
                             turnPrefixKey: entry.turnPrefixKey,
                             generation: gen,
                             turnResponseID: &turnResponseID,
+                            turnAssistantAppendedIndices: &turnAssistantAppendedIndices,
+                            turnAssistantText: &turnAssistantText,
                             turnCompletedCleanly: &turnCompletedCleanly,
                             turnReceivedTerminalEvent: &turnReceivedTerminalEvent,
                             turnSawError: &turnSawError
@@ -3597,13 +4089,19 @@ public actor ResponsesClient: RealtimeTransport {
                 if event.hasAssistantOutput { entry.emittedOutput = true }
                 if entry.isPromoted {
                     guard let gen = entry.promotedGeneration, activeStreamGeneration == gen else { return }
+                    syncPromotedAssistantIfNeeded()
                     if turnResponseID == nil { turnResponseID = entry.responseID }
                     try handleParsedEvent(
                         event,
                         parser: parser,
+                        requestContext: entry.requestContext,
+                        httpStatusCode: streamResponse.statusCode,
+                        requestID: streamResponse.requestID,
                         turnPrefixKey: entry.turnPrefixKey,
                         generation: gen,
                         turnResponseID: &turnResponseID,
+                        turnAssistantAppendedIndices: &turnAssistantAppendedIndices,
+                        turnAssistantText: &turnAssistantText,
                         turnCompletedCleanly: &turnCompletedCleanly,
                         turnReceivedTerminalEvent: &turnReceivedTerminalEvent,
                         turnSawError: &turnSawError
@@ -3678,25 +4176,42 @@ public actor ResponsesClient: RealtimeTransport {
                 entry.finalAssistantTextForWindow = fullText
             }
 
-        case .responseCompleted(let usage):
-            entry.usage = usage
-            if entry.responseID == nil, let rid = parser.lastResponseID, !rid.isEmpty {
-                entry.responseID = rid
-            }
-            entry.isIncomplete = parser.lastResponseWasIncomplete
-            entry.isCompleted = true
+        case .assistantRefusalDelta, .assistantRefusalDone:
+            // Refusal text must never enter desktop DSL buffers or formal conversation history.
+            break
 
-        case .responseIncomplete(let usage):
+        case .responseCompleted(let usage), .responseIncomplete(let usage):
             entry.usage = usage
             if entry.responseID == nil, let rid = parser.lastResponseID, !rid.isEmpty {
                 entry.responseID = rid
             }
-            entry.isIncomplete = true
+            var meta = parser.lastTerminalMetadata
+            if meta.responseID == nil { meta.responseID = entry.responseID }
+            meta.httpStatusCode = entry.httpStatusCode
+            meta.requestID = entry.requestID
+            meta.usedPreviousResponseID = entry.requestContext.usedPreviousResponseID
+            meta.transmittedImageCount = entry.requestContext.transmittedImageCount
+            meta.retainedImageCount = conversationWindow.retainedScreenshotCount
+            entry.terminalMetadata = meta
+            if meta.outcome.isFilteredOrRefused {
+                entry.bufferedDeltas.removeAll()
+                entry.fullAssistantTextIfNoDeltas = nil
+                entry.finalAssistantTextForWindow = nil
+            }
+            entry.isIncomplete = (meta.outcome != .completed)
             entry.isCompleted = true
 
         case .error(let message):
             entry.sawError = true
             entry.errorMessage = message
+            var meta = parser.lastTerminalMetadata
+            meta.outcome = .failed(message: message)
+            meta.httpStatusCode = entry.httpStatusCode
+            meta.requestID = entry.requestID
+            meta.usedPreviousResponseID = entry.requestContext.usedPreviousResponseID
+            meta.transmittedImageCount = entry.requestContext.transmittedImageCount
+            meta.retainedImageCount = conversationWindow.retainedScreenshotCount
+            entry.terminalMetadata = meta
             entry.isCompleted = true
 
         case .streamDone:
@@ -3749,11 +4264,13 @@ public actor ResponsesClient: RealtimeTransport {
         let request: URLRequest
         let previousResponseID: String?
         let turnPrefixKey: KVWarmupPrefixKey
+        let requestContext: RequestDiagnosticContext
         do {
             let built = try await buildURLRequestWithChain(forceFullWindow: false)
             request = built.request
             previousResponseID = built.previousResponseID
             turnPrefixKey = built.prefixKey
+            requestContext = built.requestContext
         } catch is CancellationError {
             if activeStreamGeneration == generation {
                 rollbackInFlightResponseItems()
@@ -3787,6 +4304,7 @@ public actor ResponsesClient: RealtimeTransport {
             try await self.runStreamingRequest(
                 request: request,
                 usedPreviousResponseID: previousResponseID,
+                requestContext: requestContext,
                 turnPrefixKey: turnPrefixKey,
                 allowPreviousResponseIDFallback: true,
                 allowImageLimitRecovery: true,
@@ -3847,6 +4365,7 @@ public actor ResponsesClient: RealtimeTransport {
         message: String,
         response: ResponsesHTTPStreamResponse,
         request: URLRequest,
+        requestContext: RequestDiagnosticContext,
         turnPrefixKey: KVWarmupPrefixKey,
         generation: UInt64,
         executor: ResponsesStreamExecutor,
@@ -3881,6 +4400,7 @@ public actor ResponsesClient: RealtimeTransport {
                 try await runStreamingRequest(
                     request: request,
                     usedPreviousResponseID: lastServerResponseID,
+                    requestContext: requestContext,
                     turnPrefixKey: turnPrefixKey,
                     allowPreviousResponseIDFallback: false,
                     allowImageLimitRecovery: false,
@@ -3904,6 +4424,7 @@ public actor ResponsesClient: RealtimeTransport {
     private func runStreamingRequest(
         request: URLRequest,
         usedPreviousResponseID: String?,
+        requestContext: RequestDiagnosticContext,
         turnPrefixKey: KVWarmupPrefixKey,
         allowPreviousResponseIDFallback: Bool,
         allowImageLimitRecovery: Bool,
@@ -3940,6 +4461,7 @@ public actor ResponsesClient: RealtimeTransport {
                 try await runStreamingRequest(
                     request: request,
                     usedPreviousResponseID: usedPreviousResponseID,
+                    requestContext: requestContext,
                     turnPrefixKey: turnPrefixKey,
                     allowPreviousResponseIDFallback: allowPreviousResponseIDFallback,
                     allowImageLimitRecovery: allowImageLimitRecovery,
@@ -3989,8 +4511,8 @@ public actor ResponsesClient: RealtimeTransport {
             if streamResponse.statusCode == 429 || ResponsesRateLimitGate.isRateLimit(detail) {
                 try await handleRateLimit(
                     message: "HTTP \(streamResponse.statusCode): \(detail)", response: streamResponse,
-                    request: request, turnPrefixKey: turnPrefixKey, generation: generation,
-                    executor: executor, emittedOutput: false
+                    request: request, requestContext: requestContext, turnPrefixKey: turnPrefixKey,
+                    generation: generation, executor: executor, emittedOutput: false
                 )
                 return
             }
@@ -4009,7 +4531,7 @@ public actor ResponsesClient: RealtimeTransport {
                     "after_retained": conversationWindow.retainedScreenshotCount,
                     "detail": String(detail.prefix(200))
                 ])
-                let (recoveryRequest, _, recoveryPrefixKey) = try await buildURLRequestWithChain(forceFullWindow: true)
+                let (recoveryRequest, _, recoveryPrefixKey, recoveryContext) = try await buildURLRequestWithChain(forceFullWindow: true)
                 guard !Task.isCancelled, activeStreamGeneration == generation else {
                     if activeStreamGeneration == generation {
                         rollbackInFlightResponseItems()
@@ -4019,6 +4541,7 @@ public actor ResponsesClient: RealtimeTransport {
                 try await runStreamingRequest(
                     request: recoveryRequest,
                     usedPreviousResponseID: nil,
+                    requestContext: recoveryContext,
                     turnPrefixKey: recoveryPrefixKey,
                     allowPreviousResponseIDFallback: false,
                     allowImageLimitRecovery: false,
@@ -4041,7 +4564,7 @@ public actor ResponsesClient: RealtimeTransport {
                     "previous_response_id": prevID,
                     "detail": String(detail.prefix(200))
                 ])
-                let (fallbackRequest, _, fallbackPrefixKey) = try await buildURLRequestWithChain(forceFullWindow: true)
+                let (fallbackRequest, _, fallbackPrefixKey, fallbackContext) = try await buildURLRequestWithChain(forceFullWindow: true)
                 guard !Task.isCancelled, activeStreamGeneration == generation else {
                     if activeStreamGeneration == generation {
                         rollbackInFlightResponseItems()
@@ -4051,6 +4574,7 @@ public actor ResponsesClient: RealtimeTransport {
                 try await runStreamingRequest(
                     request: fallbackRequest,
                     usedPreviousResponseID: nil,
+                    requestContext: fallbackContext,
                     turnPrefixKey: fallbackPrefixKey,
                     allowPreviousResponseIDFallback: false,
                     allowImageLimitRecovery: allowImageLimitRecovery,
@@ -4070,6 +4594,8 @@ public actor ResponsesClient: RealtimeTransport {
 
         var parser = ResponsesSSEParser()
         var turnResponseID: String?
+        var turnAssistantAppendedIndices: [Int] = []
+        var turnAssistantText: String?
         var turnCompletedCleanly = false
         var turnReceivedTerminalEvent = false
         var turnSawError = false
@@ -4094,9 +4620,14 @@ public actor ResponsesClient: RealtimeTransport {
                     try handleParsedEvent(
                         event,
                         parser: parser,
+                        requestContext: requestContext,
+                        httpStatusCode: streamResponse.statusCode,
+                        requestID: streamResponse.requestID,
                         turnPrefixKey: turnPrefixKey,
                         generation: generation,
                         turnResponseID: &turnResponseID,
+                        turnAssistantAppendedIndices: &turnAssistantAppendedIndices,
+                        turnAssistantText: &turnAssistantText,
                         turnCompletedCleanly: &turnCompletedCleanly,
                         turnReceivedTerminalEvent: &turnReceivedTerminalEvent,
                         turnSawError: &turnSawError
@@ -4120,9 +4651,14 @@ public actor ResponsesClient: RealtimeTransport {
                 try handleParsedEvent(
                     event,
                     parser: parser,
+                    requestContext: requestContext,
+                    httpStatusCode: streamResponse.statusCode,
+                    requestID: streamResponse.requestID,
                     turnPrefixKey: turnPrefixKey,
                     generation: generation,
                     turnResponseID: &turnResponseID,
+                    turnAssistantAppendedIndices: &turnAssistantAppendedIndices,
+                    turnAssistantText: &turnAssistantText,
                     turnCompletedCleanly: &turnCompletedCleanly,
                     turnReceivedTerminalEvent: &turnReceivedTerminalEvent,
                     turnSawError: &turnSawError
@@ -4143,7 +4679,8 @@ public actor ResponsesClient: RealtimeTransport {
         } catch let throttle as StreamRateLimit {
             try await handleRateLimit(
                 message: throttle.message, response: streamResponse, request: request,
-                turnPrefixKey: turnPrefixKey, generation: generation, executor: executor,
+                requestContext: requestContext, turnPrefixKey: turnPrefixKey,
+                generation: generation, executor: executor,
                 emittedOutput: emittedAnyDelta
             )
         } catch is CancellationError {
@@ -4172,6 +4709,7 @@ public actor ResponsesClient: RealtimeTransport {
                 try await runStreamingRequest(
                     request: request,
                     usedPreviousResponseID: usedPreviousResponseID,
+                    requestContext: requestContext,
                     turnPrefixKey: turnPrefixKey,
                     allowPreviousResponseIDFallback: allowPreviousResponseIDFallback,
                     allowImageLimitRecovery: allowImageLimitRecovery,
@@ -4234,9 +4772,14 @@ public actor ResponsesClient: RealtimeTransport {
     private func handleParsedEvent(
         _ event: ResponsesParsedEvent,
         parser: ResponsesSSEParser,
+        requestContext: RequestDiagnosticContext,
+        httpStatusCode: Int,
+        requestID: String?,
         turnPrefixKey: KVWarmupPrefixKey,
         generation: UInt64,
         turnResponseID: inout String?,
+        turnAssistantAppendedIndices: inout [Int],
+        turnAssistantText: inout String?,
         turnCompletedCleanly: inout Bool,
         turnReceivedTerminalEvent: inout Bool,
         turnSawError: inout Bool
@@ -4257,13 +4800,19 @@ public actor ResponsesClient: RealtimeTransport {
 
         case .assistantTextDone(let fullText):
             if !fullText.isEmpty {
+                turnAssistantText = (turnAssistantText ?? "") + fullText
                 let idx = conversationWindow.items.count
                 conversationWindow.appendAssistantText(fullText)
                 if conversationWindow.items.count > idx {
                     inFlightResponseAppendedIndices.append(idx)
+                    turnAssistantAppendedIndices.append(idx)
                 }
             }
             emitEvent(.assistantTextDone(fullText), responseGeneration: generation)
+
+        case .assistantRefusalDelta, .assistantRefusalDone:
+            // Refusal channel never enters DSL command parser or conversationWindow history.
+            break
 
         case .responseCompleted(let usage):
             turnReceivedTerminalEvent = true
@@ -4271,9 +4820,14 @@ public actor ResponsesClient: RealtimeTransport {
                 usage: usage,
                 incomplete: parser.lastResponseWasIncomplete,
                 parser: parser,
+                requestContext: requestContext,
+                httpStatusCode: httpStatusCode,
+                requestID: requestID,
                 turnPrefixKey: turnPrefixKey,
                 generation: generation,
                 turnResponseID: turnResponseID,
+                turnAssistantAppendedIndices: turnAssistantAppendedIndices,
+                turnAssistantText: turnAssistantText,
                 turnCompletedCleanly: &turnCompletedCleanly,
                 turnSawError: turnSawError
             )
@@ -4284,9 +4838,14 @@ public actor ResponsesClient: RealtimeTransport {
                 usage: usage,
                 incomplete: true,
                 parser: parser,
+                requestContext: requestContext,
+                httpStatusCode: httpStatusCode,
+                requestID: requestID,
                 turnPrefixKey: turnPrefixKey,
                 generation: generation,
                 turnResponseID: turnResponseID,
+                turnAssistantAppendedIndices: turnAssistantAppendedIndices,
+                turnAssistantText: turnAssistantText,
                 turnCompletedCleanly: &turnCompletedCleanly,
                 turnSawError: turnSawError
             )
@@ -4310,9 +4869,14 @@ public actor ResponsesClient: RealtimeTransport {
         usage: ResponsesUsage?,
         incomplete: Bool,
         parser: ResponsesSSEParser,
+        requestContext: RequestDiagnosticContext,
+        httpStatusCode: Int,
+        requestID: String?,
         turnPrefixKey: KVWarmupPrefixKey,
         generation: UInt64,
         turnResponseID: String?,
+        turnAssistantAppendedIndices: [Int],
+        turnAssistantText: String?,
         turnCompletedCleanly: inout Bool,
         turnSawError: Bool
     ) {
@@ -4359,14 +4923,69 @@ public actor ResponsesClient: RealtimeTransport {
                 logUnpromotedUsage(usageSnapshot)
             }
         }
-        completedRealTurnInConversation = true
-        recordCompletedRealTurnPrefix(turnPrefixKey)
+
+        let resolvedResponseID = turnResponseID ?? parser.lastResponseID
+        var terminalMetadata = parser.lastTerminalMetadata
+        if terminalMetadata.responseID == nil {
+            terminalMetadata.responseID = resolvedResponseID
+        }
+        if incomplete && terminalMetadata.outcome == .completed {
+            terminalMetadata.outcome = .incompleteUnknown(reason: terminalMetadata.incompleteReason)
+        }
+        terminalMetadata.httpStatusCode = httpStatusCode
+        terminalMetadata.requestID = requestID
+        terminalMetadata.usedPreviousResponseID = requestContext.usedPreviousResponseID
+        terminalMetadata.transmittedImageCount = requestContext.transmittedImageCount
+        terminalMetadata.retainedImageCount = conversationWindow.retainedScreenshotCount
+
+        // Prevent history poisoning: never leave filtered/refused assistant output or
+        // zero-usage / single-incomplete-line unknown-incomplete prose committed in conversationWindow.
+        let shouldRollbackAssistantImmediately: Bool = {
+            switch terminalMetadata.outcome {
+            case .filtered, .refused:
+                return true
+            case .incompleteUnknown:
+                if terminalMetadata.isZeroUsageSignature {
+                    return true
+                }
+                if let text = turnAssistantText, !text.contains("\n") {
+                    return true
+                }
+                return false
+            case .completed, .outputLimit, .failed, .cancelled:
+                return false
+            }
+        }()
+
+        lastRollbackableAssistantItem = nil
+        if shouldRollbackAssistantImmediately && !turnAssistantAppendedIndices.isEmpty {
+            let validIndices = Set(turnAssistantAppendedIndices).filter {
+                $0 >= syncedItemCount && $0 < conversationWindow.items.count
+            }
+            let removed = conversationWindow.removeItems(at: Array(validIndices))
+            if removed > 0 {
+                conversationStateVersion &+= 1
+                telemetry.logEvent("responses.refusal_history_rollback", fields: [
+                    "outcome": terminalMetadata.outcome.telemetryStatus,
+                    "rolled_back_items": removed,
+                    "retained_items": conversationWindow.items.count,
+                    "source": "transport_terminal",
+                ])
+            }
+        } else if terminalMetadata.outcome != .completed, let lastAssistantIdx = turnAssistantAppendedIndices.last {
+            lastRollbackableAssistantItem = (generation: generation, index: lastAssistantIdx)
+        }
+
+        if terminalMetadata.outcome == .completed {
+            completedRealTurnInConversation = true
+            recordCompletedRealTurnPrefix(turnPrefixKey)
+        }
         inFlightResponseAppendedIndices.removeAll()
         prePrunePrefix = nil
         rateLimitedGeneration = nil
         committedItemCount = conversationWindow.items.count
-        let resolvedResponseID = turnResponseID ?? parser.lastResponseID
-        if !incomplete,
+        if terminalMetadata.outcome == .completed,
+           !incomplete,
            !turnSawError,
            let rid = resolvedResponseID,
            !rid.isEmpty {
@@ -4381,11 +5000,11 @@ public actor ResponsesClient: RealtimeTransport {
         } else {
             resetServerChain()
         }
-        // Release activeStreamTask before signaling `.responseDone`/`.responseIncomplete` so an immediate
+        // Release activeStreamTask before signaling terminal completion so an immediate
         // follow-up speculative turn never races with trailing `[DONE]` / EOF cleanup.
         activeStreamTask = nil
         activePromotedSpeculativeID = nil
-        emitEvent(incomplete ? .responseIncomplete : .responseDone, responseGeneration: generation)
+        emitEvent(.responseTerminal(terminalMetadata), responseGeneration: generation)
     }
 
     public static func isImageLimitError(statusCode: Int, detail: String) -> Bool {
