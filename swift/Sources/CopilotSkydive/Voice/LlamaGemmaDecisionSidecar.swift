@@ -110,16 +110,42 @@ public extension LocalDecisionPredicting {
     func warmUpRouter() async {}
 
     func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
+        if Task.isCancelled {
+            return VoiceRouterVerdict(
+                decision: .wait,
+                probabilities: [:],
+                latencyMs: 0.0,
+                shortCircuitedReason: "cancelled"
+            )
+        }
+        let trimmed = input.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty && LlamaGemmaDecisionSidecar.isPureEmergencyBrake(trimmed) {
+            return VoiceRouterVerdict(
+                decision: .stop,
+                probabilities: [.wait: 0.0, .ambient: 0.0, .run: 0.0, .redirect: 0.0, .stop: 1.0],
+                latencyMs: 0.0,
+                shortCircuitedReason: "brake_only"
+            )
+        }
+        if input.liveSpeaker == .other {
+            return VoiceRouterVerdict(
+                decision: .ambient,
+                probabilities: [.wait: 0.0, .ambient: 1.0, .run: 0.0, .redirect: 0.0, .stop: 0.0],
+                latencyMs: 0.0,
+                shortCircuitedReason: "speaker_other"
+            )
+        }
         let fallbackDecision: VoiceRouteDecision = {
-            if input.liveSpeaker == .other { return .ambient }
-            if input.liveSpeaker == .overlap || input.state == .confirmPending { return .wait }
-            return input.speechConfirmed ? .run : .wait
+            if input.liveSpeaker == .overlap || input.state == .running || input.state == .confirmPending {
+                return .wait
+            }
+            return (input.speechConfirmed && !LlamaGemmaDecisionSidecar.isExplicitHoldPhrase(trimmed)) ? .run : .wait
         }()
         return VoiceRouterVerdict(
             decision: fallbackDecision,
             probabilities: [:],
             latencyMs: 0.0,
-            shortCircuitedReason: input.liveSpeaker == .other ? "speaker_other" : "fallback:unimplemented"
+            shortCircuitedReason: "fallback:unimplemented"
         )
     }
 }
@@ -257,6 +283,22 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
         var waiters: [UUID: WaiterSlot]
     }
 
+    private enum RouterSetupWaiterSlot {
+        case pending
+        case waiting(CheckedContinuation<RouterSetup, Error>)
+    }
+
+    private struct RouterSetupFlight {
+        let id: UUID
+        let task: Task<Void, Never>
+        var waiters: [UUID: RouterSetupWaiterSlot]
+    }
+
+    private enum Slot0WaiterSlot {
+        case pending
+        case waiting(CheckedContinuation<Void, Error>)
+    }
+
     private let baseURL: URL?
     private let session: URLSession
     private let warmUpSession: URLSession
@@ -265,7 +307,11 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
     private let handoffTimeoutSeconds: TimeInterval
     private var setupTask: (id: UUID, task: Task<Setup, Error>)?
     private var handoffTemplateTask: (id: UUID, task: Task<[String], Error>)?
-    private var routerSetupTask: (id: UUID, task: Task<RouterSetup, Error>)?
+    private var cachedRouterSetup: RouterSetup?
+    private var routerSetupFlight: RouterSetupFlight?
+    private var slot0Busy: Bool = false
+    private var slot0WaiterOrder: [UUID] = []
+    private var slot0Waiters: [UUID: Slot0WaiterSlot] = [:]
     private var warmUpFlight: WarmUpFlight?
     private var routerWarmUpFlight: WarmUpFlight?
     private var activeClassifications: Int = 0
@@ -358,13 +404,36 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
         return explicitHoldPhrases.contains(stripped)
     }
 
-    /// Applies the locked short-circuit, safety-priority threshold, overlap downgrade, and final
-    /// anti-drop convergence rules to a 5-class probability distribution (never naive `argmax`).
+    /// Returns `true` iff `text` is a deterministic pure stop/cancel brake (excluding pure hold phrases
+    /// such as `"等一下"` / `"hold on"` which represent a pause rather than an emergency cancel).
+    static func isPureEmergencyBrake(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isExplicitHoldPhrase(trimmed) else { return false }
+        if case .brakeOnly = VoiceBrakeClassifier.classifyBrakeIntent(trimmed) {
+            return true
+        }
+        return false
+    }
+
+    /// Applies the locked safety-first brake, speaker short-circuit, valid-state class masking,
+    /// safety-priority thresholds, overlap downgrade, and final anti-drop convergence rules
+    /// to a 5-class probability distribution (never naive `argmax`).
     static func resolveRouteDecision(
         input: VoiceRouterInput,
         probabilities: [VoiceRouteDecision: Double],
         latencyMs: Double
     ) -> VoiceRouterVerdict {
+        // 1. Deterministic pure emergency stop FIRST — overrides .other/.overlap/state.
+        if isPureEmergencyBrake(input.text) {
+            return VoiceRouterVerdict(
+                decision: .stop,
+                probabilities: probabilities,
+                latencyMs: latencyMs,
+                shortCircuitedReason: "brake_only"
+            )
+        }
+
+        // 2. Non-owner speaker short-circuit to .ambient.
         if input.liveSpeaker == .other {
             return VoiceRouterVerdict(
                 decision: .ambient,
@@ -374,17 +443,54 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
             )
         }
 
-        let tieBreakOrder: [VoiceRouteDecision] = [.stop, .redirect, .wait, .ambient, .run]
-        let rawArgmax: VoiceRouteDecision = tieBreakOrder.max { lhs, rhs in
+        let pStop = probabilities[.stop] ?? 0.0
+        let pRedirect = probabilities[.redirect] ?? 0.0
+
+        // 3. Partial confirm_pending guard: partials can ONLY stop or wait (never approve Confirm Gate).
+        if input.state == .confirmPending && !input.speechConfirmed {
+            let allOrder: [VoiceRouteDecision] = [.stop, .redirect, .wait, .ambient, .run]
+            let rawAllArgmax = allOrder.max { lhs, rhs in
+                let lv = probabilities[lhs] ?? 0.0
+                let rv = probabilities[rhs] ?? 0.0
+                if lv != rv { return lv < rv }
+                return allOrder.firstIndex(of: lhs)! > allOrder.firstIndex(of: rhs)!
+            } ?? .wait
+
+            if pStop >= routerStopSafetyThreshold {
+                return VoiceRouterVerdict(
+                    decision: .stop,
+                    probabilities: probabilities,
+                    latencyMs: latencyMs,
+                    shortCircuitedReason: rawAllArgmax == .stop ? nil : "safety_stop_threshold"
+                )
+            }
+            if input.liveSpeaker == .overlap {
+                return VoiceRouterVerdict(
+                    decision: .wait,
+                    probabilities: probabilities,
+                    latencyMs: latencyMs,
+                    shortCircuitedReason: "speaker_overlap"
+                )
+            }
+            return VoiceRouterVerdict(
+                decision: .wait,
+                probabilities: probabilities,
+                latencyMs: latencyMs,
+                shortCircuitedReason: rawAllArgmax == .wait ? nil : "confirm_pending_partial_guard"
+            )
+        }
+
+        // 4. Legal classes by state: .redirect is ONLY eligible when state == .running.
+        let legalClasses: [VoiceRouteDecision] = input.state == .running
+            ? [.stop, .redirect, .wait, .ambient, .run]
+            : [.stop, .wait, .ambient, .run]
+
+        let rawArgmax: VoiceRouteDecision = legalClasses.max { lhs, rhs in
             let lv = probabilities[lhs] ?? 0.0
             let rv = probabilities[rhs] ?? 0.0
             if lv != rv { return lv < rv }
-            // Keep earlier element in `tieBreakOrder` on exact ties.
-            return tieBreakOrder.firstIndex(of: lhs)! > tieBreakOrder.firstIndex(of: rhs)!
+            return legalClasses.firstIndex(of: lhs)! > legalClasses.firstIndex(of: rhs)!
         } ?? .wait
-
-        let pStop = probabilities[.stop] ?? 0.0
-        let pRedirect = probabilities[.redirect] ?? 0.0
 
         var decision: VoiceRouteDecision
         var reason: String?
@@ -396,9 +502,7 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
             decision = .redirect
             reason = rawArgmax == .redirect ? nil : "safety_redirect_threshold"
         } else {
-            let remaining: [VoiceRouteDecision] = input.state == .running
-                ? [.wait, .ambient, .run]
-                : [.wait, .ambient, .run, .redirect]
+            let remaining: [VoiceRouteDecision] = [.wait, .ambient, .run]
             decision = remaining.max { lhs, rhs in
                 let lv = probabilities[lhs] ?? 0.0
                 let rv = probabilities[rhs] ?? 0.0
@@ -408,6 +512,7 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
             reason = nil
         }
 
+        // 5. Overlap conservative downgrade (never suppresses emergency .stop).
         if input.liveSpeaker == .overlap && decision != .stop {
             return VoiceRouterVerdict(
                 decision: .wait,
@@ -417,10 +522,13 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
             )
         }
 
+        // 6. Final anti-drop convergence: only promote .wait -> .run when speechConfirmed == true,
+        //    state != .confirmPending, not an explicit hold phrase, AND P(ambient) <= P(run).
         if input.speechConfirmed,
            decision == .wait,
            input.state != .confirmPending,
-           !isExplicitHoldPhrase(input.text) {
+           !isExplicitHoldPhrase(input.text),
+           (probabilities[.ambient] ?? 0.0) <= (probabilities[.run] ?? 0.0) {
             return VoiceRouterVerdict(
                 decision: .run,
                 probabilities: probabilities,
@@ -676,6 +784,9 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
         // and preempts in-flight warm-up completions instead of queuing behind them.
         guard activeClassifications == 0,
               Self.allSlots.contains(where: { !warmedSlots.contains($0) }) else { return }
+        if !Task.isCancelled {
+            cancelRouterWarmUpCompletions()
+        }
         guard let setup = try? await setup() else { return }
         guard !Task.isCancelled, activeClassifications == 0 else { return }
         let slotsToWarm = Self.allSlots.filter { !warmedSlots.contains($0) }
@@ -710,6 +821,9 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
         forWarmUp: Bool = false
     ) async throws -> Double {
         let parts = slot == 0 ? setup.start : setup.cancel
+        if slot == Self.routerSlot {
+            routerWarmed = false
+        }
         let reply: Completion
         do {
             reply = try await request("completion", body: [
@@ -731,6 +845,9 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
               (0...1).contains(yes), (0...1).contains(no),
               abs((yes + no) - 1.0) < 1e-4 else { throw Failure.completion }
         warmedSlots.insert(slot)
+        if slot == Self.routerSlot {
+            routerWarmed = false
+        }
         let raw = min(1 - 1e-9, max(1e-9, yes / (yes + no)))
         let (a, b) = slot == 0 ? (0.1538982287277053, 0.8881435252687626)
                                : (1.4603312928737358, 23.050934446864993)
@@ -787,12 +904,15 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
         do {
             if !Task.isCancelled {
                 cancelWarmUpCompletions()
+                cancelRouterWarmUpCompletions()
             }
             let setup = try await setup()
             try Task.checkCancellation()
             let parts = try await handoffTemplate()
             try Task.checkCancellation()
             let pair = try Self.encodeHandoffPair(early: early, final: final)
+            // `id_slot: -1` may evict slot 0 on llama-server, so invalidate slot-0 router warm state.
+            routerWarmed = false
             let reply: Completion = try await request("completion", body: [
                 "prompt": parts[0] + pair + parts[1],
                 "id_slot": -1,
@@ -809,6 +929,7 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
                 "seed": 83,
                 "stream": false,
             ], invalid: .completion, timeoutMode: .handoff)
+            routerWarmed = false
             guard reply.tokens_predicted == 1, reply.completion_probabilities.count == 1,
                   let probs = reply.completion_probabilities.first?.top_probs,
                   let yes = probs.first(where: { $0.id == setup.yes })?.prob,
@@ -860,24 +981,150 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
         return RouterSetup(tokenIDs: tokenIDs, templateParts: parts)
     }
 
-    private func routerSetup() async throws -> RouterSetup {
-        let id: UUID
-        let task: Task<RouterSetup, Error>
-        if let routerSetupTask {
-            (id, task) = routerSetupTask
+    private func finishRouterSetupFlight(id: UUID, result: Result<RouterSetup, Error>) {
+        guard let active = routerSetupFlight, active.id == id else { return }
+        routerSetupFlight = nil
+        if case .success(let setup) = result {
+            cachedRouterSetup = setup
+        }
+        for slot in active.waiters.values {
+            if case .waiting(let continuation) = slot {
+                continuation.resume(with: result)
+            }
+        }
+    }
+
+    private func attachRouterSetupContinuation(
+        flightID: UUID,
+        waiterID: UUID,
+        continuation: CheckedContinuation<RouterSetup, Error>
+    ) {
+        if let cached = cachedRouterSetup {
+            continuation.resume(returning: cached)
+            return
+        }
+        guard var active = routerSetupFlight, active.id == flightID,
+              case .pending = active.waiters[waiterID] else {
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        if Task.isCancelled {
+            active.waiters.removeValue(forKey: waiterID)
+            if active.waiters.isEmpty {
+                routerSetupFlight = nil
+                active.task.cancel()
+            } else {
+                routerSetupFlight = active
+            }
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        active.waiters[waiterID] = .waiting(continuation)
+        routerSetupFlight = active
+    }
+
+    private func cancelRouterSetupWaiter(flightID: UUID, waiterID: UUID) {
+        guard var active = routerSetupFlight, active.id == flightID,
+              let slot = active.waiters.removeValue(forKey: waiterID) else { return }
+        if active.waiters.isEmpty {
+            routerSetupFlight = nil
+            active.task.cancel()
         } else {
-            id = UUID()
-            task = Task { try await self.prepareRouterSetup() }
-            routerSetupTask = (id, task)
+            routerSetupFlight = active
         }
-        do {
-            return try await withTaskCancellationHandler {
-                try await task.value
-            } onCancel: { task.cancel() }
-        } catch {
-            if routerSetupTask?.id == id { routerSetupTask = nil }
-            throw error
+        if case .waiting(let continuation) = slot {
+            continuation.resume(throwing: CancellationError())
         }
+    }
+
+    private func routerSetup() async throws -> RouterSetup {
+        try Task.checkCancellation()
+        if let cached = cachedRouterSetup {
+            return cached
+        }
+        let waiterID = UUID()
+        let flightID: UUID
+        if var active = routerSetupFlight {
+            active.waiters[waiterID] = .pending
+            routerSetupFlight = active
+            flightID = active.id
+        } else {
+            let id = UUID()
+            let task = Task {
+                let result: Result<RouterSetup, Error>
+                do {
+                    result = .success(try await self.prepareRouterSetup())
+                } catch {
+                    result = .failure(error)
+                }
+                self.finishRouterSetupFlight(id: id, result: result)
+            }
+            routerSetupFlight = RouterSetupFlight(id: id, task: task, waiters: [waiterID: .pending])
+            flightID = id
+        }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<RouterSetup, Error>) in
+                self.attachRouterSetupContinuation(flightID: flightID, waiterID: waiterID, continuation: continuation)
+            }
+        } onCancel: {
+            Task { await self.cancelRouterSetupWaiter(flightID: flightID, waiterID: waiterID) }
+        }
+    }
+
+    private func attachSlot0Waiter(
+        waiterID: UUID,
+        continuation: CheckedContinuation<Void, Error>
+    ) {
+        guard case .pending = slot0Waiters[waiterID] else {
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        if Task.isCancelled {
+            slot0Waiters.removeValue(forKey: waiterID)
+            slot0WaiterOrder.removeAll { $0 == waiterID }
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        slot0Waiters[waiterID] = .waiting(continuation)
+    }
+
+    private func cancelSlot0Waiter(waiterID: UUID) {
+        slot0WaiterOrder.removeAll { $0 == waiterID }
+        guard let slot = slot0Waiters.removeValue(forKey: waiterID) else { return }
+        if case .waiting(let continuation) = slot {
+            continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    private func acquireRouterSlot0() async throws {
+        try Task.checkCancellation()
+        if !slot0Busy {
+            slot0Busy = true
+            return
+        }
+        let waiterID = UUID()
+        slot0WaiterOrder.append(waiterID)
+        slot0Waiters[waiterID] = .pending
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                self.attachSlot0Waiter(waiterID: waiterID, continuation: continuation)
+            }
+        } onCancel: {
+            Task { await self.cancelSlot0Waiter(waiterID: waiterID) }
+        }
+    }
+
+    private func releaseRouterSlot0() {
+        while !slot0WaiterOrder.isEmpty {
+            let nextID = slot0WaiterOrder.removeFirst()
+            guard let slot = slot0Waiters.removeValue(forKey: nextID) else { continue }
+            if case .waiting(let continuation) = slot {
+                continuation.resume(returning: ())
+                return
+            }
+        }
+        slot0Busy = false
     }
 
     private func scoreRouter(
@@ -890,6 +1137,10 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
             return [id, Self.routerLogitBias]
         }
         guard logitBias.count == VoiceRouteDecision.allCases.count else { throw Failure.labels }
+
+        try await acquireRouterSlot0()
+        defer { releaseRouterSlot0() }
+        try Task.checkCancellation()
 
         let reply: Completion
         do {
@@ -982,13 +1233,13 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
     }
 
     func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
-        // 0ms CAM++ non-owner short-circuit: never interrupt or trigger RUN on non-owner speech.
-        if input.liveSpeaker == .other {
+        // Strict cancellation check before doing any routing work (never return .run when cancelled).
+        if Task.isCancelled {
             return VoiceRouterVerdict(
-                decision: .ambient,
-                probabilities: [.wait: 0.0, .ambient: 1.0, .run: 0.0, .redirect: 0.0, .stop: 0.0],
+                decision: .wait,
+                probabilities: [:],
                 latencyMs: 0.0,
-                shortCircuitedReason: "speaker_other"
+                shortCircuitedReason: "cancelled"
             )
         }
 
@@ -999,6 +1250,26 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
                 probabilities: [.wait: 1.0, .ambient: 0.0, .run: 0.0, .redirect: 0.0, .stop: 0.0],
                 latencyMs: 0.0,
                 shortCircuitedReason: "empty_input"
+            )
+        }
+
+        // 0ms deterministic pure emergency stop FIRST: overrides .other, .overlap, inference & offline fallback.
+        if Self.isPureEmergencyBrake(trimmedText) {
+            return VoiceRouterVerdict(
+                decision: .stop,
+                probabilities: [.wait: 0.0, .ambient: 0.0, .run: 0.0, .redirect: 0.0, .stop: 1.0],
+                latencyMs: 0.0,
+                shortCircuitedReason: "brake_only"
+            )
+        }
+
+        // 0ms CAM++ non-owner short-circuit: never interrupt or trigger RUN on non-owner speech.
+        if input.liveSpeaker == .other {
+            return VoiceRouterVerdict(
+                decision: .ambient,
+                probabilities: [.wait: 0.0, .ambient: 1.0, .run: 0.0, .redirect: 0.0, .stop: 0.0],
+                latencyMs: 0.0,
+                shortCircuitedReason: "speaker_other"
             )
         }
 
@@ -1023,6 +1294,15 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
             try Task.checkCancellation()
             let encoded = try Self.encodeRouterInput(normalizedInput)
             let probabilities = try await scoreRouter(setup: setup, encodedState: encoded, forWarmUp: false)
+            if Task.isCancelled {
+                let elapsedMs = max(0.0, (CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0)
+                return VoiceRouterVerdict(
+                    decision: .wait,
+                    probabilities: [:],
+                    latencyMs: elapsedMs,
+                    shortCircuitedReason: "cancelled"
+                )
+            }
             let elapsedMs = max(0.0, (CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0)
             return Self.resolveRouteDecision(
                 input: normalizedInput,
@@ -1031,21 +1311,32 @@ actor LlamaGemmaDecisionSidecar: LocalDecisionPredicting {
             )
         } catch {
             let elapsedMs = max(0.0, (CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0)
+            if Task.isCancelled || error is CancellationError {
+                return VoiceRouterVerdict(
+                    decision: .wait,
+                    probabilities: [:],
+                    latencyMs: elapsedMs,
+                    shortCircuitedReason: "cancelled"
+                )
+            }
             let reason: String
             if let failure = error as? Failure {
                 reason = failure.rawValue
             } else if let urlError = error as? URLError, urlError.code == .timedOut {
                 reason = "timeout"
-            } else if Task.isCancelled || error is CancellationError {
-                reason = "cancelled"
             } else {
                 reason = "local_server_unreachable"
             }
 
+            // Fail safe to .wait when running, confirm_pending, or overlapping; never fail-open mid-turn.
             let fallbackDecision: VoiceRouteDecision
-            if normalizedInput.liveSpeaker == .overlap || normalizedInput.state == .confirmPending {
+            if normalizedInput.liveSpeaker == .overlap
+                || normalizedInput.state == .running
+                || normalizedInput.state == .confirmPending {
                 fallbackDecision = .wait
-            } else if normalizedInput.speechConfirmed && !Self.isExplicitHoldPhrase(trimmedText) {
+            } else if normalizedInput.state == .idle
+                && normalizedInput.speechConfirmed
+                && !Self.isExplicitHoldPhrase(trimmedText) {
                 fallbackDecision = .run
             } else {
                 fallbackDecision = .wait
