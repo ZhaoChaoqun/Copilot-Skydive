@@ -39,6 +39,10 @@ public enum AzureTranscriptionModel: String, CaseIterable, Codable, Sendable, Eq
 
 /// Runtime configuration for `AzureTranscriptionClient`.
 public struct AzureTranscriptionConfiguration: Sendable, Equatable {
+    /// Default local idle silence timeout (seconds) before proactively entering `.dormant` (5 minutes).
+    public static let defaultIdleDormancySeconds: Double = 300.0
+    /// Default periodic WebSocket `sendPing` keepalive interval (seconds) while `.ready` and idle.
+    public static let defaultKeepalivePingIntervalSeconds: Double = 25.0
     /// Default per-utterance deadline (seconds) waiting for an ASR `.completed` Final after commit.
     public static let defaultCommitFinalTimeoutSeconds: Double = 3.0
     /// Environment variable overriding `commitFinalTimeoutSeconds` (`<= 0` disables client-side deadlines).
@@ -60,6 +64,8 @@ public struct AzureTranscriptionConfiguration: Sendable, Equatable {
     /// Local idle silence timeout (seconds) before proactively closing an idle WebSocket into `.dormant`
     /// while keeping local Silero VAD + `preRollBuffer` active (`<= 0` disables local auto-dormancy).
     public var idleDormancySeconds: Double
+    /// Periodic WebSocket `sendPing` keepalive interval (seconds) while `.ready` and idle (`<= 0` disables).
+    public var keepalivePingIntervalSeconds: Double
     /// Independent per-utterance deadline (seconds) waiting for `.completed` Final after commit.
     /// `nil` defers to `EnvConfig` (`SKYDIVE_ASR_FINAL_TIMEOUT_SECONDS`, default `3.0s`); `<= 0` disables.
     public var commitFinalTimeoutSeconds: Double?
@@ -101,7 +107,8 @@ public struct AzureTranscriptionConfiguration: Sendable, Equatable {
         customURL: String? = nil,
         apiVersion: String = "v1",
         maxBufferedChunks: Int = 120,
-        idleDormancySeconds: Double = 60.0,
+        idleDormancySeconds: Double = AzureTranscriptionConfiguration.defaultIdleDormancySeconds,
+        keepalivePingIntervalSeconds: Double = AzureTranscriptionConfiguration.defaultKeepalivePingIntervalSeconds,
         commitFinalTimeoutSeconds: Double? = nil,
         stallRecoveryTimeoutThreshold: Int = AzureTranscriptionConfiguration.defaultStallRecoveryTimeoutThreshold,
         stallRecoveryCooldownSeconds: Double = AzureTranscriptionConfiguration.defaultStallRecoveryCooldownSeconds
@@ -117,6 +124,7 @@ public struct AzureTranscriptionConfiguration: Sendable, Equatable {
             apiVersion: apiVersion,
             maxBufferedChunks: maxBufferedChunks,
             idleDormancySeconds: idleDormancySeconds,
+            keepalivePingIntervalSeconds: keepalivePingIntervalSeconds,
             commitFinalTimeoutSeconds: commitFinalTimeoutSeconds,
             stallRecoveryTimeoutThreshold: stallRecoveryTimeoutThreshold,
             stallRecoveryCooldownSeconds: stallRecoveryCooldownSeconds
@@ -133,7 +141,8 @@ public struct AzureTranscriptionConfiguration: Sendable, Equatable {
         customURL: String? = nil,
         apiVersion: String = "v1",
         maxBufferedChunks: Int = 120,
-        idleDormancySeconds: Double = 60.0,
+        idleDormancySeconds: Double = AzureTranscriptionConfiguration.defaultIdleDormancySeconds,
+        keepalivePingIntervalSeconds: Double = AzureTranscriptionConfiguration.defaultKeepalivePingIntervalSeconds,
         commitFinalTimeoutSeconds: Double? = nil,
         stallRecoveryTimeoutThreshold: Int = AzureTranscriptionConfiguration.defaultStallRecoveryTimeoutThreshold,
         stallRecoveryCooldownSeconds: Double = AzureTranscriptionConfiguration.defaultStallRecoveryCooldownSeconds
@@ -149,6 +158,9 @@ public struct AzureTranscriptionConfiguration: Sendable, Equatable {
         self.apiVersion = apiVersion
         self.maxBufferedChunks = max(1, maxBufferedChunks)
         self.idleDormancySeconds = (idleDormancySeconds.isFinite && idleDormancySeconds > 0) ? idleDormancySeconds : 0.0
+        self.keepalivePingIntervalSeconds = (keepalivePingIntervalSeconds.isFinite && keepalivePingIntervalSeconds > 0)
+            ? keepalivePingIntervalSeconds
+            : 0.0
         if let explicit = commitFinalTimeoutSeconds {
             self.commitFinalTimeoutSeconds = (explicit.isFinite && explicit > 0) ? explicit : 0.0
         } else {
@@ -262,6 +274,16 @@ public protocol AzureTranscriptionTransport: Sendable {
     /// Registers an optional lightweight callback fired when the transcription transport transitions
     /// into or out of silent `.dormant` mode without emitting noisy protocol events.
     func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async
+    /// Proactively reconnects a `.dormant` transcription transport back toward `.ready` without
+    /// waiting for incoming speech frames. Returns `true` when a wake reconnect was initiated.
+    @discardableResult
+    func wakeIfDormant() async -> Bool
+    /// Returns `true` when a connection or handshake is already active or pending (including `.dormant`),
+    /// so non-blocking prewarm avoids tearing down an externally initiated session.
+    func hasActiveOrPendingConnection() async -> Bool
+    /// Returns `true` when automatic background prewarm should be skipped under `XCTest` to avoid
+    /// opening live network WebSockets when no test transport override is configured.
+    nonisolated var skipsAutomaticPrewarmUnderXCTest: Bool { get }
 }
 
 public extension AzureTranscriptionTransport {
@@ -280,6 +302,10 @@ public extension AzureTranscriptionTransport {
     nonisolated var emitsPartialClauseTimelineTelemetry: Bool { false }
     func activeVADMode() async -> String? { nil }
     func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async {}
+    @discardableResult
+    func wakeIfDormant() async -> Bool { false }
+    func hasActiveOrPendingConnection() async -> Bool { await connected() }
+    nonisolated var skipsAutomaticPrewarmUnderXCTest: Bool { false }
 }
 
 private final class AtomicLastValueBox<T: Sendable>: @unchecked Sendable {
@@ -1244,6 +1270,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private let auth: AuthProvider
     private let headersOverride: (@Sendable () async throws -> [String: String])?
     private let outboundSenderOverride: (@Sendable (String) async throws -> Void)?
+    private let pingSenderOverride: (@Sendable () async throws -> Void)?
+    private let hasOutboundSenderOverride: Bool
     private let turnPredictor: (any AcousticTurnPredictor)?
     private let speechDetector: (any SpeechActivityDetector)?
     private let telemetry: TelemetryLogger
@@ -1255,6 +1283,9 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private var receiveLoopTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var idleDormancyTask: Task<Void, Never>?
+    private var keepalivePingTask: Task<Void, Never>?
+    private var keepalivePingTaskID: UUID?
+    private var keepalivePingGeneration: UInt64?
 
     private var handshakeState: HandshakeState = .idle
     private var explicitlyDisconnected = false
@@ -1310,11 +1341,16 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
     deinit {
         idleDormancyTask?.cancel()
+        keepalivePingTask?.cancel()
         receiveLoopTask?.cancel()
         reconnectTask?.cancel()
         for slot in pendingCommitSlots {
             slot.deadlineTask?.cancel()
         }
+    }
+
+    public nonisolated var skipsAutomaticPrewarmUnderXCTest: Bool {
+        !hasOutboundSenderOverride && TelemetryLogger.isRunningUnderXCTest
     }
 
     public nonisolated func consumeLastEndpointLatencyMs() -> Double? {
@@ -1353,6 +1389,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         auth: AuthProvider? = nil,
         headersOverride: (@Sendable () async throws -> [String: String])? = nil,
         outboundSenderOverride: (@Sendable (String) async throws -> Void)? = nil,
+        pingSenderOverride: (@Sendable () async throws -> Void)? = nil,
         turnPredictor: (any AcousticTurnPredictor)? = nil,
         useDefaultTurnPredictor: Bool? = nil,
         speechDetector: (any SpeechActivityDetector)? = nil,
@@ -1366,6 +1403,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         self.auth = auth ?? AuthProvider(config: config)
         self.headersOverride = headersOverride
         self.outboundSenderOverride = outboundSenderOverride
+        self.pingSenderOverride = pingSenderOverride
+        self.hasOutboundSenderOverride = (outboundSenderOverride != nil)
         self.telemetry = telemetry
         self.reconnectBackoffSeconds = reconnectBackoffSeconds
         self.nowProvider = nowProvider
@@ -1726,6 +1765,30 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         handshakeState == .ready || handshakeState == .dormant
     }
 
+    public func hasActiveOrPendingConnection() async -> Bool {
+        switch handshakeState {
+        case .awaitingSessionCreated, .awaitingSessionUpdated, .ready, .dormant:
+            return true
+        case .idle:
+            return reconnectTask != nil
+        }
+    }
+
+    /// Proactively reconnects a `.dormant` transcription session back toward `.ready` without waiting
+    /// for incoming speech frames (e.g. on macOS wake or transport prewarm). Safe no-op in all other states.
+    @discardableResult
+    public func wakeIfDormant() async -> Bool {
+        guard !explicitlyDisconnected, handshakeState == .dormant, reconnectTask == nil else {
+            return false
+        }
+        triggerDormantReconnectIfNeeded(reason: "proactive_wake")
+        return true
+    }
+
+    internal func hasActiveKeepalivePingTaskForTesting() -> Bool {
+        keepalivePingTask != nil
+    }
+
     public func currentHandshakeState() -> HandshakeState {
         handshakeState
     }
@@ -1820,6 +1883,18 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     // MARK: - Connection Lifecycle
 
     public func connect() async throws {
+        // Reuse an already-fresh unused cold-start handshake (e.g. started by eager prewarm) instead
+        // of tearing down an identical in-flight WebSocket before `session.created` has even arrived.
+        if handshakeState == .awaitingSessionCreated,
+           !explicitlyDisconnected,
+           reconnectTask == nil,
+           !wakingFromDormant,
+           activeSessionID == nil,
+           pendingCommitSlots.isEmpty,
+           pendingActions.isEmpty,
+           outboundAudioBytesSinceLastReset == 0 {
+            return
+        }
         reconnectTask?.cancel()
         reconnectTask = nil
         wakingFromDormant = false
@@ -1846,6 +1921,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     }
 
     private func openWebSocketConnection() async throws {
+        try Task.checkCancellation()
         let url = try Self.buildWebSocketURL(
             config: config,
             endpoint: configuration.endpoint,
@@ -1857,6 +1933,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             if let headersOverride {
                 _ = try await headersOverride()
             }
+            try Task.checkCancellation()
             guard !explicitlyDisconnected else { return }
             _ = allocateConnectionGeneration()
             handshakeState = .awaitingSessionCreated
@@ -1864,6 +1941,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
 
         let headers = try await resolveRequestHeaders()
+        try Task.checkCancellation()
         guard !explicitlyDisconnected else { return }
 
         var request = URLRequest(url: url)
@@ -1938,6 +2016,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     public func disconnect() {
         explicitlyDisconnected = true
         cancelIdleDormancyTimer()
+        cancelKeepalivePingLoop()
         reconnectTask?.cancel()
         reconnectTask = nil
         wakingFromDormant = false
@@ -1961,6 +2040,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
         if handshakeState == .ready {
             resetIdleDormancyTimer()
+            cancelKeepalivePingLoop()
+            startKeepalivePingLoopIfNeeded()
         }
     }
 
@@ -2515,6 +2596,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             }
             await flushPendingActions()
             scheduleIdleDormancyTimerIfNeeded()
+            startKeepalivePingLoopIfNeeded()
 
         case "input_audio_buffer.speech_started":
             serverVADSpeechActive = true
@@ -2960,6 +3042,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             "reason": reason
         ])
         cancelIdleDormancyTimer()
+        cancelKeepalivePingLoop()
         serverVADSpeechActive = false
         reconnectTask?.cancel()
         reconnectTask = nil
@@ -2981,6 +3064,184 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private func cancelIdleDormancyTimer() {
         idleDormancyTask?.cancel()
         idleDormancyTask = nil
+    }
+
+    private func startKeepalivePingLoopIfNeeded() {
+        guard !explicitlyDisconnected,
+              handshakeState == .ready,
+              configuration.keepalivePingIntervalSeconds > 0 else {
+            return
+        }
+        let targetGen = connectionGeneration
+        let targetActiveGen = activeConnectionGeneration
+        if keepalivePingTask != nil && keepalivePingGeneration == targetGen {
+            return
+        }
+        cancelKeepalivePingLoop()
+        let intervalSeconds = configuration.keepalivePingIntervalSeconds
+        let intervalNanos = UInt64(max(1.0, (intervalSeconds * 1_000_000_000.0).rounded()))
+        let taskID = UUID()
+        keepalivePingGeneration = targetGen
+        keepalivePingTaskID = taskID
+        keepalivePingTask = Task { [weak self] in
+            defer {
+                Task { [weak self] in
+                    await self?.clearKeepalivePingTaskIfMatching(taskID)
+                }
+            }
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(nanoseconds: intervalNanos)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self else { return }
+                let shouldContinue = await self.performKeepalivePingTick(
+                    expectedGeneration: targetGen,
+                    expectedActiveGeneration: targetActiveGen,
+                    taskID: taskID
+                )
+                if !shouldContinue {
+                    return
+                }
+            }
+        }
+    }
+
+    private func cancelKeepalivePingLoop() {
+        keepalivePingTask?.cancel()
+        keepalivePingTask = nil
+        keepalivePingTaskID = nil
+        keepalivePingGeneration = nil
+    }
+
+    private func clearKeepalivePingTaskIfMatching(_ id: UUID) {
+        guard keepalivePingTaskID == id else { return }
+        keepalivePingTask = nil
+        keepalivePingTaskID = nil
+        keepalivePingGeneration = nil
+    }
+
+    private func performKeepalivePingTick(
+        expectedGeneration: UInt64,
+        expectedActiveGeneration: UInt64?,
+        taskID: UUID
+    ) async -> Bool {
+        guard !Task.isCancelled,
+              !explicitlyDisconnected,
+              keepalivePingTaskID == taskID,
+              handshakeState == .ready,
+              connectionGeneration == expectedGeneration,
+              activeConnectionGeneration == expectedActiveGeneration else {
+            return false
+        }
+        // Only send pings while `.ready` and idle; active speech audio already keeps the socket alive.
+        if vad.isSpeaking || serverVADSpeechActive || isFlushingPending {
+            return true
+        }
+        do {
+            if let pingOverride = pingSenderOverride {
+                try await pingOverride()
+            } else if let ws = task {
+                try await Self.sendWebSocketPing(on: ws)
+            } else {
+                return true
+            }
+            return !Task.isCancelled
+                && !explicitlyDisconnected
+                && keepalivePingTaskID == taskID
+                && handshakeState == .ready
+                && connectionGeneration == expectedGeneration
+                && activeConnectionGeneration == expectedActiveGeneration
+        } catch is CancellationError {
+            return false
+        } catch {
+            guard !Task.isCancelled,
+                  !explicitlyDisconnected,
+                  keepalivePingTaskID == taskID,
+                  handshakeState == .ready,
+                  connectionGeneration == expectedGeneration,
+                  activeConnectionGeneration == expectedActiveGeneration else {
+                return false
+            }
+            telemetry.logEvent("transcription.keepalive_ping_failed", fields: [
+                "error": error.localizedDescription,
+                "connection_generation": expectedGeneration
+            ])
+            await handleTransportDrop(reason: "keepalive_ping_failed: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private static func sendWebSocketPing(
+        on ws: URLSessionWebSocketTask,
+        timeoutSeconds: Double = 10.0
+    ) async throws {
+        final class PingCompletionBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<Void, Error>?
+            private var completed = false
+
+            func install(_ cont: CheckedContinuation<Void, Error>) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if completed { return false }
+                continuation = cont
+                return true
+            }
+
+            func resume() {
+                let cont: CheckedContinuation<Void, Error>? = lock.withLock {
+                    guard !completed else { return nil }
+                    completed = true
+                    let c = continuation
+                    continuation = nil
+                    return c
+                }
+                cont?.resume(returning: ())
+            }
+
+            func resume(throwing error: Error) {
+                let cont: CheckedContinuation<Void, Error>? = lock.withLock {
+                    guard !completed else { return nil }
+                    completed = true
+                    let c = continuation
+                    continuation = nil
+                    return c
+                }
+                cont?.resume(throwing: error)
+            }
+        }
+
+        let box = PingCompletionBox()
+        let timeoutNanos = UInt64(max(0.1, timeoutSeconds) * 1_000_000_000.0)
+        let timeoutTask = Task {
+            do {
+                try await Task.sleep(nanoseconds: timeoutNanos)
+            } catch {
+                return
+            }
+            box.resume(throwing: URLError(.timedOut))
+        }
+        defer { timeoutTask.cancel() }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                guard box.install(cont) else {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                ws.sendPing { error in
+                    if let error {
+                        box.resume(throwing: error)
+                    } else {
+                        box.resume()
+                    }
+                }
+            }
+        } onCancel: {
+            box.resume(throwing: CancellationError())
+        }
     }
 
     private func scheduleIdleDormancyTimerIfNeeded() {
@@ -3209,7 +3470,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         return true
     }
 
-    private func triggerDormantReconnectIfNeeded() {
+    private func triggerDormantReconnectIfNeeded(reason: String = "dormant_wake") {
         guard !explicitlyDisconnected, handshakeState == .dormant, reconnectTask == nil else {
             return
         }
@@ -3218,7 +3479,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         dormancyHandler?(false)
         reconnectCount += 1
         telemetry.logEvent("transcription.wake_reconnect", fields: [
-            "attempt": reconnectCount
+            "attempt": reconnectCount,
+            "reason": reason
         ])
 
         if outboundSenderOverride != nil {
@@ -3239,7 +3501,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
         reconnectTask = Task { [weak self] in
             await self?.runReconnectWithBackoff(
-                reason: "dormant_wake",
+                reason: reason,
                 immediateFirstAttempt: true,
                 fallbackDisconnectReason: "Failed to reconnect transcription after dormant wake-up"
             )
@@ -3315,6 +3577,10 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
         guard !Task.isCancelled, !explicitlyDisconnected else { return }
         wakingFromDormant = false
+        if reason == "proactive_wake" && pendingActions.isEmpty && !vad.isSpeaking && !serverVADSpeechActive {
+            enterDormantState(reason: "proactive_wake_failed")
+            return
+        }
         teardownConnection(emitDisconnectedReason: lastError, discardReason: .disconnected)
     }
 
@@ -3334,6 +3600,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         guard reconnectTask == nil else { return }
 
         cancelIdleDormancyTimer()
+        cancelKeepalivePingLoop()
         serverVADSpeechActive = false
         clearCommitTrackingState(reason: .disconnected)
         closeWebSocketOnly()
@@ -3353,6 +3620,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     }
 
     private func closeWebSocketOnly() {
+        cancelKeepalivePingLoop()
         activeConnectionGeneration = nil
         resetOutboundAudioByteCounter()
         resetTurnOperationGateForNewGeneration()
@@ -5486,6 +5754,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         discardReason: SpeechDiscardReason
     ) {
         cancelIdleDormancyTimer()
+        cancelKeepalivePingLoop()
         serverVADSpeechActive = false
         closeWebSocketOnly()
         let wasDormant = (handshakeState == .dormant)

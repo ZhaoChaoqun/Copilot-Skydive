@@ -1480,6 +1480,196 @@ final class AzureTranscriptionClientTests: XCTestCase {
         XCTAssertEqual(finalOutbound, outboundAtDisconnect)
         XCTAssertEqual(collector.events, [.connected(model: "azure-streaming-asr")])
     }
+
+    // MARK: - 8. Proactive Dormant Wake (`wakeIfDormant`) & WebSocket Keepalive Ping Lifecycle
+
+    func testWakeIfDormantProactivelyWakesDormantClientToReadyWithoutSpeechFrames() async throws {
+        let recorder = TranscriptionOutboundRecorder()
+        let collector = TranscriptionEventCollector()
+        let headerRefreshCount = LockedCounter()
+        let dormancyStates = LockedArray<Bool>()
+        let cfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let client = AzureTranscriptionClient(
+            config: cfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .clientEnergyVAD,
+                idleDormancySeconds: 300.0
+            ),
+            headersOverride: {
+                headerRefreshCount.increment()
+                return ["Authorization": "Bearer wake-token"]
+            },
+            outboundSenderOverride: { await recorder.record($0) }
+        )
+        await client.setEventHandler { collector.append($0) }
+        await client.setDormancyHandler { dormancyStates.append($0) }
+
+        // Safe no-op while `.idle` (never connected).
+        let wokeFromIdle = await client.wakeIfDormant()
+        XCTAssertFalse(wokeFromIdle)
+        let reconnectsFromIdle = await client.totalReconnectCount()
+        XCTAssertEqual(reconnectsFromIdle, 0)
+
+        // Connect and reach `.ready`.
+        try await client.connect()
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"sess_1"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"sess_1"}}"#)
+
+        // Safe no-op while already `.ready`.
+        let wokeFromReady = await client.wakeIfDormant()
+        XCTAssertFalse(wokeFromReady)
+        let reconnectsFromReady = await client.totalReconnectCount()
+        XCTAssertEqual(reconnectsFromReady, 0)
+
+        // Enter `.dormant` silently via idle timeout.
+        await client.handleServerEventJSON(#"{"type":"error","error":{"code":"session_idle_timeout","message":"Idle timeout"}}"#)
+        await client.simulateTransportDropForTesting(reason: "Socket closed")
+        let dormantState = await client.currentHandshakeState()
+        XCTAssertEqual(dormantState, .dormant)
+        XCTAssertEqual(dormancyStates.snapshot().last, true)
+
+        // Proactively wake from `.dormant` WITHOUT feeding any speech PCM frames!
+        let wokeFromDormant = await client.wakeIfDormant()
+        XCTAssertTrue(wokeFromDormant)
+        let wakingState = await client.currentHandshakeState()
+        let reconnectsAfterWake = await client.totalReconnectCount()
+        XCTAssertEqual(wakingState, .awaitingSessionCreated)
+        XCTAssertEqual(reconnectsAfterWake, 1)
+        XCTAssertEqual(dormancyStates.snapshot().last, false)
+
+        // Calling wakeIfDormant() again while handshake is already in flight is an idempotent no-op.
+        let duplicateWake = await client.wakeIfDormant()
+        XCTAssertFalse(duplicateWake)
+        let reconnectsAfterDuplicate = await client.totalReconnectCount()
+        XCTAssertEqual(reconnectsAfterDuplicate, 1)
+
+        // Complete server handshake -> returns cleanly to `.ready` with 0 speech frames sent.
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"sess_woken"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"sess_woken"}}"#)
+        let readyAgain = await client.currentHandshakeState()
+        XCTAssertEqual(readyAgain, .ready)
+
+        try await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertGreaterThanOrEqual(headerRefreshCount.value, 2, "Proactive wake must refresh auth headers")
+
+        // After explicit disconnect(), wakeIfDormant() must NEVER reconnect.
+        await client.disconnect()
+        let wokeAfterDisconnect = await client.wakeIfDormant()
+        XCTAssertFalse(wokeAfterDisconnect)
+        let finalState = await client.currentHandshakeState()
+        let finalReconnects = await client.totalReconnectCount()
+        XCTAssertEqual(finalState, .idle)
+        XCTAssertEqual(finalReconnects, 1)
+    }
+
+    func testKeepalivePingFiresWhileReadyIdleAndCancelsCleanlyOnDormantAndDisconnect() async throws {
+        let pingCount = LockedCounter()
+        let cfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let client = AzureTranscriptionClient(
+            config: cfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .clientEnergyVAD,
+                idleDormancySeconds: 0.22,
+                keepalivePingIntervalSeconds: 0.035
+            ),
+            outboundSenderOverride: { _ in },
+            pingSenderOverride: {
+                pingCount.increment()
+            }
+        )
+
+        // Before `.ready`, keepalive loop is inactive.
+        try await client.connect()
+        let activeBeforeReady = await client.hasActiveKeepalivePingTaskForTesting()
+        XCTAssertFalse(activeBeforeReady)
+
+        // Reaching `.ready` starts periodic keepalive pings while idle.
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"sess_ka_1"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"sess_ka_1"}}"#)
+        let activeWhenReady = await client.hasActiveKeepalivePingTaskForTesting()
+        XCTAssertTrue(activeWhenReady)
+
+        try await Task.sleep(nanoseconds: 120_000_000)
+        let pingsWhileReady = pingCount.value
+        XCTAssertGreaterThanOrEqual(pingsWhileReady, 2, "Keepalive ping must fire periodically while .ready and idle")
+
+        // Waiting past idleDormancySeconds (220ms) transitions into `.dormant` and cancels the keepalive task.
+        var enteredDormant = false
+        for _ in 0..<30 {
+            if await client.currentHandshakeState() == .dormant {
+                enteredDormant = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(enteredDormant, "Client must enter .dormant after idleDormancySeconds")
+        let activeWhenDormant = await client.hasActiveKeepalivePingTaskForTesting()
+        XCTAssertFalse(activeWhenDormant, "Keepalive ping task must be cancelled immediately on .dormant")
+
+        let pingsAtDormant = pingCount.value
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(pingCount.value, pingsAtDormant, "No keepalive pings may fire while .dormant")
+
+        // Waking via wakeIfDormant() back to `.ready` restarts keepalive pings cleanly.
+        let woke = await client.wakeIfDormant()
+        XCTAssertTrue(woke)
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"sess_ka_2"}}"#)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"sess_ka_2"}}"#)
+        let activeAfterWake = await client.hasActiveKeepalivePingTaskForTesting()
+        XCTAssertTrue(activeAfterWake)
+
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertGreaterThan(pingCount.value, pingsAtDormant, "Keepalive pings must resume after waking to .ready")
+
+        // Explicit disconnect() cancels keepalive task immediately with zero post-disconnect pings.
+        await client.disconnect()
+        let activeAfterDisconnect = await client.hasActiveKeepalivePingTaskForTesting()
+        XCTAssertFalse(activeAfterDisconnect, "Keepalive ping task must be cancelled immediately on disconnect()")
+
+        let pingsAtDisconnect = pingCount.value
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(pingCount.value, pingsAtDisconnect, "No keepalive pings may fire after disconnect()")
+
+        // Negative control: keepalivePingIntervalSeconds <= 0 disables keepalive task.
+        let disabledPingCount = LockedCounter()
+        let disabledClient = AzureTranscriptionClient(
+            config: cfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                idleDormancySeconds: 0.0,
+                keepalivePingIntervalSeconds: 0.0
+            ),
+            outboundSenderOverride: { _ in },
+            pingSenderOverride: { disabledPingCount.increment() }
+        )
+        try await disabledClient.connect()
+        await disabledClient.handleServerEventJSON(#"{"type":"session.created","session":{"id":"sess_ka_off"}}"#)
+        await disabledClient.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"sess_ka_off"}}"#)
+        let disabledActive = await disabledClient.hasActiveKeepalivePingTaskForTesting()
+        XCTAssertFalse(disabledActive)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(disabledPingCount.value, 0)
+        await disabledClient.disconnect()
+    }
+}
+
+private final class LockedArray<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [T] = []
+
+    func append(_ value: T) {
+        lock.lock()
+        items.append(value)
+        lock.unlock()
+    }
+
+    func snapshot() -> [T] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {

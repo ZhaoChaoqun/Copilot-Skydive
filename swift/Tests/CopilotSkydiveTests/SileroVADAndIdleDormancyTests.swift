@@ -236,7 +236,9 @@ final class SileroVADAndIdleDormancyTests: XCTestCase {
         XCTAssertEqual(defaultEnv.transcriptionModel, "azure-streaming-asr")
         XCTAssertEqual(defaultEnv.transcriptionVAD, "client_energy")
         XCTAssertEqual(defaultEnv.transcriptionTurnDetectionMode, .clientEnergyVAD)
-        XCTAssertEqual(defaultEnv.transcriptionIdleDormancySeconds, 60.0)
+        XCTAssertEqual(defaultEnv.transcriptionIdleDormancySeconds, 300.0)
+        XCTAssertEqual(AzureTranscriptionConfiguration().idleDormancySeconds, 300.0)
+        XCTAssertEqual(AzureTranscriptionConfiguration().keepalivePingIntervalSeconds, 25.0)
         XCTAssertTrue(defaultEnv.sileroVADEnabled)
 
         let routeBEnv = EnvConfig(values: [

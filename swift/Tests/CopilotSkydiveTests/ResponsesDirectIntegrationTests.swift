@@ -1669,21 +1669,32 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
             responsesClient: responses
         )
 
-        // 1. Prewarm HTTP/2 pool & connect + send pure-text request without ever connecting voice STT.
+        // 1. Prewarm HTTP/2 pool without ever touching voice STT.
         await composite.prewarmResponsesConnection()
         XCTAssertEqual(prewarmCalls.get(), 1)
+        let sttConnectsAfterHTTPPrewarm = await mockSTT.connectCallCount
+        XCTAssertEqual(sttConnectsAfterHTTPPrewarm, 0, "prewarmResponsesConnection() must not connect voice STT")
 
+        // 2. connect() returns immediately without blocking pure-text turns, while eagerly pre-connecting
+        //    voice STT in the background once so first PCM audio hits a warm socket with 0 duplicate connects.
         try await composite.connect()
         try await composite.sendUserText("打开备忘录", attachedJPEG: nil, triggerResponse: true)
 
-        let sttConnectsAfterText = await mockSTT.connectCallCount
-        let isVoiceConnectedAfterText = await composite.isVoiceTranscriptionConnected()
         let requestCountAfterText = await recorder.requestCount()
-        XCTAssertEqual(sttConnectsAfterText, 0, "Pure-text path must NOT invoke transcriptionClient.connect()")
-        XCTAssertFalse(isVoiceConnectedAfterText)
         XCTAssertEqual(requestCountAfterText, 1)
 
-        // 2. First audio PCM chunk lazily connects transcriptionClient once and flushes audio in FIFO order.
+        // Wait briefly for eager background voice prewarm triggered by connect() to finish before any PCM arrives.
+        let deadline = CFAbsoluteTimeGetCurrent() + 2.0
+        while CFAbsoluteTimeGetCurrent() < deadline {
+            if await composite.isVoiceTranscriptionConnected() { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let sttConnectsBeforeAudio = await mockSTT.connectCallCount
+        let isVoiceConnectedBeforeAudio = await composite.isVoiceTranscriptionConnected()
+        XCTAssertEqual(sttConnectsBeforeAudio, 1, "connect() must eagerly pre-connect voice STT once in background")
+        XCTAssertTrue(isVoiceConnectedBeforeAudio, "Voice STT must be ready BEFORE first PCM audio arrives")
+
+        // 3. First audio PCM chunks reuse the warm pre-connected socket in FIFO order without reconnecting.
         let c1 = Data([0x01, 0x02])
         let c2 = Data([0x03, 0x04])
         await composite.appendAudioPCM16(c1)
@@ -1692,8 +1703,315 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         let sttConnectsAfterVoice = await mockSTT.connectCallCount
         let receivedChunks = await mockSTT.receivedAudioChunks
         let isVoiceConnectedAfterAudio = await composite.isVoiceTranscriptionConnected()
-        XCTAssertEqual(sttConnectsAfterVoice, 1, "Lazy voice connect must run exactly once")
+        XCTAssertEqual(sttConnectsAfterVoice, 1, "Eagerly prewarmed voice socket must NOT reconnect on first audio")
         XCTAssertTrue(isVoiceConnectedAfterAudio)
         XCTAssertEqual(receivedChunks, [c1, c2])
+    }
+
+    func testEagerPrewarmVoiceConnectionIsNonBlockingResilientAndWakesDormantClient() async throws {
+        actor FailingOrGatedSTT: AzureTranscriptionTransport {
+            private var eventHandler: (@Sendable (AzureTranscriptionEvent) -> Void)?
+            private(set) var isConnected = false
+            private(set) var connectCalls = 0
+            private(set) var disconnectCalls = 0
+            private(set) var wakeCalls = 0
+            private var shouldFailConnect = false
+            private var holdConnect = false
+            private var connectEnteredWaiters: [CheckedContinuation<Void, Never>] = []
+            private var connectReleaseContinuation: CheckedContinuation<Void, Never>?
+
+            func setEventHandler(_ handler: @escaping @Sendable (AzureTranscriptionEvent) -> Void) async {
+                eventHandler = handler
+            }
+
+            func configure(shouldFail: Bool = false, holdConnect: Bool = false) {
+                self.shouldFailConnect = shouldFail
+                self.holdConnect = holdConnect
+            }
+
+            func waitForConnectEntry() async {
+                if connectReleaseContinuation != nil || connectCalls > 0 { return }
+                await withCheckedContinuation { cont in
+                    connectEnteredWaiters.append(cont)
+                }
+            }
+
+            func releaseHeldConnect() {
+                let cont = connectReleaseContinuation
+                connectReleaseContinuation = nil
+                cont?.resume()
+            }
+
+            func connect() async throws {
+                connectCalls += 1
+                if holdConnect {
+                    holdConnect = false
+                    await withCheckedContinuation { cont in
+                        connectReleaseContinuation = cont
+                        let waiters = connectEnteredWaiters
+                        connectEnteredWaiters.removeAll()
+                        waiters.forEach { $0.resume() }
+                    }
+                }
+                if shouldFailConnect {
+                    throw AzureTranscriptionError.handshakeTimeout
+                }
+                isConnected = true
+                eventHandler?(.connected(model: "azure-streaming-asr"))
+            }
+
+            func disconnect() async {
+                disconnectCalls += 1
+                isConnected = false
+            }
+
+            func connected() async -> Bool { isConnected }
+            func appendAudioPCM16(_ pcmData: Data) async {}
+            func commitAudioBuffer() async throws {}
+            func clearAudioBuffer() async throws {}
+            @discardableResult
+            func wakeIfDormant() async -> Bool {
+                wakeCalls += 1
+                return true
+            }
+        }
+
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_BACKEND": "responses-direct",
+            "AZURE_OPENAI_ENDPOINT": "https://demo-responses.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key"
+        ])
+
+        // Case 1: Unreachable ASR during connect() NEVER fails connect() or blocks pure-text turns.
+        let failingSTT = FailingOrGatedSTT()
+        await failingSTT.configure(shouldFail: true)
+        let sseScript = try makeWireSSEScript(
+            responseID: "resp_resilient_text",
+            deltas: ["say ok\n", "done\n"],
+            inputTokens: 400,
+            cachedTokens: 0,
+            outputTokens: 6,
+            reasoningTokens: 0
+        )
+        let recorder = ScriptedResponsesRequestRecorder(sseScripts: [sseScript])
+        let responses1 = ResponsesClient(
+            config: cfg,
+            model: cfg.responsesModel,
+            instructions: "STATIC",
+            reasoningEffort: .none,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in await recorder.handle(req) }
+        )
+        let resilientTransport = ResponsesVoiceDirectTransport(
+            config: cfg,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            transcriptionClient: failingSTT,
+            responsesClient: responses1
+        )
+        let receivedEvents = ThreadSafeBox<[RealtimeEvent]>([])
+        await resilientTransport.setEventHandler { ev in
+            receivedEvents.withLock { $0.append(ev) }
+        }
+
+        try await resilientTransport.connect()
+        try await resilientTransport.sendUserText("纯文本测试", attachedJPEG: nil, triggerResponse: true)
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        let stillConnected = await resilientTransport.connected()
+        let voiceConnectedAfterFail = await resilientTransport.isVoiceTranscriptionConnected()
+        let reqCount = await recorder.requestCount()
+        XCTAssertTrue(stillConnected, "Failed background ASR prewarm must NOT tear down Responses transport")
+        XCTAssertFalse(voiceConnectedAfterFail)
+        XCTAssertEqual(reqCount, 1)
+        XCTAssertFalse(receivedEvents.get().contains {
+            if case .disconnected = $0 { return true }
+            if case .error = $0 { return true }
+            return false
+        }, "Failed background ASR prewarm must not surface .error or .disconnected to text startup")
+
+        // Case 2: prewarmVoiceConnection() on a real dormant AzureTranscriptionClient wakes it back to .ready.
+        let realSTT = AzureTranscriptionClient(
+            config: cfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .clientEnergyVAD,
+                idleDormancySeconds: 300.0
+            ),
+            outboundSenderOverride: { _ in }
+        )
+        let responses2 = ResponsesClient(
+            config: cfg,
+            model: cfg.responsesModel,
+            instructions: "STATIC",
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "test-key"] }
+        )
+        let wakeTransport = ResponsesVoiceDirectTransport(
+            config: cfg,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            transcriptionClient: realSTT,
+            responsesClient: responses2
+        )
+
+        // Calling prewarmVoiceConnection() directly before connect() eagerly initiates handshake.
+        await wakeTransport.prewarmVoiceConnection()
+        await wakeTransport.prewarmVoiceConnection() // idempotent
+        let deadline1 = CFAbsoluteTimeGetCurrent() + 2.0
+        while CFAbsoluteTimeGetCurrent() < deadline1 {
+            if await realSTT.currentHandshakeState() == .awaitingSessionCreated { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let handshakingState = await realSTT.currentHandshakeState()
+        XCTAssertEqual(handshakingState, .awaitingSessionCreated)
+
+        await realSTT.handleServerEventJSON(#"{"type":"session.created","session":{"id":"pw_1"}}"#)
+        await realSTT.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"pw_1"}}"#)
+        let deadline2 = CFAbsoluteTimeGetCurrent() + 2.0
+        while CFAbsoluteTimeGetCurrent() < deadline2 {
+            if await wakeTransport.isVoiceTranscriptionConnected() { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let voiceReadyBeforeAudio = await wakeTransport.isVoiceTranscriptionConnected()
+        XCTAssertTrue(voiceReadyBeforeAudio)
+
+        // Put realSTT into `.dormant` -> prewarmVoiceConnection() / handleSystemDidWake() wakes it proactively!
+        await realSTT.handleServerEventJSON(#"{"type":"error","error":{"code":"session_idle_timeout","message":"Idle"}}"#)
+        let isDormant = await realSTT.currentHandshakeState()
+        XCTAssertEqual(isDormant, .dormant)
+
+        await wakeTransport.prewarmVoiceConnection()
+        let deadline3 = CFAbsoluteTimeGetCurrent() + 2.0
+        while CFAbsoluteTimeGetCurrent() < deadline3 {
+            if await realSTT.currentHandshakeState() == .awaitingSessionCreated { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let wakingFromDormant = await realSTT.currentHandshakeState()
+        XCTAssertEqual(wakingFromDormant, .awaitingSessionCreated, "prewarmVoiceConnection() must wake a .dormant client")
+
+        await realSTT.handleServerEventJSON(#"{"type":"session.created","session":{"id":"pw_2"}}"#)
+        await realSTT.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"pw_2"}}"#)
+        let readyAfterWake = await realSTT.currentHandshakeState()
+        XCTAssertEqual(readyAfterWake, .ready)
+        await wakeTransport.disconnect()
+    }
+
+    func testStopVoiceTranscriptionCancelsInFlightEagerPrewarmWithoutLeakingOpenSocket() async throws {
+        actor SlowConnectMockSTT: AzureTranscriptionTransport {
+            private var eventHandler: (@Sendable (AzureTranscriptionEvent) -> Void)?
+            private(set) var isConnected = false
+            private(set) var connectCount = 0
+            private(set) var disconnectCount = 0
+            private var holdFirstConnect = true
+            private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+            private var releaseContinuation: CheckedContinuation<Void, Never>?
+
+            func setEventHandler(_ handler: @escaping @Sendable (AzureTranscriptionEvent) -> Void) async {
+                eventHandler = handler
+            }
+
+            func waitForFirstConnectEntry() async {
+                if releaseContinuation != nil { return }
+                await withCheckedContinuation { cont in
+                    enteredWaiters.append(cont)
+                }
+            }
+
+            func releaseFirstConnect() {
+                let cont = releaseContinuation
+                releaseContinuation = nil
+                cont?.resume()
+            }
+
+            func connect() async throws {
+                connectCount += 1
+                if holdFirstConnect {
+                    holdFirstConnect = false
+                    await withCheckedContinuation { cont in
+                        releaseContinuation = cont
+                        let waiters = enteredWaiters
+                        enteredWaiters.removeAll()
+                        waiters.forEach { $0.resume() }
+                    }
+                }
+                // Simulate a socket that completes opening even after the caller was cancelled.
+                isConnected = true
+                eventHandler?(.connected(model: "azure-streaming-asr"))
+            }
+
+            func disconnect() async {
+                disconnectCount += 1
+                isConnected = false
+            }
+
+            func connected() async -> Bool { isConnected }
+            func appendAudioPCM16(_ pcmData: Data) async {}
+            func commitAudioBuffer() async throws {}
+            func clearAudioBuffer() async throws {}
+        }
+
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_BACKEND": "responses-direct",
+            "AZURE_OPENAI_ENDPOINT": "https://demo-responses.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key"
+        ])
+        let slowSTT = SlowConnectMockSTT()
+        let responses = ResponsesClient(
+            config: cfg,
+            model: cfg.responsesModel,
+            instructions: "STATIC",
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "test-key"] }
+        )
+        let transport = ResponsesVoiceDirectTransport(
+            config: cfg,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            transcriptionClient: slowSTT,
+            responsesClient: responses
+        )
+
+        // 1. connect() returns immediately while eager prewarm is suspended inside slowSTT.connect().
+        try await transport.connect()
+        await slowSTT.waitForFirstConnectEntry()
+
+        // 2. stopVoiceTranscription() runs while the eager prewarm handshake is still in flight.
+        await transport.stopVoiceTranscription()
+
+        // 3. The stale prewarm handshake finally finishes opening a socket AFTER stopVoiceTranscription() returned.
+        await slowSTT.releaseFirstConnect()
+
+        // Wait for stale-epoch cleanup to close the late-opened socket.
+        let deadline = CFAbsoluteTimeGetCurrent() + 2.0
+        while CFAbsoluteTimeGetCurrent() < deadline {
+            let disconnects = await slowSTT.disconnectCount
+            let isOpen = await slowSTT.connected()
+            if disconnects >= 2 && !isOpen { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        let leakedSocketOpen = await slowSTT.connected()
+        let voiceFlag = await transport.isVoiceTranscriptionConnected()
+        let disconnectCount = await slowSTT.disconnectCount
+        XCTAssertFalse(leakedSocketOpen, "Cancelled eager prewarm MUST NOT leak an open transcription socket")
+        XCTAssertFalse(voiceFlag, "isVoiceTranscriptionConnected must remain false after cancelled prewarm completes")
+        XCTAssertGreaterThanOrEqual(disconnectCount, 2, "Late-completing stale prewarm must disconnect its socket")
+
+        // 4. Subsequent prewarmVoiceConnection() / prewarmIfIdle() while explicitly stopped must stay a no-op.
+        await transport.prewarmVoiceConnection()
+        await transport.prewarmIfIdle()
+        try await Task.sleep(nanoseconds: 40_000_000)
+        let connectsWhileStopped = await slowSTT.connectCount
+        let connectedWhileStopped = await slowSTT.connected()
+        XCTAssertEqual(connectsWhileStopped, 1, "Explicitly stopped voice must not be prewarmed until restarted")
+        XCTAssertFalse(connectedWhileStopped)
+
+        // 5. Explicit voice restart via PCM audio reconnects cleanly.
+        await transport.appendAudioPCM16(Data([0x01, 0x02]))
+        let connectsAfterRestart = await slowSTT.connectCount
+        let connectedAfterRestart = await slowSTT.connected()
+        let voiceFlagAfterRestart = await transport.isVoiceTranscriptionConnected()
+        XCTAssertEqual(connectsAfterRestart, 2)
+        XCTAssertTrue(connectedAfterRestart)
+        XCTAssertTrue(voiceFlagAfterRestart)
     }
 }

@@ -944,14 +944,16 @@ public struct EnvConfig: Sendable {
         let raw = self["SKYDIVE_SILERO_VAD_MODEL_PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         return (raw?.isEmpty == false) ? raw : nil
     }
+    /// Default local idle silence duration (seconds) before entering `.dormant` (5 minutes).
+    public static let defaultTranscriptionIdleDormancySeconds: Double = 300.0
     /// Local idle silence duration (seconds) before proactively closing the idle transcription WebSocket
-    /// into `.dormant` (`SKYDIVE_TRANSCRIPTION_IDLE_DORMANCY_SECONDS`, default `60.0`; `<= 0` disables).
+    /// into `.dormant` (`SKYDIVE_TRANSCRIPTION_IDLE_DORMANCY_SECONDS`, default `300.0`; `<= 0` disables).
     public var transcriptionIdleDormancySeconds: Double {
         guard let raw = self["SKYDIVE_TRANSCRIPTION_IDLE_DORMANCY_SECONDS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,
               let parsed = Double(raw),
               parsed.isFinite else {
-            return 60.0
+            return Self.defaultTranscriptionIdleDormancySeconds
         }
         return parsed > 0 ? parsed : 0.0
     }
