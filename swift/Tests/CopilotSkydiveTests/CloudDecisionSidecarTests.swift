@@ -501,7 +501,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
             XCTAssertEqual(template["chat_template_kwargs"] as? [String: Bool], ["enable_thinking": false])
         }
         let messages = try XCTUnwrap(templates.first?["messages"] as? [[String: String]])
-        XCTAssertTrue(messages.first?["content"]?.contains("首步明确即可") == true)
+        XCTAssertTrue(messages.first?["content"]?.contains("首步明确且安全可逆即可") == true)
         XCTAssertEqual(messages.last?["content"], "$STATE$")
         let completions = try requests.filter { $0.url.path == "/completion" }.map {
             try XCTUnwrap(JSONSerialization.jsonObject(with: $0.bodyData) as? [String: Any])
@@ -1554,10 +1554,10 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertEqual(qStart["type"] as? String, "noul")
         XCTAssertEqual(qCancel["type"] as? String, "noul")
         let criteria = try XCTUnwrap(qStart["criteria"] as? [String: String])
-        for example in ["打开 Teams 然后", "去 Chrome 搜一下", "帮我开一局 2048", "打开微信找", "open an app"] {
+        for example in ["打开 Teams 然后", "去 Chrome 搜一下", "帮我开一局 2048", "画一朵花", "Can you go to 2048", "reversible step"] {
             XCTAssertTrue(criteria["true"]?.contains(example) == true, example)
         }
-        for example in ["呃", "帮我", "打开", "然后", "incomplete"] {
+        for example in ["呃", "帮我", "打开", "incomplete", "怎么…", "how do I…", "delete/send/pay/submit"] {
             XCTAssertTrue(criteria["false"]?.contains(example) == true, example)
         }
         let cancelCriteria = try XCTUnwrap(qCancel["criteria"] as? [String: String])
@@ -2735,8 +2735,12 @@ final class CloudDecisionSidecarTests: XCTestCase {
 
     @MainActor
     func testP1_5EarlyPlannerDispatchedBlocksDuplicateDecisionAndSpeculativeOnSameChain() async throws {
-        MockDecisionHTTPProtocol.reset { _ in
-            .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
+        MockDecisionHTTPProtocol.reset { req in
+            let body = String(data: req.bodyData, encoding: .utf8) ?? ""
+            if body.contains("发消息") {
+                return .json(statusCode: 200, body: Self.holdResponseJSON)
+            }
+            return .json(statusCode: 200, body: Self.verifiedCanStartResponseJSON)
         }
         let clock = DecisionFakeClock(start: 1100.0)
         let responsesRecorder = DecisionResponsesRecorder()
@@ -5902,51 +5906,9 @@ final class CloudDecisionSidecarTests: XCTestCase {
 
     @MainActor
     func testMultiStageRedLine3IrreversibleHighRiskDeltaHeldAndUnfinalizedHotkeyBlocked() async throws {
-        // 1. Pure Red Line 3 full-candidate classifier checks (Chinese, English, and compound clauses).
-        for risky in [
-            "给我发一条消息说明天早点来",
-            "然后给他发消息说开会",
-            "打开 Teams 给张三发消息说明天早点来",
-            "打开 Teams，然后给他发消息",
-            "切到张三的聊天窗口然后发消息说你好",
-            "查一下明天东京天气，然后发给我自己",
-            "把这封邮件发送出去",
-            "嗯，删除这个文件",
-            "打开 Finder 删除旧文件",
-            "确认支付这笔订单",
-            "提交表单",
-            "send the message to Alice",
-            "Switch to Alice's chat and send hello",
-            "email Bob saying hello",
-            "Open Mail and email Bob saying hello",
-            "submit the order now",
-            "delete all temp files",
-            "pay the invoice",
-            "confirm payment",
-        ] {
-            XCTAssertTrue(
-                CloudDecisionSidecarClient.containsIrreversibleAction(risky),
-                "Expected Red Line 3 to block irreversible candidate: '\(risky)'"
-            )
-        }
-        for safe in [
-            "打开 Teams",
-            "切到张三的聊天窗口",
-            "打开 Teams 找张三聊天",
-            "打开 Safari 搜一下明天的天气",
-            "打开邮件看看未读",
-            "Open Mail",
-            "Check my email from Alice",
-            "Switch to Alice's chat window",
-        ] {
-            XCTAssertFalse(
-                CloudDecisionSidecarClient.containsIrreversibleAction(safe),
-                "Expected safe candidate to pass Red Line 3: '\(safe)'"
-            )
-        }
-
-        // 2. End-to-end: Stage #1 executes "打开 Teams"; Stage #2 irreversible delta ("给他发消息说明天早点来")
-        //    is HELD (NOT early-dispatched) even when Gemma scores 0.99, and waits cleanly for Final!
+        // 1. End-to-end: Stage #1 executes "打开 Teams"; Stage #2 irreversible delta ("给他发消息说明天早点来")
+        //    is HELD cleanly when Gemma scores below threshold (semantic classifier, no regex veto)
+        //    and waits for Final, while physical runtime Red Line 3 still blocks unfinalized commit hotkeys!
         let clock = DecisionFakeClock(start: 15_000.0)
         let recorder = DecisionResponsesRecorder()
         let url = makeTelemetryFile()
@@ -5955,7 +5917,12 @@ final class CloudDecisionSidecarTests: XCTestCase {
             envExtra: [
                 "SKYDIVE_DECISION_BACKEND": "local",
             ],
-            localModel: FakeLocalDecision { _ in .scores(start: 0.99, cancel: 0.01) },
+            localModel: FakeLocalDecision { snapshot in
+                if snapshot.combinedText.contains("发消息") {
+                    return .scores(start: 0.30, cancel: 0.01)
+                }
+                return .scores(start: 0.99, cancel: 0.01)
+            },
             clock: clock,
             telemetryURL: url,
             responsesRecorder: recorder
@@ -5982,18 +5949,18 @@ final class CloudDecisionSidecarTests: XCTestCase {
         await h1.finish()
         _ = await waitUntil { !session.isEarlyPlannerTurnRunningForTesting && session.earlyPlannerExecutedPrefixForTesting == "打开 Teams" }
 
-        // User dictates irreversible Stage #2 delta while still speaking -> MUST NOT early-dispatch!
+        // User dictates irreversible Stage #2 delta while still speaking -> Gemma scores 0.30 -> HELD!
         clock.advance(ms: 300)
         session.dispatchEventForTesting(.userTranscript("打开 Teams，然后给他发消息说明天早点来", isFinal: false), telemetryUtteranceID: "u_rl3")
         await session.awaitCloudDecisionEvaluationForTesting()
         try? await Task.sleep(nanoseconds: 60_000_000)
 
         let countBeforeFinal = await recorder.requestCount()
-        XCTAssertEqual(countBeforeFinal, 1, "Red Line 3: irreversible Stage #2 delta must NOT be early-dispatched")
+        XCTAssertEqual(countBeforeFinal, 1, "Low-score irreversible Stage #2 delta must NOT be early-dispatched")
         session.telemetry.flush()
         let heldTick = try readTelemetryRecords(at: url).last { ($0["name"] as? String) == "voice.cloud_decision_tick" }
         XCTAssertEqual(heldTick?["outcome"] as? String, "hold")
-        XCTAssertEqual(heldTick?["abstain_reason"] as? String, "irreversible_high_risk")
+        XCTAssertNil(heldTick?["abstain_reason"])
 
         // 3. Runtime Red Line 3 check: ActionSafetyPolicy.evaluateEarlyPartialIrreversibleCommit deterministically
         //    blocks send/delete hotkeys, `confirm`, and bare Return/Enter (or embedded newline) on chat/email/form
@@ -6321,6 +6288,9 @@ final class CloudDecisionSidecarTests: XCTestCase {
                 if shouldGate {
                     firstStarted.withLock { $0 = true }
                     for await _ in releaseFirst.stream { break }
+                }
+                if snapshot.combinedText.contains("发一条消息") {
+                    return .scores(start: 0.30, cancel: 0.01)
                 }
                 return .scores(start: 0.9585, cancel: 0.01)
             },
@@ -6682,8 +6652,8 @@ final class CloudDecisionSidecarTests: XCTestCase {
 
     @MainActor
     func testMultiStageRedLine3CompoundIrreversibleHeldAndBareEnterGuardedInChatAndWebForms() async throws {
-        // Codex P1 #2 negative controls:
-        // Part A: Compound partial `"打开 Teams 给张三发消息说明天早点来"` MUST NOT early-dispatch the send portion!
+        // Part A: When the semantic classifier holds an irreversible partial (`start = 0.25 < 0.85`),
+        // Early Planner holds cleanly until Final arrives, with zero hardcoded regex veto.
         let clock = DecisionFakeClock(start: 19_000.0)
         let recorder = DecisionResponsesRecorder()
         let url = makeTelemetryFile()
@@ -6692,7 +6662,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
             envExtra: [
                 "SKYDIVE_DECISION_BACKEND": "local",
             ],
-            localModel: FakeLocalDecision { _ in .scores(start: 0.99, cancel: 0.01) },
+            localModel: FakeLocalDecision { _ in .scores(start: 0.25, cancel: 0.01) },
             clock: clock,
             telemetryURL: url,
             responsesRecorder: recorder
@@ -6707,20 +6677,20 @@ final class CloudDecisionSidecarTests: XCTestCase {
 
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_compound_rl3")
         clock.advance(ms: 200)
-        session.dispatchEventForTesting(.userTranscript("打开 Teams 给张三发消息说明天早点来", isFinal: false), telemetryUtteranceID: "u_compound_rl3")
+        session.dispatchEventForTesting(.userTranscript("给张三发消息说明天早点来", isFinal: false), telemetryUtteranceID: "u_compound_rl3")
         await session.awaitCloudDecisionEvaluationForTesting()
         try? await Task.sleep(nanoseconds: 60_000_000)
 
         let earlyCount = await recorder.requestCount()
-        XCTAssertEqual(earlyCount, 0, "Red Line 3: compound irreversible partial must NOT early-dispatch")
+        XCTAssertEqual(earlyCount, 0, "Low-score irreversible partial must wait for Final")
         session.telemetry.flush()
         let holdTick = try XCTUnwrap(readTelemetryRecords(at: url).last { ($0["name"] as? String) == "voice.cloud_decision_tick" })
         XCTAssertEqual(holdTick["outcome"] as? String, "hold")
-        XCTAssertEqual(holdTick["abstain_reason"] as? String, "irreversible_high_risk")
+        XCTAssertNil(holdTick["abstain_reason"])
 
         // Executes cleanly once Final arrives.
         session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_compound_rl3")
-        session.dispatchEventForTesting(.userTranscript("打开 Teams 给张三发消息说明天早点来", isFinal: true), telemetryUtteranceID: "u_compound_rl3")
+        session.dispatchEventForTesting(.userTranscript("给张三发消息说明天早点来", isFinal: true), telemetryUtteranceID: "u_compound_rl3")
         let finalCount = await waitUntil { await recorder.requestCount() == 1 }
         XCTAssertTrue(finalCount)
         let rawHF = await recorder.handle(at: 0)
@@ -6992,7 +6962,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         await h2.finish()
         _ = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
 
-        // 5. Verify `buildPayloadObject` teaches `can_start_now` false criteria to hold advisory how/why questions.
+        // 5. Verify `buildPayloadObject` encodes the pure semantic reversible-step, advisory, and irreversible criteria.
         let payload = CloudDecisionSidecarClient.buildPayloadObject(
             model: "ms-decision-1-1",
             userPartialTranscript: "怎么把这个误创建的删",
@@ -7000,111 +6970,25 @@ final class CloudDecisionSidecarTests: XCTestCase {
             activeTurnStatus: "idle"
         )
         let questions = try XCTUnwrap(payload["questions"] as? [String: [String: Any]])
+        let startInstructions = try XCTUnwrap(questions["can_start_now"]?["instructions"] as? String)
         let startCriteria = try XCTUnwrap(questions["can_start_now"]?["criteria"] as? [String: String])
+        let trueCriteria = try XCTUnwrap(startCriteria["true"])
         let falseCriteria = try XCTUnwrap(startCriteria["false"])
+        XCTAssertTrue(startInstructions.contains("reversible leading step"))
+        XCTAssertTrue(trueCriteria.contains("画一朵花"))
+        XCTAssertTrue(trueCriteria.contains("Can you go to 2048"))
+        XCTAssertTrue(falseCriteria.contains("把那个仓库删"))
         XCTAssertTrue(falseCriteria.contains("怎么…"))
-        XCTAssertTrue(falseCriteria.contains("为什么…"))
         XCTAssertTrue(falseCriteria.contains("how do I…"))
+        XCTAssertTrue(falseCriteria.contains("delete/send/pay/submit"))
     }
 
-    func testIssue181TruncatedHighRiskVerbTailsAndAdvisoryPrefixGuard() async throws {
-        // 1. High-risk / truncated `删$` & compound send partials must be held as `irreversible_high_risk`.
-        for risky in [
-            "怎么把这个误创建的删",
-            "怎么把这个误创建的删。",
-            "删除刚才那个仓库",
-            "把那个仓库删",
-            "把这个文件删一下",
-            "把这个文件删个干净",
-            "把文件发一下",
-            "把文件发到群里",
-            "把这个文件移除",
-            "清除缓存",
-            "给经理发一条下午好",
-            "给小白发",
-            "给小明发明天见",
-            "给他发现在开会",
-            "打开 teams 给玉玲发一条下午好",
-            "打开 teams 给玉玲发",
-            "打开 teams 给 Alice 发一条下午好",
-            "帮我把文件ReMoVe掉",
-            "remove that repository",
-            "how do I delete this repo",
-        ] {
-            XCTAssertTrue(
-                CloudDecisionSidecarClient.containsIrreversibleAction(risky),
-                "Expected containsIrreversibleAction == true for '\(risky)'"
-            )
-            XCTAssertEqual(
-                CloudDecisionSidecarClient.earlyPartialHoldReason(for: risky),
-                "irreversible_high_risk",
-                "Expected irreversible_high_risk hold for '\(risky)'"
-            )
-        }
-
-        // 2. Pure leading how/why advisory questions must be held as `interrogative_or_advisory_partial`.
-        for advisory in [
-            "怎么把这个误创建的仓库改一下",
-            "请问怎么设置",
-            "为什么这么慢",
-            "如何配置代理",
-            "嗯，怎么配置本地环境变量",
-            "how do I fix this build",
-            "why is this button disabled",
-        ] {
-            XCTAssertFalse(
-                CloudDecisionSidecarClient.containsIrreversibleAction(advisory),
-                "Pure advisory question should not be classified as irreversible: '\(advisory)'"
-            )
-            XCTAssertTrue(
-                CloudDecisionSidecarClient.isInterrogativeOrAdvisoryPartial(advisory),
-                "Expected isInterrogativeOrAdvisoryPartial == true for '\(advisory)'"
-            )
-            XCTAssertEqual(
-                CloudDecisionSidecarClient.earlyPartialHoldReason(for: advisory),
-                "interrogative_or_advisory_partial",
-                "Expected interrogative_or_advisory_partial hold for '\(advisory)'"
-            )
-        }
-        // Real incident partial `"怎么把这个误创建的删"` triggers BOTH guards (`irreversible_high_risk` wins).
-        XCTAssertTrue(CloudDecisionSidecarClient.isInterrogativeOrAdvisoryPartial("怎么把这个误创建的删"))
-
-        // 3. Negative controls: everyday prompts & benign homographs MUST pass with nil hold reason.
-        for safe in [
-            "打开 teams",
-            "打开 chrome",
-            "Can you go to 2048",
-            "Can you start a new game",
-            "能不能帮我把字体调大一点",
-            "看一下 Teams 明天会议安排怎么样",
-            "帮我把这个窗口往上移",
-            "给我下载发票",
-            "给我一份发票",
-            "打开 Safari 搜怎么写 Swift",
-            "打开视频选高清",
-            "帮我放大看不清",
-            "打开开发",
-            "切到研发",
-            "给开发看一下",
-            "给我查一下发生什么事",
-            "Switch display resolution",
-        ] {
-            XCTAssertFalse(
-                CloudDecisionSidecarClient.containsIrreversibleAction(safe),
-                "Safe leading action must NOT be blocked by containsIrreversibleAction: '\(safe)'"
-            )
-            XCTAssertFalse(
-                CloudDecisionSidecarClient.isInterrogativeOrAdvisoryPartial(safe),
-                "Safe leading action must NOT be blocked by isInterrogativeOrAdvisoryPartial: '\(safe)'"
-            )
-            XCTAssertNil(
-                CloudDecisionSidecarClient.earlyPartialHoldReason(for: safe),
-                "Safe leading action must return nil hold reason: '\(safe)'"
-            )
-        }
-
-        // 4. End-to-end `CloudDecisionSidecarClient.evaluate` verification even when Gemma scores 0.99.
+    func testIssue181SemanticScoreDispatchWithoutRegexVetoPreservesCancelAndStaleGuards() async throws {
+        // 1. Model scores drive dispatch vs hold with ZERO hardcoded keyword regex veto:
+        //    high `can_start_now` dispatches cleanly even for phrases previously hit by brittle regexes,
+        //    low `can_start_now` holds cleanly, and `cancel` always takes priority over `start`.
         let clock = DecisionFakeClock(start: 25_000.0)
+        let holdTokens = ["怎么把这个误创建的删", "把那个仓库删", "给小白发一条下午好", "how do I delete this repo"]
         let client = CloudDecisionSidecarClient(
             config: EnvConfig(values: [
                 "SKYDIVE_DECISION_BACKEND": "local",
@@ -7114,7 +6998,10 @@ final class CloudDecisionSidecarTests: XCTestCase {
                 if snapshot.combinedText.contains("别删") {
                     return .scores(start: 0.96, cancel: 0.70)
                 }
-                return .scores(start: 0.99, cancel: 0.01)
+                if holdTokens.contains(snapshot.combinedText) {
+                    return .scores(start: 0.25, cancel: 0.01)
+                }
+                return .scores(start: 0.94, cancel: 0.01)
             },
             monotonicNowProvider: { clock.now }
         )
@@ -7132,39 +7019,79 @@ final class CloudDecisionSidecarTests: XCTestCase {
             return try XCTUnwrap(res)
         }
 
-        let truncatedDelete = try await eval("怎么把这个误创建的删", chain: "c_181_1")
-        XCTAssertEqual(truncatedDelete.outcome, .hold)
-        XCTAssertFalse(truncatedDelete.wouldDispatch)
-        XCTAssertEqual(truncatedDelete.abstainReason, "irreversible_high_risk")
+        // Low-score semantic holds (no regex abstain_reason override).
+        for (idx, phrase) in holdTokens.enumerated() {
+            let res = try await eval(phrase, chain: "c_181_hold_\(idx)")
+            XCTAssertEqual(res.outcome, .hold, "Low model score must hold '\(phrase)'")
+            XCTAssertFalse(res.wouldDispatch)
+            XCTAssertNil(res.abstainReason)
+        }
 
-        let truncatedRepo = try await eval("把那个仓库删", chain: "c_181_2")
-        XCTAssertEqual(truncatedRepo.outcome, .hold)
-        XCTAssertFalse(truncatedRepo.wouldDispatch)
-        XCTAssertEqual(truncatedRepo.abstainReason, "irreversible_high_risk")
+        // High-score semantic dispatches — no brittle regex veto on any phrase.
+        for (idx, phrase) in [
+            "打开 teams",
+            "画一朵花",
+            "Can you go to 2048",
+            "能不能帮我把字体调大一点",
+            "帮我把这个窗口往上移",
+            "给我下载发票",
+            "打开 Teams 给玉玲发一条下午好",
+        ].enumerated() {
+            let res = try await eval(phrase, chain: "c_181_pass_\(idx)")
+            XCTAssertEqual(res.outcome, .dispatchEarly, "High model score must dispatch '\(phrase)' without regex veto")
+            XCTAssertTrue(res.wouldDispatch)
+            XCTAssertNil(res.abstainReason)
+        }
 
-        let compoundSend = try await eval("打开 teams 给玉玲发一条下午好", chain: "c_181_3")
-        XCTAssertEqual(compoundSend.outcome, .hold)
-        XCTAssertFalse(compoundSend.wouldDispatch)
-        XCTAssertEqual(compoundSend.abstainReason, "irreversible_high_risk")
+        // Cancel priority remains strictly enforced over high `start` score.
+        let cancelRes = try await eval("别删了", chain: "c_181_cancel")
+        XCTAssertEqual(cancelRes.outcome, .cancelOrCorrection)
+        XCTAssertFalse(cancelRes.wouldDispatch)
 
-        let pureAdvisory = try await eval("请问怎么设置", chain: "c_181_4")
-        XCTAssertEqual(pureAdvisory.outcome, .hold)
-        XCTAssertFalse(pureAdvisory.wouldDispatch)
-        XCTAssertEqual(pureAdvisory.abstainReason, "interrogative_or_advisory_partial")
-
-        let safeOpen = try await eval("打开 teams", chain: "c_181_5")
-        XCTAssertEqual(safeOpen.outcome, .dispatchEarly)
-        XCTAssertTrue(safeOpen.wouldDispatch)
-        XCTAssertNil(safeOpen.abstainReason)
-
-        let safePoliteEN = try await eval("Can you go to 2048", chain: "c_181_6")
-        XCTAssertEqual(safePoliteEN.outcome, .dispatchEarly)
-        XCTAssertTrue(safePoliteEN.wouldDispatch)
-        XCTAssertNil(safePoliteEN.abstainReason)
-
-        // Cancel priority must remain intact even when text contains a destructive verb.
-        let cancelRisky = try await eval("别删了", chain: "c_181_7")
-        XCTAssertEqual(cancelRisky.outcome, .cancelOrCorrection)
-        XCTAssertFalse(cancelRisky.wouldDispatch)
+        // 2. Concurrency safety (`stale_revised_partial`) remains strictly enforced.
+        let entered = OSAllocatedUnfairLock(initialState: false)
+        let release = AsyncStream<Void>.makeStream()
+        defer { release.continuation.finish() }
+        let staleClock = DecisionFakeClock(start: 26_000.0)
+        let staleClient = CloudDecisionSidecarClient(
+            config: EnvConfig(values: [
+                "SKYDIVE_DECISION_BACKEND": "local",
+                "SKYDIVE_CLOUD_DECISION_MODE": "active",
+            ]),
+            localModel: FakeLocalDecision { _ in
+                entered.withLock { $0 = true }
+                for await _ in release.stream { break }
+                return .scores(start: 0.96, cancel: 0.01)
+            },
+            monotonicNowProvider: { staleClock.now }
+        )
+        let t0 = staleClock.now
+        staleClock.advance(ms: 1300)
+        let firstTask = Task {
+            await staleClient.evaluate(snapshot: .init(
+                speechChainID: "c_181_stale",
+                combinedText: "Search Alice",
+                chainStartedAtMonotonic: t0,
+                timestampMonotonic: staleClock.now,
+                frontmostApp: "Safari"
+            ))
+        }
+        let didEnter = await waitUntil { entered.withLock { $0 } }
+        XCTAssertTrue(didEnter)
+        staleClock.advance(ms: 100)
+        let queued = await staleClient.evaluate(snapshot: .init(
+            speechChainID: "c_181_stale",
+            combinedText: "Search Bob",
+            chainStartedAtMonotonic: t0,
+            timestampMonotonic: staleClock.now,
+            frontmostApp: "Safari"
+        ))
+        XCTAssertNil(queued)
+        release.continuation.finish()
+        let rawFirstResult = await firstTask.value
+        let firstResult = try XCTUnwrap(rawFirstResult)
+        XCTAssertEqual(firstResult.outcome, .abstain)
+        XCTAssertEqual(firstResult.abstainReason, "stale_revised_partial")
+        XCTAssertFalse(firstResult.wouldDispatch)
     }
 }

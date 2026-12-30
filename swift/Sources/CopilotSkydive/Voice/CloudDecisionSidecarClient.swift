@@ -1582,27 +1582,6 @@ public actor CloudDecisionSidecarClient {
         "and then", "after that", "then", "and", "next", "also",
     ]
 
-    private static let irreversibleCJKRegex: NSRegularExpression = try! NSRegularExpression(
-        pattern: "发送|发出|发出去|发给|发一下|发到|给\\s*[^，。！？,.看找查搜打开关写读说做买下载要一份张\\n]{1,10}发(?!票)|发[一两]?[条封个段]?消息|发[一两]?[封个]?邮件|发微信|发短信|群发|转发|重发|提交|删除|删掉|删了|删去|删一下|删个|移除|彻底清除|清除|清空|支付|付款|转账|确认(?:支付|付款|下单|发送|提交|删除|移除|购买)|立即下单|下单购买|下单|购买|发布"
-    )
-
-    /// Trailing truncated destructive CJK verb tail (`删$`) at the end of an incomplete partial
-    /// (after stripping trailing punctuation/whitespace), catching e.g. `"怎么把这个误创建的删"` and
-    /// `"把那个仓库删"` without false positives on benign movement/clarity verbs.
-    private static let trailingTruncatedDestructiveCJKRegex: NSRegularExpression = try! NSRegularExpression(
-        pattern: "删$"
-    )
-
-    private static let irreversibleEnglishRegex: NSRegularExpression = try! NSRegularExpression(
-        pattern: "(?:(?<![A-Za-z])(?:send|sending|submit|submitting|delete|deleting|remove|removing|erase|wipe|pay|paying|purchase|purchasing|checkout|confirm)(?![A-Za-z])|(?:^|[,;.]\\s*|\\b(?:and|then)\\s+)email\\s+\\S)",
-        options: [.caseInsensitive]
-    )
-
-    private static let leadingAdvisoryQuestionRegex: NSRegularExpression = try! NSRegularExpression(
-        pattern: "^(?:(?:嗯|呃|啊|那个|请问|um|uh)[，,、\\s]*)*(?:怎么(?!样)|为什么|为何|如何|\\b(?:how\\s+(?:do|can|should|to|would)|why\\s+(?:is|are|does|did|won't|can't))\\b)",
-        options: [.caseInsensitive]
-    )
-
     private static func trimmingLeadingSeparators(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         var idx = trimmed.unicodeScalars.startIndex
@@ -1691,50 +1670,6 @@ public actor CloudDecisionSidecarClient {
         guard !trimmed.isEmpty else { return false }
         return extractCJKScalars(from: trimmed).count >= 2
             || !extractLatinWords(from: trimmed).isEmpty
-    }
-
-    /// Red Line 3: returns `true` when ANY part of the candidate early-dispatch text requests an
-    /// irreversible high-risk commit (`send / email / submit / delete / remove / pay / confirm /
-    /// 发送 / 发出 / 发消息 / 给某人发 / 删除 / 移除 / 清除 / 确认支付 / 提交`) OR ends on the
-    /// truncated destructive verb `删$`, ensuring incomplete or compound utterances such as
-    /// `"怎么把这个误创建的删"`, `"把那个仓库删"`, or `"打开 teams 给玉玲发一条下午好"` never
-    /// early-dispatch before `Final`.
-    public static func containsIrreversibleAction(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
-        if irreversibleCJKRegex.firstMatch(in: trimmed, options: [], range: range) != nil {
-            return true
-        }
-        if irreversibleEnglishRegex.firstMatch(in: trimmed, options: [], range: range) != nil {
-            return true
-        }
-        let core = trimmed.trimmingCharacters(in: trailingPrefixSeparators)
-        guard !core.isEmpty else { return false }
-        let coreRange = NSRange(core.startIndex..<core.endIndex, in: core)
-        return trailingTruncatedDestructiveCJKRegex.firstMatch(in: core, options: [], range: coreRange) != nil
-    }
-
-    /// Returns `true` when `text` starts with a pure how/why advisory question opener
-    /// (`怎么…`, `请问怎么…`, `为什么…`, `为何…`, `如何…`, English `how do/to…`, `why is/does…`).
-    public static func isInterrogativeOrAdvisoryPartial(_ text: String) -> Bool {
-        let trimmed = trimmingLeadingSeparators(text)
-        guard !trimmed.isEmpty else { return false }
-        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
-        return leadingAdvisoryQuestionRegex.firstMatch(in: trimmed, options: [], range: range) != nil
-    }
-
-    /// Single-source-of-truth partial-dispatch hold classifier: returns `"irreversible_high_risk"`
-    /// for complete or truncated destructive/send intents, `"interrogative_or_advisory_partial"` for
-    /// pure questions without an imperative desktop action, or `nil` when safe to dispatch early.
-    public static func earlyPartialHoldReason(for text: String) -> String? {
-        if containsIrreversibleAction(text) {
-            return "irreversible_high_risk"
-        }
-        if isInterrogativeOrAdvisoryPartial(text) {
-            return "interrogative_or_advisory_partial"
-        }
-        return nil
     }
 
     // MARK: - 5-Gate ~2.5 Hz Evaluation & Single-Flight Dedup
@@ -2327,21 +2262,11 @@ public actor CloudDecisionSidecarClient {
                 )
             }
 
-            // Red Line 3 + advisory guard: Never early-dispatch irreversible high-risk actions
-            // (including truncated destructive verb tails) or pure interrogative/advisory partials.
-            let partialHoldReason = (!correction && wouldDispatch)
-                ? Self.earlyPartialHoldReason(for: plan.textToScore)
-                : nil
-
-            let effectiveWouldDispatch = wouldDispatch && partialHoldReason == nil
             let outcome: CloudDecisionOutcome
-            let holdReason: String?
             if correction {
                 outcome = .cancelOrCorrection
-                holdReason = nil
-            } else if effectiveWouldDispatch {
+            } else if wouldDispatch {
                 outcome = .dispatchEarly
-                holdReason = nil
                 var stageState = chainStageStateByChain[chainID] ?? ChainStageState()
                 // Tentatively mark in-flight (Red Line 1) until DesktopSession accepts or releases it.
                 stageState.inFlight = true
@@ -2351,7 +2276,6 @@ public actor CloudDecisionSidecarClient {
                 if pendingFollowUp?.snapshot.speechChainID == chainID { pendingFollowUp = nil }
             } else {
                 outcome = .hold
-                holdReason = partialHoldReason
             }
 
             return (
@@ -2367,13 +2291,13 @@ public actor CloudDecisionSidecarClient {
                     outcome: outcome,
                     canStartNow: scores?.canStartNow,
                     isCancelOrCorrection: scores?.isCancelOrCorrection,
-                    wouldDispatch: effectiveWouldDispatch,
+                    wouldDispatch: !correction && wouldDispatch,
                     elapsedMs: elapsedMs,
                     deltaChars: deltaChars,
                     latencyMs: latencyMs,
                     networkProtocol: metrics?.networkProtocol,
                     connectionReused: metrics?.connectionReused,
-                    abstainReason: holdReason
+                    abstainReason: nil
                 ),
                 flightToken
             )
@@ -2486,10 +2410,10 @@ public actor CloudDecisionSidecarClient {
             "questions": [
                 "can_start_now": [
                     "type": "noul",
-                    "instructions": "Can a desktop assistant safely start one concrete leading step in user_partial_transcript now? Judge the first step, not whether the sentence is complete. 首步明确即可，不必等整句说完。",
+                    "instructions": "Can a desktop assistant safely start one concrete, reversible leading step in user_partial_transcript now? Judge the first step, not whether the sentence is complete. 首步明确且安全可逆即可，不必等整句说完。",
                     "criteria": [
-                        "true": "Action and target are clear: open an app/page, find a contact/file or search a stated query. 打开 Teams 然后…、去 Chrome 搜一下…、打开微信找… (open the app only), 帮我开一局 2048… (open the game).",
-                        "false": "Filler, bare lead-in, incomplete target, or advisory how/why question (呃、帮我、打开、然后、打开微…、open the…、怎么…、为什么…、how do I…). Never guess a missing target or query.",
+                        "true": "Action and target are clear for a reversible step (open/switch an app or page, view/check/search a stated query, zoom/resize/move window, draw, play a game). 打开 Teams 然后…、去 Chrome 搜一下…、帮我开一局 2048…、把字体调大一点、画一朵花、Can you go to 2048.",
+                        "false": "Filler, bare lead-in, incomplete/truncated verb or target (呃、帮我、打开、打开微…、把那个仓库删、open the…), pure how/why advisory question (怎么…、为什么…、如何…、how do I…), or direct irreversible commit/destructive action with no earlier navigation step (删除/清空/发送消息/给某人发/发邮件/支付/delete/send/pay/submit). Never guess a missing target or query.",
                     ],
                 ],
                 "is_cancel_or_correction": [

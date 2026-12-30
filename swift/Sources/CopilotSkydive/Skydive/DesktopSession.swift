@@ -6479,15 +6479,8 @@ public final class DesktopSession {
             return
         }
 
-        // Red Line 3 defense in depth: never early-dispatch irreversible high-risk clauses.
         let dispatchPrompt = result.dispatchPromptText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !dispatchPrompt.isEmpty,
-              !CloudDecisionSidecarClient.containsIrreversibleAction(dispatchPrompt) else {
-            telemetry.logEvent("voice.early_turn_blocked", fields: [
-                "chain_id": result.speechChainID,
-                "stage_index": result.stageIndex,
-                "reason": "irreversible_high_risk",
-            ])
+        guard !dispatchPrompt.isEmpty else {
             return
         }
 
