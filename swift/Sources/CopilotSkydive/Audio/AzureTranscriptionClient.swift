@@ -281,6 +281,11 @@ public protocol AzureTranscriptionTransport: Sendable {
     /// Returns `true` when a connection or handshake is already active or pending (including `.dormant`),
     /// so non-blocking prewarm avoids tearing down an externally initiated session.
     func hasActiveOrPendingConnection() async -> Bool
+    /// Returns the monotonic connection generation identifier of the underlying socket (`0` if unversioned).
+    func currentConnectionGeneration() async -> UInt64
+    /// Disconnects only when `currentConnectionGeneration()` still matches `expectedGeneration`,
+    /// preventing stale prewarm tasks from tearing down a newer voice session.
+    func disconnectIfGeneration(_ expectedGeneration: UInt64) async
     /// Returns `true` when automatic background prewarm should be skipped under `XCTest` to avoid
     /// opening live network WebSockets when no test transport override is configured.
     nonisolated var skipsAutomaticPrewarmUnderXCTest: Bool { get }
@@ -305,6 +310,11 @@ public extension AzureTranscriptionTransport {
     @discardableResult
     func wakeIfDormant() async -> Bool { false }
     func hasActiveOrPendingConnection() async -> Bool { await connected() }
+    func currentConnectionGeneration() async -> UInt64 { 0 }
+    func disconnectIfGeneration(_ expectedGeneration: UInt64) async {
+        guard await currentConnectionGeneration() == expectedGeneration else { return }
+        await disconnect()
+    }
     nonisolated var skipsAutomaticPrewarmUnderXCTest: Bool { false }
 }
 
@@ -1297,7 +1307,12 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
     private var activeConnectionGeneration: UInt64?
     private var consecutiveCommitTimeouts = 0
     private var lastStallRecoveryAt: TimeInterval?
+    private var hasUncommittedManualAudio: Bool {
+        configuration.turnDetectionMode == .manualCommit && outboundAudioBytesSinceLastReset > 0
+    }
+
     private var pendingActions: [PendingAction] = []
+    private var serverVADDormantWakePreRoll: [Data] = []
     /// Exact PCM16 byte count transmitted via `input_audio_buffer.append` on the current WebSocket
     /// generation since the last `input_audio_buffer.commit` or `input_audio_buffer.clear`.
     private var outboundAudioBytesSinceLastReset: Int = 0
@@ -1797,7 +1812,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         reconnectCount
     }
 
-    public func currentConnectionGeneration() -> UInt64 {
+    public func currentConnectionGeneration() async -> UInt64 {
         connectionGeneration
     }
 
@@ -1902,6 +1917,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         explicitlyDisconnected = false
         confirmedModel = configuration.model
         vad.reset()
+        serverVADDormantWakePreRoll.removeAll()
         suppressedEvictedUtteranceActive = false
 
         try await openWebSocketConnection()
@@ -2024,6 +2040,11 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         teardownConnection(emitDisconnectedReason: nil, discardReason: .cleared)
     }
 
+    public func disconnectIfGeneration(_ expectedGeneration: UInt64) async {
+        guard connectionGeneration == expectedGeneration else { return }
+        disconnect()
+    }
+
     /// Updates session configuration; sends a fresh `session.update` immediately if already ready.
     public func updateSession(_ newConfiguration: AzureTranscriptionConfiguration) async throws {
         self.configuration = newConfiguration
@@ -2135,8 +2156,34 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
 
         if shouldBufferBeforeReady() {
-            if wakingFromDormant && configuration.turnDetectionMode == .clientEnergyVAD {
-                processVADAndQueueRawActions(pcmData)
+            if wakingFromDormant {
+                switch configuration.turnDetectionMode {
+                case .clientEnergyVAD:
+                    processVADAndQueueRawActions(pcmData)
+                case .serverVAD:
+                    if pendingActions.isEmpty {
+                        if let wakeChunks = vad.evaluateDormantWakeFrame(pcmData) {
+                            serverVADDormantWakePreRoll.removeAll()
+                            activeShadow.reset()
+                            activeShadow.recordVoicedFrame(at: nowProvider())
+                            for chunk in wakeChunks {
+                                enqueuePendingRawAudio(chunk)
+                            }
+                        } else {
+                            let cap = max(0, vad.configuration.preRollChunks)
+                            if cap > 0 {
+                                serverVADDormantWakePreRoll.append(pcmData)
+                                if serverVADDormantWakePreRoll.count > cap {
+                                    serverVADDormantWakePreRoll.removeFirst(serverVADDormantWakePreRoll.count - cap)
+                                }
+                            }
+                        }
+                    } else {
+                        enqueuePendingRawAudio(pcmData)
+                    }
+                case .manualCommit:
+                    enqueuePendingRawAudio(pcmData)
+                }
             } else {
                 enqueuePendingAudio(pcmData)
             }
@@ -2584,11 +2631,20 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
             }
             let wasReady = (handshakeState == .ready)
             let wasDormant = (handshakeState == .dormant)
+            let wasWakingFromDormant = wakingFromDormant
             wakingFromDormant = false
             handshakeState = .ready
             explicitlyDisconnected = false
             if wasDormant {
                 dormancyHandler?(false)
+            }
+            if wasWakingFromDormant && configuration.turnDetectionMode.serverVADEnabled && pendingActions.isEmpty && !serverVADDormantWakePreRoll.isEmpty {
+                for preRollChunk in serverVADDormantWakePreRoll {
+                    enqueuePendingRawAudio(preRollChunk)
+                }
+                serverVADDormantWakePreRoll.removeAll()
+            } else {
+                serverVADDormantWakePreRoll.removeAll()
             }
             resumeAllReadyWaiters()
             if !wasReady {
@@ -3052,6 +3108,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         wakingFromDormant = false
         isFlushingPending = false
         // Keep `vad` intact so `preRollBuffer` continues rolling across dormancy!
+        serverVADDormantWakePreRoll.removeAll()
         discardPendingActions(reason: .disconnected)
         clearCommitTrackingState(reason: .disconnected)
         activeSessionID = nil
@@ -3135,8 +3192,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
               activeConnectionGeneration == expectedActiveGeneration else {
             return false
         }
-        // Only send pings while `.ready` and idle; active speech audio already keeps the socket alive.
-        if vad.isSpeaking || serverVADSpeechActive || isFlushingPending {
+        // Only send pings while `.ready` and idle; active speech or uncommitted manual audio already keeps the session active.
+        if vad.isSpeaking || serverVADSpeechActive || isFlushingPending || hasUncommittedManualAudio {
             return true
         }
         do {
@@ -3168,7 +3225,17 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                 "error": error.localizedDescription,
                 "connection_generation": expectedGeneration
             ])
-            await handleTransportDrop(reason: "keepalive_ping_failed: \(error.localizedDescription)")
+            if !vad.isSpeaking
+                && !serverVADSpeechActive
+                && !hasUncommittedManualAudio
+                && pendingActions.isEmpty
+                && pendingCommitSlots.isEmpty {
+                // Idle keepalive failure (e.g. lid close or brief Wi-Fi switch during the 300s warm window):
+                // degrade silently into `.dormant` (keeping pre-roll VAD intact) instead of tearing down the session.
+                enterDormantState(reason: "keepalive_ping_failed")
+            } else {
+                await handleTransportDrop(reason: "keepalive_ping_failed: \(error.localizedDescription)")
+            }
             return false
         }
     }
@@ -3249,7 +3316,8 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
               handshakeState == .ready,
               configuration.idleDormancySeconds > 0,
               !vad.isSpeaking,
-              !serverVADSpeechActive else {
+              !serverVADSpeechActive,
+              !hasUncommittedManualAudio else {
             return
         }
         guard idleDormancyTask == nil else { return }
@@ -3278,6 +3346,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
               configuration.idleDormancySeconds > 0,
               !vad.isSpeaking,
               !serverVADSpeechActive,
+              !hasUncommittedManualAudio,
               !isFlushingPending else {
             return
         }
@@ -3491,7 +3560,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     do {
                         _ = try await headersOverride()
                     } catch {
-                        await self.handleDormantReconnectFailure(error)
+                        await self.handleDormantReconnectFailure(error, reason: reason)
                     }
                     await self.clearReconnectTaskIfFinished()
                 }
@@ -3508,9 +3577,17 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         }
     }
 
-    private func handleDormantReconnectFailure(_ error: Error) {
+    private func handleDormantReconnectFailure(_ error: Error, reason: String = "dormant_wake") {
         guard !explicitlyDisconnected else { return }
         wakingFromDormant = false
+        if reason == "proactive_wake"
+            && pendingActions.isEmpty
+            && pendingCommitSlots.isEmpty
+            && !vad.isSpeaking
+            && !serverVADSpeechActive {
+            enterDormantState(reason: "proactive_wake_failed")
+            return
+        }
         teardownConnection(emitDisconnectedReason: error.localizedDescription, discardReason: .disconnected)
     }
 
@@ -3577,8 +3654,12 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
 
         guard !Task.isCancelled, !explicitlyDisconnected else { return }
         wakingFromDormant = false
-        if reason == "proactive_wake" && pendingActions.isEmpty && !vad.isSpeaking && !serverVADSpeechActive {
-            enterDormantState(reason: "proactive_wake_failed")
+        if (reason == "proactive_wake" || reason == "keepalive_ping_failed")
+            && pendingActions.isEmpty
+            && pendingCommitSlots.isEmpty
+            && !vad.isSpeaking
+            && !serverVADSpeechActive {
+            enterDormantState(reason: "\(reason)_failed")
             return
         }
         teardownConnection(emitDisconnectedReason: lastError, discardReason: .disconnected)
@@ -4209,9 +4290,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
                     emitStablePartialIfQualified(stableText, itemID: activeShadow.latestItemID)
                 }
             }
-            if idleDormancyTask == nil {
-                scheduleIdleDormancyTimerIfNeeded()
-            }
+            cancelIdleDormancyTimer()
             await sendAudioAppend(pcmData)
         }
     }
@@ -5766,6 +5845,7 @@ public actor AzureTranscriptionClient: AzureTranscriptionTransport {
         lastEndpointLatencyMs.store(nil)
         activeSessionID = nil
         vad.reset()
+        serverVADDormantWakePreRoll.removeAll()
         suppressedEvictedUtteranceActive = false
         if wasDormant {
             dormancyHandler?(false)
