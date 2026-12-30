@@ -2551,3 +2551,130 @@ public actor CloudDecisionSidecarClient {
         return i
     }
 }
+
+// MARK: - RouterRecentAmbientBuffer (Bounded Read-Only Tier-2 Ambient Context)
+
+/// Bounded FIFO value-type buffer holding recent ambient / side-chat utterances (`chat` / non-owner speech)
+/// for optional Tier-2 read-only background context without mutating Tier-1 KV prefixes.
+/// Enforces hard caps on entry count (`maxEntries = 3`), total characters (`maxTotalChars = 200`),
+/// and entry age (`ttlSeconds = 90.0`).
+///
+/// Named `RouterRecentAmbientBuffer` so it coexists cleanly with the legacy 15s `final class RecentAmbientBuffer`
+/// in `VoiceAdmissionPolicy.swift` until Wave 2 migrates `DesktopSession.swift`.
+public struct RouterRecentAmbientBuffer: Sendable, Equatable {
+    public static let defaultMaxEntries: Int = 3
+    public static let defaultMaxTotalChars: Int = 200
+    public static let defaultTTLSeconds: TimeInterval = 90.0
+
+    public struct Entry: Sendable, Equatable {
+        public let text: String
+        public let speaker: LiveSpeakerHint
+        public let capturedAt: TimeInterval
+
+        public init(text: String, speaker: LiveSpeakerHint, capturedAt: TimeInterval) {
+            self.text = text
+            self.speaker = speaker
+            self.capturedAt = capturedAt
+        }
+    }
+
+    public let maxEntries: Int
+    public let maxTotalChars: Int
+    public let ttlSeconds: TimeInterval
+    private let clock: @Sendable () -> TimeInterval
+    private var entries: [Entry] = []
+
+    public init(
+        maxEntries: Int = RouterRecentAmbientBuffer.defaultMaxEntries,
+        maxTotalChars: Int = RouterRecentAmbientBuffer.defaultMaxTotalChars,
+        ttlSeconds: TimeInterval = RouterRecentAmbientBuffer.defaultTTLSeconds,
+        clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
+        self.maxEntries = max(1, maxEntries)
+        self.maxTotalChars = max(1, maxTotalChars)
+        self.ttlSeconds = max(0.0, ttlSeconds)
+        self.clock = clock
+    }
+
+    public static func == (lhs: RouterRecentAmbientBuffer, rhs: RouterRecentAmbientBuffer) -> Bool {
+        lhs.maxEntries == rhs.maxEntries
+            && lhs.maxTotalChars == rhs.maxTotalChars
+            && lhs.ttlSeconds == rhs.ttlSeconds
+            && lhs.entries == rhs.entries
+    }
+
+    public var isEmpty: Bool { entries.isEmpty }
+    public var count: Int { entries.count }
+
+    /// Appends a sanitized ambient utterance at `now`, evicting expired entries first and enforcing
+    /// both `maxEntries` and `maxTotalChars` FIFO caps.
+    public mutating func append(_ text: String, speaker: LiveSpeakerHint, at now: TimeInterval) {
+        pruneExpired(at: now)
+        let sanitized = Self.sanitize(text)
+        guard !sanitized.isEmpty else { return }
+
+        let boundedText = sanitized.count > maxTotalChars
+            ? String(sanitized.prefix(maxTotalChars))
+            : sanitized
+
+        entries.append(Entry(text: boundedText, speaker: speaker, capturedAt: now))
+
+        if entries.count > maxEntries {
+            entries.removeFirst(entries.count - maxEntries)
+        }
+
+        var totalChars = entries.reduce(0) { $0 + $1.text.count }
+        while totalChars > maxTotalChars && entries.count > 1 {
+            let dropped = entries.removeFirst()
+            totalChars -= dropped.text.count
+        }
+    }
+
+    /// Convenience overload reading the injected monotonic clock.
+    public mutating func append(_ text: String, speaker: LiveSpeakerHint) {
+        append(text, speaker: speaker, at: clock())
+    }
+
+    /// Returns all non-expired entries visible at `now` in chronological order.
+    public func snapshot(at now: TimeInterval) -> [Entry] {
+        entries.filter { (now - $0.capturedAt) <= ttlSeconds }
+    }
+
+    /// Convenience overload reading the injected monotonic clock.
+    public func snapshot() -> [Entry] {
+        snapshot(at: clock())
+    }
+
+    /// Formats active ambient entries as a bounded read-only `[Recent ambient]` Tier-2 context block,
+    /// or returns `nil` when no non-expired entries remain.
+    public func formatTier2Block(at now: TimeInterval) -> String? {
+        let active = snapshot(at: now)
+        guard !active.isEmpty else { return nil }
+        var lines: [String] = ["[Recent ambient] (read-only background context; not an active command):"]
+        lines.reserveCapacity(active.count + 1)
+        for entry in active {
+            lines.append("- (\(entry.speaker.rawValue)) \(entry.text)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Convenience overload reading the injected monotonic clock.
+    public func formatTier2Block() -> String? {
+        formatTier2Block(at: clock())
+    }
+
+    /// Removes all buffered ambient entries.
+    public mutating func clear() {
+        entries.removeAll()
+    }
+
+    private mutating func pruneExpired(at now: TimeInterval) {
+        entries.removeAll { (now - $0.capturedAt) > ttlSeconds }
+    }
+
+    private static func sanitize(_ raw: String) -> String {
+        raw.components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+}

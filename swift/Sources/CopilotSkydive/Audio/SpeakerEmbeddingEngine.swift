@@ -1339,6 +1339,319 @@ public final class SpeakerEmbeddingEngine: @unchecked Sendable {
         }
     }
 
+    // MARK: - Streaming Sliding-Window Live Speaker Hint
+
+    /// Lightweight immutable snapshot of enrolled Owner voiceprints and acoustic thresholds
+    /// consumed by `evaluateLiveWindow` without locking `SpeakerProfileStore` during inference.
+    public struct LiveOwnerSpeakerProfile: Sendable, Equatable {
+        public let prototypes: [[Float]]
+        public let ownerMediumThreshold: Float
+        public let overlapCosineThreshold: Float?
+        public let noiseFloorRMS: Double
+        public let minValidSNRDB: Double
+
+        public init(
+            prototypes: [[Float]],
+            ownerMediumThreshold: Float = EnvConfig.defaultSpeakerOwnerMediumThreshold,
+            overlapCosineThreshold: Float? = nil,
+            noiseFloorRMS: Double = AcousticProximityEstimator.Configuration.default.initialNoiseFloorRMS,
+            minValidSNRDB: Double = AcousticProximityEstimator.Configuration.default.midMinSNRDB
+        ) {
+            self.prototypes = prototypes
+            self.ownerMediumThreshold = ownerMediumThreshold
+            self.overlapCosineThreshold = overlapCosineThreshold
+            self.noiseFloorRMS = noiseFloorRMS
+            self.minValidSNRDB = minValidSNRDB
+        }
+
+        public init(
+            ownerPrototypes: [OwnerVoicePrototype],
+            ownerMediumThreshold: Float = EnvConfig.defaultSpeakerOwnerMediumThreshold,
+            overlapCosineThreshold: Float? = nil,
+            noiseFloorRMS: Double = AcousticProximityEstimator.Configuration.default.initialNoiseFloorRMS,
+            minValidSNRDB: Double = AcousticProximityEstimator.Configuration.default.midMinSNRDB
+        ) {
+            self.init(
+                prototypes: ownerPrototypes.map(\.embedding),
+                ownerMediumThreshold: ownerMediumThreshold,
+                overlapCosineThreshold: overlapCosineThreshold,
+                noiseFloorRMS: noiseFloorRMS,
+                minValidSNRDB: minValidSNRDB
+            )
+        }
+
+        public static func from(
+            store: SpeakerProfileStore,
+            deviceBucket: AudioDeviceBucket,
+            overlapCosineThreshold: Float? = nil,
+            noiseFloorRMS: Double = AcousticProximityEstimator.Configuration.default.initialNoiseFloorRMS,
+            minValidSNRDB: Double = AcousticProximityEstimator.Configuration.default.midMinSNRDB
+        ) -> LiveOwnerSpeakerProfile {
+            LiveOwnerSpeakerProfile(
+                ownerPrototypes: store.ownerPrototypes(for: deviceBucket),
+                ownerMediumThreshold: store.configuration.ownerMediumThreshold,
+                overlapCosineThreshold: overlapCosineThreshold,
+                noiseFloorRMS: noiseFloorRMS,
+                minValidSNRDB: minValidSNRDB
+            )
+        }
+    }
+
+    /// Lightweight, thread-safe streaming speaker evaluator operating on accumulated 24 kHz mono PCM16.
+    /// Evaluates the trailing `windowSeconds` (default `1.5s`) once at least `minDurationMs` (default `600ms`)
+    /// has accumulated, plus multi-window overlap detection when `>= slidingWindowActivationMs` (`2000ms`):
+    /// - `< minDurationMs` -> `.unknown` (zero inference, never falsely blocks short owner commands)
+    /// - Multi-window cosine drop (`minAdjacentCosine < overlapCosineThreshold`) -> `.overlap`
+    /// - Max cosine similarity against enrolled owner prototypes `>= ownerMediumThreshold` -> `.owner`
+    /// - High-confidence non-owner (`similarity < overlapCosineThreshold` with valid SNR & enrolled owner) -> `.other`
+    /// - Otherwise -> `.unknown`
+    public func evaluateLiveWindow(
+        pcm24kMono: Data,
+        minDurationMs: Double = 600.0,
+        windowSeconds: Double = 1.5,
+        ownerProfile: LiveOwnerSpeakerProfile
+    ) -> LiveSpeakerHint {
+        guard backend.isAvailable else { return .unknown }
+
+        let totalSamples24k = pcm24kMono.count / 2
+        guard totalSamples24k > 0 else { return .unknown }
+
+        let totalDurationMs = (Double(totalSamples24k) * 1000.0) / Double(SpeakerEmbeddingMath.sampleRate24k)
+        let effectiveMinMs = minDurationMs.isFinite ? max(0.0, minDurationMs) : 600.0
+        guard totalDurationMs >= effectiveMinMs else { return .unknown }
+
+        let normalizedPrototypes: [[Float]] = ownerProfile.prototypes.compactMap { vec in
+            guard vec.count == SpeakerEmbeddingMath.embeddingDimension else { return nil }
+            return SpeakerEmbeddingMath.l2Normalize(vec)
+        }
+
+        let safeWindowSec = Configuration.clampDurationSeconds(
+            windowSeconds,
+            min: 0.5,
+            max: Configuration.maxWindowSeconds,
+            fallback: Configuration.defaultWindowDurationSeconds
+        )
+        let safeOwnerMedium: Float = {
+            let raw = ownerProfile.ownerMediumThreshold.isFinite
+                ? ownerProfile.ownerMediumThreshold
+                : EnvConfig.defaultSpeakerOwnerMediumThreshold
+            return min(SpeakerProfileStore.Configuration.maxOwnerMediumThreshold, max(0.0, raw))
+        }()
+        let rawOverlap = ownerProfile.overlapCosineThreshold ?? configuration.overlapCosineThreshold
+        let safeOverlapThreshold: Float = {
+            let finite = rawOverlap.isFinite ? rawOverlap : EnvConfig.defaultSpeakerOverlapCosineThreshold
+            return min(1.0, max(-1.0, finite))
+        }()
+        let nonOwnerUpperBound = min(safeOwnerMedium.nextDown, safeOverlapThreshold)
+        let safeNoiseFloor = (ownerProfile.noiseFloorRMS.isFinite && ownerProfile.noiseFloorRMS >= 0.0)
+            ? ownerProfile.noiseFloorRMS
+            : AcousticProximityEstimator.Configuration.default.initialNoiseFloorRMS
+        let safeMinValidSNRDB = ownerProfile.minValidSNRDB.isFinite
+            ? ownerProfile.minValidSNRDB
+            : AcousticProximityEstimator.Configuration.default.midMinSNRDB
+
+        let alignedByteEnd = totalSamples24k * 2
+        let trailingSamples24k = min(
+            totalSamples24k,
+            max(1, Int((safeWindowSec * Double(SpeakerEmbeddingMath.sampleRate24k)).rounded()))
+        )
+
+        // Multi-window overlap check when accumulated audio reaches slidingWindowActivationMs (>= 2.0s).
+        if totalDurationMs >= Double(configuration.slidingWindowActivationMs) {
+            let maxSpanSeconds = max(
+                safeWindowSec * 2.0,
+                Double(configuration.slidingWindowActivationMs) / 1000.0
+            )
+            let spanSamples24k = min(
+                totalSamples24k,
+                max(trailingSamples24k, Int((maxSpanSeconds * Double(SpeakerEmbeddingMath.sampleRate24k)).rounded()))
+            )
+            let spanStartByte = alignedByteEnd - (spanSamples24k * 2)
+            let spanSlice = pcm24kMono.subdata(in: spanStartByte..<alignedByteEnd)
+            let span16k = SpeakerEmbeddingMath.resample24kPCM16To16kFloat(pcm16Data: spanSlice)
+
+            let windowSamples16k = max(
+                SpeakerEmbeddingMath.minWaveformSamples,
+                Int((safeWindowSec * Double(SpeakerEmbeddingMath.sampleRate16k)).rounded())
+            )
+            let strideSamples16k = max(1, windowSamples16k / 2)
+            let safeTailSec = Configuration.clampDurationSeconds(
+                configuration.minTailCoverageSeconds,
+                min: 0.1,
+                max: Configuration.maxWindowSeconds,
+                fallback: Configuration.defaultMinTailCoverageSeconds
+            )
+            let minTailSamples16k = max(
+                1,
+                Int((safeTailSec * Double(SpeakerEmbeddingMath.sampleRate16k)).rounded())
+            )
+
+            if span16k.count > windowSamples16k {
+                let ranges = Self.computeSlidingWindowRanges(
+                    totalSamples: span16k.count,
+                    windowSamples: windowSamples16k,
+                    strideSamples: strideSamples16k,
+                    minTailSamples: minTailSamples16k
+                )
+                if ranges.count >= 2 {
+                    var slotted: [[Float]?] = []
+                    slotted.reserveCapacity(ranges.count)
+                    var valid: [[Float]] = []
+                    valid.reserveCapacity(ranges.count)
+
+                    inferenceLock.lock()
+                    for range in ranges {
+                        let slice = Array(span16k[range])
+                        if let raw = backend.extractEmbedding(waveform16k: slice),
+                           raw.count == SpeakerEmbeddingMath.embeddingDimension,
+                           let normalized = SpeakerEmbeddingMath.l2Normalize(raw) {
+                            slotted.append(normalized)
+                            valid.append(normalized)
+                        } else {
+                            slotted.append(nil)
+                        }
+                    }
+                    inferenceLock.unlock()
+
+                    var minAdjacent: Float?
+                    for i in 0..<(slotted.count - 1) {
+                        guard let left = slotted[i], let right = slotted[i + 1] else { continue }
+                        let sim = SpeakerEmbeddingMath.cosineSimilarity(left, right)
+                        if let existing = minAdjacent {
+                            if sim < existing { minAdjacent = sim }
+                        } else {
+                            minAdjacent = sim
+                        }
+                    }
+
+                    if let minAdj = minAdjacent, minAdj < safeOverlapThreshold {
+                        return .overlap
+                    }
+
+                    guard !normalizedPrototypes.isEmpty,
+                          let activeEmbedding = slotted.last.flatMap({ $0 }) ?? SpeakerEmbeddingMath.averageEmbeddings(valid) else {
+                        return .unknown
+                    }
+
+                    let trailing16k = Array(span16k.suffix(windowSamples16k))
+                    let hasCompleteCoverage = (valid.count == ranges.count)
+                    return Self.classifyLiveSpeakerHint(
+                        embedding: activeEmbedding,
+                        trailingWaveform16k: trailing16k,
+                        normalizedPrototypes: normalizedPrototypes,
+                        ownerMediumThreshold: safeOwnerMedium,
+                        nonOwnerUpperBound: nonOwnerUpperBound,
+                        noiseFloorRMS: safeNoiseFloor,
+                        minValidSNRDB: safeMinValidSNRDB,
+                        allowNonOwnerClassification: hasCompleteCoverage
+                    )
+                }
+            }
+        }
+
+        // Single trailing-window path (`minDurationMs ..< slidingWindowActivationMs`, or shorter than 2 windows).
+        guard !normalizedPrototypes.isEmpty else { return .unknown }
+
+        let trailingStartByte = alignedByteEnd - (trailingSamples24k * 2)
+        let trailingSlice = pcm24kMono.subdata(in: trailingStartByte..<alignedByteEnd)
+        let trailing16k = SpeakerEmbeddingMath.resample24kPCM16To16kFloat(pcm16Data: trailingSlice)
+        guard let embedding = extractEmbedding(waveform16k: trailing16k) else {
+            return .unknown
+        }
+
+        return Self.classifyLiveSpeakerHint(
+            embedding: embedding,
+            trailingWaveform16k: trailing16k,
+            normalizedPrototypes: normalizedPrototypes,
+            ownerMediumThreshold: safeOwnerMedium,
+            nonOwnerUpperBound: nonOwnerUpperBound,
+            noiseFloorRMS: safeNoiseFloor,
+            minValidSNRDB: safeMinValidSNRDB,
+            allowNonOwnerClassification: true
+        )
+    }
+
+    /// Convenience overload reading enrolled prototypes and thresholds from `SpeakerProfileStore`.
+    public func evaluateLiveWindow(
+        pcm24kMono: Data,
+        minDurationMs: Double = 600.0,
+        windowSeconds: Double = 1.5,
+        ownerProfile store: SpeakerProfileStore,
+        deviceBucket: AudioDeviceBucket,
+        noiseFloorRMS: Double = AcousticProximityEstimator.Configuration.default.initialNoiseFloorRMS
+    ) -> LiveSpeakerHint {
+        let snapshot = LiveOwnerSpeakerProfile.from(
+            store: store,
+            deviceBucket: deviceBucket,
+            noiseFloorRMS: noiseFloorRMS
+        )
+        return evaluateLiveWindow(
+            pcm24kMono: pcm24kMono,
+            minDurationMs: minDurationMs,
+            windowSeconds: windowSeconds,
+            ownerProfile: snapshot
+        )
+    }
+
+    /// Non-blocking background queue variant of `evaluateLiveWindow`.
+    public func evaluateLiveWindowAsync(
+        pcm24kMono: Data,
+        minDurationMs: Double = 600.0,
+        windowSeconds: Double = 1.5,
+        ownerProfile: LiveOwnerSpeakerProfile
+    ) async -> LiveSpeakerHint {
+        await withCheckedContinuation { continuation in
+            inferenceQueue.async { [self] in
+                let hint = self.evaluateLiveWindow(
+                    pcm24kMono: pcm24kMono,
+                    minDurationMs: minDurationMs,
+                    windowSeconds: windowSeconds,
+                    ownerProfile: ownerProfile
+                )
+                continuation.resume(returning: hint)
+            }
+        }
+    }
+
+    private static func classifyLiveSpeakerHint(
+        embedding: [Float],
+        trailingWaveform16k: [Float],
+        normalizedPrototypes: [[Float]],
+        ownerMediumThreshold: Float,
+        nonOwnerUpperBound: Float,
+        noiseFloorRMS: Double,
+        minValidSNRDB: Double,
+        allowNonOwnerClassification: Bool
+    ) -> LiveSpeakerHint {
+        var bestSimilarity: Float = -1.0
+        for prototype in normalizedPrototypes {
+            let sim = SpeakerEmbeddingMath.cosineSimilarity(embedding, prototype)
+            if sim > bestSimilarity {
+                bestSimilarity = sim
+            }
+        }
+
+        if bestSimilarity >= ownerMediumThreshold {
+            return .owner
+        }
+
+        guard allowNonOwnerClassification, bestSimilarity < nonOwnerUpperBound else {
+            return .unknown
+        }
+
+        let proximity = AcousticProximityEstimator.computeMetrics(
+            voicedWaveform16k: trailingWaveform16k,
+            noiseFloorRMS: noiseFloorRMS
+        )
+        guard proximity.proximity != .unknown,
+              proximity.snrDB.isFinite,
+              proximity.snrDB >= minValidSNRDB else {
+            return .unknown
+        }
+
+        return .other
+    }
+
     /// Computes overlapping window index ranges for a waveform of `totalSamples`.
     /// When the final regular-stride window does not cover the utterance tail (for instance, an
     /// exact 2.0 s = 32,000-sample utterance with 1.5 s window and 0.75 s stride), appends a
