@@ -1684,6 +1684,15 @@ public actor ResponsesClient: RealtimeTransport {
     private var committedItemCount: Int = 0
     private var syncedPrunedScreenshotCount: Int = 0
     private var syncedPrunedItemCount: Int = 0
+    private struct UncommittedIncompleteGeneration: Sendable {
+        let generation: UInt64
+        let stateVersion: UInt64
+        let appendedIndices: [Int]
+        let priorSyncedItemCount: Int
+        let prePrunePrefix: (window: ResponsesConversationWindow, responseID: String)?
+    }
+
+    private var pendingIncompleteRollback: UncommittedIncompleteGeneration? = nil
     private var inFlightResponseAppendedIndices: [Int] = []
     private var conversationStateVersion: UInt64 = 0
     private var activeSpeculativeEntry: SpeculativeEntry?
@@ -2158,6 +2167,7 @@ public actor ResponsesClient: RealtimeTransport {
         conversationStateVersion &+= 1
         committedItemCount = 0
         completedRealTurnInConversation = false
+        pendingIncompleteRollback = nil
         inFlightResponseAppendedIndices.removeAll()
         resetServerChain()
         if rotateCacheKey,
@@ -2293,6 +2303,46 @@ public actor ResponsesClient: RealtimeTransport {
 
     public func conversationSnapshot() -> ResponsesConversationWindow {
         conversationWindow
+    }
+
+    public func rollbackUncommittedZeroActionGeneration(expectedGeneration: UInt64?) async {
+        guard let candidate = pendingIncompleteRollback else { return }
+        if let expectedGeneration, candidate.generation != expectedGeneration {
+            return
+        }
+        pendingIncompleteRollback = nil
+        guard candidate.stateVersion == conversationStateVersion,
+              !isPreparingResponse,
+              activeStreamTask == nil else {
+            return
+        }
+        let rollbackIndices = Set(candidate.appendedIndices).filter {
+            $0 >= candidate.priorSyncedItemCount && $0 < conversationWindow.items.count
+        }
+        guard !rollbackIndices.isEmpty else { return }
+        var rolledBackImages = 0
+        for idx in rollbackIndices {
+            if case .message(_, let parts) = conversationWindow.items[idx] {
+                rolledBackImages += parts.filter(\.isImage).count
+            }
+        }
+        let removed = conversationWindow.removeItems(at: Array(rollbackIndices))
+        guard removed > 0 else { return }
+        if let saved = candidate.prePrunePrefix {
+            conversationWindow = saved.window
+        }
+        committedItemCount = min(committedItemCount, conversationWindow.items.count)
+        resetServerChain()
+        conversationStateVersion &+= 1
+        promotedUsageGate.updateAwaitingRollbackVersion(
+            generation: candidate.generation,
+            newVersion: conversationStateVersion
+        )
+        telemetry.logEvent("responses.incomplete_zero_action_rollback", fields: [
+            "rolled_back_items": removed,
+            "rolled_back_images": rolledBackImages,
+            "retained_items": conversationWindow.items.count,
+        ])
     }
 
     // MARK: - Request Construction
@@ -3457,6 +3507,7 @@ public actor ResponsesClient: RealtimeTransport {
             await cancelResponse()
         }
         let previousWindow = conversationWindow
+        pendingIncompleteRollback = nil
         conversationWindow.appendUserMessage(
             text: text,
             images: attachedImages,
@@ -5091,6 +5142,7 @@ public actor ResponsesClient: RealtimeTransport {
             // Single atomic generation-level rollback: remove BOTH the triggering unsynced user item
             // (+ input_image) and all assistant items appended in this generation while keeping the
             // healthy prior `lastServerResponseID` KV Prompt Cache chain intact.
+            pendingIncompleteRollback = nil
             rollbackInFlightResponseItems(
                 generation: generation,
                 eventName: "responses.refusal_history_rollback",
@@ -5101,6 +5153,7 @@ public actor ResponsesClient: RealtimeTransport {
                   !turnSawError,
                   let rid = resolvedResponseID,
                   !rid.isEmpty {
+            pendingIncompleteRollback = nil
             completedRealTurnInConversation = true
             recordCompletedRealTurnPrefix(turnPrefixKey)
             inFlightResponseAppendedIndices.removeAll()
@@ -5112,6 +5165,13 @@ public actor ResponsesClient: RealtimeTransport {
             syncedPrunedScreenshotCount = conversationWindow.prunedScreenshotCount
             syncedPrunedItemCount = conversationWindow.prunedItemCount
         } else {
+            pendingIncompleteRollback = UncommittedIncompleteGeneration(
+                generation: generation,
+                stateVersion: conversationStateVersion,
+                appendedIndices: inFlightResponseAppendedIndices,
+                priorSyncedItemCount: syncedItemCount,
+                prePrunePrefix: prePrunePrefix
+            )
             inFlightResponseAppendedIndices.removeAll()
             prePrunePrefix = nil
             rateLimitedGeneration = nil

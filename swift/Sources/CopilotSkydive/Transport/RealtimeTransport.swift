@@ -476,6 +476,9 @@ public protocol RealtimeTransport: Sendable {
     func clearVoiceAudioBuffer() async
     /// Compacts committed history at the end of a user turn, after all continuations.
     func compactAfterCompletedTurn() async
+    /// Atomically rolls back an uncommitted non-0/0 incomplete generation (`outputLimit` /
+    /// `incompleteUnknown`) once `DesktopSession` confirms zero effective actions executed.
+    func rollbackUncommittedZeroActionGeneration(expectedGeneration: UInt64?) async
     /// Runs an isolated, non-mutating visual KV Prompt Cache warmup for a static speech-start
     /// screenshot (`store: false`, exact prefix alignment through `input_image`).
     @discardableResult
@@ -579,6 +582,7 @@ public extension RealtimeTransport {
     func stopVoiceTranscription() async {}
     func clearVoiceAudioBuffer() async {}
     func compactAfterCompletedTurn() async {}
+    func rollbackUncommittedZeroActionGeneration(expectedGeneration: UInt64?) async {}
     @discardableResult
     func prewarmVisualKVCache(jpegData: Data, frameHash: String?) async -> ResponsesKVWarmupOutcome {
         .skippedDisabled

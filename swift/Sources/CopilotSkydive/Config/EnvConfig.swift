@@ -261,16 +261,6 @@ public struct EnvConfig: Sendable {
 
     public static let shared: EnvConfig = EnvConfig.load()
 
-    /// Paired endpoint -> API key mappings guarded against cross-source credential splicing.
-    /// If a higher-priority layer overrides an endpoint without also supplying its matching API key,
-    /// any inherited lower-priority API key is cleared rather than spliced onto the new resource.
-    private static let endpointToApiKeyPairs: [(endpointKey: String, apiKey: String)] = [
-        ("AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_API_KEY"),
-        ("AZURE_OPENAI_BASE_URL", "AZURE_OPENAI_API_KEY"),
-        ("SKYDIVE_RESPONSES_ENDPOINT", "AZURE_OPENAI_API_KEY"),
-        ("SKYDIVE_DECISION_ENDPOINT", "SKYDIVE_DECISION_API_KEY"),
-    ]
-
     public let values: [String: String]
     /// Non-secret key provenance mapping each present key to a redacted source label
     /// (`process_env`, `explicit_env_file`, `app_support_dotenv`, `custom_dotenv_N`).
@@ -352,41 +342,27 @@ public struct EnvConfig: Sendable {
         }
 
         func applyLayer(_ layerValues: [String: String], label: String, isDotEnv: Bool) {
-            // Only clear an inherited lower-priority API key when a higher-priority layer sets a
-            // normalized endpoint that actually differs from the inherited endpoint for that pair.
-            var mainEndpointChanged = false
-            for pair in endpointToApiKeyPairs {
-                guard let epVal = layerValues[pair.endpointKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !epVal.isEmpty else {
-                    continue
-                }
-                let newNorm = Self.normalizedEndpointComparisonKey(epVal)
-                let siblingEndpointKeys: [String] = (pair.apiKey == "AZURE_OPENAI_API_KEY")
-                    ? ["AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_BASE_URL", "SKYDIVE_RESPONSES_ENDPOINT"]
-                    : [pair.endpointKey]
-                let existingEp = merged[pair.endpointKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    ?? siblingEndpointKeys.compactMap {
-                        let v = merged[$0]?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        return (v?.isEmpty == false) ? v : nil
-                    }.first
-                guard let existingEp, !existingEp.isEmpty else { continue }
-                let oldNorm = Self.normalizedEndpointComparisonKey(existingEp)
-                if newNorm != oldNorm {
-                    clearInheritedApiKeyIfNeeded(pair.apiKey, layerValues: layerValues, label: label)
-                    if pair.endpointKey == "AZURE_OPENAI_ENDPOINT" || pair.endpointKey == "SKYDIVE_RESPONSES_ENDPOINT" {
-                        mainEndpointChanged = true
-                    }
-                }
-            }
+            // Snapshot effective resolved primary & decision endpoints BEFORE applying this layer,
+            // then compare against the effective resolved endpoints AFTER applying this layer.
+            // Covers explicit->explicit, derived->derived, AND derived->explicit resource switches
+            // without false-clearing keys when the normalized resource host is unchanged.
+            let primaryBefore = Self.effectivePrimaryEndpoint(in: merged)
+            let decisionBefore = Self.effectiveDecisionEndpoint(in: merged)
 
-            // When the primary Azure endpoint changes and no explicit SKYDIVE_DECISION_ENDPOINT is pinned,
-            // the derived decision endpoint also moved to the new resource — clear any inherited decision key.
-            if mainEndpointChanged {
-                let layerDecisionEP = layerValues["SKYDIVE_DECISION_ENDPOINT"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let existingDecisionEP = merged["SKYDIVE_DECISION_ENDPOINT"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if layerDecisionEP.isEmpty && existingDecisionEP.isEmpty {
-                    clearInheritedApiKeyIfNeeded("SKYDIVE_DECISION_API_KEY", layerValues: layerValues, label: label)
-                }
+            var preview = merged
+            for (k, v) in layerValues {
+                preview[k] = v
+            }
+            let primaryAfter = Self.effectivePrimaryEndpoint(in: preview)
+            let decisionAfter = Self.effectiveDecisionEndpoint(in: preview)
+
+            if let pb = primaryBefore, let pa = primaryAfter,
+               Self.normalizedEndpointComparisonKey(pb) != Self.normalizedEndpointComparisonKey(pa) {
+                clearInheritedApiKeyIfNeeded("AZURE_OPENAI_API_KEY", layerValues: layerValues, label: label)
+            }
+            if let db = decisionBefore, let da = decisionAfter,
+               Self.normalizedEndpointComparisonKey(db) != Self.normalizedEndpointComparisonKey(da) {
+                clearInheritedApiKeyIfNeeded("SKYDIVE_DECISION_API_KEY", layerValues: layerValues, label: label)
             }
 
             for (k, v) in layerValues {
@@ -438,6 +414,29 @@ public struct EnvConfig: Sendable {
             sources: keySources,
             overrideConflicts: conflicts,
             clearedInheritedKeys: clearedKeySet.sorted()
+        )
+    }
+
+    private static func firstNonEmptyValue(for keys: [String], in values: [String: String]) -> String? {
+        for key in keys {
+            if let raw = values[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                return raw
+            }
+        }
+        return nil
+    }
+
+    private static func effectivePrimaryEndpoint(in values: [String: String]) -> String? {
+        firstNonEmptyValue(
+            for: ["SKYDIVE_RESPONSES_ENDPOINT", "AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_BASE_URL"],
+            in: values
+        )
+    }
+
+    private static func effectiveDecisionEndpoint(in values: [String: String]) -> String? {
+        firstNonEmptyValue(
+            for: ["SKYDIVE_DECISION_ENDPOINT", "SKYDIVE_RESPONSES_ENDPOINT", "AZURE_OPENAI_ENDPOINT"],
+            in: values
         )
     }
 

@@ -195,6 +195,27 @@ final class EnvConfigTests: XCTestCase {
         XCTAssertEqual(cfgPinnedDecision.decisionApiKey, oldDecisionSecret)
         XCTAssertEqual(cfgPinnedDecision.clearedInheritedKeys, ["AZURE_OPENAI_API_KEY"])
 
+        // Round-2 P1: Derived -> explicit SKYDIVE_DECISION_ENDPOINT switch to a different resource MUST clear
+        // inherited SKYDIVE_DECISION_API_KEY (previously skipped because lower layer had no explicit SKYDIVE_DECISION_ENDPOINT).
+        let cfgDerivedToExplicitDiff = EnvConfig.load(
+            searchPaths: [derivedLowEnv],
+            environment: ["SKYDIVE_DECISION_ENDPOINT": "https://other-decision.services.ai.azure.com"]
+        )
+        XCTAssertEqual(cfgDerivedToExplicitDiff.azureApiKey, "old-main-key", "Main resource endpoint did not change")
+        XCTAssertNil(
+            cfgDerivedToExplicitDiff.decisionApiKey,
+            "Switching Decision from derived Resource A to explicit Resource B MUST clear inherited SKYDIVE_DECISION_API_KEY"
+        )
+        XCTAssertEqual(cfgDerivedToExplicitDiff.clearedInheritedKeys, ["SKYDIVE_DECISION_API_KEY"])
+
+        // Negative control 5: Derived -> explicit SKYDIVE_DECISION_ENDPOINT on the SAME normalized Azure resource preserves key!
+        let cfgDerivedToExplicitSame = EnvConfig.load(
+            searchPaths: [derivedLowEnv],
+            environment: ["SKYDIVE_DECISION_ENDPOINT": "https://old-main.services.ai.azure.com/"]
+        )
+        XCTAssertEqual(cfgDerivedToExplicitSame.decisionApiKey, "old-derived-decision-key")
+        XCTAssertTrue(cfgDerivedToExplicitSame.clearedInheritedKeys.isEmpty)
+
         // Zero secret leakage across provenance & conflict structures.
         let serializedProvenance = "\(cfg.sources) \(cfg.overrideConflicts) \(cfg.clearedInheritedKeys)"
         XCTAssertFalse(serializedProvenance.contains(oldSecret))

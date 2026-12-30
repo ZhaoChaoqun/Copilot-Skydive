@@ -1518,21 +1518,22 @@ final class ResponseTerminalContractTests: XCTestCase {
         let earlySettled = await waitUntil { !session.isEarlyPlannerTurnRunningForTesting && state.phase == .listening }
         XCTAssertTrue(earlySettled)
 
-        // Matching Final arrives -> MUST log identical_refusal_noop and NEVER re-dispatch via branch1_misfire_final_fallback!
+        // Non-empty additive Final on the SAME refused chain MUST ALSO be blocked (`additive_refusal_noop`),
+        // never silently re-dispatching a refused prefix!
         clockBox.value += 0.2
         session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_early_filt")
-        session.dispatchEventForTesting(.userTranscript("切到张三的聊天窗口", isFinal: true), telemetryUtteranceID: "u_early_filt")
+        session.dispatchEventForTesting(.userTranscript("切到张三的聊天窗口发条问候", isFinal: true), telemetryUtteranceID: "u_early_filt")
         let handoffLogged = await waitUntil {
             telemetry.flush()
             let recs = (try? self.readTelemetryRecords(at: telemetryURL)) ?? []
             return recs.contains {
                 ($0["name"] as? String) == "voice.early_turn_final_handoff"
-                    && ($0["branch"] as? String) == "identical_refusal_noop"
+                    && ($0["branch"] as? String) == "additive_refusal_noop"
             }
         }
-        XCTAssertTrue(handoffLogged, "Arriving Final after early-planner content_filter must take identical_refusal_noop")
+        XCTAssertTrue(handoffLogged, "Non-empty additive Final after early-planner content_filter must take additive_refusal_noop")
         let countAfterFinal = await recorder.count()
-        XCTAssertEqual(countAfterFinal, 1, "Refused early-planner turn MUST NOT re-dispatch on Final")
+        XCTAssertEqual(countAfterFinal, 1, "Refused early-planner turn MUST NOT re-dispatch on additive Final")
 
         // Brand-new independent utterance still dispatches cleanly!
         clockBox.value += 2.0
@@ -1569,6 +1570,7 @@ final class ResponseTerminalContractTests: XCTestCase {
         let recorder = TerminalContractRecorder()
         let frame = try makeSolidFrame()
 
+        let nextHTTPStatus = TerminalContractLockedBox(500)
         let client = ResponsesClient(
             config: cfg,
             model: "gpt-4.1",
@@ -1576,10 +1578,12 @@ final class ResponseTerminalContractTests: XCTestCase {
             telemetry: telemetry,
             headersProviderOverride: { ["api-key": "test-key"] },
             streamExecutorOverride: { req in
+                let status = nextHTTPStatus.value
+                nextHTTPStatus.value = 200
                 let handle = TerminalContractStreamHandle()
                 let stream = AsyncThrowingStream<Data, Error> { cont in Task { await handle.attach(cont) } }
                 await recorder.record(request: req, handle: handle)
-                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+                return ResponsesHTTPStreamResponse(statusCode: status, chunks: stream, requestID: "apim-http-\(status)")
             }
         )
 
@@ -1600,7 +1604,7 @@ final class ResponseTerminalContractTests: XCTestCase {
         state.isVoiceActive = true
         state.phase = .listening
 
-        // Turn 1 (`u030`) is in flight.
+        // Turn 1 (`u030`) is in flight (will fail with real HTTP 500 once we close its error body).
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u030")
         session.dispatchEventForTesting(
             .userTranscript("第一个任务", isFinal: true, utteranceMetrics: SpeechUtteranceMetrics(peakRMS: 0.06, meanRMS: 0.03, speechDurationMs: 400, frameCount: 10), itemID: "u030"),
@@ -1618,16 +1622,15 @@ final class ResponseTerminalContractTests: XCTestCase {
         session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u031")
         XCTAssertTrue(session.executionPermit.isHeld)
 
-        // Turn 1 fails with response.failed (server_error)!
+        // Turn 1 fails with a REAL non-200 HTTP 500 error body!
         let rawH1 = await recorder.handle(at: 0)
         let h1 = try XCTUnwrap(rawH1)
-        await h1.yieldSSE(
-            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_err_500\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"Upstream 500\"}}}\n\n"
-        )
+        await h1.yieldSSE(#"{"error":{"code":"server_error","message":"Upstream HTTP 500"}}"#)
         await h1.finish()
 
         let failedSettled = await waitUntil { state.phase == .listening && state.lastError != nil }
         XCTAssertTrue(failedSettled)
+        XCTAssertTrue(state.lastError?.contains("500") == true)
 
         // Younger `u031` Final arrives -> MUST NOT have been marked .resolved by Turn 1's failure!
         session.dispatchEventForTesting(
@@ -1883,5 +1886,141 @@ final class ResponseTerminalContractTests: XCTestCase {
         XCTAssertEqual(usageAfterAbort.responseCount, 1, "Abort after same-generation filter rollback must still restore pre-promote usageTotals")
         XCTAssertEqual(ridAfterAbort, "resp_seed")
         XCTAssertEqual(itemsAfterAbort, 2)
+    }
+
+    // MARK: - 11. Round-2 Delta Review Negative Controls
+
+    @MainActor
+    func testZeroActionNonZeroUsageIncompleteRollsBackUncommittedHistoryAndTrailingNewlineRefusalDoesNotFlash() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let telemetryURL = makeTelemetryURL()
+        defer { try? FileManager.default.removeItem(at: telemetryURL) }
+
+        let cfg = makeTestEnvConfig()
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: true, eventsFileURL: telemetryURL, asyncIOOverride: false)
+        let recorder = TerminalContractRecorder()
+        let frame = try makeSolidFrame()
+        let clickCount = TerminalContractLockedBox(0)
+
+        let client = ResponsesClient(
+            config: cfg,
+            model: "gpt-4.1",
+            sessionID: "r2-zero-action-and-newline-refusal",
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "test-key"] },
+            streamExecutorOverride: { req in
+                let handle = TerminalContractStreamHandle()
+                let stream = AsyncThrowingStream<Data, Error> { cont in Task { await handle.attach(cont) } }
+                await recorder.record(request: req, handle: handle)
+                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: client,
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "App", bundleID: "com.example.app", pid: 207) },
+                clickAction: { _, _, _, _ in clickCount.value += 1 },
+                postActionSleep: { _ in }
+            )
+        )
+        await session.wireRealtimeEventsForTesting()
+        _ = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
+
+        // Turn 1: Healthy baseline turn (2 committed items).
+        session.submitTextPrompt("基线指令")
+        let r1 = await waitUntil { await recorder.count() == 1 }
+        XCTAssertTrue(r1)
+        let rawH1 = await recorder.handle(at: 0)
+        let h1 = try XCTUnwrap(rawH1)
+        await h1.yieldSSE(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_r2_base\"}}\n\n" +
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"stop\\n\"}\n\n" +
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_r2_base\",\"status\":\"completed\",\"usage\":{\"input_tokens\":300,\"output_tokens\":3}}}\n\n"
+        )
+        await h1.finish()
+        let t1Done = await waitUntil { state.phase == .idle }
+        XCTAssertTrue(t1Done)
+        let itemsAfter1 = await client.conversationSnapshot().items.count
+        XCTAssertEqual(itemsAfter1, 2)
+
+        // Turn 2 (Round-2 #2): Non-0/0 usage `incomplete` (`output_text.done("click")` truncated before `\n`, 0 effective actions)
+        // MUST roll back Turn 2's uncommitted `[user, assistant("click")]` so `"click"` never poisons Turn 3!
+        session.submitTextPrompt("截断零动作测试")
+        let r2 = await waitUntil { await recorder.count() == 2 }
+        XCTAssertTrue(r2)
+        let rawH2 = await recorder.handle(at: 1)
+        let h2 = try XCTUnwrap(rawH2)
+        await h2.yieldSSE(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_r2_trunc_zero\"}}\n\n" +
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"click\"}\n\n" +
+            "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"text\":\"click\"}\n\n" +
+            "event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_r2_trunc_zero\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":500,\"output_tokens\":5}}}\n\n"
+        )
+        await h2.finish()
+        let t2Done = await waitUntil { state.phase == .idle && state.streamingAnswer == DesktopSession.incompleteResponseNoticeZH }
+        XCTAssertTrue(t2Done)
+        XCTAssertEqual(clickCount.value, 0)
+        let itemsAfter2 = await client.conversationSnapshot().items.count
+        XCTAssertEqual(itemsAfter2, 2, "Zero-effective-action non-0/0 incomplete MUST roll back its uncommitted [user, assistant] items")
+        let ridAfter2 = await client.currentServerResponseID()
+        XCTAssertNil(ridAfter2)
+
+        // Turn 3 (Round-2 #3a): Refusal line WITH trailing `\n` before `response.incomplete(content_filter)`
+        // MUST NOT flash English prose in Narration Capsule AND MUST NOT emit `turn.ttf_meaningful`!
+        session.submitTextPrompt("换行拒答防闪烁测试")
+        let r3 = await waitUntil { await recorder.count() == 3 }
+        XCTAssertTrue(r3)
+        let rawBody3 = await recorder.requestBodyString(at: 2)
+        let body3 = try XCTUnwrap(rawBody3)
+        XCTAssertFalse(body3.contains("截断零动作测试"), "Rolled-back zero-action incomplete turn must not appear in Turn 3 wire payload")
+
+        let rawH3 = await recorder.handle(at: 2)
+        let h3 = try XCTUnwrap(rawH3)
+        await h3.yieldSSE(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_r2_nl_refusal\"}}\n\n" +
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"I'm sorry, but I cannot assist with that request.\\n\"}\n\n"
+        )
+        let nlChunkSeen = await waitUntil { session.replyState.rawAssistantText.contains("\n") }
+        XCTAssertTrue(nlChunkSeen)
+        XCTAssertEqual(state.streamingAnswer, "", "Trailing-newline refusal line MUST stay held before terminal arrives (zero English flash)")
+
+        await h3.yieldSSE(
+            "event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_r2_nl_refusal\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"},\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n"
+        )
+        await h3.finish()
+        let t3Done = await waitUntil { state.phase == .idle && state.streamingAnswer == DesktopSession.safetyFilteredNoticeZH }
+        XCTAssertTrue(t3Done)
+
+        telemetry.flush()
+        let records = try readTelemetryRecords(at: telemetryURL)
+        let turn3Meaningful = records.filter { ($0["name"] as? String) == "turn.ttf_meaningful" && ($0["turn"] as? Int) == 3 }
+        XCTAssertTrue(turn3Meaningful.isEmpty, "Trailing-newline content_filter refusal must NEVER emit turn.ttf_meaningful")
+        let rollbackEvents = records.filter { ($0["name"] as? String) == "responses.incomplete_zero_action_rollback" }
+        XCTAssertEqual(rollbackEvents.count, 1)
+
+        // Turn 4 (Negative control for #3a): Refusal-like first line with `\n` followed by real command `stop\n` + `.completed`
+        // MUST flush cleanly to Narration Capsule and complete normally!
+        session.submitTextPrompt("合法道歉后结束")
+        let r4 = await waitUntil { await recorder.count() == 4 }
+        XCTAssertTrue(r4)
+        let rawH4 = await recorder.handle(at: 3)
+        let h4 = try XCTUnwrap(rawH4)
+        await h4.yieldSSE(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_r2_legit_nl\"}}\n\n" +
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"I'm sorry, but I cannot assist with that request.\\nstop\\n\"}\n\n" +
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_r2_legit_nl\",\"status\":\"completed\",\"usage\":{\"input_tokens\":300,\"output_tokens\":12}}}\n\n"
+        )
+        await h4.finish()
+        let t4Done = await waitUntil { state.phase == .idle }
+        XCTAssertTrue(t4Done)
+        XCTAssertEqual(state.streamingAnswer, "I'm sorry, but I cannot assist with that request.")
     }
 }

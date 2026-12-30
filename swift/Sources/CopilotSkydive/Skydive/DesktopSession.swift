@@ -1394,6 +1394,7 @@ public final class DesktopSession {
         var dismissedStreamingText1 = false
         var streamedPartialProse: String? = nil
         var deferredRefusalProse: String? = nil
+        var heldRefusalProseLine: String? = nil
         var flushedDeferredRefusalProse = false
         var executingCommandKind: SkydiveAppEvent.Command.Kind? = nil
         var executingCommand: SkydiveAppEvent.Command? = nil
@@ -1459,6 +1460,7 @@ public final class DesktopSession {
             dismissedStreamingText1 = false
             streamedPartialProse = nil
             deferredRefusalProse = nil
+            heldRefusalProseLine = nil
             flushedDeferredRefusalProse = false
             executingCommandKind = nil
             executingCommand = nil
@@ -6839,27 +6841,23 @@ public final class DesktopSession {
         case .additiveContinuation:
             removeDeferredPreemptedVoiceFragments(matchingUtteranceIDs: supersededUIDs)
             if let refusalOutcome = early.hardRefusalOutcome {
-                let deltaAfterRefused = CloudDecisionSidecarClient.extractIncrementalDelta(
-                    fullText: fullChainFinal,
-                    afterPrefix: early.dispatchedPartialText
-                )
-                if deltaAfterRefused?.isEmpty ?? true {
-                    activeEarlyPlannerTurn = nil
-                    pendingEarlyPartialHeaderNotice = nil
-                    pendingVoiceAdmissionContext = nil
-                    executionPermit.removeBlocker(.earlyHandoffVerification)
-                    var handoffFields: [String: Any] = [
-                        "chain_id": chainID,
-                        "branch": "identical_refusal_noop",
-                        "refusal_outcome": refusalOutcome.telemetryStatus,
-                        "early_running": earlyIsRunning,
-                        "stages": early.stageCount,
-                    ]
-                    if !chainUtteranceIDs.isEmpty { handoffFields["utterance_ids"] = chainUtteranceIDs }
-                    attachSemanticTelemetry(to: &handoffFields)
-                    telemetry.logEvent("voice.early_turn_final_handoff", fields: handoffFields)
-                    return
-                }
+                // Block BOTH identical and non-empty additive continuation on a chain whose
+                // early stage already hit a hard safety filter / refusal / 0-usage stop.
+                activeEarlyPlannerTurn = nil
+                pendingEarlyPartialHeaderNotice = nil
+                pendingVoiceAdmissionContext = nil
+                executionPermit.removeBlocker(.earlyHandoffVerification)
+                var handoffFields: [String: Any] = [
+                    "chain_id": chainID,
+                    "branch": "additive_refusal_noop",
+                    "refusal_outcome": refusalOutcome.telemetryStatus,
+                    "early_running": earlyIsRunning,
+                    "stages": early.stageCount,
+                ]
+                if !chainUtteranceIDs.isEmpty { handoffFields["utterance_ids"] = chainUtteranceIDs }
+                attachSemanticTelemetry(to: &handoffFields)
+                telemetry.logEvent("voice.early_turn_final_handoff", fields: handoffFields)
+                return
             }
             // Only compute tail-only / allow empty-tail skip relative to a running stage or a prefix
             // that actually executed external OS actions — never relative to a 0-action misfire!
@@ -10587,7 +10585,12 @@ public final class DesktopSession {
             if !activeTurnLoggedTTFMeaningful && pendingStreamedProseTTFMeaningfulMs == nil {
                 pendingStreamedProseTTFMeaningfulMs = monotonicTurnElapsedMs()
             }
+            if replyState.heldRefusalProseLine != nil {
+                // A second prose line began streaming after a held first line -> flush held line cleanly.
+                flushHeldRefusalProseLineIfNeeded()
+            }
             if replyState.proseLines.isEmpty,
+               replyState.heldRefusalProseLine == nil,
                !replyState.flushedDeferredRefusalProse,
                Self.shouldHoldRefusalProsePreview(trimmed, alreadyHolding: replyState.deferredRefusalProse != nil) {
                 // Hold standardized English refusal prefix until either a non-refusal continuation
@@ -10687,6 +10690,7 @@ public final class DesktopSession {
                 if replyState.isLockedAgainstFurtherStreamItems {
                     continue
                 }
+                flushHeldRefusalProseLineIfNeeded()
                 replyState.dismissedStreamingText1 = false
                 cancelActiveStreamingInkTextPreviewIfAny()
                 replyState.streamedPartialProse = nil
@@ -10697,6 +10701,7 @@ public final class DesktopSession {
                     cancelActiveStreamingInkTextPreviewIfAny()
                     continue
                 }
+                flushHeldRefusalProseLineIfNeeded()
                 replyState.streamedPartialProse = nil
                 let wasDismissedStreamingText1 = replyState.dismissedStreamingText1
                 replyState.dismissedStreamingText1 = false
@@ -10746,9 +10751,27 @@ public final class DesktopSession {
         }
     }
 
+    private func flushHeldRefusalProseLineIfNeeded() {
+        guard let held = replyState.heldRefusalProseLine else { return }
+        replyState.heldRefusalProseLine = nil
+        replyState.flushedDeferredRefusalProse = true
+        let recordedMs = pendingStreamedProseTTFMeaningfulMs
+        pendingStreamedProseTTFMeaningfulMs = nil
+        replyState.proseLines.append(held)
+        latestAssistantReply = replyState.proseLines.joined(separator: "\n")
+        publishProseNarrationWithBackdropContrast(held, isStreaming: true)
+        state.transcriptFeedback.clearIfAcknowledged()
+        emitTurnTTFMeaningfulIfNeeded(
+            kind: "prose",
+            streamed: recordedMs != nil,
+            overrideMs: recordedMs
+        )
+    }
+
     private func handleProseOrPatchLine(_ line: String) {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         if trimmed == "*** Begin Patch" {
+            flushHeldRefusalProseLineIfNeeded()
             replyState.insidePatchBlock = true
             replyState.patchBufferLines = [line]
             replyState.streamedPartialProse = nil
@@ -10773,28 +10796,43 @@ public final class DesktopSession {
         let wasDeferredRefusal = (replyState.deferredRefusalProse != nil)
         replyState.streamedPartialProse = nil
         replyState.deferredRefusalProse = nil
+        let trimmedLine = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedLine.isEmpty else { return }
+
+        if replyState.proseLines.isEmpty,
+           replyState.heldRefusalProseLine == nil,
+           !replyState.flushedDeferredRefusalProse,
+           Self.shouldHoldRefusalProsePreview(trimmedLine, alreadyHolding: wasDeferredRefusal) {
+            // Even when a standardized English refusal line arrives with a trailing `\n`, keep holding
+            // this single line until either a second non-refusal line/command arrives (immediate flush)
+            // or the terminal event arrives (zero English flash and zero `turn.ttf_meaningful`).
+            replyState.heldRefusalProseLine = trimmedLine
+            if !activeTurnLoggedTTFMeaningful && pendingStreamedProseTTFMeaningfulMs == nil {
+                pendingStreamedProseTTFMeaningfulMs = monotonicTurnElapsedMs()
+            }
+            return
+        }
+
+        flushHeldRefusalProseLineIfNeeded()
         replyState.flushedDeferredRefusalProse = true
         let recordedStreamedMs = pendingStreamedProseTTFMeaningfulMs
         pendingStreamedProseTTFMeaningfulMs = nil
-        let trimmedLine = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedLine.isEmpty {
-            replyState.proseLines.append(line)
-            latestAssistantReply = replyState.proseLines.joined(separator: "\n")
-            let alreadyPublishedIdentically = !wasDeferredRefusal
-                && (previouslyStreamed == trimmedLine)
-                && state.streamingAnswerIsProse
-                && state.isStreamingAnswer
-                && state.streamingAnswer == trimmedLine
-            if !alreadyPublishedIdentically {
-                publishProseNarrationWithBackdropContrast(trimmedLine, isStreaming: true)
-                state.transcriptFeedback.clearIfAcknowledged()
-            }
-            emitTurnTTFMeaningfulIfNeeded(
-                kind: "prose",
-                streamed: (!wasDeferredRefusal && previouslyStreamed != nil) || recordedStreamedMs != nil,
-                overrideMs: recordedStreamedMs
-            )
+        replyState.proseLines.append(line)
+        latestAssistantReply = replyState.proseLines.joined(separator: "\n")
+        let alreadyPublishedIdentically = !wasDeferredRefusal
+            && (previouslyStreamed == trimmedLine)
+            && state.streamingAnswerIsProse
+            && state.isStreamingAnswer
+            && state.streamingAnswer == trimmedLine
+        if !alreadyPublishedIdentically {
+            publishProseNarrationWithBackdropContrast(trimmedLine, isStreaming: true)
+            state.transcriptFeedback.clearIfAcknowledged()
         }
+        emitTurnTTFMeaningfulIfNeeded(
+            kind: "prose",
+            streamed: (!wasDeferredRefusal && previouslyStreamed != nil) || recordedStreamedMs != nil,
+            overrideMs: recordedStreamedMs
+        )
     }
 
     @discardableResult
@@ -12052,6 +12090,7 @@ public final class DesktopSession {
             commandRunnerTask?.cancel()
             _ = commandExecutor.releaseAllHeldInputs()
             replyState.deferredRefusalProse = nil
+            replyState.heldRefusalProseLine = nil
             pendingStreamedProseTTFMeaningfulMs = nil
             cancelActiveStreamingInkTextPreviewIfAny()
             if let discarded = replyState.parser.discardIncompleteTrailingBuffer() {
@@ -12068,6 +12107,7 @@ public final class DesktopSession {
             publishProseNarrationWithBackdropContrast(notice, isStreaming: false)
         } else if isIncompleteStream {
             replyState.deferredRefusalProse = nil
+            replyState.heldRefusalProseLine = nil
             pendingStreamedProseTTFMeaningfulMs = nil
             cancelActiveStreamingInkTextPreviewIfAny()
             if let discarded = replyState.parser.discardIncompleteTrailingBuffer() {
@@ -12082,6 +12122,7 @@ public final class DesktopSession {
         } else {
             let trailing = replyState.parser.finish()
             handleParsedStreamItems(trailing)
+            flushHeldRefusalProseLineIfNeeded()
         }
         if state.isStreamingAnswer {
             state.isStreamingAnswer = false
@@ -12155,6 +12196,7 @@ public final class DesktopSession {
                 await self.finalizeNonCompletedGeneration(
                     epoch: epoch,
                     metadata: metadata,
+                    responseGeneration: effectiveGeneration,
                     logResponseTerminal: false
                 )
                 return
@@ -12883,8 +12925,12 @@ public final class DesktopSession {
     private func finalizeNonCompletedGeneration(
         epoch: UInt64,
         metadata: ResponseTerminalMetadata,
+        responseGeneration: UInt64? = nil,
         logResponseTerminal: Bool = true
     ) async {
+        if !metadata.isHardSafetyOrZeroUsageStop {
+            await realtime.rollbackUncommittedZeroActionGeneration(expectedGeneration: responseGeneration)
+        }
         guard !Task.isCancelled, epoch == turnEpoch else { return }
 
         if logResponseTerminal {
@@ -12968,6 +13014,7 @@ public final class DesktopSession {
         replyState.dismissedStreamingText1 = false
         replyState.streamedPartialProse = nil
         replyState.deferredRefusalProse = nil
+        replyState.heldRefusalProseLine = nil
         replyState.flushedDeferredRefusalProse = false
         cancelAllStreamingInkTexts()
         finishVisualActions(interrupted: true)
@@ -13314,6 +13361,7 @@ public final class DesktopSession {
         replyState.dismissedStreamingText1 = false
         replyState.streamedPartialProse = nil
         replyState.deferredRefusalProse = nil
+        replyState.heldRefusalProseLine = nil
         replyState.flushedDeferredRefusalProse = false
         cancelAllStreamingInkTexts()
         finishVisualActions(interrupted: true)
