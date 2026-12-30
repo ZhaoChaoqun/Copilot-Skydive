@@ -1053,6 +1053,19 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
             let state = AppState(userDefaults: defaults)
             state.isVoiceActive = true
             let mockTransport = SharedMockRealtimeTransport()
+            final class JitterRedirectTestRouter: LocalDecisionPredicting, @unchecked Sendable {
+                func warmUp() async {}
+                func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
+                func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
+                    if input.state == .running && input.speechConfirmed {
+                        if LlamaGemmaDecisionSidecar.isPureEmergencyBrake(input.text) {
+                            return VoiceRouterVerdict(decision: .stop, probabilities: [.stop: 1.0], latencyMs: 0.0, shortCircuitedReason: "brake_only")
+                        }
+                        return VoiceRouterVerdict(decision: .redirect, probabilities: [.redirect: 0.96], latencyMs: 1.0)
+                    }
+                    return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "jitter_test")
+                }
+            }
             let session = DesktopSession(
                 state: state,
                 config: EnvConfig(values: [
@@ -1067,7 +1080,8 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
                     frontmostAppProvider: { AppIdentity(name: "Editor", bundleID: "test.editor", pid: 700) },
                     textAction: { _ in (true, nil) },
                     postActionSleep: { _ in }
-                )
+                ),
+                voiceRouter: JitterRedirectTestRouter()
             )
             defer { session.interrupt(playCue: false) }
 
@@ -1199,6 +1213,7 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
                 }
                 await drainDueEvents(scheduled, upTo: clock.now, client: sttClient)
                 pumpBridgedEvents()
+                await session.awaitVoiceRouterDrainForTesting()
 
                 let steeredTexts = (session.steeringInbox.pending + session.steeringInbox.inFlight).map(\.text)
                 if isContinued {

@@ -378,18 +378,25 @@ final class ConfirmGateAndGuardrailTests: XCTestCase {
         XCTAssertNotNil(session.appSession.currentPendingReview, "Partial ASR '确认' must NEVER approve Hard Approval")
         XCTAssertTrue(dispatchedKeys.value.isEmpty)
 
-        // Final ASR turns into negated "确认先不要发" -> MUST cancel with 0 execution!
+        // Final ASR turns into negated "确认先不要发" -> MUST cancel with 0 execution AND ZERO cloud LLM calls!
         session.dispatchEventForTesting(.userTranscript("确认先不要发", isFinal: true, utteranceMetrics: nearFieldMetrics, itemID: "u1"))
-        let cont1 = await waitUntil { await transport.userTexts.count == 2 }
-        XCTAssertTrue(cont1)
+        let cancelled = await waitUntil { session.appSession.currentPendingReview == nil && !hud.isVisible }
+        XCTAssertTrue(cancelled)
+        try? await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertTrue(dispatchedKeys.value.isEmpty, "Negated Final ASR '确认先不要发' must yield 0 execution")
         XCTAssertEqual(session.appSession.latestReviewOutcome?.resolution, .cancelled(source: "final_voice_cancel"))
         XCTAssertFalse(hud.isVisible)
+        let reqCountAfterVoiceCancel = await transport.userTexts.count
+        XCTAssertEqual(reqCountAfterVoiceCancel, 1, "Hard Approval cancelled via voice .stop must send ZERO error-recovery continuation cloud calls")
 
+        // 4b. Next explicit turn lazily carries `[Action review] status=cancelled_by_user`,
+        //     then far-field / noise-floor Final "确认发送" rejected; near-field Final "确认发送" approves cleanly!
+        session.submitTextPrompt("Send Mail draft B")
+        let sent2 = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(sent2)
         let cancelHeader = await transport.userTexts[1].text
         XCTAssertTrue(cancelHeader.contains("[Action review] status=cancelled_by_user"))
 
-        // 4b. Far-field / noise-floor Final "确认发送" rejected; near-field Final "确认发送" approves cleanly!
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("press cmd+shift+d\n"))
         session.dispatchEventForTesting(.responseDone)

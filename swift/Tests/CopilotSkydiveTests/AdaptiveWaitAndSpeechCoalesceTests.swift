@@ -353,6 +353,17 @@ final class AdaptiveWaitAndSpeechCoalesceTests: XCTestCase {
         let state = AppState()
         state.isVoiceActive = true
 
+        final class CoalesceFollowUpRouter: LocalDecisionPredicting, @unchecked Sendable {
+            func warmUp() async {}
+            func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
+            func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
+                guard input.speechConfirmed else {
+                    return VoiceRouterVerdict(decision: .wait, probabilities: [.wait: 0.9], latencyMs: 5.0)
+                }
+                return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.96], latencyMs: 8.0)
+            }
+        }
+
         let session = DesktopSession(
             state: state,
             config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
@@ -370,7 +381,8 @@ final class AdaptiveWaitAndSpeechCoalesceTests: XCTestCase {
                 },
                 moveAction: { _ in },
                 postActionSleep: { _ in }
-            )
+            ),
+            voiceRouter: CoalesceFollowUpRouter()
         )
         defer { session.interrupt(playCue: false) }
         session.frontmostWindowIDProviderForTesting = { pid in CGWindowID(pid * 10) }

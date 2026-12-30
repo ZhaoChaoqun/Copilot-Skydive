@@ -197,6 +197,16 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
         state.isVoiceActive = true
 
         // Default config: SKYDIVE_VOICE_HOLD_ENABLED omitted -> defaults to false.
+        final class HardeningRedirectRouter: LocalDecisionPredicting, @unchecked Sendable {
+            func warmUp() async {}
+            func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
+            func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
+                if input.state == .running && input.speechConfirmed {
+                    return VoiceRouterVerdict(decision: .redirect, probabilities: [.redirect: 0.96], latencyMs: 1.0)
+                }
+                return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "hardening_test")
+            }
+        }
         let session = DesktopSession(
             state: state,
             config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
@@ -210,7 +220,8 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
                 pressKeysAction: { key, _ in actions.mutate { $0.append("press:\(key)") }; return true },
                 postActionSleep: { _ in },
                 symbolicShortcut: { name in actions.mutate { $0.append("hotkey:\(name)") }; return (true, "ok") }
-            )
+            ),
+            voiceRouter: HardeningRedirectRouter()
         )
         defer { session.interrupt(playCue: false) }
         session.frontmostWindowIDProviderForTesting = { _ in 4001 }
@@ -932,6 +943,21 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
         let state = AppState()
         state.isVoiceActive = true
 
+        final class OnsetMergeRouter: LocalDecisionPredicting, @unchecked Sendable {
+            func warmUp() async {}
+            func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
+            func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
+                if input.state == .running && input.speechConfirmed {
+                    return VoiceRouterVerdict(
+                        decision: .redirect,
+                        probabilities: [.redirect: 0.95],
+                        latencyMs: 1.0,
+                        shortCircuitedReason: "fallback:test_unacted_merge"
+                    )
+                }
+                return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "onset_test")
+            }
+        }
         let session = DesktopSession(
             state: state,
             config: EnvConfig(values: [
@@ -945,7 +971,8 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
                 frontmostAppProvider: { activeApp.value },
                 postActionSleep: { _ in },
                 symbolicShortcut: { name in (true, "Triggered \(name)") }
-            )
+            ),
+            voiceRouter: OnsetMergeRouter()
         )
         defer { session.interrupt(playCue: false) }
         session.frontmostWindowIDProviderForTesting = { pid in CGWindowID(pid * 10) }

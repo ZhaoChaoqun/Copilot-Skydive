@@ -506,12 +506,23 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
             }
         )
         let frame = try makeSolidFrame()
+        final class VisualRollbackRedirectRouter: LocalDecisionPredicting, @unchecked Sendable {
+            func warmUp() async {}
+            func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
+            func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
+                if input.state == .running && input.speechConfirmed {
+                    return VoiceRouterVerdict(decision: .redirect, probabilities: [.redirect: 0.95], latencyMs: 1.0)
+                }
+                return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "test")
+            }
+        }
         let session = DesktopSession(
             state: state, config: cfg, realtime: client, telemetry: telemetry,
             environment: DesktopEnvironment(
                 captureFrame: { _ in frame },
                 frontmostAppProvider: { AppIdentity(name: "Test", bundleID: "com.example.test", pid: 401) }
-            )
+            ),
+            voiceRouter: VisualRollbackRedirectRouter()
         )
         session.activeDisplayIDProviderForTesting = { 401 }
         session.frontmostWindowIDProviderForTesting = { _ in 101 }

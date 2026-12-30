@@ -539,6 +539,26 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
             postActionSleep: { _ in }
         )
 
+        final class SoftControlRedirectRouter: LocalDecisionPredicting, @unchecked Sendable {
+            func warmUp() async {}
+            func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
+            func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
+                if input.state == .running && input.speechConfirmed {
+                    let segs = ActiveTurnBargeInGuard.normalizedSegments(from: input.text)
+                    if ActiveTurnBargeInGuard.isStandaloneBrake(segs)
+                        || LlamaGemmaDecisionSidecar.isPureEmergencyBrake(input.text) {
+                        return VoiceRouterVerdict(decision: .stop, probabilities: [.stop: 1.0], latencyMs: 0.0, shortCircuitedReason: "brake_only")
+                    }
+                    return VoiceRouterVerdict(
+                        decision: .redirect,
+                        probabilities: [.redirect: 0.95],
+                        latencyMs: 1.0,
+                        shortCircuitedReason: "fallback:test_barge_in"
+                    )
+                }
+                return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "test")
+            }
+        }
         let session = DesktopSession(
             state: state,
             config: cfg,
@@ -546,7 +566,8 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
             audio: AudioCaptureEngine(),
             telemetry: telemetry,
             actionGate: ActionGate(),
-            environment: env
+            environment: env,
+            voiceRouter: SoftControlRedirectRouter()
         )
 
         // Start Turn 1 (real user request) -> hasActiveTurn == true, state.phase == .thinking.
@@ -1149,6 +1170,24 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
             },
             postActionSleep: { _ in }
         )
+        final class CoalesceRedirectRouter: LocalDecisionPredicting, @unchecked Sendable {
+            func warmUp() async {}
+            func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
+            func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
+                if input.state == .running && input.speechConfirmed {
+                    if ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(input.text) {
+                        return VoiceRouterVerdict(decision: .stop, probabilities: [.stop: 1.0], latencyMs: 0.0, shortCircuitedReason: "brake_only")
+                    }
+                    return VoiceRouterVerdict(
+                        decision: .redirect,
+                        probabilities: [.redirect: 0.95],
+                        latencyMs: 1.0,
+                        shortCircuitedReason: "fallback:test_coalesce"
+                    )
+                }
+                return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "test")
+            }
+        }
         let session = DesktopSession(
             state: AppState(),
             config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
@@ -1156,7 +1195,8 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
             audio: AudioCaptureEngine(),
             telemetry: TelemetryLogger(enabledOverride: false),
             actionGate: ActionGate(),
-            environment: env
+            environment: env,
+            voiceRouter: CoalesceRedirectRouter()
         )
         session.monotonicNowProvider = { clock.now() }
 
@@ -1298,6 +1338,24 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
             audioStart: {},
             postActionSleep: { _ in }
         )
+        final class UnactedMergeTestRouter: LocalDecisionPredicting, @unchecked Sendable {
+            func warmUp() async {}
+            func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
+            func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
+                if input.state == .running && input.speechConfirmed {
+                    if ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(input.text) {
+                        return VoiceRouterVerdict(decision: .stop, probabilities: [.stop: 1.0], latencyMs: 0.0, shortCircuitedReason: "brake_only")
+                    }
+                    return VoiceRouterVerdict(
+                        decision: .redirect,
+                        probabilities: [.redirect: 0.95],
+                        latencyMs: 1.0,
+                        shortCircuitedReason: "fallback:test_unacted_merge"
+                    )
+                }
+                return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "test")
+            }
+        }
         let session = DesktopSession(
             state: AppState(),
             config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
@@ -1305,7 +1363,8 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
             audio: AudioCaptureEngine(),
             telemetry: TelemetryLogger(enabledOverride: false),
             actionGate: ActionGate(),
-            environment: env
+            environment: env,
+            voiceRouter: UnactedMergeTestRouter()
         )
 
         let nearField = SpeechUtteranceMetrics(peakRMS: 0.065, meanRMS: 0.050, speechDurationMs: 180, frameCount: 4)

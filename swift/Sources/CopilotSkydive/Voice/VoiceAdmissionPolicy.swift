@@ -1009,6 +1009,7 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
     private var liveSpeakerOrder: [String] = []
     private var lastLiveEvalAtMonotonic: TimeInterval = -.infinity
     private var liveEvalInFlight = false
+    private var activeLiveEvalToken: UInt64 = 0
     private var liveEvalTask: Task<Void, Never>?
 
     public var currentSessionGeneration: UInt64 {
@@ -1071,6 +1072,7 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
                 self.activeUtterancePCM = self.preRollBuffer
                 self.preRollBuffer = Data()
                 self.lastLiveEvalAtMonotonic = -.infinity
+                self.activeLiveEvalToken &+= 1
                 self.liveEvalInFlight = false
                 let oldTask = self.liveEvalTask
                 self.liveEvalTask = nil
@@ -1082,26 +1084,45 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
     }
 
     /// Marks speech end for `utteranceID` and triggers non-blocking CAM++ embedding + proximity scoring.
+    /// Synchronously cancels any in-flight sliding-window `liveEvalTask` so it never contends with
+    /// Final `evaluateCapturedPCM`.
     public func markSpeechStopped(utteranceID: String, voicedDurationMs: Int?) {
         guard !utteranceID.isEmpty else { return }
-        let expectedGeneration = stateLock.withLock { sessionGeneration }
+        let (expectedGeneration, syncLiveTaskToCancel): (UInt64, Task<Void, Never>?) = stateLock.withLock {
+            let gen = sessionGeneration
+            if activeUtteranceID == nil || activeUtteranceID == utteranceID {
+                activeLiveEvalToken &+= 1
+                liveEvalInFlight = false
+                let oldTask = liveEvalTask
+                liveEvalTask = nil
+                return (gen, oldTask)
+            }
+            return (gen, nil)
+        }
+        syncLiveTaskToCancel?.cancel()
+
         let fallbackProfileGen = profileStore.currentProfileGeneration
         queue.async { [weak self] in
             guard let self else { return }
-            let captured: (pcm: Data, profileGen: UInt64)? = self.stateLock.withLock {
-                guard self.sessionGeneration == expectedGeneration else { return nil }
+            let (captured, queuedLiveTaskToCancel): ((pcm: Data, profileGen: UInt64)?, Task<Void, Never>?) = self.stateLock.withLock {
+                guard self.sessionGeneration == expectedGeneration else { return (nil, nil) }
                 if let current = self.activeUtteranceID, current != utteranceID {
-                    return nil
+                    return (nil, nil)
                 }
                 let profileGen = (self.activeUtteranceID == utteranceID)
                     ? self.activeUtteranceProfileGeneration
                     : fallbackProfileGen
                 self.isSpeechActive = false
                 self.activeUtteranceID = nil
+                self.activeLiveEvalToken &+= 1
+                self.liveEvalInFlight = false
+                let oldLiveTask = self.liveEvalTask
+                self.liveEvalTask = nil
                 let pcm = self.activeUtterancePCM
                 self.activeUtterancePCM = Data()
-                return (pcm, profileGen)
+                return ((pcm, profileGen), oldLiveTask)
             }
+            queuedLiveTaskToCancel?.cancel()
             guard let captured else { return }
 
             let evalTask = Task.detached(priority: .utility) { [weak self] () -> VoiceSpeakerUtteranceEvaluation? in
@@ -1251,6 +1272,7 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
             liveSpeakerByUtteranceID.removeAll()
             liveSpeakerOrder.removeAll()
             lastLiveEvalAtMonotonic = -.infinity
+            activeLiveEvalToken &+= 1
             liveEvalInFlight = false
             let liveTask = liveEvalTask
             liveEvalTask = nil
@@ -1289,12 +1311,17 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
 
     private func ingestChunkOnQueue(_ data: Data, expectedGeneration: UInt64) {
         let now = nowProvider()
-        let liveEvalDispatch: (speaking: Bool, snapshot: (uid: String, pcm: Data)?)? = stateLock.withLock {
+        let hasAnyPrototypes = profileStore.hasAnyPrototypes
+        let liveEvalDispatch: (speaking: Bool, snapshot: (uid: String, pcm: Data, token: UInt64)?)? = stateLock.withLock {
             guard sessionGeneration == expectedGeneration else { return nil }
             if isSpeechActive {
                 activeUtterancePCM.append(data)
                 if activeUtterancePCM.count > Self.maxBufferedPCMBytes {
                     activeUtterancePCM = Data(activeUtterancePCM.suffix(Self.maxBufferedPCMBytes))
+                }
+                // Zero-copy fast path when no Owner prototypes are enrolled yet: skip 168 KB PCM copy & eval.
+                guard hasAnyPrototypes else {
+                    return (true, nil)
                 }
                 let bufferedSamples24k = activeUtterancePCM.count / 2
                 let durationMs = (Double(bufferedSamples24k) * 1000.0) / Double(Self.sampleRate24k)
@@ -1302,12 +1329,14 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
                     && durationMs >= liveWindowMinDurationMs
                     && (now - lastLiveEvalAtMonotonic) >= liveWindowRefreshIntervalSeconds
                 if due, engine.isAvailable, let uid = activeUtteranceID, !uid.isEmpty {
+                    activeLiveEvalToken &+= 1
+                    let evalToken = activeLiveEvalToken
                     liveEvalInFlight = true
                     lastLiveEvalAtMonotonic = now
                     let snapshotPCM: Data = activeUtterancePCM.count > Self.maxLiveWindowSnapshotBytes
                         ? Data(activeUtterancePCM.suffix(Self.maxLiveWindowSnapshotBytes))
                         : Data(activeUtterancePCM)
-                    return (true, (uid, snapshotPCM))
+                    return (true, (uid, snapshotPCM, evalToken))
                 }
                 return (true, nil)
             } else {
@@ -1327,6 +1356,7 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
         }
 
         guard let snapshot = liveEvalDispatch.snapshot else { return }
+        let evalToken = snapshot.token
         let evalTask = Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
             let bucket = self.deviceBucketProvider()
@@ -1343,15 +1373,18 @@ public final class VoiceSpeakerAudioTap: @unchecked Sendable {
                 ownerProfile: ownerProfile
             )
             self.stateLock.withLock {
+                // Monotonic token guard: a cancelled older utterance (`u1`) can NEVER clear a younger
+                // utterance (`u2`)'s `liveEvalInFlight` flag or overwrite its task/hint.
+                guard self.activeLiveEvalToken == evalToken else { return }
                 self.liveEvalInFlight = false
+                self.liveEvalTask = nil
                 guard !Task.isCancelled, self.sessionGeneration == expectedGeneration else { return }
                 self.recordLiveSpeakerHintLocked(hint, for: snapshot.uid)
             }
         }
         stateLock.withLock {
-            guard sessionGeneration == expectedGeneration else {
+            guard sessionGeneration == expectedGeneration, activeLiveEvalToken == evalToken else {
                 evalTask.cancel()
-                liveEvalInFlight = false
                 return
             }
             liveEvalTask = evalTask

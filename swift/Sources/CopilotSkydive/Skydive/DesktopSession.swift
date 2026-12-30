@@ -553,6 +553,7 @@ public final class DesktopSession {
         case allow
         case approvedPendingFinalVerify(ApprovedGuardrailDispatchContext)
         case approvedButBlocked(reviewID: UUID, source: String, ruleID: String, reason: String, message: String)
+        case cancelledByVoiceStop(String)
         case blocked(String)
     }
 
@@ -1009,6 +1010,12 @@ public final class DesktopSession {
         let utteranceMetrics: SpeechUtteranceMetrics?
         let onsetReviewID: UUID?
         let isPartialCancelledReview: Bool
+        let isAuthoritativeFinal: Bool
+    }
+
+    private enum LateReceiptTarget {
+        case activeEffectLedger
+        case retainedPostStopLedger
     }
 
     public let cloudDecisionSidecar: CloudDecisionSidecarClient
@@ -1031,8 +1038,9 @@ public final class DesktopSession {
     internal private(set) var transcriptFeed = TranscriptFeed()
     internal private(set) var singleTrackPlan = SingleTrackPlan()
     internal private(set) var retainedPostStopEffectLedger: EffectLedger? = nil
-    private var lastStoppedFromEpoch: UInt64? = nil
-    private var lastRedirectedFromEpoch: UInt64? = nil
+    private var lateReceiptTargetsByEpoch: [UInt64: LateReceiptTarget] = [:]
+    private var lateReceiptEpochOrder: [UInt64] = []
+    private static let maxTrackedLateReceiptEpochs: Int = 16
     private var routerDrainTask: Task<Void, Never>? = nil
     private var routerDrainNeedsRepass: Bool = false
     private var routerDrainGeneration: UInt64 = 0
@@ -2155,9 +2163,15 @@ public final class DesktopSession {
     /// Renders the Tier-2 `[Voice admission]` and/or read-only `[Recent ambient]` block at exact
     /// consumption time, re-pruning expired entries from `routerRecentAmbientBuffer` (`<=3 / 200 chars / 90s TTL`)
     /// so stale ambient context can never leak and Tier-1 system prompt stays byte-immutable.
+    /// Shadow-mode isolation: never injects `[Voice admission]` or `[Recent ambient]` into Tier-2
+    /// without `config.speakerAdmissionMode == .active`.
     internal func renderVoiceAdmissionHeader(consume: Bool) -> String? {
         let nowMono = monotonicNowProvider()
         routerRecentAmbientBuffer.pruneExpired(at: nowMono)
+        guard config.speakerAdmissionMode == .active else {
+            if consume { pendingVoiceAdmissionContext = nil }
+            return nil
+        }
         let ambientBlock = routerRecentAmbientBuffer.formatTier2Block(at: nowMono)
         guard let ctx = pendingVoiceAdmissionContext else {
             return ambientBlock
@@ -3261,8 +3275,7 @@ public final class DesktopSession {
         clearDeferredPreemptedVoiceState(clearBuffer: true)
         routerRecentAmbientBuffer.clear()
         retainedPostStopEffectLedger = nil
-        lastStoppedFromEpoch = nil
-        lastRedirectedFromEpoch = nil
+        clearLateReceiptTracking()
         speakerProfileStore.resetSessionClusters()
         speakerAudioTap.reset()
         pendingVoiceAdmissionContext = nil
@@ -3369,6 +3382,27 @@ public final class DesktopSession {
         audioMeterDispatchGate.reset()
         state.audioMeter.reset()
         cancelSpeechStoppedWatchdog()
+        if discardSpeechHolds {
+            // Resolve ALL active voice UIDs (including an initial partial-dispatched UID interrupted
+            // via Double-Escape BEFORE its first `speechStopped` ever fires!) so delayed Finals can
+            // NEVER resurrect an interrupted turn.
+            for uid in singleTrackPlan.utteranceIDs where !uid.isEmpty {
+                voiceUtteranceLedger.insert(uid, .resolved)
+                pendingBargeInUtteranceUIDs.remove(uid)
+            }
+            for uid in transcriptFeed.utteranceIDs where !uid.isEmpty {
+                voiceUtteranceLedger.insert(uid, .resolved)
+                pendingBargeInUtteranceUIDs.remove(uid)
+            }
+            if let uid = activeTurnRawVoiceUtteranceID, !uid.isEmpty {
+                voiceUtteranceLedger.insert(uid, .resolved)
+                pendingBargeInUtteranceUIDs.remove(uid)
+            }
+            if let uid = activeVoiceTelemetryUtteranceID, !uid.isEmpty {
+                voiceUtteranceLedger.insert(uid, .resolved)
+                pendingBargeInUtteranceUIDs.remove(uid)
+            }
+        }
         cancelVoiceRouterDrain(clearFeed: true)
         pendingVoiceAdmissionContext = nil
         activeTurnRound = 0
@@ -3398,15 +3432,23 @@ public final class DesktopSession {
             recordCancelledCommands(pendingCommands.map(\.command))
         }
         if retainLedgerForNextRun {
-            // Retain the 4-state CommandReceipt ledger locally (even if a currently executing
-            // command throws partial progress after epoch bump) so the next `.run` lazily syncs.
-            retainedPostStopEffectLedger = effectLedger
-            lastStoppedFromEpoch = interruptedEpoch
+            // Retain the 4-state CommandReceipt ledger locally AND migrate any previously redirected
+            // epochs into `.retainedPostStopLedger` so late receipts from `redirect (E) -> stop (E+1)`
+            // are NEVER dropped and merge cleanly for lazy sync on the next `.run`.
+            if var existing = retainedPostStopEffectLedger {
+                for receipt in effectLedger.receipts {
+                    existing.record(receipt)
+                }
+                retainedPostStopEffectLedger = existing
+            } else {
+                retainedPostStopEffectLedger = effectLedger
+            }
+            migrateLateReceiptEpochs(from: .activeEffectLedger, to: .retainedPostStopLedger)
+            registerLateReceiptEpoch(interruptedEpoch, target: .retainedPostStopLedger)
         } else {
             retainedPostStopEffectLedger = nil
-            lastStoppedFromEpoch = nil
+            clearLateReceiptTracking()
         }
-        lastRedirectedFromEpoch = nil
         singleTrackPlan.clearGoal(clearCompletedAnchor: false)
         _ = handleInterruptedExternalActionsIfNeeded()
         clearActiveTurnFollowUpSpeech()
@@ -3430,7 +3472,9 @@ public final class DesktopSession {
         _ = commandExecutor.releaseAllHeldInputs()
         softReviewClosedGeneration = nil
         lastReviewExecutionBlock = nil
-        partialCancelledReviewUtterances.removeAll()
+        if discardSpeechHolds {
+            partialCancelledReviewUtterances.removeAll()
+        }
         invalidatePendingReviewForLifecycle(reason: "turn_interrupted")
         dismissAgentCursor(physicalTakeover: effectivePhysicalTakeover)
         pendingPhysicalYieldFence = nil
@@ -3497,7 +3541,8 @@ public final class DesktopSession {
         speechOnset: SpeechOnsetSnapshot?,
         utteranceID: String? = nil,
         speechConfirmed: Bool = true,
-        utteranceIDsOverride: [String]? = nil
+        utteranceIDsOverride: [String]? = nil,
+        goalSegmentsOverride: [SingleTrackPlan.GoalSegment]? = nil
     ) {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -3579,6 +3624,14 @@ public final class DesktopSession {
             activeTurnRawVoiceUtteranceID = nil
             effectivePrompt = trimmed
         }
+        if source == "voice" {
+            for uid in turnUtteranceIDs where !uid.isEmpty {
+                pendingBargeInUtteranceUIDs.insert(uid)
+            }
+            if let uid = activeTurnRawVoiceUtteranceID, !uid.isEmpty {
+                pendingBargeInUtteranceUIDs.insert(uid)
+            }
+        }
         if source != "voice" {
             pendingVoiceAdmissionContext = nil
         }
@@ -3587,13 +3640,15 @@ public final class DesktopSession {
             goal: effectivePrompt,
             turnEpoch: epoch,
             speechConfirmed: speechConfirmed,
-            utteranceIDs: turnUtteranceIDs
+            utteranceIDs: turnUtteranceIDs,
+            segments: goalSegmentsOverride
         )
-        // Consume any lazily-retained 4-state CommandReceipt ledger from a prior `.stop` turn.
+        // Consume any lazily-retained 4-state CommandReceipt ledger from a prior `.stop` turn,
+        // and migrate any still-unwinding stopped epochs into `.activeEffectLedger` so late receipts
+        // arriving after `stop -> immediate run` merge losslessly into this turn's `effectLedger`.
         let lazyPostStopLedger = retainedPostStopEffectLedger
         retainedPostStopEffectLedger = nil
-        lastStoppedFromEpoch = nil
-        lastRedirectedFromEpoch = nil
+        migrateLateReceiptEpochs(from: .retainedPostStopLedger, to: .activeEffectLedger)
 
         activeTurnRound = 0
         activeTurnCallID = nil
@@ -3768,8 +3823,7 @@ public final class DesktopSession {
         lastExternalActionAt = 0
         effectLedger = EffectLedger()
         retainedPostStopEffectLedger = nil
-        lastStoppedFromEpoch = nil
-        lastRedirectedFromEpoch = nil
+        clearLateReceiptTracking()
         singleTrackPlan.clearGoal(clearCompletedAnchor: true)
         cancelVoiceRouterDrain(clearFeed: true)
         pendingPartialBrakes.removeAll()
@@ -3830,8 +3884,7 @@ public final class DesktopSession {
         cancelVoiceRouterDrain(clearFeed: true)
         singleTrackPlan.clearGoal(clearCompletedAnchor: true)
         retainedPostStopEffectLedger = nil
-        lastStoppedFromEpoch = nil
-        lastRedirectedFromEpoch = nil
+        clearLateReceiptTracking()
         pendingVoiceAdmissionContext = nil
         isPushToTalkActive = false
         clearSpeechStartPTTBindings()
@@ -4569,6 +4622,9 @@ public final class DesktopSession {
             return .blocked("Hard approval expired without explicit user confirmation (action NOT executed).")
 
         case .cancelled(_, let source):
+            if source == "final_voice_cancel" || source == "partial_voice_cancel" {
+                return .cancelledByVoiceStop("Hard approval cancelled (\(source); action NOT executed).")
+            }
             return .blocked("Hard approval cancelled (\(source); action NOT executed).")
 
         case .invalidated(_, let reason):
@@ -4722,102 +4778,6 @@ public final class DesktopSession {
         }
         partialCancelledReviewUtterances.remove(at: idx)
         return true
-    }
-
-    /// Evaluates incoming Partial ASR against an active review.
-    /// Partial ASR can ONLY cancel — NEVER approve!
-    /// On partial cancel, keeps a tombstone instead of marking the utterance `.resolved` so a
-    /// compound correction Final (e.g. "别发，改成明天下午再发") still flows into steering.
-    private func handlePartialTranscriptDuringActiveReview(
-        _ text: String,
-        metrics: SpeechUtteranceMetrics?,
-        uid: String?,
-        itemID: String?
-    ) -> Bool {
-        if matchesPartialCancelledReviewUtterance(uid: uid, itemID: itemID) {
-            return true
-        }
-        guard let pending = appSession.currentPendingReview,
-              pending.phase == .awaitingUser else {
-            return false
-        }
-        guard !state.isMuted else { return true }
-        if let itemID, cancelledUtteranceIDs.contains(itemID) || stoppedOrSupersededUtteranceIDs.contains(itemID) {
-            return true
-        }
-        if voiceRouter.policy.allowsBasePeak(metrics?.peakRMS),
-           ActionReviewVoiceMatcher.shouldCancelOnPartial(text) {
-            _ = cancelPendingReview(reviewID: pending.id, source: "partial_voice_cancel")
-            recordPartialCancelledReviewUtterance(
-                uid: uid ?? activeVoiceTelemetryUtteranceID,
-                itemID: itemID
-            )
-        }
-        // Always absorb non-cancel partials (e.g. Partial "确认") while review is pending so
-        // Partial ASR NEVER approves and NEVER prematurely triggers steering!
-        return true
-    }
-
-    /// Evaluates a **Final** ASR transcript while a review is active.
-    /// - Rejects far-field background ghosts below `minUtterancePeakRMS`.
-    /// - Negation/cancel -> cancels review (0 execution).
-    /// - Explicit approval phrase with zero negation -> requires BOTH utterance-start `reviewID` match
-    ///   AND compatible typed `ApprovalIntent` (rejecting pre-review speech, cross-review late Finals,
-    ///   mismatched send/delete intents, and voice approval on payment/high-trust boundaries).
-    /// - Unrelated speech / spoken correction -> invalidates review (`spoken_correction`) and returns `false`
-    ///   so the caller routes the correction through normal steering/submission.
-    private func handleFinalTranscriptDuringActiveReview(
-        _ finalPrompt: String,
-        metrics: SpeechUtteranceMetrics?,
-        finalUID: String?
-    ) -> Bool {
-        let onsetReviewID = consumeSpeechStartReviewBinding(uid: finalUID)
-        guard let pending = appSession.currentPendingReview,
-              pending.phase == .awaitingUser else {
-            return false
-        }
-        guard !state.isMuted else { return true }
-        guard voiceRouter.policy.allowsBasePeak(metrics?.peakRMS) else {
-            telemetry.logEvent("action_review.voice_ignored_far_field", fields: [
-                "review_id": pending.id.uuidString,
-                "text_preview": String(finalPrompt.prefix(60)),
-            ])
-            return true
-        }
-        switch ActionReviewVoiceMatcher.evaluateFinalTranscript(finalPrompt) {
-        case .cancel:
-            _ = cancelPendingReview(reviewID: pending.id, source: "final_voice_cancel")
-            return true
-
-        case .approve(let intent):
-            guard onsetReviewID == pending.id else {
-                telemetry.logEvent("action_review.voice_approval_rejected_onset_mismatch", fields: [
-                    "review_id": pending.id.uuidString,
-                    "onset_review_id": onsetReviewID?.uuidString ?? "none",
-                    "intent": intent.rawValue,
-                ])
-                return true
-            }
-            guard ActionReviewVoiceMatcher.isIntentCompatible(intent, with: pending) else {
-                telemetry.logEvent("action_review.voice_approval_rejected_intent_mismatch", fields: [
-                    "review_id": pending.id.uuidString,
-                    "rule_id": pending.ruleID ?? "",
-                    "intent": intent.rawValue,
-                ])
-                return true
-            }
-            // Release this utterance's voice hold before approving so `executionPermit` is not held
-            // by `.voiceCorrection` from the approval utterance itself.
-            releaseVoiceHold(finalUID)
-            _ = approvePendingReview(reviewID: pending.id, source: "final_voice")
-            return true
-
-        case .none:
-            // Spoken correction while awaiting approval immediately invalidates the pending review
-            // and discards the queued submission tail, then lets normal routing steer the model.
-            invalidatePendingReviewForLifecycle(reason: "spoken_correction")
-            return false
-        }
     }
 
     // MARK: - Cooperative voice steering
@@ -5361,9 +5321,49 @@ public final class DesktopSession {
         return digits.flatMap(Int.init) ?? 0
     }
 
+    private func registerLateReceiptEpoch(_ epoch: UInt64, target: LateReceiptTarget) {
+        lateReceiptTargetsByEpoch[epoch] = target
+        lateReceiptEpochOrder.removeAll { $0 == epoch }
+        lateReceiptEpochOrder.append(epoch)
+        while lateReceiptEpochOrder.count > Self.maxTrackedLateReceiptEpochs {
+            let evicted = lateReceiptEpochOrder.removeFirst()
+            lateReceiptTargetsByEpoch.removeValue(forKey: evicted)
+        }
+    }
+
+    private func migrateLateReceiptEpochs(from oldTarget: LateReceiptTarget, to newTarget: LateReceiptTarget) {
+        for epoch in lateReceiptEpochOrder where lateReceiptTargetsByEpoch[epoch] == oldTarget {
+            lateReceiptTargetsByEpoch[epoch] = newTarget
+        }
+    }
+
+    private func clearLateReceiptTracking() {
+        lateReceiptTargetsByEpoch.removeAll()
+        lateReceiptEpochOrder.removeAll()
+    }
+
+    private func recordSkippedCommandIfTracked(
+        epoch: UInt64,
+        command: SkydiveAppEvent.Command
+    ) {
+        let shouldRecord = (epoch == turnEpoch && (yieldingToSteering || yieldingToPhysicalInput || executionPermit.isRevoked))
+            || (lateReceiptTargetsByEpoch[epoch] != nil)
+        guard shouldRecord else { return }
+        recordCommandOutcomeReceipt(
+            epoch: epoch,
+            description: Self.compactExternalActionDescription(for: command),
+            status: .skipped,
+            postedEvents: 0,
+            deliveredUTF16Units: 0,
+            isExternalAction: Self.externalOSActionCommands.contains(command.kind),
+            isVisualAction: Self.visualActionCommands.contains(command.kind)
+        )
+    }
+
     /// Records a 4-state `CommandReceipt` into the active `effectLedger` or into the
     /// retained post-stop / redirected ledger if `.stop` or `.redirect` bumped `turnEpoch`
-    /// while this command was still unwinding off-main.
+    /// while this command was still unwinding off-main (surviving `redirect -> stop` and
+    /// `stop -> immediate run` chains without dropping late receipts).
     private func recordCommandOutcomeReceipt(
         epoch: UInt64,
         description: String,
@@ -5374,7 +5374,7 @@ public final class DesktopSession {
         isExternalAction: Bool,
         isVisualAction: Bool
     ) {
-        if epoch == turnEpoch || epoch == lastRedirectedFromEpoch {
+        if epoch == turnEpoch {
             _ = effectLedger.recordReceipt(
                 kind: description,
                 status: status,
@@ -5384,7 +5384,21 @@ public final class DesktopSession {
                 isExternalAction: isExternalAction,
                 isVisualAction: isVisualAction
             )
-        } else if epoch == lastStoppedFromEpoch {
+            return
+        }
+        guard let target = lateReceiptTargetsByEpoch[epoch] else { return }
+        switch target {
+        case .activeEffectLedger:
+            _ = effectLedger.recordReceipt(
+                kind: description,
+                status: status,
+                postedEvents: postedEvents,
+                deliveredUTF16Units: deliveredUTF16Units,
+                detail: detail,
+                isExternalAction: isExternalAction,
+                isVisualAction: isVisualAction
+            )
+        case .retainedPostStopLedger:
             if retainedPostStopEffectLedger == nil {
                 retainedPostStopEffectLedger = EffectLedger()
             }
@@ -5410,18 +5424,23 @@ public final class DesktopSession {
         _ text: String,
         uid: String,
         speechConfirmed: Bool = true,
-        utteranceIDs: [String] = []
+        utteranceIDs: [String] = [],
+        segments: [SingleTrackPlan.GoalSegment]? = nil
     ) {
         let alreadyYielding = yieldingToSteering
         guard steeringInbox.enqueue(.init(id: uid, text: text)) else { return }
         telemetry.logEvent("voice.steering_enqueued", fields: ["utterance_id": uid, "queue_depth": steeringInbox.pending.count])
         let combinedUIDs = utteranceIDs.isEmpty ? [uid] : utteranceIDs
+        for id in combinedUIDs where !id.isEmpty {
+            pendingBargeInUtteranceUIDs.insert(id)
+        }
         guard !alreadyYielding else {
             singleTrackPlan.begin(
                 goal: text,
                 turnEpoch: turnEpoch,
                 speechConfirmed: speechConfirmed,
-                utteranceIDs: combinedUIDs
+                utteranceIDs: combinedUIDs,
+                segments: segments
             )
             return
         }
@@ -5431,9 +5450,8 @@ public final class DesktopSession {
         // 0ms local fuse (identical revoke/clear/cancel to `.stop`), preserving the 4-state EffectLedger
         // and immediately dispatching the new ActiveGoal + 4-state CommandLedger + fresh screenshot.
         let oldEpoch = turnEpoch
-        lastRedirectedFromEpoch = oldEpoch
+        registerLateReceiptEpoch(oldEpoch, target: .activeEffectLedger)
         retainedPostStopEffectLedger = nil
-        lastStoppedFromEpoch = nil
         executionPermit.revoke()
         invalidatePendingReviewForLifecycle(reason: "voice_steering_redirect")
         recordCancelledCommands(pendingCommands.map(\.command))
@@ -5447,7 +5465,8 @@ public final class DesktopSession {
             goal: text,
             turnEpoch: newEpoch,
             speechConfirmed: speechConfirmed,
-            utteranceIDs: combinedUIDs
+            utteranceIDs: combinedUIDs,
+            segments: segments
         )
         let hadInFlightResponse = responseInFlight
         activeTurnTask?.cancel()
@@ -5951,11 +5970,13 @@ public final class DesktopSession {
     }
 
     private func resolveLiveSpeakerHint(utteranceID: String?, text: String) -> LiveSpeakerHint {
+        // Shadow-mode isolation: NEVER enforce `.other` hard-short-circuit unless speaker admission
+        // mode is `.active` (`.shadow` and `.off` stay `.unknown` for live routing decisions).
+        guard config.speakerAdmissionMode == .active else {
+            return .unknown
+        }
         if let override = liveSpeakerHintOverrideForTesting {
             return override(utteranceID, text)
-        }
-        guard config.speakerAdmissionMode != .off else {
-            return .unknown
         }
         return speakerAudioTap.liveSpeakerHint(forUtteranceID: utteranceID)
     }
@@ -5987,8 +6008,8 @@ public final class DesktopSession {
                 shortCircuitedReason: "brake_only"
             )
         }
-        // 0ms high-confidence non-owner short-circuit to .ambient.
-        if input.liveSpeaker == .other {
+        // 0ms high-confidence non-owner short-circuit to .ambient ONLY when admission mode is `.active`.
+        if config.speakerAdmissionMode == .active && input.liveSpeaker == .other {
             return VoiceRouterVerdict(
                 decision: .ambient,
                 probabilities: [.wait: 0.0, .ambient: 1.0, .run: 0.0, .redirect: 0.0, .stop: 0.0],
@@ -6031,7 +6052,9 @@ public final class DesktopSession {
             }
             fields["probabilities"] = probs
         }
-        if telemetry.keepText {
+        // Strict bystander privacy contract: NEVER persist raw `.ambient` or `.other` transcript text
+        // into JSONL telemetry even when `telemetry.keepText == true` (log `text_chars` only).
+        if telemetry.keepText && verdict.decision != .ambient && input.liveSpeaker != .other {
             fields["text_preview"] = String(input.text.prefix(120))
         }
         telemetry.logEvent("voice.router_decision", fields: fields)
@@ -6046,15 +6069,27 @@ public final class DesktopSession {
         itemID: String?,
         utteranceMetrics: SpeechUtteranceMetrics?,
         onsetReviewID: UUID? = nil,
-        isPartialCancelledReview: Bool = false
+        isPartialCancelledReview: Bool = false,
+        isAuthoritativeFinal: Bool = false
     ) {
-        let preservedOnsetReviewID = onsetReviewID ?? latestRouteTriggerContext?.onsetReviewID
+        // Confirm Gate anti-borrowing invariant: NEVER fall back to another utterance's `onsetReviewID`.
+        // An authoritative Final carries ONLY its own onset binding (`nil` stays `nil` fail-closed).
+        let resolvedOnsetReviewID: UUID? = {
+            if let onsetReviewID { return onsetReviewID }
+            if isAuthoritativeFinal { return nil }
+            guard let triggerUID, !triggerUID.isEmpty,
+                  latestRouteTriggerContext?.triggerUID == triggerUID else {
+                return nil
+            }
+            return latestRouteTriggerContext?.onsetReviewID
+        }()
         let ctx = RouteTriggerContext(
             triggerUID: triggerUID,
             itemID: itemID,
             utteranceMetrics: utteranceMetrics,
-            onsetReviewID: preservedOnsetReviewID,
-            isPartialCancelledReview: isPartialCancelledReview
+            onsetReviewID: resolvedOnsetReviewID,
+            isPartialCancelledReview: isPartialCancelledReview,
+            isAuthoritativeFinal: isAuthoritativeFinal
         )
         latestRouteTriggerContext = ctx
 
@@ -6089,7 +6124,7 @@ public final class DesktopSession {
                             shortCircuitedReason: "brake_only"
                         )
                     }
-                    if liveSpeaker == .other {
+                    if config.speakerAdmissionMode == .active && liveSpeaker == .other {
                         return VoiceRouterVerdict(
                             decision: .ambient,
                             probabilities: [.wait: 0.0, .ambient: 1.0, .run: 0.0, .redirect: 0.0, .stop: 0.0],
@@ -6119,7 +6154,8 @@ public final class DesktopSession {
                         input: routerInput,
                         snapshotUIDs: snapshotUIDs,
                         triggerUID: effectiveUID,
-                        triggerCtx: ctx
+                        triggerCtx: ctx,
+                        expectedConfirmReviewID: appSession.currentPendingReview?.id
                     )
                     return
                 }
@@ -6188,6 +6224,7 @@ public final class DesktopSession {
                 liveSpeaker: liveSpeaker
             )
             let preAwaitEpoch = turnEpoch
+            let preAwaitPendingReviewID = appSession.currentPendingReview?.id
             let verdict = await evaluateFiveClassRouter(routerInput)
 
             guard !Task.isCancelled && routerDrainGeneration == generation else { return }
@@ -6202,9 +6239,37 @@ public final class DesktopSession {
                 utteranceID: triggerUID
             )
 
-            // Never drop an emergency `.stop` verdict; for all other classes, re-run on the newest
-            // feed revision or updated session state if something arrived while awaiting the router.
-            if verdict.decision != .stop {
+            // Bound async `.stop` strictly to its origin review/epoch and never let a stale `.stop`
+            // cancel a newly replaced Confirm Gate review B, kill a newly started unrelated turn,
+            // or drop younger utterances that arrived in `transcriptFeed` while awaiting the router.
+            var stopConsumeMatchingUIDs: Set<String>? = nil
+            if verdict.decision == .stop {
+                let staleConfirmStop = (routerState == .confirmPending
+                    && appSession.currentPendingReview?.id != preAwaitPendingReviewID)
+                let staleRunningStop = (routerState == .running && turnEpoch != preAwaitEpoch)
+                if staleConfirmStop || staleRunningStop {
+                    // Retire ONLY the stale `.stop`'s own utterance(s), preserving any younger UIDs
+                    // in `transcriptFeed` so the loop does NOT re-evaluate the retired `.stop`!
+                    let matchingUIDs = Set(snapshotUIDs.filter { !$0.isEmpty })
+                    if !matchingUIDs.isEmpty {
+                        transcriptFeed.consumeMatching(utteranceIDs: matchingUIDs)
+                    } else if transcriptFeed.revision == snapshotRevision {
+                        transcriptFeed.clear()
+                    }
+                    releaseVoiceHold(triggerUID)
+                    if !transcriptFeed.isEmpty {
+                        routerDrainNeedsRepass = true
+                        continue
+                    }
+                    break
+                }
+                if transcriptFeed.revision != snapshotRevision {
+                    let matchingUIDs = Set(snapshotUIDs.filter { !$0.isEmpty })
+                    if !matchingUIDs.isEmpty {
+                        stopConsumeMatchingUIDs = matchingUIDs
+                    }
+                }
+            } else {
                 if transcriptFeed.revision != snapshotRevision
                     || turnEpoch != preAwaitEpoch
                     || currentVoiceRouterState() != routerState {
@@ -6222,8 +6287,14 @@ public final class DesktopSession {
                 input: routerInput,
                 snapshotUIDs: snapshotUIDs,
                 triggerUID: triggerUID,
-                triggerCtx: triggerCtx
+                triggerCtx: triggerCtx,
+                expectedConfirmReviewID: preAwaitPendingReviewID,
+                stopConsumeMatchingUIDs: stopConsumeMatchingUIDs
             )
+
+            if stopConsumeMatchingUIDs != nil && !transcriptFeed.isEmpty {
+                routerDrainNeedsRepass = true
+            }
 
             if !routerDrainNeedsRepass {
                 break
@@ -6236,7 +6307,9 @@ public final class DesktopSession {
         input: VoiceRouterInput,
         snapshotUIDs: [String],
         triggerUID: String?,
-        triggerCtx: RouteTriggerContext?
+        triggerCtx: RouteTriggerContext?,
+        expectedConfirmReviewID: UUID? = nil,
+        stopConsumeMatchingUIDs: Set<String>? = nil
     ) {
         let now = monotonicNowProvider()
         switch verdict.decision {
@@ -6277,32 +6350,60 @@ public final class DesktopSession {
             }
 
         case .stop:
-            _ = transcriptFeed.consumeAll()
-            latestRouteTriggerContext = nil
+            if let matchingUIDs = stopConsumeMatchingUIDs {
+                transcriptFeed.consumeMatching(utteranceIDs: matchingUIDs)
+            } else {
+                _ = transcriptFeed.consumeAll()
+                latestRouteTriggerContext = nil
+            }
             if input.state == .confirmPending {
-                if let pending = appSession.currentPendingReview, pending.phase == .awaitingUser {
+                if let pending = appSession.currentPendingReview,
+                   pending.phase == .awaitingUser,
+                   (expectedConfirmReviewID == nil || pending.id == expectedConfirmReviewID) {
                     let source = input.speechConfirmed ? "final_voice_cancel" : "partial_voice_cancel"
                     _ = cancelPendingReview(reviewID: pending.id, source: source)
+                    // 0ms `.stop` contract: Hard Approval cancelled via `.stop` MUST send ZERO
+                    // cloud LLM requests (never trigger an error-recovery continuation round),
+                    // while preserving younger utterances and compound-Final partial-cancel lineage.
+                    let preservedFeed = (stopConsumeMatchingUIDs != nil && !transcriptFeed.isEmpty) ? transcriptFeed : nil
+                    if hasActiveTurn {
+                        brakeVoice(
+                            uid: triggerUID,
+                            holdUID: triggerUID ?? activeVoiceTelemetryUtteranceID,
+                            partial: !input.speechConfirmed,
+                            itemID: triggerCtx?.itemID
+                        )
+                    } else {
+                        releaseVoiceHold(triggerUID)
+                    }
+                    if let preservedFeed {
+                        transcriptFeed = preservedFeed
+                    }
                     if !input.speechConfirmed {
                         recordPartialCancelledReviewUtterance(
                             uid: triggerUID ?? activeVoiceTelemetryUtteranceID,
                             itemID: triggerCtx?.itemID
                         )
                     }
+                } else {
+                    releaseVoiceHold(triggerUID)
                 }
-                releaseVoiceHold(triggerUID)
                 return
             }
             if input.state == .running || hasActiveTurn {
                 // 0ms local master breaker: revoke ExecutionPermit, bump turnEpoch, clear pendingCommands,
                 // release held inputs, cancel SSE stream, retain 4-state CommandReceipt ledger for lazy
                 // sync on the next `.run`, and send ZERO cloud LLM requests.
+                let preservedFeed = (stopConsumeMatchingUIDs != nil && !transcriptFeed.isEmpty) ? transcriptFeed : nil
                 brakeVoice(
                     uid: triggerUID,
                     holdUID: triggerUID ?? activeVoiceTelemetryUtteranceID,
                     partial: !input.speechConfirmed,
                     itemID: triggerCtx?.itemID
                 )
+                if let preservedFeed {
+                    transcriptFeed = preservedFeed
+                }
                 return
             }
             // Idle `.stop`: clear any pending wait fragments and return cleanly with 0 LLM requests.
@@ -6334,10 +6435,9 @@ public final class DesktopSession {
             }
 
             if input.state == .running && hasActiveTurn {
-                // In-flight `.run`: NEVER cancel the active SSE stream! Update complete `ActiveGoal`,
-                // mark `singleTrackPlan.isDirty` when changed, and let single-flight `drain()` dispatch
-                // the complete updated `ActiveGoal` + 4-state `CommandLedger` + fresh screenshot when
-                // the active round finishes.
+                // In-flight `.run`: NEVER cancel the active SSE stream! Update UID-segmented `ActiveGoal`,
+                // preserve earlier segments verbatim, keep `speechConfirmed == false` while any segment
+                // is unconfirmed, and let single-flight `drain()` dispatch when the active round finishes.
                 let popped = transcriptFeed.consumeAll()
                 let goalText = popped.text.isEmpty ? input.text : popped.text
                 let goalUIDs = popped.utteranceIDs.isEmpty ? snapshotUIDs : popped.utteranceIDs
@@ -6345,8 +6445,12 @@ public final class DesktopSession {
                 let changed = singleTrackPlan.applyInFlightRun(
                     text: goalText,
                     speechConfirmed: popped.speechConfirmed,
-                    utteranceIDs: goalUIDs
+                    utteranceIDs: goalUIDs,
+                    segments: popped.segments
                 )
+                for uid in goalUIDs where !uid.isEmpty {
+                    pendingBargeInUtteranceUIDs.insert(uid)
+                }
                 if popped.speechConfirmed {
                     releaseVoiceHold(triggerUID)
                     activeTurnRawVoicePrompt = singleTrackPlan.activeGoal
@@ -6399,7 +6503,8 @@ public final class DesktopSession {
                 speechOnset: onset,
                 utteranceID: triggerUID ?? goalUIDs.last,
                 speechConfirmed: popped.speechConfirmed,
-                utteranceIDsOverride: goalUIDs
+                utteranceIDsOverride: goalUIDs,
+                goalSegmentsOverride: popped.segments
             )
 
         case .redirect:
@@ -6413,7 +6518,13 @@ public final class DesktopSession {
                 releaseVoiceHold(triggerUID)
                 if hasActiveTurn {
                     let steerUID = triggerUID ?? goalUIDs.last ?? triggerCtx?.itemID ?? telemetry.allocateVoiceUtteranceID()
-                    enqueueSteering(goalText, uid: steerUID, speechConfirmed: true, utteranceIDs: goalUIDs)
+                    enqueueSteering(
+                        goalText,
+                        uid: steerUID,
+                        speechConfirmed: true,
+                        utteranceIDs: goalUIDs,
+                        segments: popped.segments
+                    )
                 } else {
                     submitPrompt(
                         goalText,
@@ -6421,18 +6532,34 @@ public final class DesktopSession {
                         speechOnset: nil,
                         utteranceID: triggerUID ?? goalUIDs.last,
                         speechConfirmed: true,
-                        utteranceIDsOverride: goalUIDs
+                        utteranceIDsOverride: goalUIDs,
+                        goalSegmentsOverride: popped.segments
                     )
                 }
                 return
             }
 
-            let popped = transcriptFeed.consumeAll()
-            let goalText = popped.text.isEmpty ? input.text : popped.text
-            let goalUIDs = popped.utteranceIDs.isEmpty ? snapshotUIDs : popped.utteranceIDs
-            latestRouteTriggerContext = nil
-
             if input.state == .running && hasActiveTurn {
+                // P0 #1 partial `.redirect` hygiene: NEVER waste a cloud LLM round dispatching a
+                // half-spoken unconfirmed fragment (e.g. "不对，开") to Terra! Perform 0ms local cancel
+                // of the wrong in-flight execution (retaining the 4-state CommandReceipt ledger) and
+                // wait for `speechConfirmed == true` Final to dispatch the complete replacement goal.
+                if !input.speechConfirmed {
+                    _ = transcriptFeed.consumeAll()
+                    latestRouteTriggerContext = nil
+                    brakeVoice(
+                        uid: triggerUID,
+                        holdUID: triggerUID ?? activeVoiceTelemetryUtteranceID,
+                        partial: true,
+                        itemID: triggerCtx?.itemID
+                    )
+                    return
+                }
+                let popped = transcriptFeed.consumeAll()
+                let goalText = popped.text.isEmpty ? input.text : popped.text
+                let goalUIDs = popped.utteranceIDs.isEmpty ? snapshotUIDs : popped.utteranceIDs
+                latestRouteTriggerContext = nil
+
                 let executing = replyState.executingCommandKind.map { $0 != .sleep } ?? false
                 // In fallback mode (no semantic router) on an unacted turn before any command executes,
                 // preserve unacted-fragment merge semantics so overlapping speech holds stay intact.
@@ -6444,7 +6571,8 @@ public final class DesktopSession {
                         speechOnset: speechOnsetSnapshot,
                         utteranceID: triggerUID ?? goalUIDs.last,
                         speechConfirmed: popped.speechConfirmed,
-                        utteranceIDsOverride: goalUIDs
+                        utteranceIDsOverride: goalUIDs,
+                        goalSegmentsOverride: popped.segments
                     )
                     return
                 }
@@ -6456,26 +6584,34 @@ public final class DesktopSession {
                     goalText,
                     uid: steerUID,
                     speechConfirmed: popped.speechConfirmed,
-                    utteranceIDs: goalUIDs
+                    utteranceIDs: goalUIDs,
+                    segments: popped.segments
                 )
             } else {
-                // Defensive guard: `.redirect` is only valid when `running`; if state became `idle`, run cleanly.
-                if popped.speechConfirmed { releaseVoiceHold(triggerUID) }
+                // Defensive guard: `.redirect` is only valid when `running`; if state became `idle`,
+                // wait for confirmed Final before dispatching an unconfirmed fragment.
+                guard input.speechConfirmed else { return }
+                let popped = transcriptFeed.consumeAll()
+                let goalText = popped.text.isEmpty ? input.text : popped.text
+                let goalUIDs = popped.utteranceIDs.isEmpty ? snapshotUIDs : popped.utteranceIDs
+                latestRouteTriggerContext = nil
+                releaseVoiceHold(triggerUID)
                 submitPrompt(
                     goalText,
                     source: "voice",
                     speechOnset: speechOnsetSnapshot,
                     utteranceID: triggerUID ?? goalUIDs.last,
-                    speechConfirmed: popped.speechConfirmed,
-                    utteranceIDsOverride: goalUIDs
+                    speechConfirmed: true,
+                    utteranceIDsOverride: goalUIDs,
+                    goalSegmentsOverride: popped.segments
                 )
             }
         }
     }
 
     /// Evaluates a confirmed Final `.run` verdict while a Confirm Gate review is awaiting user input.
-    /// Enforces far-field peak gate, typed approval-intent compatibility, payment/high-trust boundary
-    /// isolation, and strict utterance-onset `reviewID` binding.
+    /// Enforces strict single-UID authority (anti-stitching), far-field peak gate, typed approval-intent
+    /// compatibility, payment/high-trust boundary isolation, and strict utterance-onset `reviewID` binding.
     private func handleConfirmPendingVoiceRun(
         text finalPrompt: String,
         utteranceIDs: [String],
@@ -6491,11 +6627,20 @@ public final class DesktopSession {
             releaseVoiceHold(triggerUID)
             return
         }
+        // Anti-stitching invariant: Confirm Gate MUST evaluate strictly a single UID's authoritative Final.
+        guard utteranceIDs.count <= 1, triggerCtx?.isAuthoritativeFinal != false else {
+            releaseVoiceHold(triggerUID)
+            return
+        }
         guard voiceRouter.policy.allowsBasePeak(triggerCtx?.utteranceMetrics?.peakRMS) else {
-            telemetry.logEvent("action_review.voice_ignored_far_field", fields: [
+            var ignoredFields: [String: Any] = [
                 "review_id": pending.id.uuidString,
-                "text_preview": String(finalPrompt.prefix(60)),
-            ])
+                "text_chars": finalPrompt.count,
+            ]
+            if telemetry.keepText {
+                ignoredFields["text_preview"] = String(finalPrompt.prefix(60))
+            }
+            telemetry.logEvent("action_review.voice_ignored_far_field", fields: ignoredFields)
             releaseVoiceHold(triggerUID)
             return
         }
@@ -6503,7 +6648,16 @@ public final class DesktopSession {
         switch ActionReviewVoiceMatcher.evaluateFinalTranscript(finalPrompt) {
         case .cancel:
             _ = cancelPendingReview(reviewID: pending.id, source: "final_voice_cancel")
-            releaseVoiceHold(triggerUID)
+            if hasActiveTurn {
+                brakeVoice(
+                    uid: triggerUID,
+                    holdUID: triggerUID ?? activeVoiceTelemetryUtteranceID,
+                    partial: false,
+                    itemID: triggerCtx?.itemID
+                )
+            } else {
+                releaseVoiceHold(triggerUID)
+            }
 
         case .approve(let intent):
             let onsetReviewID = triggerCtx?.onsetReviewID
@@ -7319,8 +7473,7 @@ public final class DesktopSession {
             cancelSpeechStoppedWatchdog()
             cancelVoiceRouterDrain(clearFeed: true)
             retainedPostStopEffectLedger = nil
-            lastStoppedFromEpoch = nil
-            lastRedirectedFromEpoch = nil
+            clearLateReceiptTracking()
             singleTrackPlan.clearGoal(clearCompletedAnchor: true)
             resetCancelledUtteranceTracking()
             clearDeferredPreemptedVoiceState(clearBuffer: true)
@@ -7702,7 +7855,10 @@ public final class DesktopSession {
             return
         }
         if matchPartialBrake(uid: incomingUID, itemID: normalizedItemID, consume: false) { return }
-        if let uid = incomingUID, voiceUtteranceLedger.contains(uid, .resolved) { return }
+        if let uid = incomingUID,
+           voiceUtteranceLedger.contains(uid, .resolved) || voiceUtteranceLedger.contains(uid, .stopped) {
+            return
+        }
         guard !state.isMuted else { return }
         if let id = normalizedItemID,
            cancelledUtteranceIDs.contains(id) || stoppedOrSupersededUtteranceIDs.contains(id) {
@@ -7738,16 +7894,25 @@ public final class DesktopSession {
                     utteranceID: effectiveUID
                 )
                 _ = cancelPendingReview(reviewID: pending.id, source: "partial_voice_cancel")
+                if hasActiveTurn {
+                    brakeVoice(
+                        uid: incomingUID,
+                        holdUID: effectiveUID,
+                        partial: true,
+                        itemID: normalizedItemID
+                    )
+                } else {
+                    transcriptFeed.clear()
+                }
                 recordPartialCancelledReviewUtterance(
                     uid: effectiveUID,
                     itemID: normalizedItemID
                 )
-                transcriptFeed.clear()
                 return
             }
-            // Feed non-cancel partial into unified TranscriptFeed; router and Confirm Gate guard
-            // guarantee `speechConfirmed == false` can only `.wait`, `.ambient`, or `.stop`.
-            if transcriptFeed.ingestPartial(trimmed, utteranceID: effectiveUID, at: now) {
+            // Feed non-cancel partial into unified TranscriptFeed in strict single-utterance mode so
+            // multi-UID segments can NEVER stitch together for Confirm Gate evaluation.
+            if transcriptFeed.ingestPartial(trimmed, utteranceID: effectiveUID, at: now, singleUtteranceOnly: true) {
                 scheduleRouteAndDrain(
                     triggerUID: effectiveUID,
                     itemID: normalizedItemID,
@@ -7787,9 +7952,24 @@ public final class DesktopSession {
                 )
                 return
             }
-            // When semantic 5-class router is active, feed mid-turn partials into TranscriptFeed too
-            // so `.ambient` / `.wait` / `.redirect` / `.run` route through the same unified pipeline.
-            if (voiceRouterOverride != nil || config.cloudDecisionMode == .active),
+            // P0 #1: Whenever compound `.brakeAndSteer` (e.g. "别发，改成明天下午再发") is recognized on
+            // a live partial, IMMEDIATELY revoke `ExecutionPermit` synchronously BEFORE awaiting the
+            // Gemma/Cloud router so queued Enter/Send can NEVER fire during async routing!
+            let isCompoundBrakeAndSteer: Bool = {
+                guard voiceRouter.policy.allowsBasePeak(metrics?.peakRMS) else { return false }
+                if case .brakeAndSteer = VoiceBrakeClassifier.classifyBrakeIntent(trimmed) {
+                    return true
+                }
+                return false
+            }()
+            if isCompoundBrakeAndSteer {
+                executionPermit.revoke()
+            }
+            // When semantic 5-class router is active (or compound brake-and-steer triggered), feed
+            // mid-turn partials above the acoustic base peak floor into TranscriptFeed so far-field
+            // noise-floor whispers (`< 0.015 RMS`) can never bypass `allowsBasePeak` into a 0ms brake.
+            if voiceRouter.policy.allowsBasePeak(metrics?.peakRMS),
+               (isCompoundBrakeAndSteer || voiceRouterOverride != nil || config.cloudDecisionMode == .active),
                mayExtendUnactedBufferOnPartial(trimmed, utteranceID: effectiveUID),
                transcriptFeed.ingestPartial(trimmed, utteranceID: effectiveUID, at: now) {
                 scheduleRouteAndDrain(
@@ -7940,7 +8120,8 @@ public final class DesktopSession {
             scheduleRouteAndDrain(
                 triggerUID: incomingUID,
                 itemID: normalizedItemID,
-                utteranceMetrics: utteranceMetrics
+                utteranceMetrics: utteranceMetrics,
+                isAuthoritativeFinal: true
             )
             return
         }
@@ -8054,7 +8235,33 @@ public final class DesktopSession {
                 emptyFields["utterance_id"] = resolvedEmptyUID
             }
             telemetry.logEvent("transcription.empty_completed", fields: emptyFields)
+            // Always clear any matching partial from TranscriptFeed & bump revision so an in-flight
+            // async partial `.run` evaluation cannot revive after an empty Final!
+            if let uid = resolvedEmptyUID, !uid.isEmpty {
+                transcriptFeed.clearPartial(forUtteranceID: uid)
+            }
+            // If an unconfirmed partial for this exact UID already launched an in-flight turn,
+            // an empty Final means the partial was spurious noise — cancel that in-flight turn cleanly.
+            let emptyCancelsUnconfirmedTurn: Bool = {
+                guard hasActiveTurn, singleTrackPlan.isActive, !singleTrackPlan.speechConfirmed else {
+                    return false
+                }
+                if let uid = resolvedEmptyUID, !uid.isEmpty {
+                    return singleTrackPlan.utteranceIDs.contains(uid)
+                }
+                return belongsToActiveUtterance
+            }()
+            if emptyCancelsUnconfirmedTurn {
+                interruptInternal(
+                    playCue: false,
+                    physicalTakeover: false,
+                    discardSpeechHolds: true,
+                    retainLedgerForNextRun: true
+                )
+                return
+            }
             guard belongsToActiveUtterance else { return }
+            cancelVoiceRouterDrain(clearFeed: true)
             cancelSpeechStoppedWatchdog()
             awaitingVoiceUtteranceFinal = false
             voiceUtteranceActive = false
@@ -8256,6 +8463,11 @@ public final class DesktopSession {
                 releaseVoiceHold(finalUID)
                 return
             }
+            // P0 #1: Compound `.brakeAndSteer` on Final (e.g. "别发，改成明天下午再发") MUST revoke
+            // `ExecutionPermit` synchronously BEFORE awaiting the async Gemma/Cloud router!
+            if case .brakeAndSteer = VoiceBrakeClassifier.classifyBrakeIntent(finalPrompt) {
+                executionPermit.revoke()
+            }
         }
 
         if !hasActiveTurn && !confirmPendingActive {
@@ -8264,13 +8476,19 @@ public final class DesktopSession {
         }
 
         let now = monotonicNowProvider()
-        _ = transcriptFeed.ingestFinal(finalPrompt, utteranceID: resolvedFinalUID, at: now)
+        _ = transcriptFeed.ingestFinal(
+            finalPrompt,
+            utteranceID: resolvedFinalUID,
+            at: now,
+            singleUtteranceOnly: confirmPendingActive
+        )
         scheduleRouteAndDrain(
             triggerUID: resolvedFinalUID,
             itemID: normalizedItemID,
             utteranceMetrics: utteranceMetrics,
             onsetReviewID: onsetReviewID,
-            isPartialCancelledReview: wasPartialCancelledReview
+            isPartialCancelledReview: wasPartialCancelledReview,
+            isAuthoritativeFinal: true
         )
     }
 
@@ -8903,18 +9121,14 @@ public final class DesktopSession {
                 guard await mayDispatch(cmd, epoch: epoch, focusBaseline: preSettleFocus),
                       await verifySpotlightBeforeCommandIfNeeded(cmd, epoch: epoch),
                       !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
-                    if epoch == turnEpoch && (yieldingToSteering || yieldingToPhysicalInput) {
-                        recordCancelledCommands([cmd])
-                    }
+                    recordSkippedCommandIfTracked(epoch: epoch, command: cmd)
                     return
                 }
 
                 let kbPreflight = await verifyKeyboardTargetBeforeCommandIfNeeded(cmd, epoch: epoch)
                 guard kbPreflight.allowed,
                       !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
-                    if epoch == turnEpoch && (yieldingToSteering || yieldingToPhysicalInput) {
-                        recordCancelledCommands([cmd])
-                    }
+                    recordSkippedCommandIfTracked(epoch: epoch, command: cmd)
                     return
                 }
 
@@ -8959,6 +9173,7 @@ public final class DesktopSession {
 
                 // Opt-in Enterprise Guardrail (default OFF): upgrade verified high-confidence irreversible
                 // commands into a local fail-closed `.hardApproval` gate before dispatch.
+                var guardrailCancelledByVoiceStop = false
                 if guardrailBlockMessage == nil, actionSafetyPolicy.isEnterpriseGuardrailEnabled {
                     let guardrailOutcome = await enforceEnterpriseGuardrailIfNeeded(
                         for: cmd,
@@ -9000,13 +9215,19 @@ public final class DesktopSession {
                             epoch: epoch
                         )
                         guardrailBlockMessage = message
+                    case .cancelledByVoiceStop(let reasonMessage):
+                        guardrailCancelledByVoiceStop = true
+                        guardrailBlockMessage = reasonMessage
                     case .blocked(let reasonMessage):
                         guardrailBlockMessage = reasonMessage
                     }
                 }
 
                 if let reasonMessage = guardrailBlockMessage {
-                    guard !Task.isCancelled, epoch == turnEpoch else { return }
+                    guard !Task.isCancelled, epoch == turnEpoch else {
+                        recordSkippedCommandIfTracked(epoch: epoch, command: cmd)
+                        return
+                    }
                     stepCount += 1
                     replyState.batchExecutedCount += 1
                     turnCommandIndex += 1
@@ -9019,7 +9240,13 @@ public final class DesktopSession {
                     replyState.activeStreamingInkText = nil
                     replyState.dismissedStreamingText1 = false
                     cancelAllStreamingInkTexts()
-                    replyState.errorDiagnostics.append("\(cmd.kind.rawValue): \(reasonMessage)")
+                    if guardrailCancelledByVoiceStop {
+                        // Hard Approval cancelled via voice `.stop`: NEVER append errorDiagnostics
+                        // or trigger an error-recovery continuation LLM round!
+                        replyState.stoppedByControlCommand = true
+                    } else {
+                        replyState.errorDiagnostics.append("\(cmd.kind.rawValue): \(reasonMessage)")
+                    }
                     let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
                     let frontAfter = currentFrontmostIdentity()
                     let record = ToolExecutionRecord(
@@ -9126,23 +9353,66 @@ public final class DesktopSession {
                     let completed: DesktopInput.CompletedCommand
                     if let focus = spotlight?.queryFocus {
                         // Cmd+Space is a toggle. Keep an already-focused search field open and replace its query.
+                        var hotReusePostedEvents = 0
                         for key in ["cmd+a", "backspace"] {
                             guard !Task.isCancelled, epoch == turnEpoch else {
                                 if epoch == turnEpoch { effectLedger.executingExternalAction = false }
+                                let measured = max(
+                                    hotReusePostedEvents,
+                                    commandExecutor.dispatchProgressDelta(since: dispatchBaseline).postedEvents
+                                )
+                                if measured > 0 {
+                                    recordCommandOutcomeReceipt(
+                                        epoch: epoch,
+                                        description: cmdDescription,
+                                        status: .interrupted,
+                                        postedEvents: measured,
+                                        deliveredUTF16Units: 0,
+                                        detail: "spotlight_hot_reuse_interrupted",
+                                        isExternalAction: isExternalOSAction,
+                                        isVisualAction: isVisualAction
+                                    )
+                                } else {
+                                    recordSkippedCommandIfTracked(epoch: epoch, command: cmd)
+                                }
                                 return
                             }
                             let step = SkydiveAppEvent.Command(kind: .press, rawLine: "press \(key)", keyToken: key)
                             guard await mayDispatch(step, epoch: epoch, focusBaseline: preDispatchFocus) else {
-                                if epoch == turnEpoch {
-                                    effectLedger.executingExternalAction = false
-                                    if yieldingToSteering { recordCancelledCommands([cmd]) }
+                                if epoch == turnEpoch { effectLedger.executingExternalAction = false }
+                                let measured = max(
+                                    hotReusePostedEvents,
+                                    commandExecutor.dispatchProgressDelta(since: dispatchBaseline).postedEvents
+                                )
+                                if measured > 0 {
+                                    recordCommandOutcomeReceipt(
+                                        epoch: epoch,
+                                        description: cmdDescription,
+                                        status: .interrupted,
+                                        postedEvents: measured,
+                                        deliveredUTF16Units: 0,
+                                        detail: "spotlight_hot_reuse_interrupted",
+                                        isExternalAction: isExternalOSAction,
+                                        isVisualAction: isVisualAction
+                                    )
+                                } else {
+                                    recordSkippedCommandIfTracked(epoch: epoch, command: cmd)
                                 }
                                 return
                             }
                             try checkSpotlightReuse(cmd, focus: focus)
-                            _ = try await executeSingleCommand(step)
+                            let stepCompleted = try await executeSingleCommand(step)
+                            hotReusePostedEvents += max(0, stepCompleted.postedEvents)
                         }
-                        completed = .init(command: cmd, summary: "Reused focused Spotlight and cleared its query.")
+                        let totalHotReusePosted = max(
+                            hotReusePostedEvents,
+                            commandExecutor.dispatchProgressDelta(since: dispatchBaseline).postedEvents
+                        )
+                        completed = .init(
+                            command: cmd,
+                            summary: "Reused focused Spotlight and cleared its query.",
+                            postedEvents: totalHotReusePosted
+                        )
                     } else {
                         // Visibility alone may be Siri. Use the normal shortcut and verify against
                         // the preflight window IDs before allowing follow-up input.
@@ -9203,18 +9473,14 @@ public final class DesktopSession {
                         return
                     }
                     guard !Task.isCancelled, epoch == turnEpoch, !executionPermit.isRevoked, !yieldingToSteering else {
-                        if epoch == turnEpoch && yieldingToSteering {
-                            recordCancelledCommands([cmd])
-                        }
+                        recordSkippedCommandIfTracked(epoch: epoch, command: cmd)
                         return
                     }
                     let retryBaseline = holdFocusBaseline ?? preDispatchFocus
                     let requiresCommit = VoiceCommitRisk.requiresBarrier(cmd, activeModifierFlags: commandExecutor.state.activeModifierFlags)
                     guard await executionPermit.waitForDispatch(commit: requiresCommit),
                           !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput, !executionPermit.isRevoked else {
-                        if epoch == turnEpoch && (yieldingToSteering || yieldingToPhysicalInput) {
-                            recordCancelledCommands([cmd])
-                        }
+                        recordSkippedCommandIfTracked(epoch: epoch, command: cmd)
                         return
                     }
                     let drifted = (requiresCommit && focusDriftedDuringVoiceHold) || !focusMatches(retryBaseline)
@@ -9284,18 +9550,34 @@ public final class DesktopSession {
                     }
                     return
                 }
-                if case DesktopControlError.userInputConflict = error,
+                if case DesktopControlError.userInputConflict(let conflictReason) = error,
                    epoch == turnEpoch,
                    !yieldingToSteering,
                    !physicalMonitor.escapeDetector.isTriggered,
                    let fence = physicalMonitor.activeYieldFence ?? pendingPhysicalYieldFence {
+                    let partialPointerMove = hasMeasuredProgress
+                        || conflictReason.contains("interrupted after ")
+                    if partialPointerMove {
+                        // Multi-step `move`/`drag` interrupted mid-flight: record `.interrupted`
+                        // with measured progress (NEVER misclassify as `.skipped`!).
+                        recordCommandOutcomeReceipt(
+                            epoch: epoch,
+                            description: cmdDescription,
+                            status: .interrupted,
+                            postedEvents: partialProgress.postedEvents,
+                            deliveredUTF16Units: effectiveDeliveredUTF16,
+                            detail: conflictReason,
+                            isExternalAction: isExternalOSAction,
+                            isVisualAction: isVisualAction
+                        )
+                    }
                     if !yieldingToPhysicalInput {
                         beginPhysicalYieldContinuation(
                             fence: fence,
-                            immediateTriggerCommand: cmd,
+                            immediateTriggerCommand: partialPointerMove ? nil : cmd,
                             calledFromCommandRunner: true
                         )
-                    } else {
+                    } else if !partialPointerMove {
                         recordCancelledCommands([cmd])
                     }
                     return
@@ -9311,12 +9593,36 @@ public final class DesktopSession {
                             isExternalAction: isExternalOSAction,
                             isVisualAction: isVisualAction
                         )
-                    } else if epoch == turnEpoch && (yieldingToSteering || yieldingToPhysicalInput) {
-                        recordCancelledCommands([cmd])
+                    } else {
+                        recordSkippedCommandIfTracked(epoch: epoch, command: cmd)
                     }
                     return
                 }
                 let controlError = controlErrorForProgress
+                // Pre-dispatch allocation/validation errors are provably 0-event failures (`.notStarted`),
+                // NEVER `.submissionUncertain` — even for coupled Enter keys.
+                let isProvablyPreDispatchFailure: Bool = {
+                    guard !hasMeasuredProgress else { return false }
+                    switch controlError {
+                    case .cannotCreateKeyboardEvent,
+                         .cannotCreateMouseEvent,
+                         .secureInputActive,
+                         .safetyBlocked,
+                         .keyUnavailableInLayout,
+                         .invalidCommandArgument,
+                         .withheldBeforeDispatch,
+                         .keyAlreadyHeld,
+                         .useReleaseBeforeText,
+                         .useReleaseBeforeHotkey,
+                         .useReleaseBeforeConfirm,
+                         .oversizedTextCommand,
+                         .unsupportedHotkey,
+                         .symbolicHotkeysDisabled:
+                        return true
+                    default:
+                        return false
+                    }
+                }()
                 let keyboardFailure: (KeyboardTargetBlockReason, KeyboardDeliveryState)?
                 if case .keyboardTargetBlocked(let delivery, let reason, _) = controlError {
                     keyboardFailure = (reason, delivery)
@@ -9324,30 +9630,33 @@ public final class DesktopSession {
                     keyboardFailure = (.spotlightNotQueryReady, .notStarted)
                 } else if replyState.activeKeyboardTransaction != nil,
                           SpotlightInputPolicy.isCoupledCommitKey(cmd, activeModifierFlags: activeModFlags) {
-                    keyboardFailure = (.crossAppFocusDrift, .submissionUncertain)
+                    keyboardFailure = (
+                        .crossAppFocusDrift,
+                        isProvablyPreDispatchFailure ? .notStarted : .submissionUncertain
+                    )
                 } else if cmd.kind == .text {
                     keyboardFailure = (.unconfirmedTargetOwnership, .notStarted)
                 } else {
                     keyboardFailure = nil
                 }
-                let hasUncertainDelivery = keyboardFailure.map {
+                let hasUncertainDelivery = !isProvablyPreDispatchFailure && (keyboardFailure.map {
                     $0.1 == .partiallyDelivered || $0.1 == .submissionUncertain
-                } ?? false
+                } ?? false)
 
                 guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput, !executionPermit.isRevoked else {
-                    if hasUncertainDelivery || hasMeasuredProgress {
-                        let recordedPosted = hasMeasuredProgress ? partialProgress.postedEvents : 1
+                    if hasMeasuredProgress || hasUncertainDelivery {
                         recordCommandOutcomeReceipt(
                             epoch: epoch,
                             description: cmdDescription,
                             status: .interrupted,
-                            postedEvents: recordedPosted,
+                            postedEvents: partialProgress.postedEvents,
                             deliveredUTF16Units: effectiveDeliveredUTF16,
+                            detail: error.localizedDescription,
                             isExternalAction: isExternalOSAction,
                             isVisualAction: isVisualAction
                         )
-                    } else if epoch == turnEpoch && (yieldingToSteering || yieldingToPhysicalInput) {
-                        recordCancelledCommands([cmd])
+                    } else {
+                        recordSkippedCommandIfTracked(epoch: epoch, command: cmd)
                     }
                     if epoch == turnEpoch, let (reason, delivery) = keyboardFailure {
                         await revokeKeyboardFocus(reason, delivery: delivery, epoch: epoch)
@@ -9366,14 +9675,14 @@ public final class DesktopSession {
                     dismissAgentCursor(physicalTakeover: true)
                 }
                 let hint = controlError.map { SkydiveSystemPrompt.errorUsageHint(for: $0) } ?? error.localizedDescription
-                if hasUncertainDelivery || hasMeasuredProgress {
-                    let recordedPosted = hasMeasuredProgress ? partialProgress.postedEvents : 1
+                if hasMeasuredProgress || hasUncertainDelivery {
                     recordCommandOutcomeReceipt(
                         epoch: epoch,
                         description: cmdDescription,
                         status: .interrupted,
-                        postedEvents: recordedPosted,
+                        postedEvents: partialProgress.postedEvents,
                         deliveredUTF16Units: effectiveDeliveredUTF16,
+                        detail: hint,
                         isExternalAction: isExternalOSAction,
                         isVisualAction: isVisualAction
                     )
@@ -9384,6 +9693,7 @@ public final class DesktopSession {
                         status: .failed,
                         postedEvents: 0,
                         deliveredUTF16Units: 0,
+                        detail: hint,
                         isExternalAction: isExternalOSAction,
                         isVisualAction: isVisualAction
                     )
@@ -10501,7 +10811,7 @@ public final class DesktopSession {
                 }
             }
 
-            if let frame, (!forceObservation && !steering && !isPhysicalYieldHandoff && recheck == nil) || !frame.jpegData.isEmpty {
+            if let frame, (!forceObservation && !steering && !hasGoalUpdate && !isPhysicalYieldHandoff && recheck == nil) || !frame.jpegData.isEmpty {
                 updateCoordinateSpace(from: frame)
                 await syncTransportPictureGeometryIfNeeded(from: frame)
                 guard !Task.isCancelled, epoch == turnEpoch else { return }
@@ -10547,7 +10857,7 @@ public final class DesktopSession {
                 attachedGeometry = frame.geometry
                 attachedSleepSnapshot = SleepScreenSnapshot(frame)
                 attachments = [ScreenImageAttachment(jpegData: outboundJPEG)]
-            } else if forceObservation || recheck != nil || steering || isPhysicalYieldHandoff {
+            } else if forceObservation || recheck != nil || steering || hasGoalUpdate || isPhysicalYieldHandoff {
                 failActiveTurn("无法获取操作后的屏幕画面，已暂停验证。", preserveYoungerActiveSpeech: true)
                 return
             }
@@ -10673,7 +10983,6 @@ public final class DesktopSession {
             state.currentTurnHasFormalVisualAnswer = false
             physicalYieldHardRefusalMetadata = nil
             yieldingResponseGeneration = nil
-            lastRedirectedFromEpoch = nil
             executionPermit.revoke()
             executionPermit = ExecutionPermit()
             invalidatePendingReviewForLifecycle(reason: "voice_steering_redirect")
@@ -10964,6 +11273,7 @@ public final class DesktopSession {
             at: monotonicNowProvider()
         )
         clearActiveTurnFollowUpSpeech()
+        clearLateReceiptTracking()
         preActionSleepBaselineLock.withLock { $0 = PreActionSleepBaseline() }
         resetSteering(discardSpeech: false)
         releaseVoiceHolds(discard: false)
@@ -11040,13 +11350,18 @@ public final class DesktopSession {
             onTurnCompleted?(reply, nil)
         }
 
-        // If pending text sat in `TranscriptFeed` while the previous turn finished, drain it cleanly now.
+        // If pending text sat in `TranscriptFeed` (e.g. `.wait` from the final 200ms of T1)
+        // while the previous turn finished, re-evaluate it immediately in `.idle` now.
         if !state.isMuted && !hasActiveTurn && !transcriptFeed.isEmpty {
-            scheduleRouteAndDrain(
-                triggerUID: transcriptFeed.activeUtteranceID ?? transcriptFeed.utteranceIDs.last,
-                itemID: nil,
-                utteranceMetrics: nil
-            )
+            if routerDrainTask == nil {
+                scheduleRouteAndDrain(
+                    triggerUID: transcriptFeed.activeUtteranceID ?? transcriptFeed.utteranceIDs.last,
+                    itemID: nil,
+                    utteranceMetrics: nil
+                )
+            } else {
+                routerDrainNeedsRepass = true
+            }
         }
     }
 
@@ -11333,8 +11648,20 @@ public final class DesktopSession {
                 }
             }
             guard let outcome = appSession.latestReviewOutcome,
-                  outcome.turnEpoch == turnEpoch,
                   outcome.reviewID != lastReportedReviewOutcomeID else {
+                return nil
+            }
+            let belongsToCurrentOrLazyPostStopTurn: Bool = {
+                if outcome.turnEpoch == turnEpoch {
+                    return true
+                }
+                if case .cancelled = outcome.resolution,
+                   lateReceiptTargetsByEpoch[outcome.turnEpoch] != nil {
+                    return true
+                }
+                return false
+            }()
+            guard belongsToCurrentOrLazyPostStopTurn else {
                 return nil
             }
             if consumePendingNotices {

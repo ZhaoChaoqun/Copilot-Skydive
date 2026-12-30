@@ -780,6 +780,21 @@ final class TelemetryReplayLineageTests: XCTestCase {
         let state = AppState()
         state.isVoiceActive = true
         state.phase = .listening
+        final class LineageRedirectRouter: LocalDecisionPredicting, @unchecked Sendable {
+            func warmUp() async {}
+            func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
+            func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
+                if input.state == .running && input.speechConfirmed {
+                    return VoiceRouterVerdict(
+                        decision: .redirect,
+                        probabilities: [.redirect: 0.95],
+                        latencyMs: 1.0,
+                        shortCircuitedReason: "fallback:test_lineage"
+                    )
+                }
+                return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "test")
+            }
+        }
         let session = DesktopSession(
             state: state,
             config: cfg,
@@ -791,7 +806,8 @@ final class TelemetryReplayLineageTests: XCTestCase {
                 captureFrame: { _ in frame },
                 audioStart: {},
                 postActionSleep: { _ in }
-            )
+            ),
+            voiceRouter: LineageRedirectRouter()
         )
         await session.wireRealtimeEventsForTesting()
         try await transport.connect()
@@ -915,6 +931,21 @@ final class TelemetryReplayLineageTests: XCTestCase {
         state.isVoiceActive = true
         state.phase = .listening
 
+        final class UnactedBargeInRouter: LocalDecisionPredicting, @unchecked Sendable {
+            func warmUp() async {}
+            func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
+            func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
+                if input.state == .running && input.speechConfirmed {
+                    return VoiceRouterVerdict(
+                        decision: .redirect,
+                        probabilities: [.redirect: 0.95],
+                        latencyMs: 1.0,
+                        shortCircuitedReason: "fallback:test_unacted"
+                    )
+                }
+                return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "test")
+            }
+        }
         let session = DesktopSession(
             state: state,
             config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
@@ -926,7 +957,8 @@ final class TelemetryReplayLineageTests: XCTestCase {
                 captureFrame: { _ in frame },
                 audioStart: {},
                 postActionSleep: { _ in }
-            )
+            ),
+            voiceRouter: UnactedBargeInRouter()
         )
         session.monotonicNowProvider = { clock.now }
         await session.wireRealtimeEventsForTesting()
@@ -941,6 +973,7 @@ final class TelemetryReplayLineageTests: XCTestCase {
                 .userTranscript(word, isFinal: true, utteranceMetrics: nearField, itemID: "item_\(idx + 1)"),
                 telemetryUtteranceID: uid
             )
+            await session.awaitVoiceRouterDrainForTesting()
             clock.advance(ms: 1000.0) // +1s per barge-in (t = 100, 101, 102, 103, 104, 105 -> now 106)
         }
 
@@ -954,6 +987,7 @@ final class TelemetryReplayLineageTests: XCTestCase {
             .userTranscript("eta", isFinal: true, utteranceMetrics: nearField, itemID: "item_7"),
             telemetryUtteranceID: "u007"
         )
+        await session.awaitVoiceRouterDrainForTesting()
 
         // Advance +16.0s of silence (>15.0s default window) so ALL prior fragments expire cleanly.
         clock.advance(ms: 16_000.0)
@@ -963,6 +997,7 @@ final class TelemetryReplayLineageTests: XCTestCase {
             .userTranscript("theta", isFinal: true, utteranceMetrics: nearField, itemID: "item_8"),
             telemetryUtteranceID: "u008"
         )
+        await session.awaitVoiceRouterDrainForTesting()
 
         logger.flush()
 

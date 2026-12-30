@@ -621,7 +621,7 @@ final class SystemPromptContractTests: XCTestCase {
         await fulfillment(of: [enteredText], timeout: 2.0)
 
         // Trigger voice steering yield while `text` is mid-flight, then finish `text` with `.partiallyDelivered`.
-        yieldSession.dispatchEventForTesting(.userTranscript("改一下内容", isFinal: true))
+        yieldSession.dispatchEventForTesting(.userTranscript("别发，改一下内容", isFinal: true))
         try await waitUntil { yieldSession.yieldingToSteering }
         unblockText.value?.resume(
             throwing: DesktopControlError.keyboardTargetBlocked(
@@ -773,9 +773,48 @@ final class SystemPromptContractTests: XCTestCase {
             )
         }
 
-        // 1. Normal error path: `text` activates `activeKeyboardTransaction`, then coupled commit key
-        //    `press enter` fails mid-dispatch (e.g., keyDown succeeded, keyUp failed with `.cannotCreateKeyboardEvent`).
-        //    Must resolve `.submissionUncertain` BEFORE recording to `effectLedger` -> `unknownOutcomeEntries`, NOT `failedEntries`!
+        // 1a. Pre-dispatch atomic key-pair pre-allocation failure (`.cannotCreateKeyboardEvent`, 0 posted events):
+        //     PR #189 pre-allocates BOTH down & up BEFORE posting either event, so coupled Enter failing
+        //     with `.cannotCreateKeyboardEvent` and 0 posted events MUST record `.failed` (`0 events`),
+        //     NEVER synthetic `1 event` / `.interrupted`!
+        let preAllocTransport = SharedMockRealtimeTransport()
+        let preAllocSession = DesktopSession(
+            state: AppState(),
+            realtime: preAllocTransport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { notesIdentity },
+                dockCheck: { _ in false },
+                postActionSleep: { _ in }
+            ),
+            physicalMonitor: makeIsolatedPhysicalMonitor()
+        )
+        defer { preAllocSession.interrupt(playCue: false) }
+        preAllocSession.keyboardTargetGuardProbes = makeProbes()
+        preAllocSession.executeCommandOverrideForTesting = { cmd in
+            if cmd.kind == .press && (cmd.keyToken == "enter" || cmd.keyToken == "return") {
+                throw DesktopControlError.cannotCreateKeyboardEvent
+            }
+            return DesktopInput.CompletedCommand(command: cmd, summary: "Typed hello.", postedEvents: 2, deliveredUTF16Units: 5)
+        }
+
+        preAllocSession.submitTextPrompt("Type and submit")
+        try await waitUntil { await !preAllocTransport.userTexts.isEmpty }
+        preAllocSession.dispatchEventForTesting(.responseCreated)
+        preAllocSession.dispatchEventForTesting(.assistantTextDelta("text hello\npress enter\n"))
+        preAllocSession.dispatchEventForTesting(.responseDone)
+        try await waitUntil { await preAllocTransport.userTexts.count >= 2 }
+
+        let failedEnterReceipt = try XCTUnwrap(
+            preAllocSession.effectLedger.receipts.first(where: { $0.kind.contains("press enter") })
+        )
+        XCTAssertEqual(failedEnterReceipt.status, .failed, "Pre-allocation failure with 0 events must record .failed")
+        XCTAssertEqual(failedEnterReceipt.postedEvents, 0, "Pre-allocation failure must NEVER synthesize 1 posted event")
+        XCTAssertTrue(preAllocSession.effectLedger.unknownOutcomeDescriptions.isEmpty)
+
+        // 1b. True mid-dispatch uncertain failure (`.partiallyDispatchedOutcomeUnknown` after Enter keyDown):
+        //     Must record as `.interrupted` (`unknownOutcomeEntries`), NOT `.failed`!
         let normalTransport = SharedMockRealtimeTransport()
         let normalSession = DesktopSession(
             state: AppState(),
@@ -793,7 +832,7 @@ final class SystemPromptContractTests: XCTestCase {
         normalSession.keyboardTargetGuardProbes = makeProbes()
         normalSession.executeCommandOverrideForTesting = { cmd in
             if cmd.kind == .press && (cmd.keyToken == "enter" || cmd.keyToken == "return") {
-                throw DesktopControlError.cannotCreateKeyboardEvent
+                throw DesktopControlError.partiallyDispatchedOutcomeUnknown("Enter keyUp failed after keyDown")
             }
             return DesktopInput.CompletedCommand(command: cmd, summary: "Typed hello.")
         }
@@ -807,14 +846,14 @@ final class SystemPromptContractTests: XCTestCase {
 
         XCTAssertTrue(
             normalSession.effectLedger.unknownOutcomeDescriptions.contains(where: { $0.contains("press enter") }),
-            "Coupled commit key failure after text must record as unknown (.submissionUncertain); unknown=\(normalSession.effectLedger.unknownOutcomeDescriptions) failed=\(normalSession.effectLedger.failedDescriptions)"
+            "Mid-dispatch uncertain commit key failure must record as interrupted; unknown=\(normalSession.effectLedger.unknownOutcomeDescriptions) failed=\(normalSession.effectLedger.failedDescriptions)"
         )
         XCTAssertFalse(
             normalSession.effectLedger.failedDescriptions.contains(where: { $0.contains("press enter") }),
-            ".submissionUncertain commit key failure must NOT be misclassified as .failed"
+            "Mid-dispatch uncertain commit key failure must NOT be misclassified as .failed"
         )
 
-        // 2. Yield error path: same `press enter` throws `.cannotCreateKeyboardEvent` while steering yield
+        // 2. Yield error path: same `press enter` throws `.partiallyDispatchedOutcomeUnknown` while steering yield
         //    is active -> must ALSO record as `unknownOutcomeEntries`, NEVER `cancelledEntries`!
         let yieldTransport = SharedMockRealtimeTransport()
         let yieldSession = DesktopSession(
@@ -851,18 +890,18 @@ final class SystemPromptContractTests: XCTestCase {
 
         yieldSession.dispatchEventForTesting(.userTranscript("别发，改一下", isFinal: true))
         try await waitUntil { yieldSession.yieldingToSteering }
-        unblockEnter.value?.resume(throwing: DesktopControlError.cannotCreateKeyboardEvent)
+        unblockEnter.value?.resume(throwing: DesktopControlError.partiallyDispatchedOutcomeUnknown("Enter keyUp failed during yield"))
         try await waitUntil {
             yieldSession.effectLedger.unknownOutcomeDescriptions.contains(where: { $0.contains("press enter") })
         }
 
         XCTAssertTrue(
             yieldSession.effectLedger.unknownOutcomeDescriptions.contains(where: { $0.contains("press enter") }),
-            "Yielding .submissionUncertain commit key failure must record as unknown"
+            "Yielding mid-dispatch uncertain commit key failure must record as interrupted"
         )
         XCTAssertFalse(
             yieldSession.effectLedger.cancelledDescriptions.contains(where: { $0.contains("press enter") }),
-            "Yielding .submissionUncertain commit key failure must NOT be misclassified as Cancelled/unexecuted"
+            "Yielding mid-dispatch uncertain commit key failure must NOT be misclassified as Cancelled/unexecuted"
         )
     }
 

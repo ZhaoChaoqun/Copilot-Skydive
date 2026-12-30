@@ -351,13 +351,24 @@ final class Issue27And29ReliabilityTests: XCTestCase {
             symbolicShortcut: { name in (true, "Triggered \(name)") }
         )
 
+        final class SpotlightSteerRouter: LocalDecisionPredicting, @unchecked Sendable {
+            func warmUp() async {}
+            func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
+            func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
+                if input.state == .running && input.speechConfirmed {
+                    return VoiceRouterVerdict(decision: .redirect, probabilities: [.redirect: 0.95], latencyMs: 1.0)
+                }
+                return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "test")
+            }
+        }
         let session = DesktopSession(
             state: state,
             config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
             realtime: transport,
             telemetry: TelemetryLogger(enabledOverride: false),
             actionGate: ActionGate(),
-            environment: env
+            environment: env,
+            voiceRouter: SpotlightSteerRouter()
         )
 
         // Turn 1 starts and executes `hotkey spotlight`, then sits inside `sleep 250`.
@@ -685,13 +696,24 @@ final class Issue27And29ReliabilityTests: XCTestCase {
             postActionSleep: { _ in }
         )
 
+        final class OverlayRedirectRouter: LocalDecisionPredicting, @unchecked Sendable {
+            func warmUp() async {}
+            func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
+            func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
+                if input.state == .running && input.speechConfirmed {
+                    return VoiceRouterVerdict(decision: .redirect, probabilities: [.redirect: 0.95], latencyMs: 1.0)
+                }
+                return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "test")
+            }
+        }
         let session = DesktopSession(
             state: state,
             config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
             realtime: transport,
             telemetry: TelemetryLogger(enabledOverride: false),
             actionGate: ActionGate(),
-            environment: env
+            environment: env,
+            voiceRouter: OverlayRedirectRouter()
         )
 
         session.submitTextPrompt("圈一下按钮")

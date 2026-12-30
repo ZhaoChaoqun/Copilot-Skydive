@@ -735,6 +735,9 @@ public final class CommandExecutor: @unchecked Sendable {
         /// Internal test seam for injecting hardware key-posting failures (e.g. `Cmd+V` keyUp failure)
         /// while preserving the real `VirtualInput.postKey` default in production and ordinary tests.
         internal var postTextKeyOverride: (@Sendable (CGKeyCode, Bool, CGEventFlags, Bool) throws -> Void)?
+        /// Internal test seam for observing/injecting pointer move/drag waypoint dispatch counts
+        /// without warping the developer machine's live cursor during deterministic unit tests.
+        internal var postPointerStepOverride: (@Sendable (CGPoint, SkydiveAppEvent.MouseButton?, CGEventFlags, Bool) throws -> Int)?
         public var sleepAsync: (@Sendable (UInt64) async -> Void)?
         public var sleepWithModeAsync: (@Sendable (UInt64, Bool) async -> DesktopSession.SleepExecutionOutcome?)?
         public var pressPacingSleepAsync: (@Sendable (UInt64) async -> Void)?
@@ -1012,7 +1015,9 @@ public final class CommandExecutor: @unchecked Sendable {
             throw DesktopControlError.userInputConflict(conflict.reason)
         }
 
+        let postPointerStepOverride = delegates.postPointerStepOverride
         let execResult = await VirtualInput.performOffMain { [self] () -> Result<(Int, Double, Bool), DesktopControlError> in
+            var emittedSteps = 0
             do {
                 try ExecutionPermit.checkDispatch(commit: false)
                 let res = try self.pointerController.executeMove(
@@ -1029,7 +1034,9 @@ public final class CommandExecutor: @unchecked Sendable {
                     },
                     emitStep: { waypoint in
                         let posted: Int
-                        if let btn = heldButton {
+                        if let override = postPointerStepOverride {
+                            posted = try override(waypoint, heldButton, heldFlags, postEvents)
+                        } else if let btn = heldButton {
                             posted = try VirtualInput.postMouseDrag(
                                 to: waypoint,
                                 button: btn,
@@ -1048,6 +1055,7 @@ public final class CommandExecutor: @unchecked Sendable {
                             )
                         }
                         self.recordPostedEvents(posted)
+                        emittedSteps += 1
                         self.lock.withLock {
                             self._state.cursorPosition = waypoint
                             if !self._state.heldButtons.isEmpty {
@@ -1060,6 +1068,11 @@ public final class CommandExecutor: @unchecked Sendable {
                     }
                 )
                 return .success(res)
+            } catch DesktopControlError.userInputConflict(let reason) {
+                if emittedSteps > 0 {
+                    return .failure(.userInputConflict("Pointer \(heldButton != nil ? "drag" : "move") interrupted after \(emittedSteps) step(s): \(reason)"))
+                }
+                return .failure(.userInputConflict(reason))
             } catch let err as DesktopControlError {
                 return .failure(err)
             } catch {
@@ -1073,6 +1086,9 @@ public final class CommandExecutor: @unchecked Sendable {
         let (steps, duration, cancelled) = try execResult.get()
         if cancelled {
             _ = releaseAllHeldInputs()
+            if steps > 0 {
+                throw DesktopControlError.userInputConflict("Pointer \(heldButton != nil ? "drag" : "move") interrupted after \(steps) step(s).")
+            }
             throw DesktopControlError.userInputConflict("Pointer move interrupted.")
         }
 

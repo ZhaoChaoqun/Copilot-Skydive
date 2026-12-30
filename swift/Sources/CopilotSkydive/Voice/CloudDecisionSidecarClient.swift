@@ -1057,6 +1057,7 @@ public actor CloudDecisionSidecarClient {
     }
 
     private var lastWarmOrUsedAt: TimeInterval = -.infinity
+    private var lastCloudRouteStartedAt: TimeInterval = -.infinity
     private var physicalInFlight: Bool = false
     private var physicalFlightToken: UUID?
     // A hard timeout releases the scheduler token, but an uncancellable model may still be running.
@@ -1405,16 +1406,48 @@ public actor CloudDecisionSidecarClient {
             )
         }
 
+        // Single-flight throttle: never stack concurrent cloud HTTP calls while a physical flight is active.
+        guard canStartFlight else {
+            return Self.deterministicFallbackRoute(input, reason: "cloud_in_flight")
+        }
+
         let startedAt = monotonicNowProvider()
+        // Cadence throttle for streaming partials (`speechConfirmed == false`); Finals bypass cadence
+        // so authoritative completions never stall behind a recent partial.
+        if !input.speechConfirmed,
+           cadenceMs > 0,
+           lastCloudRouteStartedAt.isFinite,
+           (startedAt - lastCloudRouteStartedAt) * 1000.0 < cadenceMs {
+            return VoiceRouterVerdict(
+                decision: .wait,
+                probabilities: [:],
+                latencyMs: 0.0,
+                shortCircuitedReason: "cloud_cadence_throttle"
+            )
+        }
+
         guard let endpointURL = resolvedEndpointURL,
               endpointURL.scheme?.lowercased() == "https" else {
             return Self.deterministicFallbackRoute(input, reason: "missing_or_insecure_endpoint")
+        }
+
+        let flightToken = UUID()
+        physicalInFlight = true
+        physicalFlightToken = flightToken
+        lastCloudRouteStartedAt = startedAt
+
+        let releaseFlightIfOwned: () -> Void = {
+            if self.physicalFlightToken == flightToken {
+                self.physicalInFlight = false
+                self.physicalFlightToken = nil
+            }
         }
 
         let headers: [String: String]
         do {
             headers = try await resolveAuthHeaders()
         } catch {
+            releaseFlightIfOwned()
             return Self.deterministicFallbackRoute(input, reason: "auth_failed")
         }
 
@@ -1427,6 +1460,7 @@ public actor CloudDecisionSidecarClient {
                 activeTurnStatus: input.state == .running ? "active" : "idle"
             )
         } catch {
+            releaseFlightIfOwned()
             return Self.deterministicFallbackRoute(input, reason: "encode_failed")
         }
 
@@ -1440,16 +1474,21 @@ public actor CloudDecisionSidecarClient {
         let httpOutcome = await sendPostWithLogicalTimeout(
             request: request,
             logicalTimeoutMs: timeoutMs,
-            onShieldedPhysicalComplete: {}
+            onShieldedPhysicalComplete: { [weak self] in
+                Task { await self?.releaseCloudRoutePhysicalFlight(token: flightToken) }
+            }
         )
         let latencyMs = max(0.0, (monotonicNowProvider() - startedAt) * 1000.0)
 
         switch httpOutcome {
         case .logicalTimeout:
+            // Keep `physicalInFlight == true` until the shielded physical URLSessionDataTask finishes!
             return Self.deterministicFallbackRoute(input, reason: "cloud_timeout", latencyMs: latencyMs)
         case .transportError(let reason, _):
+            releaseFlightIfOwned()
             return Self.deterministicFallbackRoute(input, reason: "cloud_\(reason)", latencyMs: latencyMs)
         case .response(let statusCode, let data, _):
+            releaseFlightIfOwned()
             guard statusCode == 200, let scores = Self.decodeScores(from: data) else {
                 return Self.deterministicFallbackRoute(input, reason: "cloud_http_\(statusCode)", latencyMs: latencyMs)
             }
@@ -1487,12 +1526,27 @@ public actor CloudDecisionSidecarClient {
                     shortCircuitedReason: nil
                 )
             }
-            if input.speechConfirmed && !LlamaGemmaDecisionSidecar.isExplicitHoldPhrase(trimmed) {
+            // Restrict `final_anti_drop_convergence` strictly to `input.state == .idle`:
+            // while `.running`, low-start non-cancel Finals stay `.ambient` (or `.wait` for hold phrases),
+            // NEVER forcing `.run` or aborting the active turn!
+            if input.state == .idle
+                && input.speechConfirmed
+                && !LlamaGemmaDecisionSidecar.isExplicitHoldPhrase(trimmed) {
                 return VoiceRouterVerdict(
                     decision: .run,
                     probabilities: [.run: pStart, .stop: pCancel],
                     latencyMs: latencyMs,
                     shortCircuitedReason: "final_anti_drop_convergence"
+                )
+            }
+            if input.state == .running
+                && input.speechConfirmed
+                && !LlamaGemmaDecisionSidecar.isExplicitHoldPhrase(trimmed) {
+                return VoiceRouterVerdict(
+                    decision: .ambient,
+                    probabilities: [.ambient: max(0.0, 1.0 - pStart), .run: pStart, .stop: pCancel],
+                    latencyMs: latencyMs,
+                    shortCircuitedReason: "cloud_running_low_start_ambient"
                 )
             }
             return VoiceRouterVerdict(
@@ -1501,6 +1555,13 @@ public actor CloudDecisionSidecarClient {
                 latencyMs: latencyMs,
                 shortCircuitedReason: nil
             )
+        }
+    }
+
+    private func releaseCloudRoutePhysicalFlight(token: UUID) {
+        if physicalFlightToken == token {
+            physicalInFlight = false
+            physicalFlightToken = nil
         }
     }
 
@@ -1638,8 +1699,11 @@ public actor CloudDecisionSidecarClient {
                         shortCircuitedReason: "fallback:explicit_hold"
                     )
                 }
+                // Under disabled/offline fallback while running, ordinary non-brake speech MUST NOT
+                // default to `.redirect` (which would abort/rollback the active turn on casual remarks
+                // like #183 "他也不是很稳定啊"). Treat as `.ambient` so the active turn stays intact.
                 return VoiceRouterVerdict(
-                    decision: .redirect,
+                    decision: .ambient,
                     probabilities: [:],
                     latencyMs: latencyMs,
                     shortCircuitedReason: "fallback:\(reason)"
@@ -1655,6 +1719,26 @@ public actor CloudDecisionSidecarClient {
                 latencyMs: latencyMs,
                 shortCircuitedReason: "fallback:\(reason)"
             )
+        }
+        switch VoiceBrakeClassifier.classifyBrakeIntent(trimmed) {
+        case .brakeAndSteer:
+            // Compound correction Final in `.idle` (e.g. "别发，改成明天下午再发" arriving right after
+            // a partial `.stop`/cancel ended the prior turn) carries a replacement goal -> `.run`!
+            return VoiceRouterVerdict(
+                decision: .run,
+                probabilities: [:],
+                latencyMs: latencyMs,
+                shortCircuitedReason: "fallback:idle_compound_redirect"
+            )
+        case .brakeOnly:
+            return VoiceRouterVerdict(
+                decision: .stop,
+                probabilities: [:],
+                latencyMs: latencyMs,
+                shortCircuitedReason: "fallback:idle_cancel"
+            )
+        case .none:
+            break
         }
         if ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(trimmed) {
             return VoiceRouterVerdict(

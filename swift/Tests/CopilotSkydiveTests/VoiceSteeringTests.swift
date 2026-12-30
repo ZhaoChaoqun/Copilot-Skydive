@@ -284,6 +284,27 @@ final class VoiceSteeringTests: XCTestCase {
 
     // MARK: - Shared Session Builder
 
+    private final class SteeringRedirectTestRouter: LocalDecisionPredicting, @unchecked Sendable {
+        func warmUp() async {}
+        func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
+        func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
+            if input.state == .running && input.speechConfirmed {
+                let segments = ActiveTurnBargeInGuard.normalizedSegments(from: input.text)
+                if LlamaGemmaDecisionSidecar.isPureEmergencyBrake(input.text)
+                    || ActiveTurnBargeInGuard.isStandaloneBrake(segments) {
+                    return VoiceRouterVerdict(decision: .stop, probabilities: [.stop: 1.0], latencyMs: 0.0, shortCircuitedReason: "brake_only")
+                }
+                return VoiceRouterVerdict(
+                    decision: .redirect,
+                    probabilities: [.redirect: 0.96],
+                    latencyMs: 1.0,
+                    shortCircuitedReason: "fallback:test_steering"
+                )
+            }
+            return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "steering_test")
+        }
+    }
+
     @MainActor
     private func start(
         _ transport: SharedMockRealtimeTransport,
@@ -315,7 +336,8 @@ final class VoiceSteeringTests: XCTestCase {
                 textAction: textHook ?? { text in actions.mutate { $0.append(text) }; return (true, nil) },
                 pressKeysAction: pressHook ?? { key, _ in actions.mutate { $0.append(key) }; return true },
                 postActionSleep: { _ in }
-            )
+            ),
+            voiceRouter: SteeringRedirectTestRouter()
         )
         session.frontmostWindowIDProviderForTesting = { (_: pid_t) in frontmostWindow.value }
         session.activeDisplayIDProviderForTesting = { activeDisplay.value }
@@ -741,7 +763,8 @@ final class VoiceSteeringTests: XCTestCase {
                 frontmostAppProvider: { AppIdentity(name: "CanvasApp", bundleID: "test.canvas", pid: 888) },
                 pressKeysAction: { key, _ in actions.mutate { $0.append(key) }; return true },
                 postActionSleep: { _ in }
-            )
+            ),
+            voiceRouter: SteeringRedirectTestRouter()
         )
         defer { session.interrupt(playCue: false) }
         session.frontmostWindowIDProviderForTesting = { (_: pid_t) in 8888 }
@@ -1345,7 +1368,8 @@ final class VoiceSteeringTests: XCTestCase {
                 },
                 pressKeysAction: { key, _ in actions.mutate { $0.append(key) }; return true },
                 postActionSleep: { _ in }
-            )
+            ),
+            voiceRouter: SteeringRedirectTestRouter()
         )
         defer { session.interrupt(playCue: false) }
         session.frontmostWindowIDProviderForTesting = { (_: pid_t) in 4321 }
@@ -1378,6 +1402,7 @@ final class VoiceSteeringTests: XCTestCase {
 
         // Steering C arrives -> `yieldingToSteering == true`, `activeResponseGeneration` cleared.
         session.dispatchEventForTesting(.userTranscript("Steering C", isFinal: true, utteranceMetrics: metrics(0.06)), telemetryUtteranceID: "steer-c")
+        await session.awaitVoiceRouterDrainForTesting()
         XCTAssertEqual(session.steeringInbox.pending.map(\.id), ["steer-c"])
 
         // Stale gen1 AND untagged (nil) terminal events MUST NOT falsely acknowledge versioned Steering B (genB)!
@@ -1551,9 +1576,13 @@ final class VoiceSteeringTests: XCTestCase {
         XCTAssertTrue(followup.hasJPEG)
         XCTAssertTrue(followup.text.contains("[EffectLedger]"), followup.text)
         XCTAssertTrue(followup.text.contains("text draft -> succeeded"), followup.text)
-        XCTAssertTrue(followup.text.contains("-> skipped"), followup.text)
+        // Restored #189 exact 3 cancelled commands assertion (click, stop, AND permit-barrier parked press enter!).
+        XCTAssertEqual(session.effectLedger.cancelledCount, 3, "All 3 unexecuted commands (click, stop, permit-barrier press enter) must record .skipped")
+        XCTAssertTrue(followup.text.contains("click left -> skipped"), followup.text)
+        XCTAssertTrue(followup.text.contains("stop -> skipped"), followup.text)
+        XCTAssertTrue(followup.text.contains("press enter -> skipped"), followup.text)
         XCTAssertTrue(followup.text.contains(EffectLedger.continuationLedgerNote), followup.text)
-        XCTAssertTrue(followup.text.contains("Change recipient\nAdd a greeting"))
+        XCTAssertTrue(followup.text.contains("Change recipient") && followup.text.contains("Add a greeting"), followup.text)
         XCTAssertFalse(followup.text.contains("Duplicate"))
         XCTAssertFalse(followup.text.contains("Earlier unexecuted voice"))
         XCTAssertEqual(actions.value, ["draft"])
@@ -1584,6 +1613,7 @@ final class VoiceSteeringTests: XCTestCase {
         let entered = await waitUntil { gate.value != nil }
         XCTAssertTrue(entered)
         session.dispatchEventForTesting(.userTranscript("Add another line", isFinal: true), telemetryUtteranceID: "update")
+        await session.awaitVoiceRouterDrainForTesting()
         XCTAssertEqual(session.steeringInbox.pending.count, 1)
         session.dispatchEventForTesting(.userTranscript("cancel", isFinal: true), telemetryUtteranceID: "cancel")
         gate.value?.resume()
@@ -1642,6 +1672,7 @@ final class VoiceSteeringTests: XCTestCase {
         session.dispatchEventForTesting(.userTranscript("嗯", isFinal: true), telemetryUtteranceID: "a")
         XCTAssertTrue(session.executionPermit.isHeld)
         session.dispatchEventForTesting(.userTranscript("Also change the subject", isFinal: true), telemetryUtteranceID: "b")
+        await session.awaitVoiceRouterDrainForTesting()
         let count = await transport.userTexts.count
         XCTAssertEqual(count, 1)
         XCTAssertEqual(session.steeringInbox.pending.map(\.id), ["b"])

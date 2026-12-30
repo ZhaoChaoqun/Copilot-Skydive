@@ -143,6 +143,7 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
             "SKYDIVE_POINTER_MARKER": "0",
             "SKYDIVE_KV_WARMUP": "0",
             "SKYDIVE_TELEMETRY_KEEP_TEXT": "1",
+            "SKYDIVE_SPEAKER_ADMISSION_MODE": "active",
         ])
         let telemetry = TelemetryLogger(config: cfg, enabledOverride: true, eventsFileURL: eventsURL, asyncIOOverride: false)
         let transport = SharedMockRealtimeTransport()
@@ -330,6 +331,7 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
                 "SKYDIVE_POINTER_MARKER": "0",
                 "SKYDIVE_KV_WARMUP": "0",
                 "SKYDIVE_VOICE_HOLD_ENABLED": "1",
+                "SKYDIVE_SPEAKER_ADMISSION_MODE": "active",
             ]),
             realtime: transport,
             telemetry: TelemetryLogger(enabledOverride: false),
@@ -825,7 +827,11 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         }
         let session = DesktopSession(
             state: state,
-            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0", "SKYDIVE_KV_WARMUP": "0"]),
+            config: EnvConfig(values: [
+                "SKYDIVE_POINTER_MARKER": "0",
+                "SKYDIVE_KV_WARMUP": "0",
+                "SKYDIVE_SPEAKER_ADMISSION_MODE": "active",
+            ]),
             realtime: transport,
             telemetry: TelemetryLogger(enabledOverride: false),
             environment: DesktopEnvironment(captureFrame: { _ in frame }, postActionSleep: { _ in }),
@@ -891,5 +897,1226 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
 
         let confirmFinalApprove = await disabledClient.route(VoiceRouterInput(state: .confirmPending, speechConfirmed: true, text: "确认发送", liveSpeaker: .owner))
         XCTAssertEqual(confirmFinalApprove.decision, .run)
+
+        // P1 #6: Disabled/offline fallback in `.running` MUST NOT default ordinary non-brake Final
+        // to `.redirect` (fixes #183 "他也不是很稳定啊" under disabled/offline fallback too!).
+        let runningSideRemark = await disabledClient.route(
+            VoiceRouterInput(state: .running, activeGoal: "给欣然发消息", speechConfirmed: true, text: "他也不是很稳定啊", liveSpeaker: .unknown)
+        )
+        XCTAssertEqual(runningSideRemark.decision, .ambient, "Disabled/offline fallback while running must NOT default non-brake Final to .redirect")
+
+        // Compound `.brakeAndSteer` still redirects at 0ms under offline fallback.
+        let runningCompoundRedirect = await disabledClient.route(
+            VoiceRouterInput(state: .running, activeGoal: "给欣然发消息", speechConfirmed: true, text: "别发，改成明天下午再发", liveSpeaker: .unknown)
+        )
+        XCTAssertEqual(runningCompoundRedirect.decision, .redirect)
     }
+
+    // MARK: - 9. P0 #1: Compound .brakeAndSteer Sync Permit Revoke & Partial .redirect Hygiene
+
+    @MainActor
+    func testCompoundBrakeAndSteerRevokesPermitSynchronouslyBeforeAsyncRouterAndPartialRedirectDoesNotDispatchFragment() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let transport = SharedMockRealtimeTransport()
+        let frame = try makeFrame()
+        let executedActions = SharedLockedBox<[String]>([])
+        let routerGate = SharedLockedBox<CheckedContinuation<VoiceRouterVerdict, Never>?>(nil)
+
+        let router = ScriptedVoiceRouter { input in
+            if input.state == .idle && input.speechConfirmed {
+                return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.98], latencyMs: 5.0)
+            }
+            if input.text.contains("别发，改成") || input.text.contains("不对，开") {
+                return await withCheckedContinuation { cont in
+                    routerGate.value = cont
+                }
+            }
+            return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.95], latencyMs: 5.0)
+        }
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: [
+                "SKYDIVE_POINTER_MARKER": "0",
+                "SKYDIVE_KV_WARMUP": "0",
+                "SKYDIVE_VOICE_HOLD_ENABLED": "1",
+            ]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 810) },
+                textAction: { text in executedActions.mutate { $0.append("text:\(text)") }; return (true, nil) },
+                pressKeysAction: { key, _ in executedActions.mutate { $0.append("press:\(key)") }; return true },
+                postActionSleep: { _ in }
+            ),
+            physicalMonitor: makeIsolatedPhysicalMonitor(),
+            voiceRouter: router
+        )
+        session.frontmostWindowIDProviderForTesting = { _ in 8101 }
+        session.activeDisplayIDProviderForTesting = { frame.geometry.displayID }
+        defer { session.interrupt(playCue: false) }
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // Turn 1 starts, types draft, and parks `press enter` behind an active voice hold.
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_t1")
+        session.dispatchEventForTesting(.userTranscript("给张三发消息", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_t1")
+        let t1Sent = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(t1Sent)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_corr")
+        session.dispatchEventForTesting(.assistantTextDelta("text hello\npress enter\n"))
+        let parked = await waitUntil {
+            executedActions.value == ["text:hello"] && session.replyState.executingCommandKind == .press
+        }
+        XCTAssertTrue(parked)
+        let permit = session.executionPermit
+        XCTAssertTrue(permit.isHeld)
+
+        // Part A: Compound `.brakeAndSteer` partial arrives while async router is suspended ->
+        // ExecutionPermit MUST be revoked SYNCHRONOUSLY before awaiting Gemma/Cloud router!
+        session.dispatchEventForTesting(
+            .userTranscript("别发，改成明天", isFinal: false, utteranceMetrics: nearFieldMetrics()),
+            telemetryUtteranceID: "u_corr"
+        )
+        XCTAssertTrue(permit.isRevoked, "Compound .brakeAndSteer MUST revoke ExecutionPermit synchronously before async router returns")
+        let runnerDone = await waitUntil { !session.isCommandRunnerActive }
+        XCTAssertTrue(runnerDone)
+        XCTAssertEqual(executedActions.value, ["text:hello"], "Queued Enter must NEVER fire during async router wait")
+
+        // Part B: Async router returns `.redirect` on unconfirmed partial (`speechConfirmed == false`) ->
+        // MUST NOT waste a cloud LLM round dispatching half-spoken fragment; cancels wrong execution
+        // locally (0 extra cloud calls) and waits for confirmed Final!
+        let gateArmed = await waitUntil { routerGate.value != nil }
+        XCTAssertTrue(gateArmed)
+        routerGate.value?.resume(returning: VoiceRouterVerdict(decision: .redirect, probabilities: [.redirect: 0.94], latencyMs: 12.0))
+        routerGate.value = nil
+        await session.awaitVoiceRouterDrainForTesting()
+        try? await Task.sleep(nanoseconds: 40_000_000)
+
+        let reqCountAfterPartialRedirect = await transport.userTexts.count
+        XCTAssertEqual(reqCountAfterPartialRedirect, 1, "Unconfirmed partial .redirect must send ZERO cloud LLM requests")
+        XCTAssertFalse(session.singleTrackPlan.isActive, "Wrong in-flight turn must be locally cancelled while waiting for confirmed Final")
+        XCTAssertNotNil(session.retainedPostStopEffectLedger, "4-state CommandReceipt ledger must be retained for confirmed replacement Final")
+
+        // Confirmed Final arrives -> dispatches ONE clean turn with complete replacement goal + 4-state ledger!
+        session.dispatchEventForTesting(
+            .userTranscript("别发，改成明天下午再发", isFinal: true, utteranceMetrics: nearFieldMetrics()),
+            telemetryUtteranceID: "u_corr"
+        )
+        let finalDispatched = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(finalDispatched)
+        let rawMsg2 = await transport.userTexts.last?.text
+        let msg2 = try XCTUnwrap(rawMsg2)
+        XCTAssertTrue(msg2.contains("别发，改成明天下午再发"), msg2)
+        XCTAssertTrue(msg2.contains("[EffectLedger]"), msg2)
+        XCTAssertTrue(msg2.contains("text hello -> succeeded"), msg2)
+        XCTAssertTrue(msg2.contains("press enter -> skipped"), msg2)
+    }
+
+    // MARK: - 10. P0 #2: Confirm Gate Anti-Stitching & Zero Cross-Utterance onsetReviewID Borrowing
+
+    @MainActor
+    func testConfirmGateNeverStitchesMultiUIDOrBorrowsCrossUtteranceOnsetReviewID() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let transport = SharedMockRealtimeTransport()
+        let frame = try makeFrame()
+        let nowMono: TimeInterval = 4_000.0
+        let router = ScriptedVoiceRouter { input in
+            if input.state == .confirmPending {
+                return VoiceRouterVerdict(
+                    decision: input.speechConfirmed ? .run : .wait,
+                    probabilities: [.run: 0.96],
+                    latencyMs: 5.0
+                )
+            }
+            return VoiceRouterVerdict(decision: .wait, probabilities: [.wait: 0.9], latencyMs: 5.0)
+        }
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0", "SKYDIVE_KV_WARMUP": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Mail", bundleID: "com.apple.mail", pid: 820) },
+                postActionSleep: { _ in }
+            ),
+            physicalMonitor: makeIsolatedPhysicalMonitor(),
+            voiceRouter: router
+        )
+        session.frontmostWindowIDProviderForTesting = { _ in 8201 }
+        session.monotonicNowProvider = { nowMono }
+        defer { session.interrupt(playCue: false) }
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // Utterance B starts BEFORE Review R exists (`onsetReviewID == nil`).
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_pre_review")
+
+        // Review R arms for Mail Send (`mail_send_hotkey`).
+        let reviewR = try session.appSession.startConfirmReview(
+            durationMs: 10_000,
+            screenPoint: CGPoint(x: 200, y: 200),
+            mode: .hardApproval,
+            turnEpoch: session.turnEpoch,
+            ruleID: "mail_send_hotkey",
+            actionSummary: "Send Mail",
+            targetBundleID: "com.apple.mail",
+            targetWindowID: 8201,
+            nowMonotonic: nowMono
+        )
+
+        // Part A (Anti-stitching): UID A says partial "确认" (held as .wait), then UID B says Final "发送" ->
+        // TranscriptFeed MUST isolate single UID so "确认" + "发送" NEVER stitch into "确认发送"!
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_stitch_a")
+        session.dispatchEventForTesting(.userTranscript("确认", isFinal: false, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_stitch_a")
+        await session.awaitVoiceRouterDrainForTesting()
+        XCTAssertEqual(session.appSession.currentPendingReview?.id, reviewR.id as UUID?)
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_stitch_b")
+        session.dispatchEventForTesting(.userTranscript("发送", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_stitch_b")
+        await session.awaitVoiceRouterDrainForTesting()
+        XCTAssertNil(
+            session.appSession.latestReviewOutcome.flatMap { outcome -> String? in
+                if case .approved(let s) = outcome.resolution { return s }
+                return nil
+            },
+            "Multi-UID fragments ('确认' + '发送') must NEVER stitch to approve Confirm Gate"
+        )
+
+        // Part B (Zero cross-utterance onsetReviewID borrowing):
+        // Re-arm Review R2. UID A starts DURING R2 (`onsetReviewID = R2`) and parks in `.wait`.
+        // Then pre-review UID `u_pre_review` (which has `onsetReviewID = nil`) delivers Final `"确认发送"`.
+        // `scheduleRouteAndDrain` MUST NOT borrow UID A's `R2` onto `u_pre_review`!
+        let reviewR2 = try session.appSession.startConfirmReview(
+            durationMs: 10_000,
+            screenPoint: CGPoint(x: 220, y: 220),
+            mode: .hardApproval,
+            turnEpoch: session.turnEpoch,
+            ruleID: "mail_send_hotkey",
+            actionSummary: "Send Mail 2",
+            targetBundleID: "com.apple.mail",
+            targetWindowID: 8201,
+            nowMonotonic: nowMono + 1.0
+        )
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_during_r2")
+        session.dispatchEventForTesting(.userTranscript("等下", isFinal: false, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_during_r2")
+        await session.awaitVoiceRouterDrainForTesting()
+
+        session.dispatchEventForTesting(.userTranscript("确认发送", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_pre_review")
+        await session.awaitVoiceRouterDrainForTesting()
+        XCTAssertEqual(
+            session.appSession.currentPendingReview?.id,
+            reviewR2.id as UUID?,
+            "Pre-review utterance with nil onsetReviewID must NEVER borrow another UID's onsetReviewID to approve R2"
+        )
+    }
+
+    // MARK: - 11. P1 #3: Segmented ActiveGoal by UID + Lossless Literal Revision (ABC->abc, 1.5->1,5) + Executed vs Zero-Action Boundary
+
+    func testSegmentedActiveGoalPreservesPriorUIDsAndLosslessLiteralComparison() {
+        var plan = SingleTrackPlan()
+
+        // 1) Utterance A ("打开 Teams", confirmed) starts turn.
+        plan.begin(goal: "打开 Teams", turnEpoch: 1, speechConfirmed: true, utteranceIDs: ["uA"])
+        XCTAssertEqual(plan.activeGoal, "打开 Teams")
+        XCTAssertTrue(plan.speechConfirmed)
+        XCTAssertFalse(plan.isDirty)
+
+        // 2) Utterance B partial ("给欣然", unconfirmed) appends segment B without overwriting A,
+        //    and flips `speechConfirmed == false` (B NEVER inherits A's commit eligibility!).
+        XCTAssertTrue(plan.applyInFlightRun(text: "给欣然", speechConfirmed: false, utteranceIDs: ["uB"]))
+        XCTAssertEqual(plan.activeGoal, "打开 Teams给欣然")
+        XCTAssertFalse(plan.speechConfirmed, "Unconfirmed follow-up segment B must flip plan.speechConfirmed to false")
+        XCTAssertTrue(plan.isDirty)
+
+        // 3) Utterance B Final ("给欣然发消息", confirmed) updates ONLY segment B and preserves A verbatim!
+        XCTAssertTrue(plan.applyInFlightRun(text: "给欣然发消息", speechConfirmed: true, utteranceIDs: ["uB"]))
+        XCTAssertEqual(plan.activeGoal, "打开 Teams给欣然发消息")
+        XCTAssertTrue(plan.speechConfirmed, "Once both A and B are confirmed, plan.speechConfirmed becomes true")
+        XCTAssertTrue(plan.isDirty)
+
+        // 4) Lossless literal comparison: case (`ABC -> abc`) and punctuation (`1.5 -> 1,5`) are NEVER swallowed;
+        //    reverting `A -> B -> A` cleanly resets `isDirty = false`!
+        var casePlan = SingleTrackPlan()
+        casePlan.begin(goal: "Type ABC", turnEpoch: 2, speechConfirmed: false, utteranceIDs: ["uCase"])
+        XCTAssertTrue(casePlan.applyInFlightRun(text: "Type abc", speechConfirmed: true, utteranceIDs: ["uCase"]))
+        XCTAssertTrue(casePlan.isDirty, "Case revision 'Type ABC' -> 'Type abc' must mark plan dirty")
+        XCTAssertFalse(casePlan.applyInFlightRun(text: "Type ABC", speechConfirmed: true, utteranceIDs: ["uCase"]))
+        XCTAssertFalse(casePlan.isDirty, "Reverting A -> B -> A must cleanly reset isDirty = false")
+
+        var punctPlan = SingleTrackPlan()
+        punctPlan.begin(goal: "Send 1.5", turnEpoch: 3, speechConfirmed: false, utteranceIDs: ["uPunct"])
+        XCTAssertTrue(punctPlan.applyInFlightRun(text: "Send 1,5", speechConfirmed: true, utteranceIDs: ["uPunct"]))
+        XCTAssertTrue(punctPlan.isDirty, "Internal punctuation revision 'Send 1.5' -> 'Send 1,5' must mark plan dirty")
+
+        // 5) Completed-turn anchor:
+        //    - Executed turn (`executedExternalOrVisual == true`): identical literal Final suppressed,
+        //      but case/punctuation revisions (`Type abc`, `Send 1,5`) NEVER suppressed!
+        //    - Zero-action turn (`executedExternalOrVisual == false`): even identical literal Final NEVER suppressed!
+        var executedPlan = SingleTrackPlan()
+        executedPlan.begin(goal: "Type ABC", turnEpoch: 4, speechConfirmed: false, utteranceIDs: ["uExec"])
+        executedPlan.complete(executedExternalOrVisual: true, hadHardRefusal: false, at: 100.0)
+        XCTAssertTrue(executedPlan.shouldSuppressCompletedFinal(text: "  Type ABC  ", utteranceIDs: ["uExec"], at: 101.0))
+        XCTAssertFalse(executedPlan.shouldSuppressCompletedFinal(text: "Type abc", utteranceIDs: ["uExec"], at: 101.0))
+
+        var zeroActionPlan = SingleTrackPlan()
+        zeroActionPlan.begin(goal: "Type ABC", turnEpoch: 5, speechConfirmed: false, utteranceIDs: ["uZero"])
+        zeroActionPlan.complete(executedExternalOrVisual: false, hadHardRefusal: false, at: 100.0)
+        XCTAssertFalse(
+            zeroActionPlan.shouldSuppressCompletedFinal(text: "Type ABC", utteranceIDs: ["uZero"], at: 101.0),
+            "Zero-action misfire turn must NEVER suppress identical authoritative Final"
+        )
+    }
+
+    // MARK: - 12. P1 #4: Bounded Async .stop, Empty Final Cancel, Double-Escape Initial UID, Idle Re-Drain & Dirty-Goal Capture Guard
+
+    @MainActor
+    func testBoundedAsyncStopEmptyFinalDoubleEscapeIdleRedrainAndDirtyGoalCaptureGuard() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let transport = SharedMockRealtimeTransport()
+        let frame = try makeFrame()
+        let allowCapture = SharedLockedBox(true)
+        let stopGate = SharedLockedBox<CheckedContinuation<VoiceRouterVerdict, Never>?>(nil)
+
+        let router = ScriptedVoiceRouter { input in
+            if input.text == "停旧审阅" {
+                return await withCheckedContinuation { cont in stopGate.value = cont }
+            }
+            if input.state == .running && input.text == "尾声待定" {
+                return VoiceRouterVerdict(decision: .wait, probabilities: [.wait: 0.9], latencyMs: 5.0)
+            }
+            if input.state == .idle && input.text == "尾声待定" {
+                return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.96], latencyMs: 5.0)
+            }
+            if input.text == "继续追加" {
+                return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.95], latencyMs: 5.0)
+            }
+            if input.text == "幻觉草稿" || input.text == "双击中断初始" {
+                return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.97], latencyMs: 5.0)
+            }
+            return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.95], latencyMs: 5.0)
+        }
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0", "SKYDIVE_KV_WARMUP": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in allowCapture.value ? frame : nil },
+                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 830) },
+                postActionSleep: { _ in }
+            ),
+            physicalMonitor: makeIsolatedPhysicalMonitor(),
+            voiceRouter: router
+        )
+        session.frontmostWindowIDProviderForTesting = { _ in 8301 }
+        defer { session.interrupt(playCue: false) }
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // --- A. Bounded async `.stop` from replaced Review A MUST NOT cancel newly created Review B
+        //        and MUST NOT consume younger UID from TranscriptFeed! ---
+        let reviewA = try session.appSession.startConfirmReview(
+            durationMs: 10_000,
+            screenPoint: CGPoint(x: 100, y: 100),
+            mode: .hardApproval,
+            turnEpoch: session.turnEpoch,
+            actionSummary: "Review A",
+            targetBundleID: "com.apple.Notes",
+            targetWindowID: 8301,
+            nowMonotonic: 100.0
+        )
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_stale_stop")
+        session.dispatchEventForTesting(.userTranscript("停旧审阅", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_stale_stop")
+        let gateWaiting = await waitUntil { stopGate.value != nil }
+        XCTAssertTrue(gateWaiting)
+
+        // Replace Review A with Review B while async `.stop` for Review A is still awaiting!
+        _ = session.appSession.cancelPendingReview(expectedReviewID: reviewA.id, source: "test_replace", nowMonotonic: 101.0)
+        let reviewB = try session.appSession.startConfirmReview(
+            durationMs: 10_000,
+            screenPoint: CGPoint(x: 120, y: 120),
+            mode: .hardApproval,
+            turnEpoch: session.turnEpoch,
+            actionSummary: "Review B",
+            targetBundleID: "com.apple.Notes",
+            targetWindowID: 8301,
+            nowMonotonic: 102.0
+        )
+        // Release stale async `.stop` from Review A -> Review B MUST survive untouched!
+        stopGate.value?.resume(returning: VoiceRouterVerdict(decision: .stop, probabilities: [.stop: 0.99], latencyMs: 10.0))
+        stopGate.value = nil
+        await session.awaitVoiceRouterDrainForTesting()
+        XCTAssertEqual(session.appSession.currentPendingReview?.id, reviewB.id as UUID?, "Stale async .stop from replaced Review A must NEVER cancel Review B")
+        _ = session.appSession.cancelPendingReview(expectedReviewID: reviewB.id, source: "cleanup", nowMonotonic: 103.0)
+
+        // --- B. Empty Final cancels unconfirmed in-flight partial turn cleanly ---
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_empty_cancel")
+        session.dispatchEventForTesting(.userTranscript("幻觉草稿", isFinal: false, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_empty_cancel")
+        let hallucinationStarted = await waitUntil { await transport.userTexts.count == 1 && session.singleTrackPlan.isActive }
+        XCTAssertTrue(hallucinationStarted)
+        session.dispatchEventForTesting(.userTranscript("", isFinal: true), telemetryUtteranceID: "u_empty_cancel")
+        XCTAssertFalse(session.singleTrackPlan.isActive, "Empty Final for unconfirmed partial turn must cancel in-flight work")
+        XCTAssertTrue(session.transcriptFeed.isEmpty)
+
+        // --- C. Double-Escape on initial partial-dispatched UID BEFORE first `speechStopped` cannot resurrect ---
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_init_esc")
+        session.dispatchEventForTesting(.userTranscript("双击中断初始", isFinal: false, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_init_esc")
+        let initStarted = await waitUntil { await transport.userTexts.count == 2 && session.singleTrackPlan.isActive }
+        XCTAssertTrue(initStarted)
+        XCTAssertEqual(session.handleDoubleEscape(), .interruptedActiveTurn)
+        XCTAssertFalse(session.singleTrackPlan.isActive)
+        // Delayed Final for `u_init_esc` arrives AFTER Double-Escape -> MUST NOT resubmit!
+        session.dispatchEventForTesting(.userTranscript("双击中断初始", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_init_esc")
+        await session.awaitVoiceRouterDrainForTesting()
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        let countAfterEscFinal = await transport.userTexts.count
+        XCTAssertEqual(countAfterEscFinal, 2, "Initial UID interrupted by Double-Escape before speechStopped must NEVER resurrect")
+
+        // --- D. `completeActiveTurn` -> `.idle` re-drain for `.wait` text from final 200ms of T1 ---
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_t1_end")
+        session.dispatchEventForTesting(.userTranscript("打开备忘录", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_t1_end")
+        let t1EndSent = await waitUntil { await transport.userTexts.count == 3 }
+        XCTAssertTrue(t1EndSent)
+        session.dispatchEventForTesting(.responseCreated)
+        // In final 200ms of T1, new utterance routes `.wait` while `running`.
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_tail_wait")
+        session.dispatchEventForTesting(.userTranscript("尾声待定", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_tail_wait")
+        await session.awaitVoiceRouterDrainForTesting()
+        XCTAssertEqual(session.transcriptFeed.text, "尾声待定")
+        // T1 finishes -> `completeActiveTurn` MUST immediately re-drain "尾声待定" in `.idle`!
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let redrained = await waitUntil { await transport.userTexts.count == 4 }
+        XCTAssertTrue(redrained, "completeActiveTurn must re-drain .wait text from T1's final 200ms in .idle")
+        let rawRedrain = await transport.userTexts.last?.text
+        XCTAssertTrue(rawRedrain?.contains("尾声待定") == true)
+
+        // --- E. Dirty-goal capture-failure guard: NEVER dispatch pictureless continuation when capture returns nil ---
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_dirty_cap")
+        session.dispatchEventForTesting(.userTranscript("继续追加", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_dirty_cap")
+        await session.awaitVoiceRouterDrainForTesting()
+        XCTAssertTrue(session.singleTrackPlan.isDirty)
+        allowCapture.value = false
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let failedCleanly = await waitUntil { !session.singleTrackPlan.isActive && session.state.lastError != nil }
+        XCTAssertTrue(failedCleanly, "Dirty-goal continuation must fail cleanly when screenshot capture returns nil")
+        let countAfterCaptureFail = await transport.userTexts.count
+        XCTAssertEqual(countAfterCaptureFail, 4, "Dirty-goal continuation must NEVER run pictureless")
+    }
+
+    // MARK: - 13. P1 #5: Interrupted-Epoch Retention (redirect->stop & stop->run), Spotlight Hot-Reuse 4 Events & Multi-Step Move Yield
+
+    @MainActor
+    func testInterruptedEpochRetentionSpotlightHotReuseEventsAndMultiStepMoveYield() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let transport = SharedMockRealtimeTransport()
+        let frame = try makeFrame()
+        let gateE = SharedLockedBox<CheckedContinuation<DesktopInput.CompletedCommand, Error>?>(nil)
+        let enteredE = SharedLockedBox(false)
+
+        let router = ScriptedVoiceRouter { input in
+            if input.state == .running && input.text == "改方向" {
+                return VoiceRouterVerdict(decision: .redirect, probabilities: [.redirect: 0.98], latencyMs: 5.0)
+            }
+            return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "test")
+        }
+
+        let session = DesktopSession(
+            state: state,
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0", "SKYDIVE_KV_WARMUP": "0"]),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 840) },
+                postActionSleep: { _ in }
+            ),
+            physicalMonitor: makeIsolatedPhysicalMonitor(),
+            voiceRouter: router
+        )
+        session.frontmostWindowIDProviderForTesting = { _ in 8401 }
+        defer { session.interrupt(playCue: false) }
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // --- A. `redirect (E -> E+1) -> stop (E+1 -> E+2)`: late receipt from E merges into retainedPostStopEffectLedger! ---
+        session.executeCommandOverrideForTesting = { cmd in
+            if cmd.kind == .click {
+                enteredE.value = true
+                return try await withCheckedThrowingContinuation { cont in
+                    gateE.value = cont
+                }
+            }
+            return DesktopInput.CompletedCommand(command: cmd, summary: "ok", postedEvents: 2)
+        }
+        session.dispatchEventForTesting(.userTranscript("打开按钮", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_e1")
+        let s1 = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(s1)
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click\n"))
+        let hitE = await waitUntil { enteredE.value && gateE.value != nil }
+        XCTAssertTrue(hitE)
+
+        // Redirect (E -> E+1), then immediately `.stop` (E+1 -> E+2) BEFORE command from E finishes!
+        session.dispatchEventForTesting(.userTranscript("改方向", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_redir1")
+        await session.awaitVoiceRouterDrainForTesting()
+        session.dispatchEventForTesting(.userTranscript("停", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_stop1")
+        XCTAssertFalse(session.singleTrackPlan.isActive)
+
+        // Now late command from original epoch E completes -> MUST merge into `retainedPostStopEffectLedger`!
+        gateE.value?.resume(returning: DesktopInput.CompletedCommand(
+            command: SkydiveAppEvent.Command(kind: .click),
+            summary: "Late click E",
+            postedEvents: 3
+        ))
+        gateE.value = nil
+        let mergedPostStop = await waitUntil {
+            session.retainedPostStopEffectLedger?.receipts.contains { $0.kind.contains("click") && $0.postedEvents == 3 } == true
+        }
+        XCTAssertTrue(mergedPostStop, "Late receipt from epoch E after redirect->stop must merge into retainedPostStopEffectLedger")
+
+        // --- B. `stop (E2 -> E2+1) -> immediate run (E2+2)`: late receipt from E2 merges into active `effectLedger`! ---
+        enteredE.value = false
+        session.dispatchEventForTesting(.userTranscript("再次点击", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_e2")
+        let s2 = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(s2)
+        // Verify turn 2 also lazily received the retained receipt from Part A!
+        let rawMsgA = await transport.userTexts.last?.text
+        XCTAssertTrue(rawMsgA?.contains("click") == true && rawMsgA?.contains("3 events") == true)
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("click\n"))
+        let hitE2 = await waitUntil { enteredE.value && gateE.value != nil }
+        XCTAssertTrue(hitE2)
+
+        // `.stop`, then IMMEDIATELY `.run` BEFORE E2's command returns!
+        session.dispatchEventForTesting(.userTranscript("停", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_stop2")
+        session.dispatchEventForTesting(.userTranscript("立刻执行新目标", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_run_imm")
+        let s3 = await waitUntil { await transport.userTexts.count == 3 }
+        XCTAssertTrue(s3)
+
+        // Now E2 finishes late -> MUST merge directly into active Turn 3's `effectLedger`!
+        gateE.value?.resume(returning: DesktopInput.CompletedCommand(
+            command: SkydiveAppEvent.Command(kind: .click),
+            summary: "Late click E2",
+            postedEvents: 4
+        ))
+        gateE.value = nil
+        let mergedIntoActive = await waitUntil {
+            session.effectLedger.receipts.contains { $0.kind.contains("click") && $0.postedEvents == 4 }
+        }
+        XCTAssertTrue(mergedIntoActive, "Late receipt from epoch E2 after stop->immediate run must merge into active effectLedger")
+        session.interrupt(playCue: false)
+
+        // --- C. Spotlight hot-reuse (`Cmd+A`, `Backspace`) records real 4 posted events (NOT 0!) ---
+        let hotTransport = SharedMockRealtimeTransport()
+        let hotSession = DesktopSession(
+            state: AppState(),
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0", "SKYDIVE_KV_WARMUP": "0"]),
+            realtime: hotTransport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Spotlight", bundleID: "com.apple.Spotlight", pid: 841) },
+                postActionSleep: { _ in }
+            ),
+            physicalMonitor: makeIsolatedPhysicalMonitor()
+        )
+        defer { hotSession.interrupt(playCue: false) }
+        hotSession.spotlightWindowSnapshotProvider = {
+            DesktopSession.SpotlightWindowSnapshot(
+                campoOverlayWindowIDs: [901],
+                queryFocus: .window(901),
+                queryText: "old query"
+            )
+        }
+        hotSession.executeCommandOverrideForTesting = { cmd in
+            // Each press (`cmd+a`, `backspace`) posts 2 real events (keyDown + keyUp) -> 4 total!
+            DesktopInput.CompletedCommand(command: cmd, summary: "Pressed \(cmd.keyToken ?? "")", postedEvents: 2)
+        }
+        hotSession.submitTextPrompt("Open Spotlight")
+        let hotSent = await waitUntil { await hotTransport.userTexts.count == 1 }
+        XCTAssertTrue(hotSent)
+        hotSession.dispatchEventForTesting(.responseCreated)
+        hotSession.dispatchEventForTesting(.assistantTextDelta("hotkey spotlight\n"))
+        let hotDone = await waitUntil {
+            hotSession.effectLedger.receipts.contains { $0.kind.contains("hotkey spotlight") }
+        }
+        XCTAssertTrue(hotDone)
+        let hotReceipt = try XCTUnwrap(hotSession.effectLedger.receipts.first { $0.kind.contains("hotkey spotlight") })
+        XCTAssertEqual(hotReceipt.status, .succeeded)
+        XCTAssertEqual(hotReceipt.postedEvents, 4, "Spotlight hot-reuse (Cmd+A + Backspace) must record real 4 posted events, not 0")
+
+        // --- D. Multi-step `move` physical yield records `.interrupted` with measured progress (NOT `.skipped`) ---
+        let moveMonitor = PhysicalInputMonitor(
+            quietPeriods: .zero,
+            hardwareHoldProbe: PhysicalInputMonitor.HardwareHoldProbe(
+                isMouseButtonDown: { _ in false },
+                isKeyDown: { _ in false },
+                modifierFlags: { [] }
+            )
+        )
+        let moveTransport = SharedMockRealtimeTransport()
+        let moveSession = DesktopSession(
+            state: AppState(),
+            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0", "SKYDIVE_KV_WARMUP": "0"]),
+            realtime: moveTransport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 842) },
+                postActionSleep: { _ in }
+            ),
+            physicalMonitor: moveMonitor
+        )
+        defer { moveSession.interrupt(playCue: false) }
+        moveSession.commandExecutor.settings.postEvents = false
+        let stepsDispatched = OSAllocatedUnfairLock(initialState: 0)
+        moveSession.commandExecutor.delegates.postPointerStepOverride = { _, _, _, _ in
+            let next = stepsDispatched.withLock { val -> Int in
+                val += 1
+                return val
+            }
+            if next == 3 {
+                // Inject physical mouse conflict mid-move after 2 waypoints already posted!
+                _ = moveMonitor.recordObservedMouseEvent(
+                    at: CGPoint(x: 500, y: 500),
+                    isScroll: false,
+                    timestamp: ProcessInfo.processInfo.systemUptime + 10.0,
+                    deltaX: 30.0,
+                    deltaY: 0.0
+                )
+                throw DesktopControlError.userInputConflict("User moved mouse mid-trajectory")
+            }
+            return 1
+        }
+        moveSession.submitTextPrompt("Move mouse smoothly")
+        let moveSent = await waitUntil { await moveTransport.userTexts.count == 1 }
+        XCTAssertTrue(moveSent)
+        moveSession.dispatchEventForTesting(.responseCreated)
+        moveSession.dispatchEventForTesting(.assistantTextDelta("move 900,600 200\nclick\n"))
+        let interruptedRecorded = await waitUntil {
+            moveSession.effectLedger.receipts.contains { $0.kind.contains("move") && $0.status == .interrupted }
+        }
+        XCTAssertTrue(interruptedRecorded, "Multi-step move interrupted by physical yield must record .interrupted (NOT .skipped)")
+        let moveReceipt = try XCTUnwrap(moveSession.effectLedger.receipts.first { $0.kind.contains("move") })
+        XCTAssertEqual(moveReceipt.status, .interrupted)
+        XCTAssertEqual(moveReceipt.postedEvents, 2, "Must record exact 2 measured posted events before mid-move conflict")
+        XCTAssertFalse(moveSession.effectLedger.cancelledDescriptions.contains { $0.contains("move") })
+        XCTAssertTrue(moveSession.effectLedger.cancelledDescriptions.contains { $0.contains("click") })
+    }
+
+    // MARK: - 14. P1 #6: Cloud SystemOne Single-Flight, Cadence Throttle & Idle-Only final_anti_drop_convergence
+
+    func testCloudSystemOneRouterSingleFlightCadenceThrottleAndIdleOnlyAntiDrop() async {
+        let clock = OSAllocatedUnfairLock(initialState: TimeInterval(1_000.0))
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_CLOUD_DECISION_MODE": "active",
+            "SKYDIVE_DECISION_BACKEND": "cloud",
+            "SKYDIVE_DECISION_ENDPOINT": "https://unit-test.services.ai.azure.com",
+            "SKYDIVE_DECISION_API_KEY": "test-key",
+            "SKYDIVE_DECISION_CADENCE_MS": "400",
+            "SKYDIVE_DECISION_TIMEOUT_MS": "2000",
+        ])
+
+        SingleTrackCloudRouterHTTPProtocol.reset { _ in
+            // Low pStart (0.12 < threshold), low pCancel (0.02) in canonical Microsoft SystemOne schema.
+            .json(
+                statusCode: 200,
+                body: #"{"model":"microsoft-decision-1.1","answers":{"can_start_now":{"type":"noul","noul":0.12},"is_cancel_or_correction":{"type":"noul","noul":0.02}},"usage":{"input_tokens":120,"output_tokens":2}}"#
+            )
+        }
+        let client = CloudDecisionSidecarClient(
+            config: cfg,
+            protocolClasses: [SingleTrackCloudRouterHTTPProtocol.self],
+            monotonicNowProvider: { clock.withLock { $0 } }
+        )
+
+        // 1) Low-start non-cancel Final when `.idle` -> `final_anti_drop_convergence` -> `.run`!
+        let idleLowStart = await client.route(
+            VoiceRouterInput(state: .idle, speechConfirmed: true, text: "帮我看一下", liveSpeaker: .unknown)
+        )
+        XCTAssertEqual(idleLowStart.decision, .run)
+        XCTAssertEqual(idleLowStart.shortCircuitedReason, "final_anti_drop_convergence")
+        XCTAssertEqual(SingleTrackCloudRouterHTTPProtocol.requestCount, 1)
+
+        // 2) Low-start non-cancel Final when `.running` -> NEVER `.run`! Stays `.ambient`!
+        clock.withLock { $0 += 1.0 }
+        let runningLowStart = await client.route(
+            VoiceRouterInput(state: .running, activeGoal: "发消息", speechConfirmed: true, text: "他也不是很稳定啊", liveSpeaker: .unknown)
+        )
+        XCTAssertEqual(runningLowStart.decision, .ambient, "final_anti_drop_convergence must be restricted strictly to .idle")
+        XCTAssertEqual(SingleTrackCloudRouterHTTPProtocol.requestCount, 2)
+
+        // 3) Rapid non-final partial within `cadenceMs` (400ms) -> throttled with 0 extra HTTP requests!
+        clock.withLock { $0 += 0.1 } // 100ms < 400ms
+        let throttledPartial = await client.route(
+            VoiceRouterInput(state: .idle, speechConfirmed: false, text: "打开", liveSpeaker: .unknown)
+        )
+        XCTAssertEqual(throttledPartial.decision, .wait)
+        XCTAssertEqual(throttledPartial.shortCircuitedReason, "cloud_cadence_throttle")
+        XCTAssertEqual(SingleTrackCloudRouterHTTPProtocol.requestCount, 2, "Cadence throttle must not fire extra cloud HTTP request")
+
+        // 4) Physical single-flight throttle: while request #3 is held in-flight, concurrent call
+        //    returns `deterministicFallbackRoute(..., reason: "cloud_in_flight")` with 0 concurrent HTTP requests!
+        clock.withLock { $0 += 1.0 }
+        let inFlightSem = DispatchSemaphore(value: 0)
+        let enteredRequest3 = DispatchSemaphore(value: 0)
+        SingleTrackCloudRouterHTTPProtocol.reset { _ in
+            enteredRequest3.signal()
+            _ = inFlightSem.wait(timeout: .now() + 2.0)
+            return .json(
+                statusCode: 200,
+                body: #"{"model":"microsoft-decision-1.1","answers":{"can_start_now":{"type":"noul","noul":0.95},"is_cancel_or_correction":{"type":"noul","noul":0.01}},"usage":{"input_tokens":120,"output_tokens":2}}"#
+            )
+        }
+        let flightTask = Task {
+            await client.route(VoiceRouterInput(state: .idle, speechConfirmed: true, text: "打开计算器", liveSpeaker: .unknown))
+        }
+        XCTAssertEqual(enteredRequest3.wait(timeout: .now() + 2.0), .success)
+        let concurrentVerdict = await client.route(
+            VoiceRouterInput(state: .idle, speechConfirmed: true, text: "打开日历", liveSpeaker: .unknown)
+        )
+        XCTAssertEqual(concurrentVerdict.shortCircuitedReason, "fallback:cloud_in_flight")
+        XCTAssertEqual(SingleTrackCloudRouterHTTPProtocol.requestCount, 1, "Single-flight guard must block overlapping cloud HTTP calls")
+        inFlightSem.signal()
+        let firstVerdict = await flightTask.value
+        XCTAssertEqual(firstVerdict.decision, .run)
+    }
+
+    // MARK: - 15. P1 #7: CAM++ Cancellation Token on markSpeechStopped & Uncalibrated Zero-Copy Fast Path
+
+    func testCAMPlusPlusZeroCopyUncalibratedFastPathAndActiveLiveEvalTokenIsolation() async {
+        // Part A: Uncalibrated store (`!hasAnyPrototypes`) skips CAM++ backend completely (0 calls, 0 copy).
+        let callCount = SharedLockedBox(0)
+        let emptyStoreURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-campp-empty-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: emptyStoreURL) }
+        let emptyStore = SpeakerProfileStore(storageURL: emptyStoreURL, loadFromDisk: false)
+        XCTAssertFalse(emptyStore.hasAnyPrototypes)
+        let emptyBackend = ClosureSpeakerEmbeddingBackend { _ in
+            callCount.mutate { $0 += 1 }
+            return self.makeUnitEmbedding(axis: 0)
+        }
+        let emptyTap = VoiceSpeakerAudioTap(
+            engine: SpeakerEmbeddingEngine(backend: emptyBackend),
+            profileStore: emptyStore,
+            deviceBucketProvider: { .builtInMic }
+        )
+        emptyTap.markSpeechStarted(utteranceID: "u_uncal")
+        emptyTap.appendPCM24kChunk(makeVoicedPCM24k(durationMs: 1200))
+        await emptyTap.awaitLiveWindowEvaluationForTesting()
+        XCTAssertEqual(callCount.value, 0, "Uncalibrated profile store (!hasAnyPrototypes) must skip live PCM copy & CAM++ inference")
+
+        // Part B: Monotonic `activeLiveEvalToken` + synchronous `markSpeechStopped` cancellation:
+        //         slow/cancelled u1 completing late MUST NEVER clear u2's `liveEvalInFlight` or overwrite u2's hint!
+        let u1Entered = DispatchSemaphore(value: 0)
+        let u1Release = DispatchSemaphore(value: 0)
+        let ownerVec = makeUnitEmbedding(axis: 0)
+        let otherVec = makeUnitEmbedding(axis: 1)
+        let callIndex = OSAllocatedUnfairLock(initialState: 0)
+        let tokenBackend = ClosureSpeakerEmbeddingBackend { _ in
+            let idx = callIndex.withLock { val -> Int in
+                val += 1
+                return val
+            }
+            if idx == 1 {
+                u1Entered.signal()
+                _ = u1Release.wait(timeout: .now() + 2.0)
+                return otherVec
+            }
+            return ownerVec
+        }
+        let calStoreURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-campp-tok-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: calStoreURL) }
+        let calStore = SpeakerProfileStore(storageURL: calStoreURL, loadFromDisk: false)
+        XCTAssertTrue(calStore.enrollOwnerPrototype(embedding: ownerVec, deviceBucket: .builtInMic))
+        XCTAssertTrue(calStore.hasAnyPrototypes)
+
+        let clock = OSAllocatedUnfairLock(initialState: TimeInterval(700.0))
+        let tap = VoiceSpeakerAudioTap(
+            engine: SpeakerEmbeddingEngine(backend: tokenBackend),
+            profileStore: calStore,
+            nowProvider: { clock.withLock { $0 } },
+            deviceBucketProvider: { .builtInMic }
+        )
+
+        tap.markSpeechStarted(utteranceID: "u1_slow")
+        tap.appendPCM24kChunk(makeVoicedPCM24k(durationMs: 1100))
+        XCTAssertEqual(u1Entered.wait(timeout: .now() + 2.0), .success)
+
+        // Synchronously cancel u1 via `markSpeechStopped` and immediately start u2!
+        tap.markSpeechStopped(utteranceID: "u1_slow", voicedDurationMs: 1100)
+        clock.withLock { $0 += 1.0 }
+        tap.markSpeechStarted(utteranceID: "u2_fast")
+        tap.appendPCM24kChunk(makeVoicedPCM24k(durationMs: 1100))
+        await tap.awaitLiveWindowEvaluationForTesting()
+        XCTAssertEqual(tap.liveSpeakerHint(forUtteranceID: "u2_fast"), .owner)
+
+        // Release cancelled u1 late -> u2's hint stays `.owner` and u1's cancelled live hint stays `.unknown`!
+        u1Release.signal()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(tap.liveSpeakerHint(forUtteranceID: "u2_fast"), .owner)
+    }
+
+    // MARK: - 16. P1 #8: Shadow-Mode Isolation & Strict Bystander Privacy Telemetry
+
+    @MainActor
+    func testShadowModeIsolationAndBystanderPrivacyTelemetry() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let eventsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-shadow-privacy-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: eventsURL) }
+
+        let transport = SharedMockRealtimeTransport()
+        let frame = try makeFrame()
+        let router = ScriptedVoiceRouter { input in
+            if input.text.contains("敏感旁观闲聊") {
+                return VoiceRouterVerdict(decision: .ambient, probabilities: [.ambient: 0.95], latencyMs: 10.0)
+            }
+            return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.97], latencyMs: 10.0)
+        }
+
+        // Default `.shadow` mode (`SKYDIVE_SPEAKER_ADMISSION_MODE=shadow`), WITH `keepText == true`!
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_POINTER_MARKER": "0",
+            "SKYDIVE_KV_WARMUP": "0",
+            "SKYDIVE_SPEAKER_ADMISSION_MODE": "shadow",
+            "SKYDIVE_TELEMETRY_KEEP_TEXT": "1",
+        ])
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: true, eventsFileURL: eventsURL, asyncIOOverride: false)
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Finder", bundleID: "com.apple.finder", pid: 850) },
+                postActionSleep: { _ in }
+            ),
+            physicalMonitor: makeIsolatedPhysicalMonitor(),
+            voiceRouter: router
+        )
+        session.frontmostWindowIDProviderForTesting = { _ in 8501 }
+        defer { session.interrupt(playCue: false) }
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // 1) Even if override reports `.other`, `.shadow` mode MUST NOT hard-short-circuit `.other`!
+        session.liveSpeakerHintOverrideForTesting = { _, _ in .other }
+        session.dispatchEventForTesting(.userTranscript("打开计算器", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_sh_1")
+        let ranInShadow = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(ranInShadow, "Shadow mode must NEVER hard-short-circuit .other")
+        XCTAssertEqual(router.recordedInputs.last?.liveSpeaker, .unknown)
+
+        // Finish turn 1, then route an `.ambient` remark and verify:
+        //  (a) `.shadow` mode does NOT inject `[Recent ambient]` into Tier-2 on the next `.run`!
+        //  (b) JSONL telemetry NEVER persists raw `.ambient` `text_preview` even when `keepText == true`!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let idle = await waitUntil { !session.singleTrackPlan.isActive }
+        XCTAssertTrue(idle)
+
+        session.dispatchEventForTesting(.userTranscript("敏感旁观闲聊内容", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_sh_amb")
+        await session.awaitVoiceRouterDrainForTesting()
+        session.dispatchEventForTesting(.userTranscript("打开日历", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_sh_2")
+        let sent2 = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(sent2)
+        let rawTurn2 = await transport.userTexts.last?.text
+        let turn2 = try XCTUnwrap(rawTurn2)
+        XCTAssertFalse(turn2.contains("[Recent ambient]"), "Shadow mode must NOT inject [Recent ambient] into Tier-2 without active admission mode")
+
+        telemetry.flush()
+        let events = try readEvents(at: eventsURL)
+        let ambientEvent = try XCTUnwrap(events.first {
+            ($0["name"] as? String) == "voice.router_decision" && ($0["decision"] as? String) == "ambient"
+        })
+        XCTAssertNil(ambientEvent["text_preview"], "Raw .ambient text_preview must NEVER be persisted in telemetry even when keepText == true")
+        XCTAssertEqual(ambientEvent["text_chars"] as? Int, "敏感旁观闲聊内容".count)
+
+        // 2) Confirm Gate `action_review.voice_ignored_far_field` gates `text_preview` behind `telemetry.keepText == false`!
+        let quietEventsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-farfield-privacy-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: quietEventsURL) }
+        let noTextCfg = EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"])
+        let noTextTelemetry = TelemetryLogger(
+            config: noTextCfg,
+            enabledOverride: true,
+            keepTextOverride: false,
+            eventsFileURL: quietEventsURL,
+            asyncIOOverride: false
+        )
+        let quietSession = DesktopSession(
+            state: AppState(),
+            config: noTextCfg,
+            realtime: SharedMockRealtimeTransport(),
+            telemetry: noTextTelemetry,
+            environment: DesktopEnvironment(captureFrame: { _ in frame }, postActionSleep: { _ in }),
+            physicalMonitor: makeIsolatedPhysicalMonitor()
+        )
+        defer { quietSession.interrupt(playCue: false) }
+        _ = try quietSession.appSession.startConfirmReview(
+            durationMs: 10_000,
+            screenPoint: CGPoint(x: 100, y: 100),
+            mode: .hardApproval,
+            turnEpoch: quietSession.turnEpoch,
+            actionSummary: "Send",
+            targetBundleID: "com.apple.mail",
+            targetWindowID: 1,
+            nowMonotonic: 10.0
+        )
+        let farField = SpeechUtteranceMetrics(peakRMS: 0.004, meanRMS: 0.002, speechDurationMs: 300, frameCount: 8)
+        quietSession.dispatchEventForTesting(.userTranscript("确认发送秘密内容", isFinal: true, utteranceMetrics: farField), telemetryUtteranceID: "u_ff")
+        await quietSession.awaitVoiceRouterDrainForTesting()
+        noTextTelemetry.flush()
+        let quietEvents = try readEvents(at: quietEventsURL)
+        let farFieldEv = try XCTUnwrap(quietEvents.first { ($0["name"] as? String) == "action_review.voice_ignored_far_field" })
+        XCTAssertNil(farFieldEv["text_preview"], "action_review.voice_ignored_far_field must gate text_preview behind telemetry.keepText")
+        XCTAssertEqual(farFieldEv["text_chars"] as? Int, "确认发送秘密内容".count)
+    }
+
+    // MARK: - 17. Restored Contract #184: Unconfirmed Live Partial Blocks Irreversible Hotkeys, Chat/WebForm Enter, Embedded Newline & Exempts Browser URL Bar
+
+    @MainActor
+    func testRestoredIssue184UnconfirmedLivePartialBlocksIrreversibleAndChatEnterWhileExemptingBrowserURLBar() async throws {
+        _ = NSApplication.shared
+        let frame = try makeFrame()
+
+        struct UnconfirmedCommitCase {
+            let uid: String
+            let appName: String
+            let bundleID: String
+            let pid: pid_t
+            let ax: KeyboardAXFocusContext
+            let commandLine: String
+            let expectedBlockedRuleID: String?
+        }
+
+        let cases: [UnconfirmedCommitCase] = [
+            // 1) Teams Cmd+Return irreversible send hotkey -> BLOCKED!
+            UnconfirmedCommitCase(
+                uid: "u184_cmd_ret",
+                appName: "Microsoft Teams",
+                bundleID: "com.microsoft.teams2",
+                pid: 910,
+                ax: KeyboardAXFocusContext(axAvailable: true, focusedElementPID: 910, focusedElementBundleID: "com.microsoft.teams2", role: "AXTextArea", isEditable: true),
+                commandLine: "press cmd+return",
+                expectedBlockedRuleID: "comms_cmd_return_send"
+            ),
+            // 2) Teams bare Return in chat AXTextArea -> BLOCKED!
+            UnconfirmedCommitCase(
+                uid: "u184_teams_enter",
+                appName: "Microsoft Teams",
+                bundleID: "com.microsoft.teams2",
+                pid: 911,
+                ax: KeyboardAXFocusContext(axAvailable: true, focusedElementPID: 911, focusedElementBundleID: "com.microsoft.teams2", role: "AXTextArea", isEditable: true),
+                commandLine: "press return",
+                expectedBlockedRuleID: "early_partial_comms_bare_enter"
+            ),
+            // 3) Chrome in-page AXTextArea bare Return -> BLOCKED!
+            UnconfirmedCommitCase(
+                uid: "u184_chrome_form",
+                appName: "Google Chrome",
+                bundleID: "com.google.Chrome",
+                pid: 913,
+                ax: KeyboardAXFocusContext(axAvailable: true, focusedElementPID: 913, focusedElementBundleID: "com.google.Chrome", role: "AXTextArea", isEditable: true, identifierOrLabel: "Compose message"),
+                commandLine: "press return",
+                expectedBlockedRuleID: "early_partial_web_form_bare_enter"
+            ),
+            // 5) Safari URL bar AXTextField exemption -> ALLOWED!
+            UnconfirmedCommitCase(
+                uid: "u184_safari_url",
+                appName: "Safari",
+                bundleID: "com.apple.Safari",
+                pid: 914,
+                ax: KeyboardAXFocusContext(axAvailable: true, focusedElementPID: 914, focusedElementBundleID: "com.apple.Safari", role: "AXTextField", isEditable: true, identifierOrLabel: "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD"),
+                commandLine: "press return",
+                expectedBlockedRuleID: nil
+            ),
+        ]
+
+        for tc in cases {
+            let (state, cleanup) = try makeIsolatedState()
+            defer { cleanup() }
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("skydive-184-\(tc.uid)-\(UUID().uuidString).jsonl")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let cfg = EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0", "SKYDIVE_KV_WARMUP": "0"])
+            let telemetry = TelemetryLogger(config: cfg, enabledOverride: true, eventsFileURL: url, asyncIOOverride: false)
+            let transport = SharedMockRealtimeTransport()
+            let router = ScriptedVoiceRouter { _ in
+                VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.96], latencyMs: 5.0)
+            }
+            let session = DesktopSession(
+                state: state,
+                config: cfg,
+                realtime: transport,
+                telemetry: telemetry,
+                environment: DesktopEnvironment(
+                    captureFrame: { _ in frame },
+                    frontmostAppProvider: { AppIdentity(name: tc.appName, bundleID: tc.bundleID, pid: tc.pid) },
+                    postActionSleep: { _ in }
+                ),
+                physicalMonitor: makeIsolatedPhysicalMonitor(),
+                voiceRouter: router
+            )
+            defer { session.interrupt(playCue: false) }
+            session.frontmostWindowIDProviderForTesting = { _ in 9100 }
+            session.keyboardTargetGuardProbes = KeyboardTargetGuard.Probes(
+                observeTarget: {
+                    KeyboardTargetSnapshot(
+                        process: KeyboardProcessIdentity(pid: tc.pid, bundleID: tc.bundleID, appName: tc.appName),
+                        windowID: 9100,
+                        axContext: tc.ax,
+                        focusGeneration: 1
+                    )
+                },
+                focusGeneration: { 1 },
+                isProcessAlive: { _ in true },
+                isSecureInputActive: { false },
+                isComposerFocused: { false },
+                spotlightSnapshot: { .init() }
+            )
+            let executed = SharedLockedBox<[SkydiveAppEvent.Command.Kind]>([])
+            session.executeCommandOverrideForTesting = { cmd in
+                executed.mutate { $0.append(cmd.kind) }
+                return DesktopInput.CompletedCommand(command: cmd, summary: "executed \(cmd.kind.rawValue)", postedEvents: 2)
+            }
+            state.isVoiceActive = true
+            state.phase = .listening
+
+            // Unconfirmed live partial `.run` dispatches Turn 1 (`speechConfirmed == false`).
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: tc.uid)
+            session.dispatchEventForTesting(.userTranscript("切到窗口操作", isFinal: false, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: tc.uid)
+            let sent = await waitUntil { await transport.userTexts.count == 1 }
+            XCTAssertTrue(sent, tc.uid)
+            XCTAssertFalse(session.singleTrackPlan.speechConfirmed, tc.uid)
+
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("\(tc.commandLine)\nstop\n"))
+            session.dispatchEventForTesting(.responseDone)
+
+            if let expectedRuleID = tc.expectedBlockedRuleID {
+                let blockedLogged = await waitUntil {
+                    telemetry.flush()
+                    return (try? self.readEvents(at: url))?.contains {
+                        ($0["name"] as? String) == "voice.unconfirmed_commit_blocked"
+                            && ($0["rule_id"] as? String) == expectedRuleID
+                    } == true
+                }
+                XCTAssertTrue(blockedLogged, "Expected voice.unconfirmed_commit_blocked(\(expectedRuleID)) for \(tc.uid)")
+                XCTAssertTrue(executed.value.isEmpty, "Blocked commit for \(tc.uid) must execute 0 OS commands")
+            } else {
+                let allowedRan = await waitUntil { executed.value.contains(.press) }
+                XCTAssertTrue(allowedRan, "Browser URL bar exemption must allow bare Return for \(tc.uid)")
+            }
+        }
+
+        // Also directly assert embedded LF/CRLF in structured `Command(kind: .text, text: "hello\n")`!
+        let lfTeamsCtx = ActionSafetyEvaluationContext(
+            command: SkydiveAppEvent.Command(kind: .text, text: "hello\n"),
+            frontmostBundleID: "com.microsoft.teams2",
+            frontmostAppName: "Microsoft Teams",
+            frontmostPID: 912,
+            focusedAXRole: "AXTextArea",
+            focusedAXIsEditable: true
+        )
+        XCTAssertEqual(
+            ActionSafetyPolicy.evaluateEarlyPartialIrreversibleCommit(context: lfTeamsCtx)?.ruleID,
+            "early_partial_comms_bare_enter"
+        )
+        let crlfChromeCtx = ActionSafetyEvaluationContext(
+            command: SkydiveAppEvent.Command(kind: .text, text: "hello\r\n"),
+            frontmostBundleID: "com.google.Chrome",
+            frontmostAppName: "Google Chrome",
+            frontmostPID: 913,
+            focusedAXRole: "AXTextArea",
+            focusedAXIsEditable: true,
+            focusedAXIdentifierOrLabel: "Compose message"
+        )
+        XCTAssertEqual(
+            ActionSafetyPolicy.evaluateEarlyPartialIrreversibleCommit(context: crlfChromeCtx)?.ruleID,
+            "early_partial_web_form_bare_enter"
+        )
+        let lfSafariURLCtx = ActionSafetyEvaluationContext(
+            command: SkydiveAppEvent.Command(kind: .text, text: "https://example.com\n"),
+            frontmostBundleID: "com.apple.Safari",
+            frontmostAppName: "Safari",
+            frontmostPID: 914,
+            focusedAXRole: "AXTextField",
+            focusedAXIsEditable: true,
+            focusedAXIdentifierOrLabel: "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD"
+        )
+        XCTAssertNil(
+            ActionSafetyPolicy.evaluateEarlyPartialIrreversibleCommit(context: lfSafariURLCtx),
+            "Browser URL bar must remain exempt for embedded newline navigation"
+        )
+    }
+
+    // MARK: - 18. Restored Contract #185: Real ResponsesClient Live Partial Tier-1/2 Isolation
+
+    @MainActor
+    func testRestoredIssue185LivePartialRealRequestTier1ImmutabilityAndTier2Header() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://unit-test.openai.azure.com/",
+            "AZURE_OPENAI_API_KEY": "test-responses-key",
+            "SKYDIVE_POINTER_MARKER": "0",
+            "SKYDIVE_KV_WARMUP": "0",
+        ])
+        let capturedBodies = SharedLockedBox<[[String: Any]]>([])
+        let responsesClient = ResponsesClient(
+            config: cfg,
+            model: "gpt-6.1-terra",
+            sessionID: "single-track-185",
+            telemetry: TelemetryLogger(enabledOverride: false),
+            headersProviderOverride: { ["api-key": "test-responses-key"] },
+            streamExecutorOverride: { req in
+                if let data = req.httpBody,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    capturedBodies.mutate { $0.append(obj) }
+                }
+                let stream = AsyncThrowingStream<Data, Error> { cont in
+                    let sse = """
+                    event: response.created
+                    data: {"type":"response.created","response":{"id":"resp_185"}}
+
+                    event: response.output_text.delta
+                    data: {"type":"response.output_text.delta","delta":"stop\\n"}
+
+                    event: response.completed
+                    data: {"type":"response.completed","response":{"id":"resp_185","status":"completed"}}
+
+                    """
+                    cont.yield(Data(sse.utf8))
+                    cont.finish()
+                }
+                return ResponsesHTTPStreamResponse(statusCode: 200, chunks: stream)
+            }
+        )
+
+        let router = ScriptedVoiceRouter { _ in
+            VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.97], latencyMs: 8.0)
+        }
+        let frame = try makeFrame()
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: responsesClient,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Safari", bundleID: "com.apple.Safari", pid: 920) },
+                postActionSleep: { _ in }
+            ),
+            physicalMonitor: makeIsolatedPhysicalMonitor(),
+            voiceRouter: router
+        )
+        defer { session.interrupt(playCue: false) }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_185")
+        session.dispatchEventForTesting(
+            .userTranscript("打开 Safari 搜一下明天的天气，然后", isFinal: false, utteranceMetrics: nearFieldMetrics()),
+            telemetryUtteranceID: "u_185"
+        )
+        let sent = await waitUntil { capturedBodies.value.count == 1 }
+        XCTAssertTrue(sent)
+
+        let body = try XCTUnwrap(capturedBodies.value.first)
+        let tier1Instructions = (body["instructions"] as? String) ?? ""
+        XCTAssertFalse(tier1Instructions.contains("[Live partial"), "Tier-1 system prompt must remain byte-immutable")
+
+        let inputItems = (body["input"] as? [[String: Any]]) ?? []
+        let userText = inputItems.flatMap { ($0["content"] as? [[String: Any]]) ?? [] }
+            .compactMap { $0["text"] as? String }
+            .joined(separator: "\n")
+        XCTAssertTrue(userText.contains(DesktopSession.livePartialTier2Header), "Live partial turn must include Tier-2 [Live partial ...] header")
+        XCTAssertTrue(userText.contains("打开 Safari 搜一下明天的天气，然后"))
+    }
+}
+
+// MARK: - Deterministic Cloud Router HTTP Protocol Stub
+
+private final class SingleTrackCloudRouterHTTPProtocol: URLProtocol, @unchecked Sendable {
+    enum StubResponse: Sendable {
+        case json(statusCode: Int, body: String)
+    }
+
+    private static let lock = NSLock()
+    private static var handler: (@Sendable (URLRequest) -> StubResponse)?
+    private static var _requestCount: Int = 0
+
+    static var requestCount: Int {
+        lock.withLock { _requestCount }
+    }
+
+    static func reset(handler: @escaping @Sendable (URLRequest) -> StubResponse) {
+        lock.withLock {
+            _requestCount = 0
+            self.handler = handler
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let currentHandler: (@Sendable (URLRequest) -> StubResponse)? = Self.lock.withLock {
+            Self._requestCount += 1
+            return Self.handler
+        }
+        guard let currentHandler, let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            switch currentHandler(self.request) {
+            case .json(let statusCode, let body):
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: statusCode,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                self.client?.urlProtocol(self, didLoad: Data(body.utf8))
+                self.client?.urlProtocolDidFinishLoading(self)
+            }
+        }
+    }
+
+    override func stopLoading() {}
 }
