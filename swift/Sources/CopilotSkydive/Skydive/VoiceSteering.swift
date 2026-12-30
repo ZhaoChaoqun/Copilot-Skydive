@@ -287,11 +287,13 @@ struct EffectLedger: Sendable, Equatable {
             || unknownOutcomeEntries.contains(where: \.isExternalAction)
     }
 
-    /// True ONLY when at least one external OS action has verified confirmed execution (excludes
-    /// `unknownOutcomeEntries` and in-flight execution). Used by Early Planner stage settlement so
-    /// partial or uncertain dispatches never advance `cumulativeExecutedPrefix` or swallow Final.
+    /// True ONLY when at least one external OS action has verified confirmed execution AND no
+    /// external OS action ended with an unknown/partial outcome. Used by Early Planner stage
+    /// settlement so partial or uncertain dispatches (even after an earlier confirmed click/move)
+    /// never advance `cumulativeExecutedPrefix` or swallow arriving Final.
     var hasConfirmedExternalExecution: Bool {
         confirmedEntries.contains(where: \.isExternalAction)
+            && !unknownOutcomeEntries.contains(where: \.isExternalAction)
     }
 
     var confirmedExecutedDescriptions: [String] {

@@ -651,18 +651,30 @@ final class SystemPromptContractTests: XCTestCase {
 
     @MainActor
     func testPartialTextUnknownKeepsNoReplaySafetyWithoutMarkingEarlyConfirmedExecution() async throws {
-        // 1. Unit contract on EffectLedger: unknown external dispatch sets `hasExternalSideEffect == true`
-        //    (no-replay safety) while keeping `hasConfirmedExternalExecution == false` (does NOT mark
-        //    an Early Planner prefix completed).
-        var ledger = EffectLedger()
-        ledger.recordDispatchedOutcomeUnknown("text hello", isExternalAction: true, isVisualAction: false)
-        XCTAssertTrue(ledger.hasExternalSideEffect)
-        XCTAssertFalse(ledger.hasConfirmedExternalExecution)
+        // 1. Unit contract on EffectLedger:
+        //    - Pure unknown external dispatch sets `hasExternalSideEffect == true` (no-replay safety)
+        //      while keeping `hasConfirmedExternalExecution == false`.
+        //    - Mixed `click (confirmed) + text (unknown)` MUST still keep `hasConfirmedExternalExecution == false`
+        //      so Early Planner never advances `cumulativeExecutedPrefix` over an incomplete tail!
+        //    - Clean confirmed-only external dispatch sets both flags to `true`.
+        var unknownOnlyLedger = EffectLedger()
+        unknownOnlyLedger.recordDispatchedOutcomeUnknown("text hello", isExternalAction: true, isVisualAction: false)
+        XCTAssertTrue(unknownOnlyLedger.hasExternalSideEffect)
+        XCTAssertFalse(unknownOnlyLedger.hasConfirmedExternalExecution)
 
-        // Confirmed external action flips both flags to `true`.
-        ledger.recordExecuted("click", isExternalAction: true, isVisualAction: false)
-        XCTAssertTrue(ledger.hasExternalSideEffect)
-        XCTAssertTrue(ledger.hasConfirmedExternalExecution)
+        var mixedLedger = EffectLedger()
+        mixedLedger.recordExecuted("click", isExternalAction: true, isVisualAction: false)
+        mixedLedger.recordDispatchedOutcomeUnknown("text hello", isExternalAction: true, isVisualAction: false)
+        XCTAssertTrue(mixedLedger.hasExternalSideEffect)
+        XCTAssertFalse(
+            mixedLedger.hasConfirmedExternalExecution,
+            "Mixed confirmed click + partial/unknown text must keep hasConfirmedExternalExecution == false"
+        )
+
+        var confirmedOnlyLedger = EffectLedger()
+        confirmedOnlyLedger.recordExecuted("click", isExternalAction: true, isVisualAction: false)
+        XCTAssertTrue(confirmedOnlyLedger.hasExternalSideEffect)
+        XCTAssertTrue(confirmedOnlyLedger.hasConfirmedExternalExecution)
 
         // 2. End-to-end negative control: Early Planner stage where `text hello` aborts mid-way
         //    with `.partiallyDelivered` (unknown) MUST NOT advance `cumulativeExecutedPrefix` or
