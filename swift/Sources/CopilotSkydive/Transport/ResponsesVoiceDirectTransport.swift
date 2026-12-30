@@ -297,7 +297,8 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
                 pictureWidth: resolvedWidth,
                 pictureHeight: resolvedHeight,
                 userCustomInstructions: customParts.isEmpty ? nil : customParts.joined(separator: "\n"),
-                memorySnapshot: memorySnapshot
+                memorySnapshot: memorySnapshot,
+                replyActionOrder: config.replyActionOrder
             )
         )
     }

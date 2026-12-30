@@ -2989,4 +2989,94 @@ final class ResponsesKVCacheWarmupTests: XCTestCase {
             "Must send the fresh full-resolution badge frame, never stale seq-10 JPEG bytes via thumbnail MAD"
         )
     }
+
+    // MARK: - 12. `SKYDIVE_REPLY_ACTION_ORDER` Prefix Parity Across Real Turn, KV Warmup & Visual KV Warmup
+
+    func testReplyBeforeActionFlagMaintainsExactInstructionsAndWarmupPrefixParity() async throws {
+        let cfg = EnvConfig(values: [
+            "AZURE_OPENAI_ENDPOINT": "https://example-resource.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-azure-key",
+            "SKYDIVE_REPLY_ACTION_ORDER": "reply_before_action"
+        ])
+        XCTAssertEqual(cfg.replyActionOrder, .replyBeforeAction)
+
+        let memory = "- Always prefer concise notes."
+        let client = ResponsesClient(
+            config: cfg,
+            model: "gpt-4.1",
+            reasoningEffort: .none,
+            sessionID: "reply-order-parity-01",
+            telemetry: TelemetryLogger(enabledOverride: false),
+            memorySnapshot: memory
+        )
+
+        // Initial instructions before geometry sync already honor `reply_before_action`
+        let initialSnapshot = await client.conversationSnapshot()
+        XCTAssertTrue(initialSnapshot.instructions.contains("- Brief progress narration: put any brief natural-language progress narration"))
+        XCTAssertTrue(initialSnapshot.instructions.contains("Opening the app.\nhotkey spotlight"))
+        XCTAssertFalse(initialSnapshot.instructions.contains("- Action-first & brief progress narration:"))
+
+        // Sync realistic non-1.0 ptScale display geometry (1280x720 picture -> 2560x1440 screen, ppp = 2.0)
+        _ = await client.syncPictureGeometry(
+            pictureWidth: 1280,
+            pictureHeight: 720,
+            displayPointsPerPixel: 2.0,
+            cursorSpeedPreset: .balanced
+        )
+
+        let expectedInstructions = ResponsesVoiceDirectTransport.makeSystemInstructions(
+            config: cfg,
+            cursorSpeedPreset: .balanced,
+            pictureWidth: 1280,
+            pictureHeight: 720,
+            displayPointsPerPixel: 2.0,
+            memorySnapshot: memory
+        )
+
+        let realPayload = try await client.buildRequestPayload()
+        let kvWarmupPayload = await client.buildKVWarmupRequestPayload()
+        let visualWarmupPayload = await client.buildVisualKVWarmupRequestPayload(jpegData: Data("parity-jpeg".utf8))
+
+        let realInstructions = try XCTUnwrap(realPayload["instructions"] as? String)
+        let kvInstructions = try XCTUnwrap(kvWarmupPayload["instructions"] as? String)
+        let visualInstructions = try XCTUnwrap(visualWarmupPayload["instructions"] as? String)
+
+        XCTAssertEqual(realInstructions, expectedInstructions)
+        XCTAssertEqual(kvInstructions, realInstructions, "Tier-1 KV warmup instructions must match real turn byte-for-byte")
+        XCTAssertEqual(visualInstructions, realInstructions, "Visual KV warmup instructions must match real turn byte-for-byte")
+        XCTAssertTrue(realInstructions.contains("- Brief progress narration: put any brief natural-language progress narration"))
+        XCTAssertTrue(realInstructions.contains("Opening the app.\nhotkey spotlight"))
+        XCTAssertTrue(realInstructions.contains("Dock-first app launch:"))
+        XCTAssertTrue(realInstructions.contains("emit ONE `ink text1` command for BOTH single-line and multi-line visual answers"))
+
+        // Verify `resetConversation` with refreshed memory snapshot preserves `reply_before_action`
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-reply-order-vfs-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let vfs = VFSMemoryStore(rootDirectory: tmpDir)
+        let clientWithVFS = ResponsesClient(
+            config: cfg,
+            model: "gpt-4.1",
+            sessionID: "reply-order-vfs-01",
+            telemetry: TelemetryLogger(enabledOverride: false),
+            vfsMemory: vfs
+        )
+        _ = await clientWithVFS.syncPictureGeometry(
+            pictureWidth: 1280,
+            pictureHeight: 720,
+            displayPointsPerPixel: 2.0,
+            cursorSpeedPreset: .fast
+        )
+        try "Updated preference: dark mode.".write(
+            to: tmpDir.appendingPathComponent("preferences.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+        await clientWithVFS.resetConversation(rotateCacheKey: false)
+        let refreshedSnapshot = await clientWithVFS.conversationSnapshot()
+        XCTAssertTrue(refreshedSnapshot.instructions.contains("Updated preference: dark mode."))
+        XCTAssertTrue(refreshedSnapshot.instructions.contains("- Brief progress narration: put any brief natural-language progress narration"))
+        XCTAssertFalse(refreshedSnapshot.instructions.contains("- Action-first & brief progress narration:"))
+    }
 }

@@ -1235,7 +1235,7 @@ public final class DesktopSession {
     internal var lastSyncedPictureWidth: Int?
     internal var lastSyncedPictureHeight: Int?
     internal var lastSyncedPointsPerPixel: Double?
-    internal var lastSyncedSystemPromptChars: Int = SkydiveSystemPrompt.buildSessionPrompt().count
+    internal var lastSyncedSystemPromptChars: Int
 
     internal struct ReplyTurnState {
         struct ActiveStreamingInkText: Equatable {
@@ -1468,6 +1468,9 @@ public final class DesktopSession {
     ) {
         self.state = state
         self.config = config
+        self.lastSyncedSystemPromptChars = SkydiveSystemPrompt.buildSessionPrompt(
+            config: SkydiveSystemPrompt.SessionConfiguration(replyActionOrder: config.replyActionOrder)
+        ).count
         let isRunningTests = (NSClassFromString("XCTestCase") != nil)
         let resolvedSpeakerEngine: SpeakerEmbeddingEngine = {
             if let provided = speakerEmbeddingEngine {
@@ -9165,7 +9168,8 @@ public final class DesktopSession {
                 telemetry.logSessionStart(
                     backend: backend,
                     model: config.responsesModel,
-                    voiceHotkey: config.voiceHotkeyDisplayLabel
+                    voiceHotkey: config.voiceHotkeyDisplayLabel,
+                    replyActionOrder: config.replyActionOrder
                 )
             }
             telemetry.logWSEvent(direction: "in", eventType: "connected", fields: ["backend": backend])
