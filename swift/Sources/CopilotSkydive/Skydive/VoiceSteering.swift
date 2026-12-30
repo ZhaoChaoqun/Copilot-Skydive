@@ -280,10 +280,18 @@ struct EffectLedger: Sendable, Equatable {
     var count: Int { confirmedCount }
 
     /// True if any external OS action is executing, confirmed executed, or dispatched with unknown outcome.
+    /// Used for no-replay safety guards (interrupt prewarm invalidation, steering/barge-in safety).
     var hasExternalSideEffect: Bool {
         executingExternalAction
             || confirmedEntries.contains(where: \.isExternalAction)
             || unknownOutcomeEntries.contains(where: \.isExternalAction)
+    }
+
+    /// True ONLY when at least one external OS action has verified confirmed execution (excludes
+    /// `unknownOutcomeEntries` and in-flight execution). Used by Early Planner stage settlement so
+    /// partial or uncertain dispatches never advance `cumulativeExecutedPrefix` or swallow Final.
+    var hasConfirmedExternalExecution: Bool {
+        confirmedEntries.contains(where: \.isExternalAction)
     }
 
     var confirmedExecutedDescriptions: [String] {

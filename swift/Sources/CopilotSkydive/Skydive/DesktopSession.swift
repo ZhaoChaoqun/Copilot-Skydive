@@ -1332,6 +1332,7 @@ public final class DesktopSession {
         var proseLines: [String] = []
         var visualReplyTexts: [String] = []
         var confirmedSummaries: [String] = []
+        var uncertainSummaries: [String] = []
         var errorDiagnostics: [String] = []
         var executedCommands: [SkydiveAppEvent.Command.Kind] = []
         var executedCommandEntries: [SkydiveAppEvent.Command] = []
@@ -1408,6 +1409,7 @@ public final class DesktopSession {
             proseLines.removeAll()
             visualReplyTexts.removeAll()
             confirmedSummaries.removeAll()
+            uncertainSummaries.removeAll()
             errorDiagnostics.removeAll()
             executedCommands.removeAll()
             executedCommandEntries.removeAll()
@@ -7288,8 +7290,9 @@ public final class DesktopSession {
         )
     }
 
-    /// Pure read-only check verifying that `frame` matches the already-synced Tier-1 picture geometry
-    /// so speculative launches NEVER call `setInstructions` or `resetServerChain()`.
+    /// Pure read-only check verifying that `frame` matches the last synced picture geometry
+    /// so speculative launches skip frames captured across an uncommitted display/resolution change
+    /// (Tier-1 instructions stay immutable and never reset the server chain on geometry sync).
     private func isPictureGeometryCompatibleForSpeculation(_ frame: CapturedFrame) async -> Bool {
         let g = frame.geometry
         let w = max(1, g.imageWidth)
@@ -11447,22 +11450,38 @@ public final class DesktopSession {
                     }
                     return
                 }
+                let controlError = error as? DesktopControlError
+                let keyboardFailure: (KeyboardTargetBlockReason, KeyboardDeliveryState)?
+                if case .keyboardTargetBlocked(let delivery, let reason, _) = controlError {
+                    keyboardFailure = (reason, delivery)
+                } else if isSpotlightHotkey {
+                    keyboardFailure = (.spotlightNotQueryReady, .notStarted)
+                } else if replyState.activeKeyboardTransaction != nil,
+                          SpotlightInputPolicy.isCoupledCommitKey(cmd, activeModifierFlags: activeModFlags) {
+                    keyboardFailure = (.crossAppFocusDrift, .submissionUncertain)
+                } else if cmd.kind == .text {
+                    keyboardFailure = (.unconfirmedTargetOwnership, .notStarted)
+                } else {
+                    keyboardFailure = nil
+                }
+                let hasUncertainDelivery = keyboardFailure.map {
+                    $0.1 == .partiallyDelivered || $0.1 == .submissionUncertain
+                } ?? false
+
                 guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput, !executionPermit.isRevoked else {
                     if epoch == turnEpoch && (yieldingToSteering || yieldingToPhysicalInput) {
                         // A concurrent handoff supersedes the response, not a partial/uncertain delivery.
-                        if case DesktopControlError.keyboardTargetBlocked(let delivery, let reason, _) = error {
-                            if delivery == .partiallyDelivered || delivery == .submissionUncertain {
-                                effectLedger.recordDispatchedOutcomeUnknown(
-                                    cmdDescription,
-                                    isExternalAction: isExternalOSAction,
-                                    isVisualAction: isVisualAction
-                                )
-                            } else {
-                                recordCancelledCommands([cmd])
-                            }
-                            await revokeKeyboardFocus(reason, delivery: delivery, epoch: epoch)
+                        if hasUncertainDelivery {
+                            effectLedger.recordDispatchedOutcomeUnknown(
+                                cmdDescription,
+                                isExternalAction: isExternalOSAction,
+                                isVisualAction: isVisualAction
+                            )
                         } else {
                             recordCancelledCommands([cmd])
+                        }
+                        if let (reason, delivery) = keyboardFailure {
+                            await revokeKeyboardFocus(reason, delivery: delivery, epoch: epoch)
                         }
                     }
                     return
@@ -11474,8 +11493,7 @@ public final class DesktopSession {
                 let currentIndex = turnCommandIndex
                 replyState.executedCommands.append(cmd.kind)
                 replyState.executedCommandEntries.append(cmd)
-                if case DesktopControlError.keyboardTargetBlocked(let delivery, _, _) = error,
-                   delivery == .partiallyDelivered || delivery == .submissionUncertain {
+                if hasUncertainDelivery {
                     effectLedger.recordDispatchedOutcomeUnknown(
                         cmdDescription,
                         isExternalAction: isExternalOSAction,
@@ -11489,25 +11507,11 @@ public final class DesktopSession {
                     )
                 }
                 let durationMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
-                let controlError = error as? DesktopControlError
                 if case .userInputConflict = controlError {
                     dismissAgentCursor(physicalTakeover: true)
                 }
                 let hint = controlError.map { SkydiveSystemPrompt.errorUsageHint(for: $0) } ?? error.localizedDescription
-                let failure: (KeyboardTargetBlockReason, KeyboardDeliveryState)?
-                if case .keyboardTargetBlocked(let delivery, let reason, _) = controlError {
-                    failure = (reason, delivery)
-                } else if isSpotlightHotkey {
-                    failure = (.spotlightNotQueryReady, .notStarted)
-                } else if replyState.activeKeyboardTransaction != nil,
-                          SpotlightInputPolicy.isCoupledCommitKey(cmd, activeModifierFlags: activeModFlags) {
-                    failure = (.crossAppFocusDrift, .submissionUncertain)
-                } else if cmd.kind == .text {
-                    failure = (.unconfirmedTargetOwnership, .notStarted)
-                } else {
-                    failure = nil
-                }
-                if let (reason, delivery) = failure {
+                if let (reason, delivery) = keyboardFailure {
                     telemetry.logEvent(
                         "keyboard.target_guard_blocked",
                         fields: KeyboardTargetGuard.telemetryFields(
@@ -11771,8 +11775,14 @@ public final class DesktopSession {
             }
             // Starting a review countdown is NOT a user-approved or completed external command;
             // pending review status is surfaced separately via `Review:` in the Tier 2 header.
+            // Uncertain dispatches (e.g. timed-out Dock AXPress) belong in `Uncertain commands:`,
+            // never `Confirmed commands:`.
             if cmd.kind != .confirm {
-                replyState.confirmedSummaries.append("\(cmd.kind.rawValue): \(completed.summary)")
+                if completed.telemetryNote == "dock_ax_press_timed_out" {
+                    replyState.uncertainSummaries.append("\(cmd.kind.rawValue): \(completed.summary)")
+                } else {
+                    replyState.confirmedSummaries.append("\(cmd.kind.rawValue): \(completed.summary)")
+                }
             }
 
             // Track formal visual on-screen replies (`platter`, `label`, and `ink text1`) for turn completion,
@@ -12716,6 +12726,7 @@ public final class DesktopSession {
 
         let header = buildTier2TurnHeader(
             confirmedCommands: confirmed,
+            uncertainCommands: replyState.uncertainSummaries,
             errorDiagnostics: replyState.errorDiagnostics + [keyboardFocusLoss?.recoveryHint].compactMap { $0 },
             isContinuation: true,
             inputSource: (steering || hasEarlyFinalContinuation) ? "voice" : currentTurnInputSource,
@@ -12980,7 +12991,7 @@ public final class DesktopSession {
         _ = handleInterruptedExternalActionsIfNeeded()
 
         if var early = activeEarlyPlannerTurn, early.turnEpoch == epoch {
-            let executedExternal = effectLedger.hasExternalSideEffect
+            let executedExternal = effectLedger.hasConfirmedExternalExecution
             early.isRunning = false
             early.completedAtMonotonic = monotonicNowProvider()
             early.lastStageExecutedExternalActions = executedExternal
@@ -13118,7 +13129,7 @@ public final class DesktopSession {
         // re-evaluation while the user keeps speaking, or ready for Branch 1 when Final arrives).
         var settledEarlyStage: (chainID: String, evalSeq: UInt64, executedExternal: Bool, settledPrefix: String)? = nil
         if var early = activeEarlyPlannerTurn, early.turnEpoch == epoch {
-            let executedExternal = effectLedger.hasExternalSideEffect
+            let executedExternal = effectLedger.hasConfirmedExternalExecution
             early.isRunning = false
             early.completedAtMonotonic = monotonicNowProvider()
             early.lastStageExecutedExternalActions = executedExternal
@@ -13488,6 +13499,7 @@ public final class DesktopSession {
 
     private func buildTier2TurnHeader(
         confirmedCommands: [String],
+        uncertainCommands: [String] = [],
         errorDiagnostics: [String],
         isContinuation: Bool = false,
         inputSource: String? = nil,
@@ -13658,6 +13670,7 @@ public final class DesktopSession {
             heldKeys: inputState.heldRegularKeyNames,
             heldMouseButtons: inputState.heldMouseButtonNames,
             confirmedCommands: confirmedCommands,
+            uncertainCommands: uncertainCommands,
             lastPointerHint: lastPointerHint,
             focusedContextSummary: focusedSummary,
             activeTaskSummary: appSession.taskSummaryLine(),

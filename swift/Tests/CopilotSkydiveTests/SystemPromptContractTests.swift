@@ -203,19 +203,35 @@ final class SystemPromptContractTests: XCTestCase {
             // Search candidate observation boundary & mutually-exclusive routing
             XCTAssertTrue(prompt.contains("NEVER also queue Spotlight in the same batch"))
             XCTAssertTrue(prompt.contains("selectable dropdown candidates"))
+
+            // Restored memory write trigger & ink text1 persistence semantics
+            XCTAssertTrue(
+                prompt.contains("when the user explicitly asks to remember a preference or durable fact, update `memory.md` or `preferences.md` via `*** Begin Patch`."),
+                "Tier-1 (\(format.rawValue)) must preserve explicit memory write trigger"
+            )
+            XCTAssertTrue(
+                prompt.contains("unnamed `text1` auto-dismisses; `id NAME` persists across turns until `clear id NAME`"),
+                "Tier-1 (\(format.rawValue)) must preserve unnamed vs named ink text1 persistence rule"
+            )
         }
 
-        // Dock-first example uses Dock click (NOT Spotlight) and resize example uses named `ink text1 id` (NOT bare `clear`).
+        // Dock-first example uses Dock click (NOT Spotlight), ordinary `ink text1` examples omit hardcoded `20`,
+        // and resize example uses named `ink text1 id` (NOT bare `clear`).
         let replyPrompt = SkydiveSystemPrompt.buildSessionPrompt(
             config: SkydiveSystemPrompt.SessionConfiguration(commandFormat: .reply, replyActionOrder: .actionBeforeReply)
         )
         XCTAssertTrue(replyPrompt.contains("Launch a visible Dock app (1-step Dock click — no `stop`):\nmove 312,571\nclick"))
         XCTAssertFalse(replyPrompt.contains("Launch a known app"))
+        XCTAssertTrue(replyPrompt.contains("ink text1 white 400,130:Done."))
+        XCTAssertTrue(replyPrompt.contains("ink text1 cyan 640,360:Done!"))
+        XCTAssertFalse(replyPrompt.contains("ink text1 white 20 "))
+        XCTAssertFalse(replyPrompt.contains("ink text1 cyan 20 "))
         XCTAssertTrue(replyPrompt.contains("ink text1 white 40 400,130 id answer:Bigger!"))
         XCTAssertFalse(replyPrompt.contains("Resize/replace reply:\nclear\n"))
 
         // Tier-2 checks: multi-display (`move` + `click`, zero `hover`), Composer rect mentions `ink text1`,
-        // live-partial headers use `approve` instead of colliding `confirm`.
+        // non-default `.deliberate` emits `Cursor speed: deliberate` while default `.fast` omits it,
+        // and live-partial headers use `approve` instead of colliding `confirm`.
         let tier2 = SkydiveSystemPrompt.buildTurnHeader(
             SkydiveSystemPrompt.TurnState(
                 dateString: "2026-12-30",
@@ -225,7 +241,7 @@ final class SystemPromptContractTests: XCTestCase {
                 pictureWidth: 1280,
                 pictureHeight: 720,
                 displayPointsPerPixel: 2.0,
-                cursorSpeedPreset: .fast,
+                cursorSpeedPreset: .deliberate,
                 composerPictureRect: CGRect(x: 400, y: 20, width: 300, height: 48),
                 multiDisplaySummary: "Display IDs in thumbnail order: 1(0,0,1512,982), 2(1512,0,3432,1080)",
                 interruptedActionsSummary: "confirmed: move 312,571; unknown outcome: click 312,571"
@@ -236,7 +252,17 @@ final class SystemPromptContractTests: XCTestCase {
         XCTAssertTrue(tier2.contains("keep ink text1/platters/labels clear + composer gap"))
         XCTAssertTrue(tier2.contains("Prior actions: confirmed: move 312,571; unknown outcome: click 312,571"))
         XCTAssertFalse(tier2.contains("Interrupted prior turn executed:"))
-        XCTAssertTrue(tier2.contains("Cursor speed: fast"))
+        XCTAssertTrue(tier2.contains("Cursor speed: deliberate"))
+        let fastDefaultTier2 = SkydiveSystemPrompt.buildTurnHeader(
+            SkydiveSystemPrompt.TurnState(
+                dateString: "2026-12-30",
+                timeString: "14:00:00",
+                monotonicSeconds: 100.0,
+                frameTimestampSeconds: 99.9,
+                cursorSpeedPreset: .fast
+            )
+        )
+        XCTAssertFalse(fastDefaultTier2.contains("Cursor speed:"), "Default `.fast` preset must be omitted from Tier-2")
 
         // Live-partial headers must not collide with non-destructive `confirm MS X,Y`.
         XCTAssertTrue(DesktopSession.livePartialTier2Header.contains("submit/send/delete/pay/approve"))
@@ -434,21 +460,30 @@ final class SystemPromptContractTests: XCTestCase {
         XCTAssertEqual(cancelRes.summary, "Waited 118ms (cancelled).")
     }
 
-    func testGoalSanitizationPreservesChineseWithoutSwiftDebugEscapes() {
+    func testGoalSanitizationPreservesChineseAndLiteralJSONWithoutSwiftDebugEscapes() {
+        let jsonPayload = #"{"ok": true, "name": "A  B"}"#
         let header = SkydiveSystemPrompt.buildTurnHeader(
             SkydiveSystemPrompt.TurnState(
                 dateString: "2026-12-30",
                 timeString: "14:30:00",
                 monotonicSeconds: 20.0,
                 frameTimestampSeconds: 19.9,
-                priorGoalContext: "帮我打开“备忘录”\n写一句\"测试\"",
-                activeGoalContext: "继续在日历里\t查看明天日程"
+                priorGoalContext: "帮我发送 \(jsonPayload)\n第二行",
+                activeGoalContext: "继续在日历里\t查看  明天日程"
             )
         )
-        XCTAssertTrue(header.contains(#"Prior goal (context only): "帮我打开“备忘录” 写一句'测试'""#))
-        XCTAssertTrue(header.contains(#"Active goal (context only): "继续在日历里 查看明天日程""#))
+        XCTAssertTrue(
+            header.contains(jsonPayload),
+            "Literal JSON double quotes and internal double spaces must survive verbatim, got:\n\(header)"
+        )
+        XCTAssertTrue(header.contains(#"Prior goal (context only): "帮我发送 {"ok": true, "name": "A  B"}\n第二行""#))
+        XCTAssertTrue(header.contains(#"Active goal (context only): "继续在日历里\t查看  明天日程""#))
         XCTAssertFalse(header.contains(#"\u{"#), "Goal context must never contain Swift debugDescription unicode escapes")
-        XCTAssertFalse(header.contains(#"\n"#), "Goal context must collapse raw newlines to spaces")
+        XCTAssertFalse(header.contains("{'ok'"), "Must never corrupt double quotes into single quotes")
+        // Verify multiline payload stays strictly on a single header line (no newline header injection).
+        let priorLines = header.split(separator: "\n").filter { $0.hasPrefix("Prior goal (context only):") }
+        XCTAssertEqual(priorLines.count, 1)
+        XCTAssertFalse(header.split(separator: "\n").contains("第二行\""))
     }
 
     private func makeIsolatedPhysicalMonitor() -> PhysicalInputMonitor {
@@ -512,6 +547,27 @@ final class SystemPromptContractTests: XCTestCase {
         let interruptedSummary = try XCTUnwrap(session.effectLedger.interruptedExternalSummary)
         XCTAssertTrue(interruptedSummary.contains("confirmed:"))
         XCTAssertTrue(interruptedSummary.contains("unknown outcome:"))
+
+        // Verify the actual outbound Tier-2 continuation header excludes the timed-out Dock click
+        // from `Confirmed commands:` and reports it under `Uncertain commands:`.
+        let dockContinuationHeader = await transport.userTexts[1].text
+        let confirmedLine = try XCTUnwrap(
+            dockContinuationHeader.split(separator: "\n").first(where: { $0.hasPrefix("Confirmed commands:") }),
+            "Expected Confirmed commands line for `move` in:\n\(dockContinuationHeader)"
+        )
+        XCTAssertTrue(confirmedLine.contains("move:"), "Confirmed commands must include confirmed move: \(confirmedLine)")
+        XCTAssertFalse(
+            confirmedLine.contains("Dock AXPress timed out") || confirmedLine.contains("click:"),
+            "Confirmed commands must NOT include timed-out Dock AXPress: \(confirmedLine)"
+        )
+        let uncertainLine = try XCTUnwrap(
+            dockContinuationHeader.split(separator: "\n").first(where: { $0.hasPrefix("Uncertain commands:") }),
+            "Expected Uncertain commands line for timed-out Dock AXPress in:\n\(dockContinuationHeader)"
+        )
+        XCTAssertTrue(
+            uncertainLine.contains("click: Dock AXPress timed out at (312, 571); outcome uncertain (skipped duplicate click)."),
+            "Uncertain commands must include timed-out Dock AXPress in picture pixels: \(uncertainLine)"
+        )
 
         // 2. `.partiallyDelivered` keyboard block during steering yield must record as `unknownOutcomeEntries`,
         //    NEVER `cancelledEntries`!
@@ -590,6 +646,214 @@ final class SystemPromptContractTests: XCTestCase {
         XCTAssertFalse(
             yieldSession.effectLedger.cancelledDescriptions.contains(where: { $0.contains("text") }),
             ".partiallyDelivered command during yield must record as unknown, NOT Cancelled/unexecuted"
+        )
+    }
+
+    @MainActor
+    func testPartialTextUnknownKeepsNoReplaySafetyWithoutMarkingEarlyConfirmedExecution() async throws {
+        // 1. Unit contract on EffectLedger: unknown external dispatch sets `hasExternalSideEffect == true`
+        //    (no-replay safety) while keeping `hasConfirmedExternalExecution == false` (does NOT mark
+        //    an Early Planner prefix completed).
+        var ledger = EffectLedger()
+        ledger.recordDispatchedOutcomeUnknown("text hello", isExternalAction: true, isVisualAction: false)
+        XCTAssertTrue(ledger.hasExternalSideEffect)
+        XCTAssertFalse(ledger.hasConfirmedExternalExecution)
+
+        // Confirmed external action flips both flags to `true`.
+        ledger.recordExecuted("click", isExternalAction: true, isVisualAction: false)
+        XCTAssertTrue(ledger.hasExternalSideEffect)
+        XCTAssertTrue(ledger.hasConfirmedExternalExecution)
+
+        // 2. End-to-end negative control: Early Planner stage where `text hello` aborts mid-way
+        //    with `.partiallyDelivered` (unknown) MUST NOT advance `cumulativeExecutedPrefix` or
+        //    set `lastStageExecutedExternalActions = true` on settlement.
+        let frame = try makeSolidFrame(
+            displayID: 101,
+            screenRect: CGRect(x: 0, y: 0, width: 1280, height: 720),
+            imageWidth: 1280,
+            imageHeight: 720,
+            capturedAtMonotonic: 600.0
+        )
+        let notesIdentity = AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 4242)
+        let transport = SharedMockRealtimeTransport()
+        let session = DesktopSession(
+            state: AppState(),
+            realtime: transport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { notesIdentity },
+                dockCheck: { _ in false },
+                postActionSleep: { _ in }
+            ),
+            physicalMonitor: makeIsolatedPhysicalMonitor()
+        )
+        defer { session.interrupt(playCue: false) }
+        session.keyboardTargetGuardProbes = KeyboardTargetGuard.Probes(
+            observeTarget: {
+                KeyboardTargetSnapshot(
+                    process: KeyboardProcessIdentity(
+                        pid: notesIdentity.pid,
+                        bundleID: notesIdentity.bundleID,
+                        appName: notesIdentity.name
+                    ),
+                    windowID: 777,
+                    focusGeneration: 1
+                )
+            },
+            focusGeneration: { 1 },
+            isProcessAlive: { _ in true },
+            isSecureInputActive: { false },
+            isComposerFocused: { false },
+            spotlightSnapshot: { .init() }
+        )
+        session.executeCommandOverrideForTesting = { cmd in
+            if cmd.kind == .text {
+                throw DesktopControlError.keyboardTargetBlocked(
+                    deliveryState: .partiallyDelivered,
+                    reason: .windowChanged,
+                    detail: "Aborted after 2/5 UTF-16 units"
+                )
+            }
+            return DesktopInput.CompletedCommand(command: cmd, summary: "ok")
+        }
+
+        // Start a normal turn, verify `text hello` partial delivery records as unknown with
+        // `hasExternalSideEffect == true` and `hasConfirmedExternalExecution == false`.
+        session.submitTextPrompt("Type hello")
+        try await waitUntil { await !transport.userTexts.isEmpty }
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("text hello\n"))
+        session.dispatchEventForTesting(.responseDone)
+        try await waitUntil { await transport.userTexts.count >= 2 }
+
+        XCTAssertTrue(session.effectLedger.hasExternalSideEffect, "Partial text delivery must keep no-replay safety guard armed")
+        XCTAssertFalse(session.effectLedger.hasConfirmedExternalExecution, "Partial text delivery must NEVER count as confirmed external execution")
+        XCTAssertEqual(session.effectLedger.unknownOutcomeDescriptions.count, 1)
+        XCTAssertTrue(session.effectLedger.confirmedExternalDescriptions.isEmpty)
+    }
+
+    @MainActor
+    func testSubmissionUncertainCommitKeyFailureRecordsAsUnknownInNormalAndYieldPaths() async throws {
+        let frame = try makeSolidFrame(
+            displayID: 101,
+            screenRect: CGRect(x: 0, y: 0, width: 1280, height: 720),
+            imageWidth: 1280,
+            imageHeight: 720,
+            capturedAtMonotonic: 700.0
+        )
+        let notesIdentity = AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 4242)
+        let makeProbes: () -> KeyboardTargetGuard.Probes = {
+            KeyboardTargetGuard.Probes(
+                observeTarget: {
+                    KeyboardTargetSnapshot(
+                        process: KeyboardProcessIdentity(
+                            pid: notesIdentity.pid,
+                            bundleID: notesIdentity.bundleID,
+                            appName: notesIdentity.name
+                        ),
+                        windowID: 888,
+                        focusGeneration: 1
+                    )
+                },
+                focusGeneration: { 1 },
+                isProcessAlive: { _ in true },
+                isSecureInputActive: { false },
+                isComposerFocused: { false },
+                spotlightSnapshot: { .init() }
+            )
+        }
+
+        // 1. Normal error path: `text` activates `activeKeyboardTransaction`, then coupled commit key
+        //    `press enter` fails mid-dispatch (e.g., keyDown succeeded, keyUp failed with `.cannotCreateKeyboardEvent`).
+        //    Must resolve `.submissionUncertain` BEFORE recording to `effectLedger` -> `unknownOutcomeEntries`, NOT `failedEntries`!
+        let normalTransport = SharedMockRealtimeTransport()
+        let normalSession = DesktopSession(
+            state: AppState(),
+            realtime: normalTransport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { notesIdentity },
+                dockCheck: { _ in false },
+                postActionSleep: { _ in }
+            ),
+            physicalMonitor: makeIsolatedPhysicalMonitor()
+        )
+        defer { normalSession.interrupt(playCue: false) }
+        normalSession.keyboardTargetGuardProbes = makeProbes()
+        normalSession.executeCommandOverrideForTesting = { cmd in
+            if cmd.kind == .press && (cmd.keyToken == "enter" || cmd.keyToken == "return") {
+                throw DesktopControlError.cannotCreateKeyboardEvent
+            }
+            return DesktopInput.CompletedCommand(command: cmd, summary: "Typed hello.")
+        }
+
+        normalSession.submitTextPrompt("Type and submit")
+        try await waitUntil { await !normalTransport.userTexts.isEmpty }
+        normalSession.dispatchEventForTesting(.responseCreated)
+        normalSession.dispatchEventForTesting(.assistantTextDelta("text hello\npress enter\n"))
+        normalSession.dispatchEventForTesting(.responseDone)
+        try await waitUntil { await normalTransport.userTexts.count >= 2 }
+
+        XCTAssertTrue(
+            normalSession.effectLedger.unknownOutcomeDescriptions.contains(where: { $0.contains("press enter") }),
+            "Coupled commit key failure after text must record as unknown (.submissionUncertain); unknown=\(normalSession.effectLedger.unknownOutcomeDescriptions) failed=\(normalSession.effectLedger.failedDescriptions)"
+        )
+        XCTAssertFalse(
+            normalSession.effectLedger.failedDescriptions.contains(where: { $0.contains("press enter") }),
+            ".submissionUncertain commit key failure must NOT be misclassified as .failed"
+        )
+
+        // 2. Yield error path: same `press enter` throws `.cannotCreateKeyboardEvent` while steering yield
+        //    is active -> must ALSO record as `unknownOutcomeEntries`, NEVER `cancelledEntries`!
+        let yieldTransport = SharedMockRealtimeTransport()
+        let yieldSession = DesktopSession(
+            state: AppState(),
+            realtime: yieldTransport,
+            telemetry: TelemetryLogger(enabledOverride: false),
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { notesIdentity },
+                dockCheck: { _ in false },
+                postActionSleep: { _ in }
+            ),
+            physicalMonitor: makeIsolatedPhysicalMonitor()
+        )
+        defer { yieldSession.interrupt(playCue: false) }
+        yieldSession.keyboardTargetGuardProbes = makeProbes()
+        let enteredEnter = expectation(description: "Entered press enter execution")
+        let unblockEnter = SharedLockedBox<CheckedContinuation<DesktopInput.CompletedCommand, Error>?>(nil)
+        yieldSession.executeCommandOverrideForTesting = { cmd in
+            if cmd.kind == .press && (cmd.keyToken == "enter" || cmd.keyToken == "return") {
+                enteredEnter.fulfill()
+                return try await withCheckedThrowingContinuation { cont in
+                    unblockEnter.value = cont
+                }
+            }
+            return DesktopInput.CompletedCommand(command: cmd, summary: "Typed hello.")
+        }
+
+        yieldSession.submitTextPrompt("Type and submit")
+        try await waitUntil { await !yieldTransport.userTexts.isEmpty }
+        yieldSession.dispatchEventForTesting(.responseCreated)
+        yieldSession.dispatchEventForTesting(.assistantTextDelta("text hello\npress enter\n"))
+        await fulfillment(of: [enteredEnter], timeout: 2.0)
+
+        yieldSession.dispatchEventForTesting(.userTranscript("别发，改一下", isFinal: true))
+        try await waitUntil { yieldSession.yieldingToSteering }
+        unblockEnter.value?.resume(throwing: DesktopControlError.cannotCreateKeyboardEvent)
+        try await waitUntil {
+            yieldSession.effectLedger.unknownOutcomeDescriptions.contains(where: { $0.contains("press enter") })
+        }
+
+        XCTAssertTrue(
+            yieldSession.effectLedger.unknownOutcomeDescriptions.contains(where: { $0.contains("press enter") }),
+            "Yielding .submissionUncertain commit key failure must record as unknown"
+        )
+        XCTAssertFalse(
+            yieldSession.effectLedger.cancelledDescriptions.contains(where: { $0.contains("press enter") }),
+            "Yielding .submissionUncertain commit key failure must NOT be misclassified as Cancelled/unexecuted"
         )
     }
 

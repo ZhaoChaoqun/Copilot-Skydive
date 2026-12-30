@@ -85,6 +85,7 @@ public enum SkydiveSystemPrompt {
         public let heldKeys: [String]
         public let heldMouseButtons: [String]
         public let confirmedCommands: [String]
+        public let uncertainCommands: [String]
         public let lastPointerHint: String?
         public let focusedContextSummary: String?
         public let activeTaskSummary: String?
@@ -128,6 +129,7 @@ public enum SkydiveSystemPrompt {
             heldKeys: [String] = [],
             heldMouseButtons: [String] = [],
             confirmedCommands: [String] = [],
+            uncertainCommands: [String] = [],
             lastPointerHint: String? = nil,
             focusedContextSummary: String? = nil,
             activeTaskSummary: String? = nil,
@@ -170,6 +172,7 @@ public enum SkydiveSystemPrompt {
             self.heldKeys = heldKeys
             self.heldMouseButtons = heldMouseButtons
             self.confirmedCommands = confirmedCommands
+            self.uncertainCommands = uncertainCommands
             self.lastPointerHint = lastPointerHint
             self.focusedContextSummary = focusedContextSummary
             self.activeTaskSummary = activeTaskSummary
@@ -336,15 +339,15 @@ public enum SkydiveSystemPrompt {
 
             Highlight & reply:
             box 400,200,560,248 red id target
-            ink text1 white 20 400,130:Done.
+            ink text1 white 400,130:Done.
             stop
 
             Multi-line reply or list (one `ink text1` with escaped `\\n`):
-            ink text1 white 20 400,130:Tomorrow's schedule:\\n10:00 Design sync\\n14:30 Project review
+            ink text1 white 400,130:Tomorrow's schedule:\\n10:00 Design sync\\n14:30 Project review
             stop
 
             Short callout:
-            ink text1 cyan 20 640,360:Done!
+            ink text1 cyan 640,360:Done!
             stop
 
             Resize/replace reply (named `id`, never bare `clear`):
@@ -411,7 +414,7 @@ public enum SkydiveSystemPrompt {
             - clear [id NAME [canvas CID]] (annotations.clear): reuse `id` for in-place replacement or `clear id NAME [canvas CID]`; bare `clear` wipes ALL desktop annotations and freehand `ink` strokes; never cover old objects with filled rects.
             Canvas & Ink (3):
             - canvas [open|close|focus|clear|move|resize|rename] [id NAME] [title "T"] [X1,Y1,X2,Y2] | canvas.list
-            - ink (11: pen, pen2..pen7, bg, eraser, selection, text1): `pen [down|move|up] [C] [SIZE] [@1..@10000] [track=face] X,Y ...`, `bg on [C]|off|move|down|up`, `selection down|move|up|copy|cut|paste`, `text1 [C] [SIZE] X,Y [id NAME] [track=face]:TEXT`
+            - ink (11: pen, pen2..pen7, bg, eraser, selection, text1): `pen [down|move|up] [C] [SIZE] [@1..@10000] [track=face] X,Y ...`, `bg on [C]|off|move|down|up`, `selection down|move|up|copy|cut|paste`, `text1 [C] [SIZE] X,Y [id NAME] [track=face]:TEXT` (unnamed `text1` auto-dismisses; `id NAME` persists across turns until `clear id NAME`)
             - Choice: `ink text1` for answers/lists; shapes/platter/label for diagrams; `ink` (`pen..pen7`)/`polyline` for freehand sketches and drawings.
             Tasks (3): task.activate ID | task.dismiss ID | task.finish [ID]
             """,
@@ -422,7 +425,7 @@ public enum SkydiveSystemPrompt {
             Floating canvases and committed desktop drawings (including answers) are visible in screenshots; avoid duplicates. Never click your own decorations or labels. Never click your Canvas title bar, close (×) button, or trash (clear) button. Use `canvas close`, `canvas clear`, or `canvas move` instead.
             Drawing sizes use picture pixels (Tier-2 `points_per_pixel`, `default_text1_px`; baselines ~2pt stroke, ~14pt pad, ~16pt gap; IDs `[a-z0-9_-]`).
             Styles (pt): \(styleRows)
-            Notes (`notes.md`, `memory.md`, `preferences.md`, `taskN/notes.md`): `*** Begin Patch` / `*** Add File:` / `*** Update File:` / `*** Delete File:` / `*** End Patch`.
+            Notes (`notes.md`, `memory.md`, `preferences.md`, `taskN/notes.md`): `*** Begin Patch` / `*** Add File:` / `*** Update File:` / `*** Delete File:` / `*** End Patch`; when the user explicitly asks to remember a preference or durable fact, update `memory.md` or `preferences.md` via `*** Begin Patch`.
             """,
 
             """
@@ -490,7 +493,7 @@ public enum SkydiveSystemPrompt {
             }
         }
 
-        if let preset = state.cursorSpeedPreset, preset != .balanced {
+        if let preset = state.cursorSpeedPreset, preset != .fast {
             lines.append("Cursor speed: \(preset.rawValue)")
         }
 
@@ -524,6 +527,10 @@ public enum SkydiveSystemPrompt {
 
         if !state.confirmedCommands.isEmpty {
             lines.append("Confirmed commands: \(state.confirmedCommands.joined(separator: "; "))")
+        }
+
+        if !state.uncertainCommands.isEmpty {
+            lines.append("Uncertain commands: \(state.uncertainCommands.joined(separator: "; "))")
         }
 
         if let lastPointer = state.lastPointerHint, !lastPointer.isEmpty {
@@ -642,33 +649,35 @@ public enum SkydiveSystemPrompt {
         return lines.joined(separator: "\n")
     }
 
-    /// Sanitizes a goal string for Tier-2 context lines without `.debugDescription` Swift escaping,
-    /// preserving UTF-8 / CJK text cleanly while neutralizing newlines, control characters, and quotes.
+    /// Losslessly encodes a goal string onto a single Tier-2 context line without `.debugDescription`
+    /// unicode escaping: preserves UTF-8 / CJK text, double quotes, and exact internal spaces verbatim,
+    /// while reversibly escaping backslashes, newlines, tabs, and control characters so multiline user
+    /// text can never inject fake Tier-2 header lines.
     public static func sanitizeGoalContext(_ raw: String, maxLength: Int = 320) -> String {
+        let trimmed = raw.trimmingCharacters(in: .newlines)
+        guard !trimmed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+        let bounded = String(trimmed.prefix(max(1, maxLength)))
         var result = ""
-        result.reserveCapacity(min(raw.count, maxLength))
-        var prevWasSpace = false
-        for scalar in raw.unicodeScalars {
-            if CharacterSet.newlines.contains(scalar) || CharacterSet.controlCharacters.contains(scalar) || scalar == "\t" {
-                if !prevWasSpace && !result.isEmpty {
-                    result.append(" ")
-                    prevWasSpace = true
+        result.reserveCapacity(bounded.count)
+        for scalar in bounded.unicodeScalars {
+            switch scalar {
+            case "\\":
+                result.append("\\\\")
+            case "\n":
+                result.append("\\n")
+            case "\r":
+                result.append("\\r")
+            case "\t":
+                result.append("\\t")
+            default:
+                if CharacterSet.controlCharacters.contains(scalar) {
+                    result.append(String(format: "\\u%04X", scalar.value))
+                } else {
+                    result.unicodeScalars.append(scalar)
                 }
-            } else if scalar == "\"" {
-                result.append("'")
-                prevWasSpace = false
-            } else if scalar == " " {
-                if !prevWasSpace && !result.isEmpty {
-                    result.append(" ")
-                    prevWasSpace = true
-                }
-            } else {
-                result.unicodeScalars.append(scalar)
-                prevWasSpace = false
             }
         }
-        let trimmed = result.trimmingCharacters(in: .whitespaces)
-        return String(trimmed.prefix(max(1, maxLength)))
+        return result
     }
 
     /// Formats the dynamic Tier-2 NACK handoff injected after a scoped physical-input yield clears

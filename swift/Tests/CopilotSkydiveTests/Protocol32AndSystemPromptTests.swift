@@ -409,7 +409,7 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
         )
         XCTAssertEqual(fastPrompt, balancedPrompt, "Tier-1 prompt must remain byte-identical across cursor speed presets")
 
-        let fastHeader = SkydiveSystemPrompt.buildTurnHeader(
+        let deliberateHeader = SkydiveSystemPrompt.buildTurnHeader(
             SkydiveSystemPrompt.TurnState(
                 dateString: "2026-12-30",
                 timeString: "10:00:00",
@@ -418,11 +418,21 @@ final class Protocol32AndSystemPromptTests: XCTestCase {
                 pictureWidth: 2880,
                 pictureHeight: 1800,
                 displayPointsPerPixel: 0.5,
+                cursorSpeedPreset: .deliberate
+            )
+        )
+        XCTAssertTrue(deliberateHeader.contains("Picture: 2880x1800 px (points_per_pixel: 0.5, default_text1_px: 40)"))
+        XCTAssertTrue(deliberateHeader.contains("Cursor speed: deliberate"))
+        let fastDefaultHeader = SkydiveSystemPrompt.buildTurnHeader(
+            SkydiveSystemPrompt.TurnState(
+                dateString: "2026-12-30",
+                timeString: "10:00:00",
+                monotonicSeconds: 10.0,
+                frameTimestampSeconds: 9.9,
                 cursorSpeedPreset: .fast
             )
         )
-        XCTAssertTrue(fastHeader.contains("Picture: 2880x1800 px (points_per_pixel: 0.5, default_text1_px: 40)"))
-        XCTAssertTrue(fastHeader.contains("Cursor speed: fast"))
+        XCTAssertFalse(fastDefaultHeader.contains("Cursor speed:"), "Default `.fast` preset should be omitted from Tier-2")
     }
 
     func testTier1TreatsVisibleDrawingsAsFeedbackRatherThanClickTargets() {

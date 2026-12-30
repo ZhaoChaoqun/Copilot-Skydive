@@ -1016,7 +1016,7 @@ final class DSLPrimitivesAndWatermarkTests: XCTestCase {
                     cursorSpeedPreset: preset
                 )
             )
-            if preset == .balanced {
+            if preset == .fast {
                 XCTAssertFalse(header.contains("Cursor speed:"))
             } else {
                 XCTAssertTrue(header.contains("Cursor speed: \(preset.rawValue)"))
