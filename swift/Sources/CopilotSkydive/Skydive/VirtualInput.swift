@@ -704,24 +704,22 @@ public enum VirtualInput {
         pre: DesktopInput.DockWorkspaceSnapshot?,
         post: DesktopInput.DockWorkspaceSnapshot
     ) -> Bool {
-        guard !targetApp.isEmpty else { return false }
+        guard !targetApp.isEmpty, let pre else { return false }
 
-        let postFrontmostMatches = post.frontmost.map { targetApp.matches($0) } ?? false
-        let preFrontmostMatches = pre?.frontmost.map { targetApp.matches($0) } ?? false
-        if postFrontmostMatches && !preFrontmostMatches {
+        if let preFrontmost = pre.frontmost,
+           !preFrontmost.isEmpty,
+           !targetApp.matches(preFrontmost),
+           let postFrontmost = post.frontmost,
+           targetApp.matches(postFrontmost) {
             return true
         }
 
         let postMatchingRunning = post.running.filter { targetApp.matches($0) }
-        guard !postMatchingRunning.isEmpty, let pre else {
+        guard !pre.running.isEmpty, !postMatchingRunning.isEmpty else {
             return false
         }
-        let preMatchingRunning = pre.running.filter { targetApp.matches($0) }
-        if preMatchingRunning.isEmpty {
-            return true
-        }
-        let prePIDs = Set(preMatchingRunning.compactMap(\.pid))
-        let postPIDs = Set(postMatchingRunning.compactMap(\.pid))
+        let prePIDs = Set(pre.running.filter { targetApp.matches($0) }.compactMap(\.pid).filter { $0 > 0 })
+        let postPIDs = Set(postMatchingRunning.compactMap(\.pid).filter { $0 > 0 })
         return !postPIDs.isEmpty && !postPIDs.subtracting(prePIDs).isEmpty
     }
 
@@ -850,12 +848,13 @@ public enum VirtualInput {
             dockElement = liveParent
         }
 
-        // Capture target identity upfront while Dock responds to hit-test so a `.cannotComplete`
-        // timeout can verify activation/launch strictly via `NSWorkspace` without re-querying Dock AX.
+        // Capture target identity and pre-press workspace snapshot BEFORE `executeClick` runs its
+        // final `ExecutionPermit.checkDispatch` guard so a voice brake arriving during snapshot
+        // capture prevents `AXUIElementPerformAction` from firing.
         let targetIdentity = extractDockItemTargetIdentity(from: dockElement.element)
+        let preSnapshot = workspaceSnapshotProvider()
 
         return {
-            let preSnapshot = workspaceSnapshotProvider()
             AXUIElementSetMessagingTimeout(dockElement.element, pressTimeout)
             let status = AXUIElementPerformAction(dockElement.element, kAXPressAction as CFString)
             return classifyDockAXPressResult(

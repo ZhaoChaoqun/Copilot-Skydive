@@ -1003,4 +1003,162 @@ final class DesktopInputPrivateEventsAndDockAXTests: XCTestCase {
         XCTAssertEqual(textCompleted.postedEvents, 0, "Dry-run (postEvents == false) posts 0 real CGEvents")
         XCTAssertEqual(executor.postedEventsDelta(since: baseline), 0)
     }
+
+    func testDockAXPressAbortsWhenPermitRevokedOrHeldDuringPrePressWorkspaceSnapshotCapture() async {
+        let finder = DesktopInput.DockAppIdentity(
+            bundleID: "com.apple.finder",
+            localizedName: "Finder",
+            pid: 100
+        )
+        let safari = DesktopInput.DockAppIdentity(
+            bundleID: "com.apple.Safari",
+            localizedName: "Safari",
+            pid: 200
+        )
+        let clickCmd = SkydiveAppEvent.Command(
+            kind: .click,
+            point: SkydiveAppEvent.Point(x: 756, y: 950),
+            button: .left,
+            clickCount: 1
+        )
+
+        // 1. Voice brake (`permit.revoke()`) arriving while capturing pre-press NSWorkspace snapshot
+        //    must abort BEFORE `AXPress` executes and must NOT fall back to raw CGEvent click.
+        let revokePermit = ExecutionPermit()
+        let revokeRecorder = ClickEventRecorder()
+        let revokeBackend = DesktopInput.DockAXBackend.verified(
+            resolveTargetAndPress: { pt in
+                revokeRecorder.recordDockProbe(at: pt)
+                return (
+                    target: safari,
+                    press: {
+                        revokeRecorder.recordDockPress()
+                        return .success
+                    }
+                )
+            },
+            workspaceSnapshotProvider: {
+                revokePermit.revoke()
+                return .init(frontmost: finder, running: [finder, safari])
+            }
+        )
+        let revokeExecutor = makeExecutor(recorder: revokeRecorder, dockBackend: revokeBackend)
+        do {
+            _ = try await ExecutionPermit.$current.withValue(revokePermit) {
+                try await revokeExecutor.execute(clickCmd)
+            }
+            XCTFail("Expected .userInputConflict when permit is revoked during pre-press workspace snapshot")
+        } catch let err as DesktopControlError {
+            if case .userInputConflict = err {
+                // expected
+            } else {
+                XCTFail("Expected .userInputConflict, got \(err)")
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertEqual(revokeRecorder.dockProbes.count, 1)
+        XCTAssertEqual(revokeRecorder.dockPresses, 0, "Revoked permit during pre-press snapshot must prevent AXPress")
+        XCTAssertTrue(revokeRecorder.postedButtons.isEmpty)
+        XCTAssertEqual(revokeExecutor.postedEvents, 0)
+
+        // 2. Late voice hold (`permit.hold()`) arriving during pre-press snapshot must withhold before AXPress.
+        let holdPermit = ExecutionPermit()
+        let holdRecorder = ClickEventRecorder()
+        let holdBackend = DesktopInput.DockAXBackend.verified(
+            resolveTargetAndPress: { pt in
+                holdRecorder.recordDockProbe(at: pt)
+                return (
+                    target: safari,
+                    press: {
+                        holdRecorder.recordDockPress()
+                        return .success
+                    }
+                )
+            },
+            workspaceSnapshotProvider: {
+                holdPermit.hold()
+                return .init(frontmost: finder, running: [finder, safari])
+            }
+        )
+        let holdExecutor = makeExecutor(recorder: holdRecorder, dockBackend: holdBackend)
+        do {
+            _ = try await ExecutionPermit.$current.withValue(holdPermit) {
+                try await holdExecutor.execute(clickCmd)
+            }
+            XCTFail("Expected .withheldBeforeDispatch when permit is held during pre-press workspace snapshot")
+        } catch let err as DesktopControlError {
+            XCTAssertEqual(err, .withheldBeforeDispatch)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertEqual(holdRecorder.dockProbes.count, 1)
+        XCTAssertEqual(holdRecorder.dockPresses, 0, "Held permit during pre-press snapshot must withhold AXPress")
+        XCTAssertTrue(holdRecorder.postedButtons.isEmpty)
+        XCTAssertEqual(holdExecutor.postedEvents, 0)
+    }
+
+    func testDockAXPressTimeoutFailsClosedWhenPrePressFrontmostIsUnknownUnlessNewTargetPIDLaunches() {
+        let finder = DesktopInput.DockAppIdentity(
+            bundleID: "com.apple.finder",
+            localizedName: "Finder",
+            pid: 100
+        )
+        let safari = DesktopInput.DockAppIdentity(
+            bundleID: "com.apple.Safari",
+            localizedName: "Safari",
+            pid: 200
+        )
+        let notes = DesktopInput.DockAppIdentity(
+            bundleID: "com.apple.Notes",
+            localizedName: "Notes",
+            pid: 300
+        )
+
+        // 1. `prePressSnapshot == nil` + target frontmost after -> fail closed as `.pressTimedOut`.
+        XCTAssertEqual(
+            VirtualInput.classifyDockAXPressResult(
+                .cannotComplete,
+                targetApp: safari,
+                prePressSnapshot: nil,
+                postPressSnapshotProvider: { .init(frontmost: safari, running: [finder, safari]) }
+            ),
+            .pressTimedOut
+        )
+
+        // 2. Known running list containing target, but `pre.frontmost == nil` (unknown before)
+        //    + target frontmost after with NO new PID -> fail closed as `.pressTimedOut`.
+        XCTAssertEqual(
+            VirtualInput.classifyDockAXPressResult(
+                .cannotComplete,
+                targetApp: safari,
+                prePressSnapshot: .init(frontmost: nil, running: [finder, safari]),
+                postPressSnapshotProvider: { .init(frontmost: safari, running: [finder, safari]) }
+            ),
+            .pressTimedOut
+        )
+
+        // 3. Both `pre.frontmost == nil` and `pre.running == []` (completely unknown pre-state) -> `.pressTimedOut`.
+        XCTAssertEqual(
+            VirtualInput.classifyDockAXPressResult(
+                .cannotComplete,
+                targetApp: safari,
+                prePressSnapshot: .init(frontmost: nil, running: []),
+                postPressSnapshotProvider: { .init(frontmost: safari, running: [safari]) }
+            ),
+            .pressTimedOut
+        )
+
+        // 4. Positive control: `pre.frontmost == nil`, known non-empty `pre.running == [finder]`
+        //    (target not running before), and a newly launched target PID (`300`) appears after -> `.pressed`.
+        XCTAssertEqual(
+            VirtualInput.classifyDockAXPressResult(
+                .cannotComplete,
+                targetApp: notes,
+                prePressSnapshot: .init(frontmost: nil, running: [finder]),
+                postPressSnapshotProvider: { .init(frontmost: notes, running: [finder, notes]) }
+            ),
+            .pressed
+        )
+    }
 }

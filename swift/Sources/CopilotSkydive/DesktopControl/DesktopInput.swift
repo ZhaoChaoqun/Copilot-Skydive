@@ -489,8 +489,11 @@ public enum DesktopInput {
         ) -> DockAXBackend {
             DockAXBackend { screenPoint in
                 guard let resolved = resolveTargetAndPress(screenPoint) else { return nil }
+                // Capture pre-press snapshot before `executeClick` performs its final
+                // `ExecutionPermit.checkDispatch` check so revocation during snapshot capture
+                // prevents `resolved.press()` from executing.
+                let preSnapshot = workspaceSnapshotProvider()
                 return {
-                    let preSnapshot = workspaceSnapshotProvider()
                     let status = resolved.press()
                     return VirtualInput.classifyDockAXPressResult(
                         status,
