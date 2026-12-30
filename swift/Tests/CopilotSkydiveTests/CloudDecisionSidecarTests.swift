@@ -6875,87 +6875,161 @@ final class CloudDecisionSidecarTests: XCTestCase {
         }
     }
 
-    func testIssue181HandoffPromptContractAndAdditiveContinuationClassification() async throws {
-        // 1. Prompt contract invariants: 100% app-agnostic, frames leading-step validity, explicitly
-        //    permits filler removal + previously unspecified additive details, and rejects replacements.
-        let prompt = LlamaGemmaDecisionSidecar.handoffSystemPrompt
-        XCTAssertTrue(prompt.contains("handoff_compatible"))
-        XCTAssertTrue(prompt.contains("Can the already-started leading step of `early` remain valid under `final`?"))
-        XCTAssertTrue(prompt.contains("previously unspecified"))
-        XCTAssertTrue(prompt.contains("Replacing or contradicting an already-specified"))
-        for forbidden in ["Teams", "Chrome", "Safari", "Slack", "WeChat", "Discord", "2048"] {
-            XCTAssertFalse(
-                prompt.localizedCaseInsensitiveContains(forbidden),
-                "Handoff prompt must remain 100% app-agnostic and not mention '\(forbidden)'"
+    @MainActor
+    func testIssue181ZeroMsLeadInStrippingAndStrictContradictionGuards() async throws {
+        // 1. 0ms deterministic `.additiveContinuation` when ASR drops leading speaker-subject / polite
+        //    lead-ins without changing the leading action (no Gemma call required!).
+        for (early, final) in [
+            ("我们打开 teams 。", "打开 teams 给玉玲发一条下午好。"),
+            ("嗯，我们打开 teams 。", "打开 teams 给玉玲发一条下午好。"),
+            ("帮我打开浏览器", "打开浏览器查一下明天天气"),
+            ("我打开设置", "打开设置把蓝牙关掉"),
+            ("请打开终端", "打开终端运行测试"),
+            ("请帮我打开 Chrome", "打开 Chrome 搜一下天气"),
+            ("Hey, open Mail", "open Mail and check inbox"),
+        ] {
+            XCTAssertEqual(
+                EarlyTurnFinalClassification.classify(dispatchedPartial: early, fullFinal: final),
+                .additiveContinuation,
+                "Expected 0ms .additiveContinuation for '\(early)' -> '\(final)'"
             )
         }
 
-        // 2. Real recording reproduction (`ca12dc6d`): `"我们打开 teams 。"` -> `"打开 teams 给玉玲发一条下午好。"`
-        //    falls through lexical fast path as `lexical_rewrite`, is eligible for semantic rescue,
-        //    and promotes cleanly when Gemma scores >= 0.80.
-        let early = "我们打开 teams 。"
-        let final = "打开 teams 给玉玲发一条下午好。"
-        let fast = EarlyTurnFinalClassification.classify(
-            dispatchedPartial: early,
-            fullFinal: final,
-            lastCloudCancelScore: nil,
-            localCorrection: false
-        )
-        XCTAssertEqual(fast, .contradictionOrCancel(reason: PartialASRStrictDiffKind.lexicalRewrite.rawValue, isPureCancel: false))
-        XCTAssertTrue(fast.isSemanticRescueEligible(dispatchedPartial: early, fullFinal: final))
-
-        let probLock = OSAllocatedUnfairLock(initialState: 0.9997)
-        MockDecisionHTTPProtocol.reset { req in
-            let p = probLock.withLock { $0 }
-            return Self.gemmaReplyWithHandoff(req, handoff: p)
+        // 2. 0ms `.identical` when leading lead-in is removed with no additive tail.
+        for (early, final) in [
+            ("我们打开 teams 。", "打开 teams 。"),
+            ("帮我打开 Chrome", "打开 Chrome"),
+            ("Please open Calendar", "open Calendar"),
+        ] {
+            XCTAssertEqual(
+                EarlyTurnFinalClassification.classify(dispatchedPartial: early, fullFinal: final),
+                .identical,
+                "Expected 0ms .identical for '\(early)' -> '\(final)'"
+            )
         }
-        let client = CloudDecisionSidecarClient(
-            config: EnvConfig(values: [
-                "SKYDIVE_DECISION_BACKEND": "local",
-                "SKYDIVE_CLOUD_DECISION_MODE": "active",
-            ]),
-            protocolClasses: [MockDecisionHTTPProtocol.self],
-            headersProviderOverride: { XCTFail("Unexpected cloud auth"); return [:] }
-        )
 
-        let additiveResult = await client.verifyEarlyHandoffCompatibility(
-            dispatchedPartial: early,
-            finalTranscript: final
-        )
-        XCTAssertTrue(additiveResult.isCompatible)
-        XCTAssertEqual(additiveResult.verdict, .compatible(probability: 0.9997))
+        // 3. Strict negative controls: replacements, date/message edits, literal casing, mid-token
+        //    extensions, possessive pronouns, `请问`, bare lead-ins, and cancellations stay `.contradictionOrCancel`.
+        for (early, final) in [
+            ("打开 Teams 发一条你好", "打开 Teams 发一条早上好"),
+            ("打开日历看明天会议", "打开日历看后天会议"),
+            ("打开应用A", "打开应用B"),
+            ("Type ABC", "Type abc"),
+            ("Type ABC", "Type abc then press Enter"),
+            ("please Type ABC", "Type abc"),
+            ("Search Ann", "Search Anna"),
+            ("please Search Ann", "Search Anna"),
+            ("我的文档", "文档"),
+            ("请问天气", "问天气"),
+            ("我们", "打开 teams"),
+            ("我们打开 Teams", "算了别打开 Teams"),
+            ("我们打开 Teams", "打开 Teams 算了别开"),
+            ("请打开设置", "关闭设置"),
+        ] {
+            if case .contradictionOrCancel = EarlyTurnFinalClassification.classify(dispatchedPartial: early, fullFinal: final) {
+                // Expected.
+            } else {
+                XCTFail("Expected .contradictionOrCancel for '\(early)' -> '\(final)'")
+            }
+        }
 
-        // Verify the exact updated system prompt was transmitted in `/apply-template`.
-        let templateReq = try XCTUnwrap(MockDecisionHTTPProtocol.requests.last { $0.url.path == "/apply-template" })
-        let templateJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: templateReq.bodyData) as? [String: Any])
-        let messages = try XCTUnwrap(templateJSON["messages"] as? [[String: String]])
-        XCTAssertEqual(messages.first?["content"], LlamaGemmaDecisionSidecar.handoffSystemPrompt)
-
-        // 3. Negative control: replacing an already-specified recipient/app stays incompatible.
-        probLock.withLock { $0 = 0.0001 }
-        let replacementResult = await client.verifyEarlyHandoffCompatibility(
-            dispatchedPartial: "打开 Teams 给张三发消息",
-            finalTranscript: "打开 Teams 给李四发消息"
+        // 4. End-to-end Early Planner reproduction (`ca12dc6d`): `"我们打开 teams 。"` ->
+        //    `"打开 teams 给玉玲发一条下午好。"` promotes to Branch 2 in 0ms with ZERO Gemma handoff calls!
+        let verifyCalls = OSAllocatedUnfairLock(initialState: 0)
+        let clock = DecisionFakeClock(start: 24_000.0)
+        let recorder = DecisionResponsesRecorder()
+        let url = makeTelemetryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (session, state, cleanup) = try makeSessionFixture(
+            envExtra: ["SKYDIVE_DECISION_BACKEND": "local"],
+            localModel: FakeLocalDecision(
+                predict: { _ in .scores(start: 0.99, cancel: 0.01) },
+                verify: { _, _ in
+                    verifyCalls.withLock { $0 += 1 }
+                    return .incompatible(probability: 0.05)
+                }
+            ),
+            clock: clock,
+            telemetryURL: url,
+            responsesRecorder: recorder
         )
-        XCTAssertFalse(replacementResult.isCompatible)
-        XCTAssertEqual(replacementResult.verdict, .incompatible(probability: 0.0001))
+        defer {
+            session.interrupt(playCue: false)
+            cleanup()
+        }
+        await session.wireRealtimeEventsForTesting()
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_181_ca12")
+        clock.advance(ms: 1300)
+        session.dispatchEventForTesting(.userTranscript("我们打开 teams 。", isFinal: false), telemetryUtteranceID: "u_181_ca12")
+        let req1Sent = await waitUntil { await recorder.requestCount() == 1 }
+        XCTAssertTrue(req1Sent)
+        let rawH1 = await recorder.handle(at: 0)
+        let h1 = try XCTUnwrap(rawH1)
+
+        clock.advance(ms: 900)
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_181_ca12")
+        let fullFinal = "打开 teams 给玉玲发一条下午好。"
+        session.dispatchEventForTesting(.userTranscript(fullFinal, isFinal: true), telemetryUtteranceID: "u_181_ca12")
+
+        let h1Terminated = await h1.isTerminated
+        XCTAssertFalse(h1Terminated, "0ms lead-in prefix match must keep in-flight Step 1 alive without cancelling")
+        XCTAssertEqual(verifyCalls.withLock { $0 }, 0, "0ms lead-in prefix match must resolve without calling Gemma verifier")
+
+        await h1.yieldSSE(sseCompletedPayload(responseID: "resp_181_step1", deltas: ["stop\n"]))
+        await h1.finish()
+        let req2Sent = await waitUntil { await recorder.requestCount() == 2 }
+        XCTAssertTrue(req2Sent)
+        let req2Body = try await recorder.decodedBody(at: 1)
+        let req2Text = try await recorder.userMessageText(at: 1)
+        XCTAssertEqual(req2Body["previous_response_id"] as? String, "resp_181_step1")
+        XCTAssertTrue(req2Text.contains(fullFinal))
+        let rawH2 = await recorder.handle(at: 1)
+        let h2 = try XCTUnwrap(rawH2)
+        await h2.yieldSSE(sseCompletedPayload(responseID: "resp_181_step2", deltas: ["stop\n"]))
+        await h2.finish()
+        _ = await waitUntil { state.phase == .listening && !session.isCommandRunnerActive }
+
+        // 5. Verify `buildPayloadObject` teaches `can_start_now` false criteria to hold advisory how/why questions.
+        let payload = CloudDecisionSidecarClient.buildPayloadObject(
+            model: "ms-decision-1-1",
+            userPartialTranscript: "怎么把这个误创建的删",
+            frontmostApp: "Safari",
+            activeTurnStatus: "idle"
+        )
+        let questions = try XCTUnwrap(payload["questions"] as? [String: [String: Any]])
+        let startCriteria = try XCTUnwrap(questions["can_start_now"]?["criteria"] as? [String: String])
+        let falseCriteria = try XCTUnwrap(startCriteria["false"])
+        XCTAssertTrue(falseCriteria.contains("怎么…"))
+        XCTAssertTrue(falseCriteria.contains("为什么…"))
+        XCTAssertTrue(falseCriteria.contains("how do I…"))
     }
 
     func testIssue181TruncatedHighRiskVerbTailsAndAdvisoryPrefixGuard() async throws {
-        // 1. High-risk / truncated destructive & compound send partials must be held as `irreversible_high_risk`.
+        // 1. High-risk / truncated `删$` & compound send partials must be held as `irreversible_high_risk`.
         for risky in [
             "怎么把这个误创建的删",
             "怎么把这个误创建的删。",
             "删除刚才那个仓库",
             "把那个仓库删",
+            "把这个文件删一下",
+            "把这个文件删个干净",
+            "把文件发一下",
+            "把文件发到群里",
             "把这个文件移除",
-            "把那个旧目录移",
             "清除缓存",
-            "把缓存清",
+            "给经理发一条下午好",
+            "给小白发",
+            "给小明发明天见",
+            "给他发现在开会",
             "打开 teams 给玉玲发一条下午好",
             "打开 teams 给玉玲发",
             "打开 teams 给 Alice 发一条下午好",
+            "帮我把文件ReMoVe掉",
             "remove that repository",
+            "how do I delete this repo",
         ] {
             XCTAssertTrue(
                 CloudDecisionSidecarClient.containsIrreversibleAction(risky),
@@ -6968,19 +7042,15 @@ final class CloudDecisionSidecarTests: XCTestCase {
             )
         }
 
-        // 2. Pure interrogative/advisory partials without an imperative desktop action must be held.
+        // 2. Pure leading how/why advisory questions must be held as `interrogative_or_advisory_partial`.
         for advisory in [
             "怎么把这个误创建的仓库改一下",
-            "怎么打开开发者工具",
-            "请问这个报错是什么意思",
-            "能不能解释一下这段代码",
-            "为什么构建失败了",
+            "请问怎么设置",
+            "为什么这么慢",
             "如何配置代理",
-            "请问这个计划什么时候开始",
-            "请问这个玩具多少钱",
-            "How do I fix this build",
-            "Why does this keep crashing",
-            "Can you explain this error",
+            "嗯，怎么配置本地环境变量",
+            "how do I fix this build",
+            "why is this button disabled",
         ] {
             XCTAssertFalse(
                 CloudDecisionSidecarClient.containsIrreversibleAction(advisory),
@@ -6999,20 +7069,25 @@ final class CloudDecisionSidecarTests: XCTestCase {
         // Real incident partial `"怎么把这个误创建的删"` triggers BOTH guards (`irreversible_high_risk` wins).
         XCTAssertTrue(CloudDecisionSidecarClient.isInterrogativeOrAdvisoryPartial("怎么把这个误创建的删"))
 
-        // 3. Negative controls: valid complete leading actions & harmless homographs pass cleanly.
+        // 3. Negative controls: everyday prompts & benign homographs MUST pass with nil hold reason.
         for safe in [
             "打开 teams",
             "打开 chrome",
+            "Can you go to 2048",
+            "Can you start a new game",
+            "能不能帮我把字体调大一点",
+            "看一下 Teams 明天会议安排怎么样",
+            "帮我把这个窗口往上移",
+            "给我下载发票",
+            "给我一份发票",
+            "打开 Safari 搜怎么写 Swift",
             "打开视频选高清",
             "帮我放大看不清",
             "打开开发",
             "切到研发",
+            "给开发看一下",
             "给我查一下发生什么事",
-            "能不能帮我打开 Teams",
-            "请问帮我点击设置",
-            "打开 Chrome 搜一下怎么修这个报错",
-            "Can you open Chrome",
-            "Open Chrome and search how to fix this",
+            "Switch display resolution",
         ] {
             XCTAssertFalse(
                 CloudDecisionSidecarClient.containsIrreversibleAction(safe),
@@ -7072,7 +7147,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertFalse(compoundSend.wouldDispatch)
         XCTAssertEqual(compoundSend.abstainReason, "irreversible_high_risk")
 
-        let pureAdvisory = try await eval("请问这个报错是什么意思", chain: "c_181_4")
+        let pureAdvisory = try await eval("请问怎么设置", chain: "c_181_4")
         XCTAssertEqual(pureAdvisory.outcome, .hold)
         XCTAssertFalse(pureAdvisory.wouldDispatch)
         XCTAssertEqual(pureAdvisory.abstainReason, "interrogative_or_advisory_partial")
@@ -7082,8 +7157,13 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertTrue(safeOpen.wouldDispatch)
         XCTAssertNil(safeOpen.abstainReason)
 
+        let safePoliteEN = try await eval("Can you go to 2048", chain: "c_181_6")
+        XCTAssertEqual(safePoliteEN.outcome, .dispatchEarly)
+        XCTAssertTrue(safePoliteEN.wouldDispatch)
+        XCTAssertNil(safePoliteEN.abstainReason)
+
         // Cancel priority must remain intact even when text contains a destructive verb.
-        let cancelRisky = try await eval("别删了", chain: "c_181_6")
+        let cancelRisky = try await eval("别删了", chain: "c_181_7")
         XCTAssertEqual(cancelRisky.outcome, .cancelOrCorrection)
         XCTAssertFalse(cancelRisky.wouldDispatch)
     }

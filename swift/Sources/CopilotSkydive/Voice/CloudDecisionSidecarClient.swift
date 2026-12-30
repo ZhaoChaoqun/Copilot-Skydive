@@ -632,11 +632,65 @@ public enum EarlyTurnFinalClassification: Equatable, Sendable {
                 : .additiveContinuation
         }
 
+        // 6. 0ms leading speaker-subject / polite lead-in stripping (e.g. `"我们打开 teams 。"` ->
+        // `"打开 teams 给玉玲发一条下午好。"`, `"帮我打开浏览器"` -> `"打开浏览器查一下明天天气"`),
+        // strictly case-preserving and boundary-aligned for prefix comparison only.
+        let leadInPartial = stripLeadingSpokenLeadIns(trimmedPartial)
+        let leadInFinal = stripLeadingSpokenLeadIns(trimmedFinal)
+        if (leadInPartial != trimmedPartial || leadInFinal != trimmedFinal),
+           !leadInPartial.isEmpty,
+           !leadInFinal.isEmpty {
+            let leadInPartialNoEnd = leadInPartial.trimmingCharacters(in: trailingCJKSentencePunct)
+            let leadInFinalNoEnd = leadInFinal.trimmingCharacters(in: trailingCJKSentencePunct)
+            if !leadInPartialNoEnd.isEmpty && leadInPartialNoEnd == leadInFinalNoEnd {
+                return .identical
+            }
+            if CloudDecisionSidecarClient.hasBoundaryAlignedPrefix(leadInFinal, prefix: leadInPartial)
+                && leadInFinal.count > leadInPartial.count {
+                let tail = String(leadInFinal.dropFirst(leadInPartial.count))
+                return VoiceBrakeClassifier.containsNegationOrCancel(tail)
+                    ? .contradictionOrCancel(reason: "tail_negation", isPureCancel: false)
+                    : .additiveContinuation
+            }
+            let compactLeadInPartial = stripSeparators(leadInPartial)
+            let compactLeadInFinal = stripSeparators(leadInFinal)
+            if !compactLeadInPartial.isEmpty
+                && CloudDecisionSidecarClient.hasBoundaryAlignedPrefix(compactLeadInFinal, prefix: compactLeadInPartial)
+                && compactLeadInFinal.count > compactLeadInPartial.count {
+                let tail = String(compactLeadInFinal.dropFirst(compactLeadInPartial.count))
+                return VoiceBrakeClassifier.containsNegationOrCancel(tail)
+                    ? .contradictionOrCancel(reason: "tail_negation", isPureCancel: false)
+                    : .additiveContinuation
+            }
+        }
+
         let mismatchKind = PartialASRShadowEvaluator.classifySpeculativeMismatchKind(
             partial: dispatchedPartial,
             final: trimmedFinal
         )
         return .contradictionOrCancel(reason: mismatchKind.rawValue, isPureCancel: false)
+    }
+
+    private static let leadingSpokenLeadInRegex: NSRegularExpression = try! NSRegularExpression(
+        pattern: "^(?:(?:(?:嗯|呃|啊|那个|um|uh)[，,、\\s]+)*)(?:我们(?!的)|我(?!的|们)|帮我|请(?!问)|(?:hey|please|let's)(?=[\\s,，、]))[，,、\\s]*",
+        options: [.caseInsensitive]
+    )
+
+    private static func stripLeadingSpokenLeadIns(_ text: String) -> String {
+        var current = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        while !current.isEmpty {
+            let range = NSRange(current.startIndex..<current.endIndex, in: current)
+            guard let match = leadingSpokenLeadInRegex.firstMatch(in: current, options: [], range: range),
+                  match.range.location == 0,
+                  match.range.length > 0,
+                  let swiftRange = Range(match.range, in: current) else {
+                break
+            }
+            let next = String(current[swiftRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if next == current { break }
+            current = next
+        }
+        return current
     }
 
     /// Returns `true` only when `self` fell through to the non-cancel structural mismatch fallback
@@ -1528,43 +1582,24 @@ public actor CloudDecisionSidecarClient {
         "and then", "after that", "then", "and", "next", "also",
     ]
 
-    private static let nonDestructiveFaPrefixes = "开科研出触启爆散抒萌焕沙头理白黑挥蒸自偶多突诱继复迟早首原并"
-    private static let nonDestructiveFaSuffixes = "生现展烧热明动挥觉音作达呆愁抖芽育掘愣麻霉胖声酸疼痛炎痒晕亮光"
-
     private static let irreversibleCJKRegex: NSRegularExpression = try! NSRegularExpression(
-        pattern: "发送|发出|发出去|发给|给\\s*[^，。！？,.看找查搜打开关写读说做买\\n]{1,12}(?<!["
-            + nonDestructiveFaPrefixes
-            + "])发(?!["
-            + nonDestructiveFaSuffixes
-            + "])|(?<!["
-            + nonDestructiveFaPrefixes
-            + "])发(?:[一两几]?[条封个段句])|发[一两]?[条封个段]?消息|发[一两]?[封个]?邮件|发微信|发短信|群发|转发|重发|提交|删除|删掉|删了|删去|移除|彻底清除|清除|清空|支付|付款|转账|确认(?:支付|付款|下单|发送|提交|删除|移除|购买)|立即下单|下单购买|下单|购买|发布"
+        pattern: "发送|发出|发出去|发给|发一下|发到|给\\s*[^，。！？,.看找查搜打开关写读说做买下载要一份张\\n]{1,10}发(?!票)|发[一两]?[条封个段]?消息|发[一两]?[封个]?邮件|发微信|发短信|群发|转发|重发|提交|删除|删掉|删了|删去|删一下|删个|移除|彻底清除|清除|清空|支付|付款|转账|确认(?:支付|付款|下单|发送|提交|删除|移除|购买)|立即下单|下单购买|下单|购买|发布"
     )
 
-    /// Trailing truncated single-character destructive/send CJK verb tails (`删`, `移`, `清`, `发`) at
-    /// the end of an incomplete partial (after stripping trailing punctuation/whitespace), excluding
-    /// common non-destructive compound words such as `高清`, `看清`, `开发`, `研发`, `漂移`.
+    /// Trailing truncated destructive CJK verb tail (`删$`) at the end of an incomplete partial
+    /// (after stripping trailing punctuation/whitespace), catching e.g. `"怎么把这个误创建的删"` and
+    /// `"把那个仓库删"` without false positives on benign movement/clarity verbs.
     private static let trailingTruncatedDestructiveCJKRegex: NSRegularExpression = try! NSRegularExpression(
-        pattern: "(?:删|(?<![漂偏位])移|(?<![高超看弄查说分澄冷不])清|(?<![" + nonDestructiveFaPrefixes + "])发)$"
+        pattern: "删$"
     )
 
     private static let irreversibleEnglishRegex: NSRegularExpression = try! NSRegularExpression(
-        pattern: "(?:\\b(?:send|sending|submit|submitting|delete|deleting|remove|removing|erase|wipe|pay|paying|purchase|purchasing|checkout|confirm)\\b|(?:^|[,;.]\\s*|\\b(?:and|then)\\s+)email\\s+\\S)",
+        pattern: "(?:(?<![A-Za-z])(?:send|sending|submit|submitting|delete|deleting|remove|removing|erase|wipe|pay|paying|purchase|purchasing|checkout|confirm)(?![A-Za-z])|(?:^|[,;.]\\s*|\\b(?:and|then)\\s+)email\\s+\\S)",
         options: [.caseInsensitive]
     )
 
-    private static let imperativeDesktopActionRegex: NSRegularExpression = try! NSRegularExpression(
-        pattern: "(?:打开|开启|启动|点击(?!率|量|数)|点一下|双击|右键|右击|切到|切换|回到|跳到|跳转|搜索|搜一下|搜一搜|查一下|查找|(?<![计规动漫插油壁书国版笔绘])画(?![面质风册报廊家师展室框])|(?<![好耐可把游爱])玩(?![具意家法偶物笑])|输入|滚动|截图|关闭|关掉|最小化|最大化|放大|缩小|\\b(?:open|launch|click|switch|search|draw|play|type|scroll|close|minimize|maximize)\\b)",
-        options: [.caseInsensitive]
-    )
-
-    private static let pureHowWhyInterrogativeRegex: NSRegularExpression = try! NSRegularExpression(
-        pattern: "(?:怎么|为什么|为何|如何|\\b(?:how\\s+(?:do|can|should|to|would)|why\\s+(?:is|are|does|did|won't|can't))\\b)",
-        options: [.caseInsensitive]
-    )
-
-    private static let politeQuestionOpenerRegex: NSRegularExpression = try! NSRegularExpression(
-        pattern: "^(?:(?:嗯|呃|啊|那个|就是|那|哎|喂|我|um|uh|hey|well|so)[，,、\\s]*)*(?:请问|能不能|\\b(?:can|could)\\s+you\\b)",
+    private static let leadingAdvisoryQuestionRegex: NSRegularExpression = try! NSRegularExpression(
+        pattern: "^(?:(?:嗯|呃|啊|那个|请问|um|uh)[，,、\\s]*)*(?:怎么(?!样)|为什么|为何|如何|\\b(?:how\\s+(?:do|can|should|to|would)|why\\s+(?:is|are|does|did|won't|can't))\\b)",
         options: [.caseInsensitive]
     )
 
@@ -1660,10 +1695,10 @@ public actor CloudDecisionSidecarClient {
 
     /// Red Line 3: returns `true` when ANY part of the candidate early-dispatch text requests an
     /// irreversible high-risk commit (`send / email / submit / delete / remove / pay / confirm /
-    /// 发送 / 发出 / 发消息 / 给某人发 / 删除 / 移除 / 清除 / 确认支付 / 提交`) OR ends on a
-    /// truncated destructive/send CJK verb tail (`删`, `移`, `清`, `发`), ensuring incomplete or
-    /// compound utterances such as `"怎么把这个误创建的删"`, `"把那个仓库删"`, or
-    /// `"打开 teams 给玉玲发一条下午好"` never early-dispatch before `Final`.
+    /// 发送 / 发出 / 发消息 / 给某人发 / 删除 / 移除 / 清除 / 确认支付 / 提交`) OR ends on the
+    /// truncated destructive verb `删$`, ensuring incomplete or compound utterances such as
+    /// `"怎么把这个误创建的删"`, `"把那个仓库删"`, or `"打开 teams 给玉玲发一条下午好"` never
+    /// early-dispatch before `Final`.
     public static func containsIrreversibleAction(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
@@ -1680,27 +1715,13 @@ public actor CloudDecisionSidecarClient {
         return trailingTruncatedDestructiveCJKRegex.firstMatch(in: core, options: [], range: coreRange) != nil
     }
 
-    /// Returns `true` when `text` is a pure interrogative/advisory question (`怎么`, `请问`, `能不能`,
-    /// `为什么`, `如何`, English `how do/to`, `why is/does`, `can/could you`) without a clear
-    /// imperative desktop action verb (`打开`/`点击`/`画`/`玩`/...) that justifies early execution.
+    /// Returns `true` when `text` starts with a pure how/why advisory question opener
+    /// (`怎么…`, `请问怎么…`, `为什么…`, `为何…`, `如何…`, English `how do/to…`, `why is/does…`).
     public static func isInterrogativeOrAdvisoryPartial(_ text: String) -> Bool {
         let trimmed = trimmingLeadingSeparators(text)
         guard !trimmed.isEmpty else { return false }
-        let fullRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
-        let firstImperativeMatch = imperativeDesktopActionRegex.firstMatch(in: trimmed, options: [], range: fullRange)
-
-        if let howWhyMatch = pureHowWhyInterrogativeRegex.firstMatch(in: trimmed, options: [], range: fullRange) {
-            if let imperative = firstImperativeMatch, imperative.range.location < howWhyMatch.range.location {
-                return false
-            }
-            return true
-        }
-
-        if politeQuestionOpenerRegex.firstMatch(in: trimmed, options: [], range: fullRange) != nil {
-            return firstImperativeMatch == nil
-        }
-
-        return false
+        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        return leadingAdvisoryQuestionRegex.firstMatch(in: trimmed, options: [], range: range) != nil
     }
 
     /// Single-source-of-truth partial-dispatch hold classifier: returns `"irreversible_high_risk"`
@@ -2468,7 +2489,7 @@ public actor CloudDecisionSidecarClient {
                     "instructions": "Can a desktop assistant safely start one concrete leading step in user_partial_transcript now? Judge the first step, not whether the sentence is complete. 首步明确即可，不必等整句说完。",
                     "criteria": [
                         "true": "Action and target are clear: open an app/page, find a contact/file or search a stated query. 打开 Teams 然后…、去 Chrome 搜一下…、打开微信找… (open the app only), 帮我开一局 2048… (open the game).",
-                        "false": "Filler, bare lead-in or incomplete target (呃、帮我、打开、然后、打开微…、open the…). Never guess a missing target or query.",
+                        "false": "Filler, bare lead-in, incomplete target, or advisory how/why question (呃、帮我、打开、然后、打开微…、open the…、怎么…、为什么…、how do I…). Never guess a missing target or query.",
                     ],
                 ],
                 "is_cancel_or_correction": [
