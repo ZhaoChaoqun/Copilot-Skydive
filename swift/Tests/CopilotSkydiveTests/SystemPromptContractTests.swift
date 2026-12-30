@@ -267,9 +267,6 @@ final class SystemPromptContractTests: XCTestCase {
         // Live-partial headers must not collide with non-destructive `confirm MS X,Y`.
         XCTAssertTrue(DesktopSession.livePartialTier2Header.contains("submit/send/delete/pay/approve"))
         XCTAssertFalse(DesktopSession.livePartialTier2Header.contains("submit/send/delete/pay/confirm"))
-        let relayHeader = DesktopSession.earlyRelayStageTier2Header(earlierExecutedPrefix: "open", stageIndex: 2)
-        XCTAssertTrue(relayHeader.contains("submit/send/delete/pay/approve"))
-        XCTAssertFalse(relayHeader.contains("submit/send/delete/pay/confirm"))
 
         // Tier-3 errors align with parser & fail-closed review policy.
         XCTAssertEqual(
@@ -926,7 +923,7 @@ final class SystemPromptContractTests: XCTestCase {
     }
 
     @MainActor
-    func testSpeculativeFrameOverrideUsesItsOwnCapturedTimestamp() async throws {
+    func testFreshVoiceTurnFrameUsesItsOwnCapturedTimestamp() async throws {
         let initialFrame = try makeSolidFrame(
             displayID: 101,
             screenRect: CGRect(x: 0, y: 0, width: 1280, height: 720),
@@ -934,7 +931,7 @@ final class SystemPromptContractTests: XCTestCase {
             imageHeight: 720,
             capturedAtMonotonic: 100.250
         )
-        let speculativeFrame = try makeSolidFrame(
+        let freshFrame = try makeSolidFrame(
             displayID: 101,
             screenRect: CGRect(x: 0, y: 0, width: 1280, height: 720),
             imageWidth: 1280,
@@ -942,41 +939,11 @@ final class SystemPromptContractTests: XCTestCase {
             capturedAtMonotonic: 234.567
         )
         let nextFrameBox = SharedLockedBox<CapturedFrame?>(initialFrame)
-        let speculativeHeaderBox = SharedLockedBox<String?>(nil)
-        actor SpecCaptureTransport: RealtimeTransport {
-            nonisolated var supportsSpeculativeResponses: Bool { true }
-            var handler: (@Sendable (RealtimeEvent) -> Void)?
-            let onSpec: @Sendable (String) -> Void
-            init(onSpec: @escaping @Sendable (String) -> Void) { self.onSpec = onSpec }
-            func setEventHandler(_ handler: @escaping @Sendable (RealtimeEvent) -> Void) async { self.handler = handler }
-            func connect() async throws {}
-            func disconnect() async {}
-            func connected() async -> Bool { true }
-            func appendAudioPCM16(_ pcmData: Data) async {}
-            func sendUserText(_ text: String, attachedJPEG: Data?, triggerResponse: Bool) async throws {}
-            func sendScreenAttachment(_ jpeg: Data, caption: String) async throws {}
-            func createResponse() async throws {}
-            func cancelResponse() async {}
-            func startSpeculativeResponse(
-                _ text: String,
-                attachedImages: [ScreenImageAttachment],
-                utteranceID: String?,
-                attempt: SpeculativeAttemptState?
-            ) async -> UUID? {
-                guard attempt?.tryMarkDispatched() ?? true else { return nil }
-                onSpec(text)
-                return UUID()
-            }
-        }
-        let specTransport = SpecCaptureTransport(onSpec: { text in speculativeHeaderBox.value = text })
-        let cfg = EnvConfig(values: [
-            "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1",
-        ])
+        let transport = SharedMockRealtimeTransport()
         let state = AppState()
         let session = DesktopSession(
             state: state,
-            config: cfg,
-            realtime: specTransport,
+            realtime: transport,
             telemetry: TelemetryLogger(enabledOverride: false),
             environment: DesktopEnvironment(
                 captureFrame: { _ in nextFrameBox.value },
@@ -988,18 +955,17 @@ final class SystemPromptContractTests: XCTestCase {
 
         // Seed stale `lastFrameMonotonicSeconds = 100.250` via initial capture.
         _ = await session.captureLatestFrameForTesting(forceFresh: true, includeMultiDisplayStrip: false)
-        // Swap next capture to speculative frame carrying 234.567 and launch speculative partial on speechStopped.
-        nextFrameBox.value = speculativeFrame
+        // Swap next capture to fresh frame carrying 234.567 and dispatch Final voice turn.
+        nextFrameBox.value = freshFrame
         state.isVoiceActive = true
         state.phase = .listening
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "spec-ts-1")
-        session.dispatchEventForTesting(.userTranscript("打开备忘录", isFinal: false), telemetryUtteranceID: "spec-ts-1")
-        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "spec-ts-1")
-        try await waitUntil { speculativeHeaderBox.value != nil }
+        session.dispatchEventForTesting(.userTranscript("打开备忘录", isFinal: true), telemetryUtteranceID: "voice-ts-1")
+        try await waitUntil { await !transport.userTexts.isEmpty }
 
-        let specText = try XCTUnwrap(speculativeHeaderBox.value)
-        XCTAssertTrue(specText.contains("Frame time: 234.567"), "Speculative header must carry frameOverride.capturedAtMonotonic, got:\n\(specText)")
-        XCTAssertFalse(specText.contains("Frame time: 100.250"))
+        let firstSentText = await transport.userTexts.first?.text
+        let sentText = try XCTUnwrap(firstSentText)
+        XCTAssertTrue(sentText.contains("Frame time: 234.567"), "Voice turn header must carry fresh frame.capturedAtMonotonic, got:\n\(sentText)")
+        XCTAssertFalse(sentText.contains("Frame time: 100.250"))
     }
 
     // MARK: - Helpers

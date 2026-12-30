@@ -508,100 +508,6 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
         XCTAssertFalse(sentText.contains("unadmitted background speech"))
     }
 
-    @MainActor
-    func testExpiredUnactedFragmentsEagerlyPrunedBeforeSpeculationAndRawVADDoesNotExtendTTL() async throws {
-        _ = NSApplication.shared
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("skydive-pr5-ttl-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-        let eventsURL = tmpDir.appendingPathComponent("events.jsonl")
-        let logger = TelemetryLogger(
-            enabledOverride: true,
-            keepTextOverride: true,
-            saveScreenshotsOverride: false,
-            eventsFileURL: eventsURL
-        )
-        let clock = HardeningClock(start: 2_000.0)
-        let transport = HardeningSpeculativeTransport()
-        let frame = makeTaggedFrame(tagByte: 77)
-        let state = AppState()
-        state.isVoiceActive = true
-
-        let session = DesktopSession(
-            state: state,
-            config: EnvConfig(values: [
-                "SKYDIVE_POINTER_MARKER": "0",
-                "SKYDIVE_SPECULATIVE_PARTIAL_ASR": "1",
-            ]),
-            realtime: transport,
-            telemetry: logger,
-            environment: DesktopEnvironment(
-                captureFrame: { _ in frame },
-                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 801) },
-                postActionSleep: { _ in }
-            )
-        )
-        defer { session.interrupt(playCue: false) }
-        session.monotonicNowProvider = { clock.now }
-        session.frontmostWindowIDProviderForTesting = { _ in 8001 }
-        session.activeDisplayIDProviderForTesting = { frame.geometry.displayID }
-
-        let secretPhrase = "SECRET_PRIVATE_TRANSCRIPT_DO_NOT_LEAK_9981"
-
-        // Preempted utterance A is deferred into unactedVoiceBuffer at t=2000.
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_old")
-        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_old")
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_next")
-        session.dispatchEventForTesting(
-            .userTranscript(secretPhrase, isFinal: true, utteranceMetrics: nearFieldMetrics(), itemID: "item_old"),
-            telemetryUtteranceID: "u_old"
-        )
-        XCTAssertEqual(session.unactedVoiceBuffer.count, 1)
-        XCTAssertEqual(session.unactedVoiceBuffer.lastActivityAt, 2_000.0)
-
-        // Raw VAD speechStarted at t=2008 (e.g. cough/noise with no admitted speech partial) MUST NOT extend lastActivityAt!
-        clock.advance(seconds: 8.0)
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_noise")
-        XCTAssertEqual(session.unactedVoiceBuffer.lastActivityAt, 2_000.0, "Raw VAD speechStarted must not extend buffer TTL")
-
-        // Admitted non-empty partial at t=2010 DOES extend lastActivityAt within the 15s window.
-        clock.advance(seconds: 2.0) // t=2010
-        session.dispatchEventForTesting(
-            .stablePartialTranscript("Open calendar", utteranceMetrics: nearFieldMetrics(), itemID: "item_noise"),
-            telemetryUtteranceID: "u_noise"
-        )
-        XCTAssertEqual(session.unactedVoiceBuffer.lastActivityAt, 2_010.0, "Admitted non-empty partial must extend activity anchor")
-
-        // Advance +16.0s past t=2010 (now t=2026 -> idle gap 16s > 15s default TTL) and emit speechStopped WITHOUT
-        // any preceding speechStarted prune -> maybeLaunchSpeculativeInference MUST eagerly prune independently!
-        clock.advance(seconds: 16.0) // t=2026
-        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_noise")
-
-        let specLaunched = await waitUntil { await transport.speculativeStarts.count == 1 }
-        XCTAssertTrue(specLaunched, "maybeLaunchSpeculativeInference must independently prune expired fragments before gating")
-        XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
-
-        logger.flush()
-        let records = try readJSONLRecords(from: eventsURL)
-        let evictions = records.filter { ($0["name"] as? String) == "voice.unacted_fragment_evicted" }
-        XCTAssertEqual(evictions.count, 1, "Must emit voice.unacted_fragment_evicted telemetry")
-        let evt = try XCTUnwrap(evictions.first)
-        XCTAssertEqual(evt["evicted_count"] as? Int, 1)
-        let oldestAgeMs = (evt["oldest_age_ms"] as? Double) ?? Double(evt["oldest_age_ms"] as? Int ?? 0)
-        XCTAssertGreaterThanOrEqual(oldestAgeMs, 26_000.0)
-
-        // Verify privacy safety: eviction event JSON must NEVER contain raw spoken text.
-        let evtData = try JSONSerialization.data(withJSONObject: evt)
-        let evtString = String(data: evtData, encoding: .utf8) ?? ""
-        XCTAssertFalse(evtString.contains(secretPhrase), "Eviction telemetry must never log raw text")
-
-        let deferredSkips = records.filter {
-            ($0["name"] as? String) == "speculative.skipped" && ($0["reason"] as? String) == "deferred_voice_fragments"
-        }
-        XCTAssertTrue(deferredSkips.isEmpty, "Expired fragments must not cause speculative.skipped(deferred_voice_fragments)")
-    }
 
     // MARK: - Issue #102: Invalidate cached frames & pause voice turns while macOS screen is locked
 
@@ -1119,24 +1025,21 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
         let idle2 = await waitUntil { session.state.phase == .listening && !session.isCommandRunnerActive }
         XCTAssertTrue(idle2)
 
-        // Part D: Consume-once on adoptPromotedSpeculativeTurn.
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_spec")
-        let specOnset = await waitUntil { session.speechOnsetSnapshot?.prewarmedFrame != nil }
-        XCTAssertTrue(specOnset)
+        // Part D: Consume-once on single-track voice Final dispatch.
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_single_track")
+        let onsetReady = await waitUntil { session.speechOnsetSnapshot?.prewarmedFrame != nil }
+        XCTAssertTrue(onsetReady)
         session.dispatchEventForTesting(
-            .stablePartialTranscript("Inspect desktop", utteranceMetrics: nearFieldMetrics(), itemID: "item_spec"),
-            telemetryUtteranceID: "u_spec"
+            .stablePartialTranscript("Inspect desktop", utteranceMetrics: nearFieldMetrics(), itemID: "item_st"),
+            telemetryUtteranceID: "u_single_track"
         )
-        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_spec")
-        let specStarted = await waitUntil { await transport.speculativeStarts.count == 1 }
-        XCTAssertTrue(specStarted)
-
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_single_track")
         session.dispatchEventForTesting(
-            .userTranscript("Inspect desktop", isFinal: true, utteranceMetrics: nearFieldMetrics(), itemID: "item_spec"),
-            telemetryUtteranceID: "u_spec"
+            .userTranscript("Inspect desktop", isFinal: true, utteranceMetrics: nearFieldMetrics(), itemID: "item_st"),
+            telemetryUtteranceID: "u_single_track"
         )
-        let promoted = await waitUntil { session.speechOnsetSnapshot == nil && session.state.phase == .listening && !session.isCommandRunnerActive }
-        XCTAssertTrue(promoted, "adoptPromotedSpeculativeTurn must consume and clear speechOnsetSnapshot")
+        let consumed = await waitUntil { await transport.sentTurns.count == 4 && session.speechOnsetSnapshot == nil }
+        XCTAssertTrue(consumed, "Single-track Final submission must consume and clear speechOnsetSnapshot")
     }
 
     // MARK: - Issue #76: Per-turn MemoryConsolidator fallback_retry_pattern (no cross-turn / hotkey false positives)
@@ -1253,90 +1156,6 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
 
     // MARK: - Round-2 Delta Negative Controls
 
-    @MainActor
-    func testEarlyPlannerContinuationUIDResolvedOnInterruptCannotResubmit() async throws {
-        _ = NSApplication.shared
-        let frame = makeTaggedFrame(tagByte: 0x61)
-        let transport = HardeningSpeculativeTransport()
-        let mono = HardeningClock(start: 500.0)
-        let state = AppState()
-        state.isVoiceActive = true
-
-        let cfg = EnvConfig(values: [
-            "SKYDIVE_POINTER_MARKER": "0",
-            "SKYDIVE_CLOUD_DECISION_MODE": "active",
-            "SKYDIVE_DECISION_MIN_ELAPSED_MS": "0",
-            "SKYDIVE_DECISION_ENDPOINT": "https://unit-test.services.ai.azure.com",
-            "SKYDIVE_DECISION_API_KEY": "test-key",
-        ])
-        let sidecar = CloudDecisionSidecarClient(
-            config: cfg,
-            protocolClasses: [HardeningDecisionDispatchProtocol.self],
-            monotonicNowProvider: { mono.now }
-        )
-        let session = DesktopSession(
-            state: state,
-            config: cfg,
-            realtime: transport,
-            telemetry: TelemetryLogger(enabledOverride: false),
-            environment: DesktopEnvironment(
-                captureFrame: { _ in frame },
-                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 951) },
-                postActionSleep: { _ in }
-            ),
-            cloudDecisionSidecar: sidecar
-        )
-        defer { session.interrupt(playCue: false) }
-        session.monotonicNowProvider = { mono.now }
-
-        // Trigger a real Early-Planner turn on u_early_1.
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_early_1")
-        mono.advance(seconds: 1.5)
-        session.dispatchEventForTesting(
-            .userTranscript("查一下明天的天气然后整理总结", isFinal: false, utteranceMetrics: nearFieldMetrics(), itemID: "it_e1"),
-            telemetryUtteranceID: "u_early_1"
-        )
-        let earlyDispatched = await waitUntil { await transport.sentTurns.count == 1 }
-        XCTAssertTrue(earlyDispatched, "Cloud Decision should dispatch an early planner turn")
-
-        // User continues the same early chain with u_early_2 (takes `continuingActiveEarlyTurnChain` branch),
-        // then hits Double-Escape (`interrupt(playCue: false)`).
-        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_early_1")
-        mono.advance(seconds: 0.2)
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_early_2")
-        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_early_2")
-        session.interrupt(playCue: false)
-
-        // Delayed Final for u_early_2 arrives AFTER interrupt -> MUST be dropped and never resubmit!
-        session.dispatchEventForTesting(
-            .userTranscript("顺便记到日历", isFinal: true, utteranceMetrics: nearFieldMetrics(), itemID: "it_e2"),
-            telemetryUtteranceID: "u_early_2"
-        )
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        var sentCount = await transport.sentTurns.count
-        XCTAssertEqual(sentCount, 1, "Interrupted Early-Planner continuation UID must be resolved and never resubmit")
-
-        // Also verify interrupting the INITIAL early-planner UID *before* its first `speechStopped`!
-        mono.advance(seconds: 3.0)
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_early_init")
-        mono.advance(seconds: 1.5)
-        session.dispatchEventForTesting(
-            .userTranscript("打开备忘录记一下明天安排", isFinal: false, utteranceMetrics: nearFieldMetrics(), itemID: "it_ei"),
-            telemetryUtteranceID: "u_early_init"
-        )
-        let secondEarlyDispatched = await waitUntil { await transport.sentTurns.count == 2 }
-        XCTAssertTrue(secondEarlyDispatched)
-
-        // Double-Escape BEFORE `speechStopped` ever fires on `u_early_init`.
-        session.interrupt(playCue: false)
-        session.dispatchEventForTesting(
-            .userTranscript("打开备忘录记一下明天安排", isFinal: true, utteranceMetrics: nearFieldMetrics(), itemID: "it_ei"),
-            telemetryUtteranceID: "u_early_init"
-        )
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        sentCount = await transport.sentTurns.count
-        XCTAssertEqual(sentCount, 2, "Initial early-planner UID interrupted before speechStopped must be resolved")
-    }
 
     @MainActor
     func testScreenLockQuarantinesPreemptedOlderUtteranceAndClearsPendingPartialBrakes() async throws {

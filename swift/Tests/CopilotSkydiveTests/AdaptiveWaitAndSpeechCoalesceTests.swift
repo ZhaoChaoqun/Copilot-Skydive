@@ -655,69 +655,6 @@ final class AdaptiveWaitAndSpeechCoalesceTests: XCTestCase {
             XCTAssertLessThan(elapsedMs, 400.0, "Rapid keyboard gameplay continuation must never stall on speech hold")
         }
 
-        // --- Subcase C: Incomplete steering fragment held in STEER_COALESCE merges into ONE Round 2 ---
-        do {
-            let transport = SharedMockRealtimeTransport()
-            let activeApp = SharedLockedBox<AppIdentity>(
-                AppIdentity(name: "Finder", bundleID: "com.apple.finder", pid: 100)
-            )
-            let state = AppState()
-            state.isVoiceActive = true
-            let session = DesktopSession(
-                state: state,
-                config: EnvConfig(values: [
-                    "SKYDIVE_POINTER_MARKER": "0",
-                ]),
-                realtime: transport,
-                telemetry: TelemetryLogger(enabledOverride: false),
-                environment: DesktopEnvironment(
-                    captureFrame: { _ in frame },
-                    frontmostAppProvider: { activeApp.value },
-                    clickAction: { _, _, _, _ in
-                        activeApp.value = AppIdentity(name: "Teams", bundleID: "com.microsoft.teams2", pid: 200)
-                    },
-                    postActionSleep: { _ in }
-                )
-            )
-            defer { session.interrupt(playCue: false) }
-            session.frontmostWindowIDProviderForTesting = { pid in CGWindowID(pid * 10) }
-            session.activeDisplayIDProviderForTesting = { frame.geometry.displayID }
-            session.continuationSpeechHoldTimeoutMsForTesting = 1_800
-
-            session.dispatchEventForTesting(.userTranscript("Open Teams.", isFinal: true), telemetryUtteranceID: "u_sc1")
-            let sc1Sent = await waitUntil { await transport.userTexts.count == 1 }
-            XCTAssertTrue(sc1Sent)
-            session.dispatchEventForTesting(.responseCreated)
-            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_sc_frag1")
-            session.dispatchEventForTesting(.assistantTextDelta("click\nsleep 800\n"))
-            session.dispatchEventForTesting(.responseDone)
-            let scHolding = await waitUntil { session.isHoldingContinuationForActiveSpeechForTesting }
-            XCTAssertTrue(scHolding)
-
-            // Incomplete fragment gets buffered in STEER_COALESCE; hold must NOT fire an unsteered Round 2.
-            session.dispatchEventForTesting(
-                .userTranscript("send a message to...", isFinal: true, utteranceMetrics: nearFieldMetrics()),
-                telemetryUtteranceID: "u_sc_frag1"
-            )
-            XCTAssertTrue(session.isSteerCoalesceTimerArmedForTesting)
-            try? await Task.sleep(nanoseconds: 50_000_000)
-            let countMidCoalesce = await transport.userTexts.count
-            XCTAssertEqual(countMidCoalesce, 1, "Hold must keep waiting while STEER_COALESCE buffers incomplete fragment")
-
-            // Completing clause arrives -> flushes merged text into ONE single steering Round 2.
-            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_sc_frag2")
-            session.dispatchEventForTesting(
-                .userTranscript("myself, leave early.", isFinal: true, utteranceMetrics: nearFieldMetrics()),
-                telemetryUtteranceID: "u_sc_frag2"
-            )
-            let sc2Sent = await waitUntil { await transport.userTexts.count == 2 }
-            XCTAssertTrue(sc2Sent)
-            let requests = await transport.userTexts
-            XCTAssertEqual(requests.count, 2)
-            XCTAssertTrue(requests[1].text.contains("send a message to"), requests[1].text)
-            XCTAssertTrue(requests[1].text.contains("myself, leave early."), requests[1].text)
-        }
-
         // --- Subcase D (Negative control): Active `hold left` (drag in progress) skips continuation speech hold ---
         do {
             let transport = SharedMockRealtimeTransport()

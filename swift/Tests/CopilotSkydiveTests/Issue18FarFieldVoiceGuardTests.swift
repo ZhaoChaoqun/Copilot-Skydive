@@ -1621,7 +1621,8 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
 
         let nearField = SpeechUtteranceMetrics(peakRMS: 0.07, meanRMS: 0.05, speechDurationMs: 320, frameCount: 8)
 
-        // 1. A ("点新游戏") deferred while B is speaking -> B says "算了" -> discards A, submits only "算了".
+        // 1. A ("点新游戏") deferred while B is speaking -> B says "算了" -> 0ms local `.stop`
+        //    discards A and sends ZERO cloud LLM requests.
         session.dispatchEventForTesting(.speechStarted)
         session.dispatchEventForTesting(.userTranscript("点新游戏", isFinal: false, itemID: "item_C1"))
         session.dispatchEventForTesting(.speechStopped)
@@ -1630,18 +1631,12 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
         XCTAssertEqual(session.unactedVoiceBuffer.count, 1)
         session.dispatchEventForTesting(.speechStopped)
         session.dispatchEventForTesting(.userTranscript("算了", isFinal: true, utteranceMetrics: nearField, itemID: "item_C2"))
-        let sentCancel = await waitUntil { await transport.sentTurns.count == 1 }
-        XCTAssertTrue(sentCancel)
-        let cancelTurn = await transport.sentTurns[0]
-        XCTAssertFalse(cancelTurn.contains("[Earlier unexecuted voice]"))
-        XCTAssertTrue(cancelTurn.contains("User request:\n算了"))
+        await session.awaitVoiceRouterDrainForTesting()
+        let sentCountAfterCancel = await transport.sentTurns.count
+        XCTAssertEqual(sentCountAfterCancel, 0, "Idle .stop ('算了') must clear deferred fragments locally with 0 cloud LLM requests")
         XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
-
-        session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
-        session.dispatchEventForTesting(.responseDone)
-        let doneCancel = await waitUntil { state.phase == .listening }
-        XCTAssertTrue(doneCancel)
+        XCTAssertTrue(session.transcriptFeed.isEmpty)
+        XCTAssertEqual(state.phase, .listening)
 
         // 2. Preempted cancel A ("算了") arriving while B ("打开日历") is speaking clears earlier deferred
         //    fragments without launching a turn for "算了" or wiping B.
@@ -1657,12 +1652,12 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
         session.dispatchEventForTesting(.userTranscript("算了", isFinal: true, utteranceMetrics: nearField, itemID: "item_D1"))
         XCTAssertTrue(session.unactedVoiceBuffer.isEmpty, "Preempted explicit cancel must clear earlier buffered fragments")
         let sentBeforeD2 = await transport.sentTurns.count
-        XCTAssertEqual(sentBeforeD2, 1, "Preempted cancel must not launch a turn while B is speaking")
+        XCTAssertEqual(sentBeforeD2, 0, "Preempted cancel must not launch a turn while B is speaking")
         session.dispatchEventForTesting(.speechStopped)
         session.dispatchEventForTesting(.userTranscript("打开日历", isFinal: true, utteranceMetrics: nearField, itemID: "item_D2"))
-        let sentD2 = await waitUntil { await transport.sentTurns.count == 2 }
+        let sentD2 = await waitUntil { await transport.sentTurns.count == 1 }
         XCTAssertTrue(sentD2)
-        let turnD2 = await transport.sentTurns[1]
+        let turnD2 = await transport.sentTurns[0]
         XCTAssertTrue(turnD2.contains("User request:\n打开日历"))
         XCTAssertFalse(turnD2.contains("发邮件"))
 
@@ -1686,9 +1681,9 @@ final class Issue18FarFieldVoiceGuardTests: XCTestCase {
         session.dispatchEventForTesting(.speechStarted)
         session.dispatchEventForTesting(.speechStopped)
         session.dispatchEventForTesting(.userTranscript("查看天气", isFinal: true, utteranceMetrics: nearField, itemID: "item_M2"))
-        let sentM2 = await waitUntil { await transport.sentTurns.count == 3 }
+        let sentM2 = await waitUntil { await transport.sentTurns.count == 2 }
         XCTAssertTrue(sentM2)
-        let turnM2 = await transport.sentTurns[2]
+        let turnM2 = await transport.sentTurns[1]
         XCTAssertFalse(turnM2.contains("临时草稿"))
         XCTAssertTrue(turnM2.contains("User request:\n查看天气"))
         session.interrupt(playCue: false)

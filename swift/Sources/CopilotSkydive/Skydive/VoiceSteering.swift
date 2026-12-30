@@ -311,6 +311,8 @@ public struct EffectLedgerEntry: Sendable, Equatable {
 /// earlier `.succeeded`, `.interrupted`, or `.failed` receipts.
 public struct EffectLedger: Sendable, Equatable {
     public static let defaultMaxEntriesPerBucket: Int = 24
+    public static let continuationLedgerNote =
+        "Earlier commands may already have taken effect. Use this picture to decide what to do next."
     public static let interruptedHonestNote =
         "Earlier commands may already have taken effect. Use this picture to decide what to do next. Do not repeat those actions blindly."
 
@@ -440,12 +442,19 @@ public struct EffectLedger: Sendable, Equatable {
             return cleaned.isEmpty ? nil : cleaned
         }
 
+        let clampedPosted = max(0, postedEvents)
+        let clampedUTF16 = max(0, deliveredUTF16Units)
+        // 4-state invariant: a failed call that already dispatched OS events or UTF-16 text MUST
+        // normalize to `.interrupted` so partial external side effects can never bypass no-replay guards.
+        let normalizedStatus: CommandExecutionStatus =
+            (status == .failed && (clampedPosted > 0 || clampedUTF16 > 0)) ? .interrupted : status
+
         let receipt = CommandReceipt(
             commandID: resolvedID,
             kind: sanitizedKind,
-            status: status,
-            postedEvents: postedEvents,
-            deliveredUTF16Units: deliveredUTF16Units,
+            status: normalizedStatus,
+            postedEvents: clampedPosted,
+            deliveredUTF16Units: clampedUTF16,
             detail: sanitizedDetail,
             isExternalAction: isExternalAction,
             isVisualAction: isVisualAction
@@ -460,12 +469,16 @@ public struct EffectLedger: Sendable, Equatable {
         let normalizedID = receipt.commandID.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedID = normalizedID.isEmpty ? "#\(nextCommandSequence)" : normalizedID
         nextCommandSequence += 1
+        let clampedPosted = max(0, receipt.postedEvents)
+        let clampedUTF16 = max(0, receipt.deliveredUTF16Units)
+        let normalizedStatus: CommandExecutionStatus =
+            (receipt.status == .failed && (clampedPosted > 0 || clampedUTF16 > 0)) ? .interrupted : receipt.status
         let normalized = CommandReceipt(
             commandID: resolvedID,
             kind: sanitizedKind,
-            status: receipt.status,
-            postedEvents: receipt.postedEvents,
-            deliveredUTF16Units: receipt.deliveredUTF16Units,
+            status: normalizedStatus,
+            postedEvents: clampedPosted,
+            deliveredUTF16Units: clampedUTF16,
             detail: receipt.detail.flatMap { raw -> String? in
                 let cleaned = String(raw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
                 return cleaned.isEmpty ? nil : cleaned
@@ -576,6 +589,17 @@ public struct EffectLedger: Sendable, Equatable {
             lines.append(Self.interruptedHonestNote)
         }
         return lines.joined(separator: "\n")
+    }
+
+    /// Production Tier-2 `[EffectLedger]` block rendered on continuation, post-stop, and post-redirect
+    /// turns so `gpt-6.1-terra` always sees exact 4-state receipts and the honest continuation guidance.
+    public func renderTier2CommandLedgerBlock() -> String? {
+        let body = renderCommandReceiptsSummary()
+        guard !body.isEmpty else { return nil }
+        if body.contains(Self.continuationLedgerNote) {
+            return "[EffectLedger]\n\(body)"
+        }
+        return "[EffectLedger]\n\(body)\n\(Self.continuationLedgerNote)"
     }
 
     public var summary: String {
@@ -837,5 +861,373 @@ final class ExecutionPermit: @unchecked Sendable {
             }
             return commit && blockers.contains(.voiceCorrection)
         }
+    }
+}
+
+// MARK: - Single-Track Voice Pipeline (`TranscriptFeed` & `SingleTrackPlan`)
+
+/// Single unified ASR transcript pipeline flattening live partials (`delta` / `intermediate` /
+/// `stablePartial`) and authoritative finals (`completed`) into one continuous stream.
+/// Final is no longer a separate planner or reconciliation rail: it commits authoritative text,
+/// sets `speechConfirmed = true`, and invokes the same single `routeAndDrain()` entry point.
+public struct TranscriptFeed: Sendable, Equatable {
+    public static let defaultTTLSeconds: TimeInterval = 12.0
+    public static let defaultMaxSegments: Int = 4
+
+    public struct Segment: Sendable, Equatable {
+        public let utteranceID: String?
+        public let text: String
+        public let committedAtMonotonic: TimeInterval
+
+        public init(utteranceID: String?, text: String, committedAtMonotonic: TimeInterval) {
+            self.utteranceID = utteranceID
+            self.text = text
+            self.committedAtMonotonic = committedAtMonotonic
+        }
+    }
+
+    public let ttlSeconds: TimeInterval
+    public let maxSegments: Int
+    public private(set) var committedSegments: [Segment] = []
+    public private(set) var livePartialText: String = ""
+    public private(set) var activeUtteranceID: String? = nil
+    public private(set) var speechConfirmed: Bool = false
+    public private(set) var lastActivityAtMonotonic: TimeInterval? = nil
+    public private(set) var revision: UInt64 = 0
+    public private(set) var lastEvaluatedRevision: UInt64 = 0
+
+    public init(
+        ttlSeconds: TimeInterval = TranscriptFeed.defaultTTLSeconds,
+        maxSegments: Int = TranscriptFeed.defaultMaxSegments
+    ) {
+        self.ttlSeconds = (ttlSeconds.isFinite && ttlSeconds > 0) ? ttlSeconds : Self.defaultTTLSeconds
+        self.maxSegments = max(1, maxSegments)
+    }
+
+    public var isEmpty: Bool {
+        committedSegments.isEmpty && livePartialText.isEmpty
+    }
+
+    /// Unified authoritative text visible to the 5-class semantic router and single-track planner.
+    public var text: String {
+        var parts = committedSegments.map(\.text)
+        if !livePartialText.isEmpty {
+            parts.append(livePartialText)
+        }
+        return AzureTranscriptionClient.joinContinuationSegments(parts)
+    }
+
+    /// Ordered unique non-empty utterance IDs contributing to the current pending feed.
+    public var utteranceIDs: [String] {
+        var ids: [String] = []
+        for seg in committedSegments {
+            if let uid = seg.utteranceID, !uid.isEmpty, !ids.contains(uid) {
+                ids.append(uid)
+            }
+        }
+        if let active = activeUtteranceID, !active.isEmpty, !ids.contains(active) {
+            ids.append(active)
+        }
+        return ids
+    }
+
+    /// Evicts stale `.wait` segments whose monotonic inactivity exceeds `ttlSeconds`.
+    public mutating func pruneExpired(at now: TimeInterval) {
+        guard let lastAt = lastActivityAtMonotonic else { return }
+        let age = now - lastAt
+        if !age.isFinite || age < 0.0 || age > ttlSeconds {
+            committedSegments.removeAll()
+            if livePartialText.isEmpty {
+                speechConfirmed = false
+                activeUtteranceID = nil
+                lastActivityAtMonotonic = nil
+            }
+        }
+    }
+
+    /// Feeds a live ASR partial (`delta` / `intermediate` / `stablePartial`) into the unified feed.
+    /// Keeps `speechConfirmed = false` until an authoritative Final commits.
+    @discardableResult
+    public mutating func ingestPartial(
+        _ rawText: String,
+        utteranceID: String?,
+        at now: TimeInterval
+    ) -> Bool {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        pruneExpired(at: now)
+        let normalizedUID = (utteranceID?.isEmpty == false) ? utteranceID : nil
+        let previousText = text
+        let previousConfirmed = speechConfirmed
+
+        if let normalizedUID {
+            activeUtteranceID = normalizedUID
+        }
+        livePartialText = trimmed
+        speechConfirmed = false
+        lastActivityAtMonotonic = now
+
+        let changed = (text != previousText) || (speechConfirmed != previousConfirmed)
+        if changed {
+            revision &+= 1
+        }
+        return changed
+    }
+
+    /// Commits an authoritative ASR Final (`completed`) into the exact same feed pipeline and flips
+    /// `speechConfirmed = true` unless a distinct younger utterance is actively streaming partials.
+    @discardableResult
+    public mutating func ingestFinal(
+        _ rawText: String,
+        utteranceID: String?,
+        at now: TimeInterval,
+        activeNewerUtteranceID: String? = nil
+    ) -> Bool {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedUID = (utteranceID?.isEmpty == false) ? utteranceID : nil
+        let normalizedNewer = (activeNewerUtteranceID?.isEmpty == false) ? activeNewerUtteranceID : nil
+        guard !trimmed.isEmpty else {
+            if normalizedUID == nil || normalizedUID == activeUtteranceID {
+                livePartialText = ""
+                if committedSegments.isEmpty {
+                    activeUtteranceID = nil
+                    speechConfirmed = false
+                }
+            }
+            return false
+        }
+        pruneExpired(at: now)
+
+        if let normalizedUID,
+           let existingIndex = committedSegments.firstIndex(where: { $0.utteranceID == normalizedUID }) {
+            committedSegments[existingIndex] = Segment(
+                utteranceID: normalizedUID,
+                text: trimmed,
+                committedAtMonotonic: now
+            )
+        } else {
+            committedSegments.append(
+                Segment(
+                    utteranceID: normalizedUID,
+                    text: trimmed,
+                    committedAtMonotonic: now
+                )
+            )
+            if committedSegments.count > maxSegments {
+                committedSegments.removeFirst(committedSegments.count - maxSegments)
+            }
+        }
+
+        let youngerStillSpeaking = (normalizedNewer != nil && normalizedNewer != normalizedUID)
+        if youngerStillSpeaking {
+            activeUtteranceID = normalizedNewer
+            speechConfirmed = false
+        } else {
+            livePartialText = ""
+            activeUtteranceID = normalizedUID
+            speechConfirmed = true
+        }
+        lastActivityAtMonotonic = now
+        revision &+= 1
+        return true
+    }
+
+    public mutating func markEvaluated(revision evaluatedRevision: UInt64) {
+        if evaluatedRevision > lastEvaluatedRevision {
+            lastEvaluatedRevision = evaluatedRevision
+        }
+    }
+
+    /// Atomically pops all pending feed content upon dispatch (`.run` / `.redirect`) or suppression (`.ambient` / `.stop`).
+    public mutating func consumeAll() -> (text: String, utteranceIDs: [String], speechConfirmed: Bool) {
+        let snapshot = (text: text, utteranceIDs: utteranceIDs, speechConfirmed: speechConfirmed)
+        clear()
+        return snapshot
+    }
+
+    public mutating func clear() {
+        committedSegments.removeAll()
+        livePartialText = ""
+        activeUtteranceID = nil
+        speechConfirmed = false
+        lastActivityAtMonotonic = nil
+    }
+}
+
+/// Single-track execution plan owned by `DesktopSession` for the currently active voice/text goal.
+/// Replaces the legacy dual-rail Speculative + EarlyPlanner + `cumulativeExecutedPrefix` + `remainingTailOnly`
+/// machinery with one authoritative `activeGoal` and a single-flight `isDirty` drain flag.
+public struct SingleTrackPlan: Sendable, Equatable {
+    public struct CompletedTurnAnchor: Sendable, Equatable {
+        public let utteranceIDs: Set<String>
+        public let normalizedGoal: String
+        public let executedExternalOrVisual: Bool
+        public let hadHardRefusal: Bool
+        public let completedAtMonotonic: TimeInterval
+
+        public init(
+            utteranceIDs: Set<String>,
+            normalizedGoal: String,
+            executedExternalOrVisual: Bool,
+            hadHardRefusal: Bool,
+            completedAtMonotonic: TimeInterval
+        ) {
+            self.utteranceIDs = utteranceIDs
+            self.normalizedGoal = normalizedGoal
+            self.executedExternalOrVisual = executedExternalOrVisual
+            self.hadHardRefusal = hadHardRefusal
+            self.completedAtMonotonic = completedAtMonotonic
+        }
+    }
+
+    public private(set) var isActive: Bool = false
+    public private(set) var turnEpoch: UInt64 = 0
+    public private(set) var activeGoal: String = ""
+    public private(set) var lastDispatchedGoal: String = ""
+    public private(set) var speechConfirmed: Bool = true
+    public private(set) var isDirty: Bool = false
+    public private(set) var utteranceIDs: [String] = []
+    public private(set) var lastCompletedAnchor: CompletedTurnAnchor? = nil
+
+    public init() {}
+
+    public mutating func begin(
+        goal: String,
+        turnEpoch: UInt64,
+        speechConfirmed: Bool,
+        utteranceIDs: [String]
+    ) {
+        let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.isActive = !trimmed.isEmpty
+        self.turnEpoch = turnEpoch
+        self.activeGoal = trimmed
+        self.lastDispatchedGoal = trimmed
+        self.speechConfirmed = speechConfirmed
+        self.isDirty = false
+        self.utteranceIDs = Self.deduplicated(utteranceIDs)
+    }
+
+    /// Updates an in-flight active plan on a compatible `.run` verdict WITHOUT cancelling the active SSE stream.
+    /// - If `utteranceIDs` overlaps this plan's existing UIDs OR `incomingText` already extends `activeGoal`,
+    ///   replaces `activeGoal` with the authoritative full text.
+    /// - Otherwise joins the distinct follow-up utterance so Terra always receives the complete `activeGoal`.
+    /// - Marks `isDirty = true` only when the normalized goal actually changed from `lastDispatchedGoal`.
+    @discardableResult
+    public mutating func applyInFlightRun(
+        text incomingText: String,
+        speechConfirmed confirmed: Bool,
+        utteranceIDs incomingUIDs: [String]
+    ) -> Bool {
+        let trimmed = incomingText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isActive, !trimmed.isEmpty else { return false }
+
+        if confirmed {
+            self.speechConfirmed = true
+        }
+
+        let cleanIncomingUIDs = Self.deduplicated(incomingUIDs)
+        let overlapsExistingUID = cleanIncomingUIDs.contains { self.utteranceIDs.contains($0) }
+        let normIncoming = Self.normalizeForDedup(trimmed)
+        let normCurrent = Self.normalizeForDedup(activeGoal)
+        let isExtensionOfCurrent = !normCurrent.isEmpty
+            && (normIncoming == normCurrent || normIncoming.hasPrefix(normCurrent))
+
+        let mergedGoal: String
+        if overlapsExistingUID || isExtensionOfCurrent || activeGoal.isEmpty {
+            mergedGoal = trimmed
+        } else {
+            mergedGoal = AzureTranscriptionClient.joinContinuationSegments([activeGoal, trimmed])
+        }
+
+        self.activeGoal = mergedGoal
+        for uid in cleanIncomingUIDs where !self.utteranceIDs.contains(uid) {
+            self.utteranceIDs.append(uid)
+        }
+
+        let normMerged = Self.normalizeForDedup(mergedGoal)
+        let normDispatched = Self.normalizeForDedup(lastDispatchedGoal)
+        let changed = !normMerged.isEmpty && normMerged != normDispatched
+        if changed {
+            self.isDirty = true
+        }
+        return changed
+    }
+
+    /// Consumes the dirty flag when single-flight `drain()` dispatches a continuation turn
+    /// with the complete `activeGoal`.
+    public mutating func consumeDirtyForDrain() -> String? {
+        guard isActive, isDirty, !activeGoal.isEmpty else { return nil }
+        isDirty = false
+        lastDispatchedGoal = activeGoal
+        return activeGoal
+    }
+
+    /// Records completion of the active turn and retains a short-lived anchor so an identical
+    /// Final arriving right after a partial-triggered turn already settled does not re-dispatch.
+    public mutating func complete(
+        executedExternalOrVisual: Bool,
+        hadHardRefusal: Bool,
+        at now: TimeInterval
+    ) {
+        let norm = Self.normalizeForDedup(lastDispatchedGoal.isEmpty ? activeGoal : lastDispatchedGoal)
+        let uidSet = Set(utteranceIDs.filter { !$0.isEmpty })
+        if !uidSet.isEmpty && !norm.isEmpty {
+            lastCompletedAnchor = CompletedTurnAnchor(
+                utteranceIDs: uidSet,
+                normalizedGoal: norm,
+                executedExternalOrVisual: executedExternalOrVisual,
+                hadHardRefusal: hadHardRefusal,
+                completedAtMonotonic: now
+            )
+        }
+        clearActiveOnly()
+    }
+
+    /// Clears the active goal immediately (used by `.stop`, `interrupt()`, `reset()`).
+    public mutating func clearGoal(clearCompletedAnchor: Bool = false) {
+        clearActiveOnly()
+        if clearCompletedAnchor {
+            lastCompletedAnchor = nil
+        }
+    }
+
+    /// Returns `true` when an arriving Final belongs to the exact utterance that JUST completed
+    /// with the same normalized goal (or hit a hard refusal) and must not redundantly re-dispatch.
+    public func shouldSuppressCompletedFinal(
+        text: String,
+        utteranceIDs incomingUIDs: [String],
+        at now: TimeInterval,
+        maxAgeSeconds: TimeInterval = 10.0
+    ) -> Bool {
+        guard let anchor = lastCompletedAnchor else { return false }
+        let age = now - anchor.completedAtMonotonic
+        guard age.isFinite, age >= 0.0, age <= maxAgeSeconds else { return false }
+        let overlaps = incomingUIDs.contains { !($0.isEmpty) && anchor.utteranceIDs.contains($0) }
+        guard overlaps else { return false }
+        if anchor.hadHardRefusal { return true }
+        let norm = Self.normalizeForDedup(text)
+        return !norm.isEmpty && norm == anchor.normalizedGoal && anchor.executedExternalOrVisual
+    }
+
+    public static func normalizeForDedup(_ text: String) -> String {
+        PartialASRShadowEvaluator.normalize(text)
+    }
+
+    private mutating func clearActiveOnly() {
+        isActive = false
+        turnEpoch = 0
+        activeGoal = ""
+        lastDispatchedGoal = ""
+        speechConfirmed = true
+        isDirty = false
+        utteranceIDs.removeAll()
+    }
+
+    private static func deduplicated(_ ids: [String]) -> [String] {
+        var result: [String] = []
+        for id in ids where !id.isEmpty && !result.contains(id) {
+            result.append(id)
+        }
+        return result
     }
 }

@@ -2452,19 +2452,16 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
 
         for _ in 0..<4 { clock.advance(ms: 40); await sttClient.appendAudioPCM16(Self.speechNear40ms) }
         await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"ttft4_b2","intermediate":"然后玩两轮"}"#)
-        for _ in 0..<10 { clock.advance(ms: 40); await sttClient.appendAudioPCM16(Self.noiseFloor40ms) } // 400ms@0.95 -> seg 2 commit + TTFT-4 speculate!
+        for _ in 0..<10 { clock.advance(ms: 40); await sttClient.appendAudioPCM16(Self.noiseFloor40ms) } // 400ms@0.95 -> seg 2 commit
         await sttClient.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"ttft4_b2"}"#)
-        // Allow TTFT-4 speculative request to launch on merged partial before seg 2 Final arrives
-        let specLaunched = await waitUntil(timeoutSeconds: 1.0) { responsesCapture.count == 2 }
-        XCTAssertTrue(specLaunched, "TTFT-4 should launch speculative inference on merged partial")
-        XCTAssertTrue(responsesCapture.values[1].contains("帮我打开 2048然后玩两轮"))
 
-        // Matching seg 2 Final arrives -> promotes speculative response with ZERO duplicate formal LLM call!
+        // Seg 2 Final arrives -> single-track TranscriptFeed commits merged command cleanly with 1 formal LLM request!
         await sttClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"ttft4_b2","transcript":"然后玩两轮"}"#)
-        let doneB = await waitUntil { !session.hasPendingSpeculativeTurnForTesting && state.phase == .listening }
+        let doneB = await waitUntil { responsesCapture.count == 2 && state.phase == .listening }
         XCTAssertTrue(doneB)
-        try? await Task.sleep(nanoseconds: 25_000_000)
-        XCTAssertEqual(responsesCapture.count, 2, "Matching Final must promote speculative turn without sending a duplicate LLM request")
+        XCTAssertEqual(responsesCapture.count, 2, "Single-track Final must dispatch exactly one LLM request without speculative duplication")
+        XCTAssertTrue(responsesCapture.values[1].contains("帮我打开 2048"))
+        XCTAssertTrue(responsesCapture.values[1].contains("然后玩两轮"))
         XCTAssertTrue(session.unactedVoiceBuffer.isEmpty)
         XCTAssertEqual(session.activeVoiceHoldCountForTesting, 0)
     }

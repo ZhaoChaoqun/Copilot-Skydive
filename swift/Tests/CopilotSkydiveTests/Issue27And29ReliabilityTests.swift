@@ -400,7 +400,7 @@ final class Issue27And29ReliabilityTests: XCTestCase {
             turn2.text.contains("[EffectLedger]") && turn2.text.contains("hotkey spotlight"),
             "The steering continuation must report the executed OS action"
         )
-        XCTAssertEqual(session.turnEpoch, epoch)
+        XCTAssertEqual(session.turnEpoch, epoch + 1, "Wave 2 .redirect 0ms fuse bumps turnEpoch")
         XCTAssertNil(session.lastInterruptedActionSummary, "Steering must not create a hard-interrupt notice")
 
         // Turn 3 must NOT repeat the consumed interrupted-action note.
