@@ -1528,12 +1528,43 @@ public actor CloudDecisionSidecarClient {
         "and then", "after that", "then", "and", "next", "also",
     ]
 
+    private static let nonDestructiveFaPrefixes = "开科研出触启爆散抒萌焕沙头理白黑挥蒸自偶多突诱继复迟早首原并"
+    private static let nonDestructiveFaSuffixes = "生现展烧热明动挥觉音作达呆愁抖芽育掘愣麻霉胖声酸疼痛炎痒晕亮光"
+
     private static let irreversibleCJKRegex: NSRegularExpression = try! NSRegularExpression(
-        pattern: "发送|发出|发出去|发给|发[一两]?[条封个段]?消息|发[一两]?[封个]?邮件|发微信|发短信|群发|提交|删除|删掉|彻底清除|清空|支付|付款|转账|确认(?:支付|付款|下单|发送|提交|删除|购买)|立即下单|下单购买|下单|购买|发布"
+        pattern: "发送|发出|发出去|发给|给\\s*[^，。！？,.看找查搜打开关写读说做买\\n]{1,12}(?<!["
+            + nonDestructiveFaPrefixes
+            + "])发(?!["
+            + nonDestructiveFaSuffixes
+            + "])|(?<!["
+            + nonDestructiveFaPrefixes
+            + "])发(?:[一两几]?[条封个段句])|发[一两]?[条封个段]?消息|发[一两]?[封个]?邮件|发微信|发短信|群发|转发|重发|提交|删除|删掉|删了|删去|移除|彻底清除|清除|清空|支付|付款|转账|确认(?:支付|付款|下单|发送|提交|删除|移除|购买)|立即下单|下单购买|下单|购买|发布"
+    )
+
+    /// Trailing truncated single-character destructive/send CJK verb tails (`删`, `移`, `清`, `发`) at
+    /// the end of an incomplete partial (after stripping trailing punctuation/whitespace), excluding
+    /// common non-destructive compound words such as `高清`, `看清`, `开发`, `研发`, `漂移`.
+    private static let trailingTruncatedDestructiveCJKRegex: NSRegularExpression = try! NSRegularExpression(
+        pattern: "(?:删|(?<![漂偏位])移|(?<![高超看弄查说分澄冷不])清|(?<![" + nonDestructiveFaPrefixes + "])发)$"
     )
 
     private static let irreversibleEnglishRegex: NSRegularExpression = try! NSRegularExpression(
-        pattern: "(?:\\b(?:send|sending|submit|submitting|delete|deleting|erase|wipe|pay|paying|purchase|purchasing|checkout|confirm)\\b|(?:^|[,;.]\\s*|\\b(?:and|then)\\s+)email\\s+\\S)",
+        pattern: "(?:\\b(?:send|sending|submit|submitting|delete|deleting|remove|removing|erase|wipe|pay|paying|purchase|purchasing|checkout|confirm)\\b|(?:^|[,;.]\\s*|\\b(?:and|then)\\s+)email\\s+\\S)",
+        options: [.caseInsensitive]
+    )
+
+    private static let imperativeDesktopActionRegex: NSRegularExpression = try! NSRegularExpression(
+        pattern: "(?:打开|开启|启动|点击(?!率|量|数)|点一下|双击|右键|右击|切到|切换|回到|跳到|跳转|搜索|搜一下|搜一搜|查一下|查找|(?<![计规动漫插油壁书国版笔绘])画(?![面质风册报廊家师展室框])|(?<![好耐可把游爱])玩(?![具意家法偶物笑])|输入|滚动|截图|关闭|关掉|最小化|最大化|放大|缩小|\\b(?:open|launch|click|switch|search|draw|play|type|scroll|close|minimize|maximize)\\b)",
+        options: [.caseInsensitive]
+    )
+
+    private static let pureHowWhyInterrogativeRegex: NSRegularExpression = try! NSRegularExpression(
+        pattern: "(?:怎么|为什么|为何|如何|\\b(?:how\\s+(?:do|can|should|to|would)|why\\s+(?:is|are|does|did|won't|can't))\\b)",
+        options: [.caseInsensitive]
+    )
+
+    private static let politeQuestionOpenerRegex: NSRegularExpression = try! NSRegularExpression(
+        pattern: "^(?:(?:嗯|呃|啊|那个|就是|那|哎|喂|我|um|uh|hey|well|so)[，,、\\s]*)*(?:请问|能不能|\\b(?:can|could)\\s+you\\b)",
         options: [.caseInsensitive]
     )
 
@@ -1628,9 +1659,11 @@ public actor CloudDecisionSidecarClient {
     }
 
     /// Red Line 3: returns `true` when ANY part of the candidate early-dispatch text requests an
-    /// irreversible high-risk commit (`send / email / submit / delete / pay / confirm / 发送 / 发出 /
-    /// 发消息 / 删除 / 确认支付 / 提交`), ensuring compound utterances such as
-    /// `"打开 Teams 给张三发消息说..."` never early-dispatch an irreversible send portion before `Final`.
+    /// irreversible high-risk commit (`send / email / submit / delete / remove / pay / confirm /
+    /// 发送 / 发出 / 发消息 / 给某人发 / 删除 / 移除 / 清除 / 确认支付 / 提交`) OR ends on a
+    /// truncated destructive/send CJK verb tail (`删`, `移`, `清`, `发`), ensuring incomplete or
+    /// compound utterances such as `"怎么把这个误创建的删"`, `"把那个仓库删"`, or
+    /// `"打开 teams 给玉玲发一条下午好"` never early-dispatch before `Final`.
     public static func containsIrreversibleAction(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
@@ -1638,7 +1671,49 @@ public actor CloudDecisionSidecarClient {
         if irreversibleCJKRegex.firstMatch(in: trimmed, options: [], range: range) != nil {
             return true
         }
-        return irreversibleEnglishRegex.firstMatch(in: trimmed, options: [], range: range) != nil
+        if irreversibleEnglishRegex.firstMatch(in: trimmed, options: [], range: range) != nil {
+            return true
+        }
+        let core = trimmed.trimmingCharacters(in: trailingPrefixSeparators)
+        guard !core.isEmpty else { return false }
+        let coreRange = NSRange(core.startIndex..<core.endIndex, in: core)
+        return trailingTruncatedDestructiveCJKRegex.firstMatch(in: core, options: [], range: coreRange) != nil
+    }
+
+    /// Returns `true` when `text` is a pure interrogative/advisory question (`怎么`, `请问`, `能不能`,
+    /// `为什么`, `如何`, English `how do/to`, `why is/does`, `can/could you`) without a clear
+    /// imperative desktop action verb (`打开`/`点击`/`画`/`玩`/...) that justifies early execution.
+    public static func isInterrogativeOrAdvisoryPartial(_ text: String) -> Bool {
+        let trimmed = trimmingLeadingSeparators(text)
+        guard !trimmed.isEmpty else { return false }
+        let fullRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        let firstImperativeMatch = imperativeDesktopActionRegex.firstMatch(in: trimmed, options: [], range: fullRange)
+
+        if let howWhyMatch = pureHowWhyInterrogativeRegex.firstMatch(in: trimmed, options: [], range: fullRange) {
+            if let imperative = firstImperativeMatch, imperative.range.location < howWhyMatch.range.location {
+                return false
+            }
+            return true
+        }
+
+        if politeQuestionOpenerRegex.firstMatch(in: trimmed, options: [], range: fullRange) != nil {
+            return firstImperativeMatch == nil
+        }
+
+        return false
+    }
+
+    /// Single-source-of-truth partial-dispatch hold classifier: returns `"irreversible_high_risk"`
+    /// for complete or truncated destructive/send intents, `"interrogative_or_advisory_partial"` for
+    /// pure questions without an imperative desktop action, or `nil` when safe to dispatch early.
+    public static func earlyPartialHoldReason(for text: String) -> String? {
+        if containsIrreversibleAction(text) {
+            return "irreversible_high_risk"
+        }
+        if isInterrogativeOrAdvisoryPartial(text) {
+            return "interrogative_or_advisory_partial"
+        }
+        return nil
     }
 
     // MARK: - 5-Gate ~2.5 Hz Evaluation & Single-Flight Dedup
@@ -2231,11 +2306,13 @@ public actor CloudDecisionSidecarClient {
                 )
             }
 
-            // Red Line 3: Never early-dispatch irreversible high-risk actions across the entire candidate.
-            let blockedByRedLine3 = !correction && wouldDispatch
-                && Self.containsIrreversibleAction(plan.textToScore)
+            // Red Line 3 + advisory guard: Never early-dispatch irreversible high-risk actions
+            // (including truncated destructive verb tails) or pure interrogative/advisory partials.
+            let partialHoldReason = (!correction && wouldDispatch)
+                ? Self.earlyPartialHoldReason(for: plan.textToScore)
+                : nil
 
-            let effectiveWouldDispatch = wouldDispatch && !blockedByRedLine3
+            let effectiveWouldDispatch = wouldDispatch && partialHoldReason == nil
             let outcome: CloudDecisionOutcome
             let holdReason: String?
             if correction {
@@ -2253,7 +2330,7 @@ public actor CloudDecisionSidecarClient {
                 if pendingFollowUp?.snapshot.speechChainID == chainID { pendingFollowUp = nil }
             } else {
                 outcome = .hold
-                holdReason = blockedByRedLine3 ? "irreversible_high_risk" : nil
+                holdReason = partialHoldReason
             }
 
             return (

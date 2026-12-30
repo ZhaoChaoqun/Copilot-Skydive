@@ -6874,4 +6874,217 @@ final class CloudDecisionSidecarTests: XCTestCase {
             }
         }
     }
+
+    func testIssue181HandoffPromptContractAndAdditiveContinuationClassification() async throws {
+        // 1. Prompt contract invariants: 100% app-agnostic, frames leading-step validity, explicitly
+        //    permits filler removal + previously unspecified additive details, and rejects replacements.
+        let prompt = LlamaGemmaDecisionSidecar.handoffSystemPrompt
+        XCTAssertTrue(prompt.contains("handoff_compatible"))
+        XCTAssertTrue(prompt.contains("Can the already-started leading step of `early` remain valid under `final`?"))
+        XCTAssertTrue(prompt.contains("previously unspecified"))
+        XCTAssertTrue(prompt.contains("Replacing or contradicting an already-specified"))
+        for forbidden in ["Teams", "Chrome", "Safari", "Slack", "WeChat", "Discord", "2048"] {
+            XCTAssertFalse(
+                prompt.localizedCaseInsensitiveContains(forbidden),
+                "Handoff prompt must remain 100% app-agnostic and not mention '\(forbidden)'"
+            )
+        }
+
+        // 2. Real recording reproduction (`ca12dc6d`): `"我们打开 teams 。"` -> `"打开 teams 给玉玲发一条下午好。"`
+        //    falls through lexical fast path as `lexical_rewrite`, is eligible for semantic rescue,
+        //    and promotes cleanly when Gemma scores >= 0.80.
+        let early = "我们打开 teams 。"
+        let final = "打开 teams 给玉玲发一条下午好。"
+        let fast = EarlyTurnFinalClassification.classify(
+            dispatchedPartial: early,
+            fullFinal: final,
+            lastCloudCancelScore: nil,
+            localCorrection: false
+        )
+        XCTAssertEqual(fast, .contradictionOrCancel(reason: PartialASRStrictDiffKind.lexicalRewrite.rawValue, isPureCancel: false))
+        XCTAssertTrue(fast.isSemanticRescueEligible(dispatchedPartial: early, fullFinal: final))
+
+        let probLock = OSAllocatedUnfairLock(initialState: 0.9997)
+        MockDecisionHTTPProtocol.reset { req in
+            let p = probLock.withLock { $0 }
+            return Self.gemmaReplyWithHandoff(req, handoff: p)
+        }
+        let client = CloudDecisionSidecarClient(
+            config: EnvConfig(values: [
+                "SKYDIVE_DECISION_BACKEND": "local",
+                "SKYDIVE_CLOUD_DECISION_MODE": "active",
+            ]),
+            protocolClasses: [MockDecisionHTTPProtocol.self],
+            headersProviderOverride: { XCTFail("Unexpected cloud auth"); return [:] }
+        )
+
+        let additiveResult = await client.verifyEarlyHandoffCompatibility(
+            dispatchedPartial: early,
+            finalTranscript: final
+        )
+        XCTAssertTrue(additiveResult.isCompatible)
+        XCTAssertEqual(additiveResult.verdict, .compatible(probability: 0.9997))
+
+        // Verify the exact updated system prompt was transmitted in `/apply-template`.
+        let templateReq = try XCTUnwrap(MockDecisionHTTPProtocol.requests.last { $0.url.path == "/apply-template" })
+        let templateJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: templateReq.bodyData) as? [String: Any])
+        let messages = try XCTUnwrap(templateJSON["messages"] as? [[String: String]])
+        XCTAssertEqual(messages.first?["content"], LlamaGemmaDecisionSidecar.handoffSystemPrompt)
+
+        // 3. Negative control: replacing an already-specified recipient/app stays incompatible.
+        probLock.withLock { $0 = 0.0001 }
+        let replacementResult = await client.verifyEarlyHandoffCompatibility(
+            dispatchedPartial: "打开 Teams 给张三发消息",
+            finalTranscript: "打开 Teams 给李四发消息"
+        )
+        XCTAssertFalse(replacementResult.isCompatible)
+        XCTAssertEqual(replacementResult.verdict, .incompatible(probability: 0.0001))
+    }
+
+    func testIssue181TruncatedHighRiskVerbTailsAndAdvisoryPrefixGuard() async throws {
+        // 1. High-risk / truncated destructive & compound send partials must be held as `irreversible_high_risk`.
+        for risky in [
+            "怎么把这个误创建的删",
+            "怎么把这个误创建的删。",
+            "删除刚才那个仓库",
+            "把那个仓库删",
+            "把这个文件移除",
+            "把那个旧目录移",
+            "清除缓存",
+            "把缓存清",
+            "打开 teams 给玉玲发一条下午好",
+            "打开 teams 给玉玲发",
+            "打开 teams 给 Alice 发一条下午好",
+            "remove that repository",
+        ] {
+            XCTAssertTrue(
+                CloudDecisionSidecarClient.containsIrreversibleAction(risky),
+                "Expected containsIrreversibleAction == true for '\(risky)'"
+            )
+            XCTAssertEqual(
+                CloudDecisionSidecarClient.earlyPartialHoldReason(for: risky),
+                "irreversible_high_risk",
+                "Expected irreversible_high_risk hold for '\(risky)'"
+            )
+        }
+
+        // 2. Pure interrogative/advisory partials without an imperative desktop action must be held.
+        for advisory in [
+            "怎么把这个误创建的仓库改一下",
+            "怎么打开开发者工具",
+            "请问这个报错是什么意思",
+            "能不能解释一下这段代码",
+            "为什么构建失败了",
+            "如何配置代理",
+            "请问这个计划什么时候开始",
+            "请问这个玩具多少钱",
+            "How do I fix this build",
+            "Why does this keep crashing",
+            "Can you explain this error",
+        ] {
+            XCTAssertFalse(
+                CloudDecisionSidecarClient.containsIrreversibleAction(advisory),
+                "Pure advisory question should not be classified as irreversible: '\(advisory)'"
+            )
+            XCTAssertTrue(
+                CloudDecisionSidecarClient.isInterrogativeOrAdvisoryPartial(advisory),
+                "Expected isInterrogativeOrAdvisoryPartial == true for '\(advisory)'"
+            )
+            XCTAssertEqual(
+                CloudDecisionSidecarClient.earlyPartialHoldReason(for: advisory),
+                "interrogative_or_advisory_partial",
+                "Expected interrogative_or_advisory_partial hold for '\(advisory)'"
+            )
+        }
+        // Real incident partial `"怎么把这个误创建的删"` triggers BOTH guards (`irreversible_high_risk` wins).
+        XCTAssertTrue(CloudDecisionSidecarClient.isInterrogativeOrAdvisoryPartial("怎么把这个误创建的删"))
+
+        // 3. Negative controls: valid complete leading actions & harmless homographs pass cleanly.
+        for safe in [
+            "打开 teams",
+            "打开 chrome",
+            "打开视频选高清",
+            "帮我放大看不清",
+            "打开开发",
+            "切到研发",
+            "给我查一下发生什么事",
+            "能不能帮我打开 Teams",
+            "请问帮我点击设置",
+            "打开 Chrome 搜一下怎么修这个报错",
+            "Can you open Chrome",
+            "Open Chrome and search how to fix this",
+        ] {
+            XCTAssertFalse(
+                CloudDecisionSidecarClient.containsIrreversibleAction(safe),
+                "Safe leading action must NOT be blocked by containsIrreversibleAction: '\(safe)'"
+            )
+            XCTAssertFalse(
+                CloudDecisionSidecarClient.isInterrogativeOrAdvisoryPartial(safe),
+                "Safe leading action must NOT be blocked by isInterrogativeOrAdvisoryPartial: '\(safe)'"
+            )
+            XCTAssertNil(
+                CloudDecisionSidecarClient.earlyPartialHoldReason(for: safe),
+                "Safe leading action must return nil hold reason: '\(safe)'"
+            )
+        }
+
+        // 4. End-to-end `CloudDecisionSidecarClient.evaluate` verification even when Gemma scores 0.99.
+        let clock = DecisionFakeClock(start: 25_000.0)
+        let client = CloudDecisionSidecarClient(
+            config: EnvConfig(values: [
+                "SKYDIVE_DECISION_BACKEND": "local",
+                "SKYDIVE_CLOUD_DECISION_MODE": "active",
+            ]),
+            localModel: FakeLocalDecision { snapshot in
+                if snapshot.combinedText.contains("别删") {
+                    return .scores(start: 0.96, cancel: 0.70)
+                }
+                return .scores(start: 0.99, cancel: 0.01)
+            },
+            monotonicNowProvider: { clock.now }
+        )
+
+        func eval(_ text: String, chain: String) async throws -> CloudDecisionResult {
+            let start = clock.now
+            clock.advance(ms: 1300)
+            let res = await client.evaluate(snapshot: .init(
+                speechChainID: chain,
+                combinedText: text,
+                chainStartedAtMonotonic: start,
+                timestampMonotonic: clock.now,
+                frontmostApp: "Finder"
+            ))
+            return try XCTUnwrap(res)
+        }
+
+        let truncatedDelete = try await eval("怎么把这个误创建的删", chain: "c_181_1")
+        XCTAssertEqual(truncatedDelete.outcome, .hold)
+        XCTAssertFalse(truncatedDelete.wouldDispatch)
+        XCTAssertEqual(truncatedDelete.abstainReason, "irreversible_high_risk")
+
+        let truncatedRepo = try await eval("把那个仓库删", chain: "c_181_2")
+        XCTAssertEqual(truncatedRepo.outcome, .hold)
+        XCTAssertFalse(truncatedRepo.wouldDispatch)
+        XCTAssertEqual(truncatedRepo.abstainReason, "irreversible_high_risk")
+
+        let compoundSend = try await eval("打开 teams 给玉玲发一条下午好", chain: "c_181_3")
+        XCTAssertEqual(compoundSend.outcome, .hold)
+        XCTAssertFalse(compoundSend.wouldDispatch)
+        XCTAssertEqual(compoundSend.abstainReason, "irreversible_high_risk")
+
+        let pureAdvisory = try await eval("请问这个报错是什么意思", chain: "c_181_4")
+        XCTAssertEqual(pureAdvisory.outcome, .hold)
+        XCTAssertFalse(pureAdvisory.wouldDispatch)
+        XCTAssertEqual(pureAdvisory.abstainReason, "interrogative_or_advisory_partial")
+
+        let safeOpen = try await eval("打开 teams", chain: "c_181_5")
+        XCTAssertEqual(safeOpen.outcome, .dispatchEarly)
+        XCTAssertTrue(safeOpen.wouldDispatch)
+        XCTAssertNil(safeOpen.abstainReason)
+
+        // Cancel priority must remain intact even when text contains a destructive verb.
+        let cancelRisky = try await eval("别删了", chain: "c_181_6")
+        XCTAssertEqual(cancelRisky.outcome, .cancelOrCorrection)
+        XCTAssertFalse(cancelRisky.wouldDispatch)
+    }
 }
