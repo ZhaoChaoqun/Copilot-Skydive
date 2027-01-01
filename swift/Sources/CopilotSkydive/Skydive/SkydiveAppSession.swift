@@ -116,7 +116,6 @@ public final class SkydiveAppSession: @unchecked Sendable {
         public let targetBundleID: String?
         public let targetWindowID: CGWindowID?
         public var axLabelBestEffort: String?
-        public let expectedAXRole: String?
         public let boundCommand: SkydiveAppEvent.Command?
         public let isPaymentOrHighTrustBoundary: Bool
         public var deadlineMonotonic: Double { startedAtMonotonic + durationMs / 1000.0 }
@@ -135,7 +134,6 @@ public final class SkydiveAppSession: @unchecked Sendable {
             targetBundleID: String? = nil,
             targetWindowID: CGWindowID? = nil,
             axLabelBestEffort: String? = nil,
-            expectedAXRole: String? = nil,
             boundCommand: SkydiveAppEvent.Command? = nil,
             isPaymentOrHighTrustBoundary: Bool = false
         ) {
@@ -152,7 +150,6 @@ public final class SkydiveAppSession: @unchecked Sendable {
             self.targetBundleID = targetBundleID
             self.targetWindowID = targetWindowID
             self.axLabelBestEffort = axLabelBestEffort
-            self.expectedAXRole = expectedAXRole
             self.boundCommand = boundCommand
             self.isPaymentOrHighTrustBoundary = isPaymentOrHighTrustBoundary
         }
@@ -336,7 +333,6 @@ public final class SkydiveAppSession: @unchecked Sendable {
         targetBundleID: String? = nil,
         targetWindowID: CGWindowID? = nil,
         axLabelBestEffort: String? = nil,
-        expectedAXRole: String? = nil,
         boundCommand: SkydiveAppEvent.Command? = nil,
         isPaymentOrHighTrustBoundary: Bool = false,
         nowMonotonic: Double = ProcessInfo.processInfo.systemUptime
@@ -374,7 +370,6 @@ public final class SkydiveAppSession: @unchecked Sendable {
                 targetBundleID: targetBundleID,
                 targetWindowID: targetWindowID,
                 axLabelBestEffort: axLabelBestEffort,
-                expectedAXRole: expectedAXRole,
                 boundCommand: boundCommand,
                 isPaymentOrHighTrustBoundary: isPaymentOrHighTrustBoundary
             )
