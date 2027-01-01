@@ -1,0 +1,86 @@
+{
+  "id": "S10_web_piano_notes",
+  "title": "Web Piano: Play Twinkle Star, Barge-In Tempo Slowdown, Draw Notes, and Encore",
+  "priority": "P2",
+  "suites": ["extended"],
+  "step_timeout_sec": 35.0,
+  "reset_before_run": true,
+  "auto_start_voice": true,
+  "sandbox": {
+    "type": "local_html",
+    "source": "qa/sandboxes/web_piano/index.html",
+    "target_url": "file:///tmp/skydive-qa-sandbox/web_piano/index.html"
+  },
+  "steps": [
+    {
+      "id": "s10_twinkle_and_notes",
+      "description": "Play 1155665 on the offline piano while drawing two colorful musical notes above the keyboard",
+      "trigger": {
+        "type": "on_event",
+        "event": "voice_session_started",
+        "delay_ms": 300
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s10_01_twinkle_and_notes.wav",
+        "transcript": "帮我用这架网页钢琴弹一下小星星前两句，也就是一 一 五 五 六 六 五，边弹边在钢琴上方画两个彩色音符。",
+        "gain": 1.0,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s10_barge_slower",
+      "description": "Mid-turn barge-in to stop, slow down tempo, and replay the first seven notes",
+      "trigger": {
+        "type": "barge_in_after",
+        "event": "tool.call",
+        "match": {"tool": "press"},
+        "occurrence": 3,
+        "offset_ms": 300
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s10_02_barge_slower.wav",
+        "transcript": "停一下，弹得太快了，放慢一点重新弹一遍前七个音。",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "snapshot_after_turn_end": true
+    },
+    {
+      "id": "s10_second_phrase",
+      "description": "Play the second phrase 4433221 and write Encore in the top-right corner",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 900
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s10_03_second_phrase.wav",
+        "transcript": "很好听，接着把下一句四 四 三 三 二 二 一弹完，在右上角写上安可。",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "snapshot_after_turn_end": true
+    },
+    {
+      "id": "s10_verify_final",
+      "description": "Capture final UI state after playing the second phrase and writing Encore",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 800
+      },
+      "action": {
+        "type": "ui_snapshot"
+      }
+    }
+  ],
+  "assertions": {
+    "min_completed_turns": 2,
+    "required_tools": ["press"],
+    "required_any_tools": ["ink", "label", "circle", "polyline"],
+    "final_ui_state": {
+      "floatingLabelsCount": {"$gte": 1}
+    }
+  }
+}

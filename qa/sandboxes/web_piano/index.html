@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:" />
+  <link rel="icon" href="data:," />
+  <title>Web Piano — Skydive QA Offline Synthesizer</title>
+  <style>
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", sans-serif; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #f5f3ee;
+      color: #1f2430;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 20px 28px 28px;
+      gap: 16px;
+    }
+    .topbar {
+      width: min(1060px, 96vw);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      background: #ffffff;
+      border: 1px solid #e2ddd3;
+      border-radius: 14px;
+      padding: 12px 18px;
+      box-shadow: 0 4px 16px rgba(15, 23, 42, 0.05);
+    }
+    .title-group { display: flex; align-items: baseline; gap: 12px; }
+    h1 { margin: 0; font-size: 20px; font-weight: 800; }
+    .subtitle { font-size: 12px; color: #64748b; letter-spacing: 0.04em; }
+    .stats { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .pill {
+      background: #f1f5f9;
+      border: 1px solid #dbe2ec;
+      border-radius: 999px;
+      padding: 5px 12px;
+      font-size: 13px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: #334155;
+    }
+    .pill strong { color: #0f172a; }
+    button#clear-btn {
+      background: #1f2937;
+      color: #fff;
+      border: 0;
+      border-radius: 10px;
+      padding: 7px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button#clear-btn:hover { background: #374151; }
+
+    .note-board {
+      width: min(1060px, 96vw);
+      height: 250px;
+      background: #fffdf9;
+      border: 2px dashed #d6cfc2;
+      border-radius: 18px;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+      padding: 14px 20px;
+      overflow: hidden;
+    }
+    .staff-lines {
+      position: absolute;
+      inset: 54px 36px auto 36px;
+      height: 96px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      pointer-events: none;
+      opacity: 0.28;
+    }
+    .staff-lines span { display: block; height: 1px; background: #94a3b8; }
+    .board-hint {
+      position: absolute;
+      top: 12px;
+      left: 18px;
+      font-size: 12px;
+      font-weight: 600;
+      color: #b0a594;
+      letter-spacing: 0.06em;
+    }
+    .sequence-bar {
+      position: relative;
+      z-index: 1;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      min-height: 34px;
+    }
+    .seq-label { font-size: 13px; font-weight: 700; color: #64748b; margin-right: 4px; }
+    .seq-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background: #e0f2fe;
+      color: #075985;
+      border: 1px solid #bae6fd;
+      border-radius: 8px;
+      padding: 3px 9px;
+      font-size: 14px;
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .piano-shell {
+      width: min(1060px, 96vw);
+      background: #181c24;
+      border-radius: 20px;
+      padding: 20px 22px 24px;
+      box-shadow: 0 16px 38px rgba(15, 23, 42, 0.2);
+    }
+    .piano-legend {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      color: #cbd5e1;
+      font-size: 13px;
+      margin-bottom: 14px;
+    }
+    .keys-stage {
+      position: relative;
+      height: 248px;
+      display: grid;
+      grid-template-columns: repeat(8, 1fr);
+      gap: 6px;
+      user-select: none;
+    }
+    .white-key {
+      position: relative;
+      background: linear-gradient(180deg, #ffffff 0%, #f1f5f9 100%);
+      border: 2px solid #cbd5e1;
+      border-radius: 0 0 14px 14px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-end;
+      padding: 14px 6px 16px;
+      gap: 6px;
+      cursor: pointer;
+      transition: transform 60ms ease, background 80ms ease, box-shadow 80ms ease;
+      box-shadow: 0 6px 0 #94a3b8;
+    }
+    .white-key:hover { background: #f8fafc; }
+    .white-key.active {
+      transform: translateY(4px);
+      background: linear-gradient(180deg, #dbeafe 0%, #93c5fd 100%);
+      border-color: #2563eb;
+      box-shadow: 0 2px 0 #1d4ed8, 0 0 18px rgba(59, 130, 246, 0.55);
+    }
+    .key-shortcut {
+      width: 44px;
+      height: 44px;
+      border-radius: 10px;
+      background: #0f172a;
+      color: #ffffff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 22px;
+      font-weight: 800;
+    }
+    .white-key.active .key-shortcut { background: #1d4ed8; }
+    .key-number { font-size: 20px; font-weight: 800; color: #0f172a; }
+    .key-note { font-size: 13px; font-weight: 700; color: #475569; }
+    .black-keys {
+      position: absolute;
+      inset: 0 0 auto 0;
+      height: 122px;
+      pointer-events: none;
+    }
+    .black-key {
+      position: absolute;
+      top: 0;
+      width: 7.4%;
+      height: 118px;
+      background: linear-gradient(180deg, #334155 0%, #0f172a 100%);
+      border-radius: 0 0 10px 10px;
+      box-shadow: 0 5px 10px rgba(0, 0, 0, 0.45);
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="title-group">
+      <h1>Web Piano Synthesizer</h1>
+      <span class="subtitle">OFFLINE WEB AUDIO · A S D F G H J K</span>
+    </div>
+    <div class="stats">
+      <span class="pill">已弹音符: <strong id="total-notes">0</strong></span>
+      <span class="pill">平均间隔: <strong id="avg-interval">0 ms</strong></span>
+      <button id="clear-btn" type="button">清空记录</button>
+    </div>
+  </header>
+
+  <section class="note-board" id="note-board" aria-label="Note Drawing Canvas">
+    <span class="board-hint">音符手绘白板区（右上角可写“安可”）</span>
+    <div class="staff-lines" aria-hidden="true">
+      <span></span><span></span><span></span><span></span><span></span>
+    </div>
+    <div class="sequence-bar" id="sequence-bar">
+      <span class="seq-label">已弹简谱：</span>
+      <span id="seq-empty" style="font-size:13px;color:#94a3b8;">按键盘 A–K（对应 1–高1）或点击琴键开始演奏</span>
+    </div>
+  </section>
+
+  <main class="piano-shell">
+    <div class="piano-legend">
+      <span>键位映射：<strong>A(1/C)</strong> · <strong>S(2/D)</strong> · <strong>D(3/E)</strong> · <strong>F(4/F)</strong> · <strong>G(5/G)</strong> · <strong>H(6/A)</strong> · <strong>J(7/B)</strong> · <strong>K(高1/C5)</strong></span>
+      <span id="audio-status">Audio: Ready</span>
+    </div>
+    <div class="keys-stage" id="keys-stage" role="group" aria-label="Piano Keyboard"></div>
+  </main>
+
+  <script>
+    (() => {
+      const KEYS = [
+        { key: "a", digit: "1", label: "1", note: "C4", solfege: "Do", freq: 261.63 },
+        { key: "s", digit: "2", label: "2", note: "D4", solfege: "Re", freq: 293.66 },
+        { key: "d", digit: "3", label: "3", note: "E4", solfege: "Mi", freq: 329.63 },
+        { key: "f", digit: "4", label: "4", note: "F4", solfege: "Fa", freq: 349.23 },
+        { key: "g", digit: "5", label: "5", note: "G4", solfege: "Sol", freq: 392.00 },
+        { key: "h", digit: "6", label: "6", note: "A4", solfege: "La", freq: 440.00 },
+        { key: "j", digit: "7", label: "7", note: "B4", solfege: "Si", freq: 493.88 },
+        { key: "k", digit: "8", label: "高1", note: "C5", solfege: "Do'", freq: 523.25 },
+      ];
+      const BLACK_LEFT_PCT = [9.0, 21.6, 46.7, 59.3, 71.9];
+
+      const stageEl = document.getElementById("keys-stage");
+      const seqBarEl = document.getElementById("sequence-bar");
+      const totalNotesEl = document.getElementById("total-notes");
+      const avgIntervalEl = document.getElementById("avg-interval");
+      const audioStatusEl = document.getElementById("audio-status");
+      const clearBtn = document.getElementById("clear-btn");
+
+      let audioCtx = null;
+      const keyElements = new Map();
+      const activeTimers = new Map();
+      const history = [];
+
+      function ensureAudio() {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return null;
+        if (!audioCtx) audioCtx = new Ctx();
+        if (audioCtx.state === "suspended") {
+          audioCtx.resume().catch(() => {});
+        }
+        audioStatusEl.textContent = "Audio: " + audioCtx.state;
+        return audioCtx;
+      }
+
+      function playTone(freq) {
+        const ctx = ensureAudio();
+        if (!ctx) return;
+        const now = ctx.currentTime;
+        const master = ctx.createGain();
+        master.gain.setValueAtTime(0.0001, now);
+        master.gain.exponentialRampToValueAtTime(0.32, now + 0.012);
+        master.gain.exponentialRampToValueAtTime(0.09, now + 0.24);
+        master.gain.exponentialRampToValueAtTime(0.0001, now + 0.95);
+        master.connect(ctx.destination);
+
+        const osc1 = ctx.createOscillator();
+        osc1.type = "triangle";
+        osc1.frequency.setValueAtTime(freq, now);
+
+        const osc2 = ctx.createOscillator();
+        osc2.type = "sine";
+        osc2.frequency.setValueAtTime(freq * 2, now);
+        const overtoneGain = ctx.createGain();
+        overtoneGain.gain.setValueAtTime(0.22, now);
+        overtoneGain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+
+        osc1.connect(master);
+        osc2.connect(overtoneGain);
+        overtoneGain.connect(master);
+
+        osc1.start(now);
+        osc2.start(now);
+        osc1.stop(now + 1.0);
+        osc2.stop(now + 1.0);
+      }
+
+      function computeAvgInterval() {
+        if (history.length < 2) return 0;
+        let sum = 0;
+        let count = 0;
+        for (let i = 1; i < history.length; i++) {
+          const dt = history[i].ts_ms - history[i - 1].ts_ms;
+          if (dt > 0 && dt < 5000) {
+            sum += dt;
+            count += 1;
+          }
+        }
+        return count ? Math.round(sum / count) : 0;
+      }
+
+      function exportState() {
+        const avgMs = computeAvgInterval();
+        const state = {
+          total_notes: history.length,
+          key_sequence: history.map((h) => h.key.toUpperCase()),
+          note_numbers: history.map((h) => h.label),
+          notes_played: history.map((h) => h.note),
+          timestamps_ms: history.map((h) => h.ts_ms),
+          avg_interval_ms: avgMs,
+          recent_tail: history.slice(-14).map((h) => h.label).join(" "),
+        };
+        window.__QA_WEB_PIANO_STATE__ = state;
+        return state;
+      }
+
+      function renderHistory() {
+        totalNotesEl.textContent = String(history.length);
+        avgIntervalEl.textContent = computeAvgInterval() + " ms";
+        seqBarEl.innerHTML = '<span class="seq-label">已弹简谱：</span>';
+        if (!history.length) {
+          const empty = document.createElement("span");
+          empty.style.cssText = "font-size:13px;color:#94a3b8;";
+          empty.textContent = "按键盘 A–K（对应 1–高1）或点击琴键开始演奏";
+          seqBarEl.appendChild(empty);
+        } else {
+          for (const item of history.slice(-24)) {
+            const chip = document.createElement("span");
+            chip.className = "seq-chip";
+            chip.textContent = item.label + " (" + item.key.toUpperCase() + ")";
+            seqBarEl.appendChild(chip);
+          }
+        }
+        exportState();
+      }
+
+      function triggerNote(spec) {
+        playTone(spec.freq);
+        const btn = keyElements.get(spec.key);
+        if (btn) {
+          btn.classList.add("active");
+          clearTimeout(activeTimers.get(spec.key));
+          activeTimers.set(spec.key, setTimeout(() => btn.classList.remove("active"), 220));
+        }
+        history.push({
+          key: spec.key,
+          label: spec.label,
+          note: spec.note,
+          ts_ms: Math.round(performance.now() * 10) / 10,
+        });
+        renderHistory();
+      }
+
+      for (const spec of KEYS) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "white-key";
+        btn.dataset.key = spec.key;
+        btn.setAttribute("aria-label", `${spec.key.toUpperCase()} ${spec.label} ${spec.note}`);
+        btn.innerHTML = `
+          <span class="key-shortcut">${spec.key.toUpperCase()}</span>
+          <span class="key-number">${spec.label}</span>
+          <span class="key-note">${spec.note} · ${spec.solfege}</span>
+        `;
+        btn.addEventListener("pointerdown", (e) => {
+          e.preventDefault();
+          triggerNote(spec);
+        });
+        stageEl.appendChild(btn);
+        keyElements.set(spec.key, btn);
+      }
+
+      const blackLayer = document.createElement("div");
+      blackLayer.className = "black-keys";
+      blackLayer.setAttribute("aria-hidden", "true");
+      for (const pct of BLACK_LEFT_PCT) {
+        const bk = document.createElement("div");
+        bk.className = "black-key";
+        bk.style.left = pct + "%";
+        blackLayer.appendChild(bk);
+      }
+      stageEl.appendChild(blackLayer);
+
+      const lookup = new Map();
+      for (const spec of KEYS) {
+        lookup.set(spec.key, spec);
+        lookup.set(spec.digit, spec);
+      }
+
+      window.addEventListener("keydown", (event) => {
+        if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
+        const spec = lookup.get(event.key.toLowerCase());
+        if (spec) {
+          event.preventDefault();
+          triggerNote(spec);
+        }
+      });
+
+      clearBtn.addEventListener("click", () => {
+        history.length = 0;
+        renderHistory();
+      });
+
+      window.getQAState = exportState;
+      renderHistory();
+    })();
+  </script>
+</body>
+</html>

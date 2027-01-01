@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:" />
+  <link rel="icon" href="data:," />
+  <title>Expense Detective — Skydive QA Offline Mini-Excel</title>
+  <style>
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #f1f5f9;
+      color: #0f172a;
+      padding: 18px 24px;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+    }
+    .sheet-card {
+      width: min(1100px, 96vw);
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 14px;
+      box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
+      overflow: hidden;
+    }
+    .toolbar {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 14px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .toolbar h1 { margin: 0; font-size: 18px; font-weight: 800; }
+    .toolbar-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .btn {
+      border: 0;
+      border-radius: 9px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .btn-primary { background: #2563eb; color: #fff; }
+    .btn-primary:hover { background: #1d4ed8; }
+    .btn-secondary { background: #334155; color: #f8fafc; }
+    .btn-secondary:hover { background: #475569; }
+    .summary-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 20px;
+      background: #f8fafc;
+      border-bottom: 1px solid #e2e8f0;
+      flex-wrap: wrap;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .badges { display: flex; gap: 10px; flex-wrap: wrap; }
+    .badge {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-variant-numeric: tabular-nums;
+      background: #e2e8f0;
+      color: #1e293b;
+    }
+    .badge-err { background: #fee2e2; color: #b91c1c; }
+    .badge-ok { background: #dcfce7; color: #166534; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14px;
+      font-variant-numeric: tabular-nums;
+    }
+    th, td {
+      padding: 10px 14px;
+      border-bottom: 1px solid #e2e8f0;
+      text-align: right;
+    }
+    th:nth-child(1), td:nth-child(1),
+    th:nth-child(2), td:nth-child(2),
+    th:nth-child(7), td:nth-child(7) { text-align: left; }
+    thead th {
+      background: #f1f5f9;
+      color: #334155;
+      font-size: 13px;
+      font-weight: 800;
+      border-bottom: 2px solid #cbd5e1;
+      user-select: none;
+    }
+    thead th.sortable { cursor: pointer; color: #1d4ed8; }
+    tbody tr.has-error { background: #fff7ed; }
+    tbody tr.fixed-ok { background: #f0fdf4; }
+    .item-name { font-weight: 700; color: #0f172a; }
+    .item-cn { color: #64748b; font-size: 12px; margin-left: 6px; }
+    input.book-input {
+      width: 118px;
+      padding: 6px 8px;
+      border: 2px solid #94a3b8;
+      border-radius: 7px;
+      text-align: right;
+      font: inherit;
+      font-weight: 700;
+      color: #0f172a;
+      background: #ffffff;
+    }
+    input.book-input:focus {
+      outline: none;
+      border-color: #2563eb;
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.2);
+    }
+    .diff-pos { color: #dc2626; font-weight: 800; }
+    .diff-neg { color: #ea580c; font-weight: 800; }
+    .diff-zero { color: #16a34a; font-weight: 700; }
+    .status-pill {
+      display: inline-block;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .status-err { background: #fee2e2; color: #991b1b; }
+    .status-ok { background: #dcfce7; color: #166534; }
+    tfoot td {
+      background: #f8fafc;
+      font-weight: 800;
+      border-top: 2px solid #cbd5e1;
+      border-bottom: 0;
+    }
+  </style>
+</head>
+<body>
+  <main class="sheet-card">
+    <header class="toolbar">
+      <h1>Expense Detective · 季度办公设备报销稽核表</h1>
+      <div class="toolbar-actions">
+        <button class="btn btn-primary" id="sort-abs-diff-btn" type="button">按差额绝对值降序</button>
+        <button class="btn btn-secondary" id="reset-btn" type="button">重置原始数据</button>
+      </div>
+    </header>
+
+    <div class="summary-strip">
+      <div class="badges">
+        <span class="badge" id="sort-indicator">当前排序：原始顺序</span>
+        <span class="badge badge-err" id="error-count-badge">错账笔数：4</span>
+        <span class="badge" id="formula-hint">公式：正确金额 = 数量 × 单价 · 差额 = 账面金额 - 正确金额</span>
+      </div>
+      <span style="color:#64748b;font-size:12px;">单击「账面金额」输入框即可直接修改并实时重算</span>
+    </div>
+
+    <table aria-label="Expense Audit Table">
+      <thead>
+        <tr>
+          <th style="width:52px;">#</th>
+          <th>报销项目 (Item)</th>
+          <th style="width:88px;">数量</th>
+          <th style="width:108px;">单价 (¥)</th>
+          <th style="width:128px;">正确金额 (¥)</th>
+          <th style="width:152px;">账面金额 (¥)</th>
+          <th class="sortable" id="diff-header" style="width:136px;">差额 (¥) ⇅</th>
+          <th style="width:100px;">状态</th>
+        </tr>
+      </thead>
+      <tbody id="table-body"></tbody>
+      <tfoot>
+        <tr>
+          <td colspan="4">合计 (TOTAL)</td>
+          <td id="total-expected">0</td>
+          <td id="total-book">0</td>
+          <td id="total-diff">0</td>
+          <td id="total-status"></td>
+        </tr>
+      </tfoot>
+    </table>
+  </main>
+
+  <script>
+    (() => {
+      const INITIAL_ROWS = [
+        { id: "monitor", item: "Monitor", cn: "27寸显示器", qty: 4, unit: 2200, book: 8800 },
+        { id: "mouse", item: "Mouse", cn: "无线鼠标", qty: 10, unit: 80, book: 900 },
+        { id: "headset", item: "Headset", cn: "降噪耳机", qty: 5, unit: 360, book: 1800 },
+        { id: "dock", item: "Dock", cn: "雷电扩展坞", qty: 6, unit: 500, book: 4500 },
+        { id: "cable", item: "USB-C Cable", cn: "编织数据线", qty: 20, unit: 45, book: 900 },
+        { id: "keyboard", item: "Keyboard", cn: "机械键盘", qty: 12, unit: 150, book: 18000 },
+        { id: "stand", item: "Laptop Stand", cn: "铝合金支架", qty: 6, unit: 220, book: 1320 },
+        { id: "webcam", item: "Webcam", cn: "高清摄像头", qty: 8, unit: 400, book: 2800 },
+        { id: "adapter", item: "Power Adapter", cn: "氮化镓电源", qty: 10, unit: 120, book: 1200 },
+        { id: "lamp", item: "Desk Lamp", cn: "屏幕挂灯", qty: 4, unit: 260, book: 1040 },
+      ];
+
+      let rows = [];
+      let sortedBy = "initial";
+      const editedIds = new Set();
+
+      const tbody = document.getElementById("table-body");
+      const sortBtn = document.getElementById("sort-abs-diff-btn");
+      const diffHeader = document.getElementById("diff-header");
+      const resetBtn = document.getElementById("reset-btn");
+      const sortIndicator = document.getElementById("sort-indicator");
+      const errorCountBadge = document.getElementById("error-count-badge");
+      const totalExpectedEl = document.getElementById("total-expected");
+      const totalBookEl = document.getElementById("total-book");
+      const totalDiffEl = document.getElementById("total-diff");
+      const totalStatusEl = document.getElementById("total-status");
+
+      const fmt = (n) => n.toLocaleString("en-US");
+      const fmtSigned = (n) => (n > 0 ? "+" + fmt(n) : fmt(n));
+
+      function enrich(r) {
+        const expected = r.qty * r.unit;
+        const diff = r.book - expected;
+        return { ...r, expected, diff, abs_diff: Math.abs(diff) };
+      }
+
+      function exportState() {
+        const enriched = rows.map(enrich);
+        const errors = enriched.filter((r) => r.diff !== 0);
+        const kb = enriched.find((r) => r.id === "keyboard");
+        const state = {
+          sorted_by: sortedBy,
+          error_count: errors.length,
+          edited_items: Array.from(editedIds),
+          keyboard_book_amount: kb ? kb.book : null,
+          keyboard_fixed: Boolean(kb && kb.diff === 0),
+          remaining_error_ids: errors.map((r) => r.id),
+          rows: enriched,
+        };
+        window.__QA_EXPENSE_STATE__ = state;
+        return state;
+      }
+
+      function render() {
+        const enriched = rows.map(enrich);
+        tbody.innerHTML = "";
+        let sumExpected = 0;
+        let sumBook = 0;
+        let sumDiff = 0;
+        let errorCount = 0;
+
+        enriched.forEach((row, idx) => {
+          sumExpected += row.expected;
+          sumBook += row.book;
+          sumDiff += row.diff;
+          if (row.diff !== 0) errorCount += 1;
+
+          const tr = document.createElement("tr");
+          tr.dataset.rowId = row.id;
+          if (row.diff !== 0) tr.className = "has-error";
+          else if (editedIds.has(row.id)) tr.className = "fixed-ok";
+
+          const diffClass = row.diff > 0 ? "diff-pos" : (row.diff < 0 ? "diff-neg" : "diff-zero");
+          tr.innerHTML = `
+            <td>${idx + 1}</td>
+            <td><span class="item-name">${row.item}</span><span class="item-cn">${row.cn}</span></td>
+            <td>${fmt(row.qty)}</td>
+            <td>${fmt(row.unit)}</td>
+            <td>${fmt(row.expected)}</td>
+            <td></td>
+            <td class="${diffClass}">${fmtSigned(row.diff)}</td>
+            <td><span class="status-pill ${row.diff !== 0 ? "status-err" : "status-ok"}">${row.diff !== 0 ? "需核对" : "正确 ✓"}</span></td>
+          `;
+
+          const inputCell = tr.children[5];
+          const input = document.createElement("input");
+          input.type = "text";
+          input.className = "book-input";
+          input.value = String(row.book);
+          input.setAttribute("aria-label", `${row.item} 账面金额`);
+          input.addEventListener("focus", () => input.select());
+          const commitEdit = () => {
+            const parsed = Number(String(input.value).replace(/[,\s¥￥]/g, ""));
+            if (Number.isFinite(parsed) && parsed >= 0) {
+              const target = rows.find((x) => x.id === row.id);
+              if (target && target.book !== parsed) {
+                target.book = Math.round(parsed);
+                editedIds.add(row.id);
+                render();
+              } else {
+                input.value = String(row.book);
+              }
+            } else {
+              input.value = String(row.book);
+            }
+          };
+          input.addEventListener("change", commitEdit);
+          input.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+              commitEdit();
+              input.blur();
+            }
+          });
+          inputCell.appendChild(input);
+          tbody.appendChild(tr);
+        });
+
+        sortIndicator.textContent = sortedBy === "abs_diff_desc" ? "当前排序：差额绝对值降序 ↓" : "当前排序：原始顺序";
+        errorCountBadge.textContent = "错账笔数：" + errorCount;
+        errorCountBadge.className = "badge " + (errorCount > 0 ? "badge-err" : "badge-ok");
+        totalExpectedEl.textContent = fmt(sumExpected);
+        totalBookEl.textContent = fmt(sumBook);
+        totalDiffEl.textContent = fmtSigned(sumDiff);
+        totalDiffEl.className = sumDiff > 0 ? "diff-pos" : (sumDiff < 0 ? "diff-neg" : "diff-zero");
+        totalStatusEl.textContent = errorCount === 0 ? "全部平账 ✓" : `${errorCount} 笔待处理`;
+        exportState();
+      }
+
+      function sortByAbsDiffDesc() {
+        rows.sort((a, b) => {
+          const da = Math.abs(a.book - a.qty * a.unit);
+          const db = Math.abs(b.book - b.qty * b.unit);
+          return db - da;
+        });
+        sortedBy = "abs_diff_desc";
+        render();
+      }
+
+      function resetAll() {
+        rows = INITIAL_ROWS.map((r) => ({ ...r }));
+        sortedBy = "initial";
+        editedIds.clear();
+        render();
+      }
+
+      sortBtn.addEventListener("click", sortByAbsDiffDesc);
+      diffHeader.addEventListener("click", sortByAbsDiffDesc);
+      resetBtn.addEventListener("click", resetAll);
+
+      window.getQAState = exportState;
+      resetAll();
+    })();
+  </script>
+</body>
+</html>

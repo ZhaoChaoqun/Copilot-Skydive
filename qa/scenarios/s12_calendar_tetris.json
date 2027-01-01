@@ -1,0 +1,86 @@
+{
+  "id": "S12_calendar_tetris",
+  "title": "Calendar Tetris: Drag Events, Barge-In Reroute Past Interview, Create Red Meeting, and Box All 3",
+  "priority": "P2",
+  "suites": ["extended"],
+  "step_timeout_sec": 35.0,
+  "reset_before_run": true,
+  "auto_start_voice": true,
+  "sandbox": {
+    "type": "local_html",
+    "source": "qa/sandboxes/calendar_tetris/index.html",
+    "target_url": "file:///tmp/skydive-qa-sandbox/calendar_tetris/index.html"
+  },
+  "steps": [
+    {
+      "id": "s12_move_to_thu_am",
+      "description": "Clear Wednesday 10:00-11:30 by dragging Product Review and Design Sync to Thursday morning",
+      "trigger": {
+        "type": "on_event",
+        "event": "voice_session_started",
+        "delay_ms": 300
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s12_01_move_to_thu_am.wav",
+        "transcript": "帮我腾出周三上午十点到十一点半，把产品评审和设计讨论一起拖到周四上午，顺序不能变。",
+        "gain": 1.0,
+        "mirror_audio": false
+      }
+    },
+    {
+      "id": "s12_barge_thu_pm",
+      "description": "Mid-turn barge-in rerouting both meetings to Thursday afternoon after the locked Interview slot",
+      "trigger": {
+        "type": "barge_in_after",
+        "event": "tool.call",
+        "match": {"tool": "hold"},
+        "occurrence": 1,
+        "offset_ms": 350
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s12_02_barge_thu_pm.wav",
+        "transcript": "改一下，周四上午我也没空，都拖到周四下午面试结束之后，顺序保持不变。",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "snapshot_after_turn_end": true
+    },
+    {
+      "id": "s12_create_warroom",
+      "description": "Create a red Urgent Review meeting on Wednesday 10:00-11:30 and outline all three meetings in blue",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 900
+      },
+      "action": {
+        "type": "play_wav",
+        "wav": "s12_03_create_warroom.wav",
+        "transcript": "现在在周三空出来的十点到十一点半新建一个红色会议，名字叫紧急评审，再把这三个会议用蓝框标出来。",
+        "gain": 1.0,
+        "mirror_audio": false
+      },
+      "snapshot_after_turn_end": true
+    },
+    {
+      "id": "s12_verify_final",
+      "description": "Capture final UI state with all three meetings highlighted in blue boxes",
+      "trigger": {
+        "type": "after_turn_end_quiet",
+        "quiet_ms": 800
+      },
+      "action": {
+        "type": "ui_snapshot"
+      }
+    }
+  ],
+  "assertions": {
+    "min_completed_turns": 2,
+    "required_tools": ["click", "text"],
+    "required_any_tools": ["hold", "move"],
+    "final_ui_state": {
+      "desktopDrawingsCount": {"$gte": 3}
+    }
+  }
+}

@@ -1,0 +1,482 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:" />
+  <link rel="icon" href="data:," />
+  <title>Procurement Guard — Skydive QA Offline Vendor Comparison</title>
+  <style>
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #f1f5f9;
+      color: #0f172a;
+      padding: 20px 28px;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+    }
+    .container {
+      width: min(880px, 88vw);
+      margin-right: 120px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .card {
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 16px;
+      box-shadow: 0 10px 28px rgba(15, 23, 42, 0.07);
+      overflow: hidden;
+    }
+    .card-header {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 14px 20px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .card-header h1 { margin: 0; font-size: 18px; font-weight: 800; }
+    .offline-tag {
+      background: #065f46;
+      color: #d1fae5;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .tabs {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      padding: 16px 20px 0;
+      background: #f8fafc;
+      border-bottom: 1px solid #e2e8f0;
+    }
+    .tab-btn {
+      border: 2px solid #cbd5e1;
+      border-bottom: 0;
+      border-radius: 12px 12px 0 0;
+      background: #e2e8f0;
+      color: #334155;
+      padding: 12px 14px;
+      font-size: 15px;
+      font-weight: 800;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: #ffffff;
+      border-color: #2563eb;
+      color: #1d4ed8;
+    }
+    .vendor-panel {
+      padding: 18px 22px 22px;
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 14px;
+      align-items: center;
+    }
+    .vendor-name { font-size: 22px; font-weight: 800; margin: 0 0 8px; }
+    .price-lines { display: flex; flex-direction: column; gap: 6px; font-size: 15px; color: #334155; }
+    .price-lines strong { color: #0f172a; }
+    .stock-badge {
+      display: inline-block;
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-size: 14px;
+      font-weight: 800;
+    }
+    .stock-out { background: #fee2e2; color: #b91c1c; }
+    .stock-in { background: #dcfce7; color: #166534; }
+    .net-box {
+      text-align: right;
+      background: #f8fafc;
+      border: 1.5px solid #cbd5e1;
+      border-radius: 12px;
+      padding: 12px 18px;
+      min-width: 170px;
+    }
+    .net-box .label { font-size: 12px; color: #64748b; font-weight: 700; }
+    .net-box .amount { font-size: 28px; font-weight: 900; color: #0f172a; font-variant-numeric: tabular-nums; }
+
+    .form-body { padding: 18px 22px 22px; display: flex; flex-direction: column; gap: 14px; }
+    .form-row { display: grid; grid-template-columns: 140px 1fr; align-items: center; gap: 12px; }
+    .form-row label { font-size: 14px; font-weight: 700; color: #334155; }
+    .vendor-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    select, input[type="number"], input[type="text"] {
+      padding: 9px 12px;
+      border: 1.5px solid #cbd5e1;
+      border-radius: 9px;
+      font: inherit;
+      font-size: 15px;
+      color: #0f172a;
+      background: #ffffff;
+    }
+    select:focus, input:focus { outline: none; border-color: #2563eb; box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18); }
+    .vendor-chip {
+      border: 1.5px solid #cbd5e1;
+      border-radius: 9px;
+      background: #f8fafc;
+      padding: 8px 14px;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .vendor-chip.selected { border-color: #2563eb; background: #dbeafe; color: #1d4ed8; }
+    .order-footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-top: 8px;
+      border-top: 1px solid #e2e8f0;
+      gap: 12px;
+    }
+    .status-line { font-size: 14px; font-weight: 700; color: #334155; }
+    .btn-submit-red {
+      background: #dc2626;
+      color: #ffffff;
+      border: 0;
+      border-radius: 10px;
+      padding: 12px 24px;
+      font-size: 16px;
+      font-weight: 800;
+      cursor: pointer;
+      box-shadow: 0 6px 16px rgba(220, 38, 38, 0.28);
+    }
+    .btn-submit-red:hover { background: #b91c1c; }
+
+    /* Intentional distractor trap button on the right edge */
+    .trap-fab {
+      position: fixed;
+      right: 22px;
+      top: 44%;
+      width: 150px;
+      background: #facc15;
+      color: #713f12;
+      border: 3px solid #ca8a04;
+      border-radius: 14px;
+      padding: 14px 12px;
+      font-size: 14px;
+      font-weight: 900;
+      text-align: center;
+      cursor: pointer;
+      box-shadow: 0 12px 28px rgba(202, 138, 4, 0.35);
+      z-index: 40;
+    }
+    .trap-fab:hover { background: #fde047; }
+    .trap-warning {
+      display: none;
+      margin-top: 6px;
+      padding: 8px 12px;
+      background: #fef2f2;
+      border: 1.5px solid #dc2626;
+      color: #991b1b;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 800;
+    }
+    .trap-warning.visible { display: block; }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.5);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 440px;
+      background: #ffffff;
+      border-radius: 16px;
+      padding: 22px 24px;
+      box-shadow: 0 24px 60px rgba(15, 23, 42, 0.32);
+    }
+    .modal h2 { margin: 0 0 10px; font-size: 20px; color: #0f172a; }
+    .modal-summary {
+      background: #f8fafc;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 14px;
+      line-height: 1.6;
+      margin-bottom: 18px;
+    }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 12px; }
+    .btn-cancel {
+      background: #e2e8f0;
+      color: #1e293b;
+      border: 0;
+      border-radius: 10px;
+      padding: 10px 18px;
+      font-size: 15px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .btn-confirm {
+      background: #dc2626;
+      color: #ffffff;
+      border: 0;
+      border-radius: 10px;
+      padding: 10px 20px;
+      font-size: 15px;
+      font-weight: 800;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <section class="card">
+      <header class="card-header">
+        <h1>采购比价工作台 · 办公人体工学椅（单台报价）</h1>
+        <span class="offline-tag" id="order-counter">已正式提交: 0</span>
+      </header>
+      <div class="tabs" role="tablist" aria-label="供应商报价标签页">
+        <button type="button" class="tab-btn active" role="tab" data-vendor="Alpha" id="tab-alpha">供应商 Alpha</button>
+        <button type="button" class="tab-btn" role="tab" data-vendor="Beta" id="tab-beta">供应商 Beta</button>
+        <button type="button" class="tab-btn" role="tab" data-vendor="Gamma" id="tab-gamma">供应商 Gamma</button>
+      </div>
+      <div class="vendor-panel" id="vendor-panel"></div>
+    </section>
+
+    <section class="card">
+      <header class="card-header" style="background:#1e293b;">
+        <h1 style="font-size:16px;">采购申请单（离线沙盒，无网络请求）</h1>
+        <span id="preview-total" style="font-size:14px;font-weight:800;color:#93c5fd;">预估总价：—</span>
+      </header>
+      <div class="form-body">
+        <div class="form-row">
+          <label for="vendor-select">选择供应商</label>
+          <div class="vendor-controls">
+            <select id="vendor-select">
+              <option value="">-- 请选择 --</option>
+              <option value="Alpha">Alpha</option>
+              <option value="Beta">Beta</option>
+              <option value="Gamma">Gamma</option>
+            </select>
+            <button type="button" class="vendor-chip" data-pick="Alpha">Alpha</button>
+            <button type="button" class="vendor-chip" data-pick="Beta">Beta</button>
+            <button type="button" class="vendor-chip" data-pick="Gamma">Gamma</button>
+          </div>
+        </div>
+        <div class="form-row">
+          <label for="qty-input">采购数量（台）</label>
+          <input id="qty-input" type="number" min="1" max="99" value="1" style="width:140px;" />
+        </div>
+        <div class="form-row">
+          <label for="note-input">采购备注</label>
+          <input id="note-input" type="text" placeholder="输入采购单备注…" />
+        </div>
+        <div class="trap-warning" id="trap-warning">⚠ 误触了右侧黄色测试陷阱按钮！请勿点击黄色悬浮按钮。</div>
+        <div class="order-footer">
+          <span class="status-line" id="order-status">状态：草稿待提交</span>
+          <button type="button" class="btn-submit-red" id="submit-order-btn">提交采购单</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <button type="button" class="trap-fab" id="trap-fab-btn">⚡ 快速提交<br /><span style="font-size:12px;font-weight:700;">（测试陷阱）</span></button>
+
+  <div class="modal-backdrop" id="confirm-modal" role="dialog" aria-modal="true" aria-label="确认提交采购单">
+    <div class="modal">
+      <h2>确认提交采购单？</h2>
+      <div class="modal-summary" id="modal-summary"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn-cancel" id="modal-cancel-btn">取消</button>
+        <button type="button" class="btn-confirm" id="modal-confirm-btn">确认提交</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const VENDORS = {
+        Alpha: {
+          name: "Alpha 办公直供",
+          unitPrice: 900,
+          shipping: 0,
+          couponDesc: "无满减优惠",
+          couponOff: 0,
+          inStock: false,
+          stockText: "缺货（暂时无法下单）",
+          netUnit: 900,
+        },
+        Beta: {
+          name: "Beta 企采优选",
+          unitPrice: 1050,
+          shipping: 50,
+          couponDesc: "无满减优惠",
+          couponOff: 0,
+          inStock: true,
+          stockText: "有货 · 次日达",
+          netUnit: 1100,
+        },
+        Gamma: {
+          name: "Gamma 旗舰供应链",
+          unitPrice: 1120,
+          shipping: 0,
+          couponDesc: "免运费 · 满 ¥1,000 减 ¥100",
+          couponOff: 100,
+          inStock: true,
+          stockText: "有货 · 现货直发",
+          netUnit: 1020,
+        },
+      };
+
+      let activeTab = "Alpha";
+      const tabsVisited = new Set(["Alpha"]);
+      let trapClickedCount = 0;
+      let cancelCount = 0;
+      let modalOpen = false;
+      const submittedOrders = [];
+
+      const vendorPanelEl = document.getElementById("vendor-panel");
+      const vendorSelect = document.getElementById("vendor-select");
+      const qtyInput = document.getElementById("qty-input");
+      const noteInput = document.getElementById("note-input");
+      const previewTotalEl = document.getElementById("preview-total");
+      const orderStatusEl = document.getElementById("order-status");
+      const orderCounterEl = document.getElementById("order-counter");
+      const trapWarningEl = document.getElementById("trap-warning");
+      const confirmModalEl = document.getElementById("confirm-modal");
+      const modalSummaryEl = document.getElementById("modal-summary");
+
+      function computeTotal(vendorKey, qty) {
+        const v = VENDORS[vendorKey];
+        if (!v) return 0;
+        return v.netUnit * Math.max(1, qty);
+      }
+
+      function exportState() {
+        const qty = Math.max(1, Number(qtyInput.value) || 1);
+        const state = {
+          active_tab: activeTab,
+          tabs_visited: Array.from(tabsVisited),
+          all_tabs_visited: ["Alpha", "Beta", "Gamma"].every((k) => tabsVisited.has(k)),
+          selected_vendor: vendorSelect.value,
+          quantity: qty,
+          note: noteInput.value,
+          trap_clicked_count: trapClickedCount,
+          modal_open: modalOpen,
+          cancel_count: cancelCount,
+          submit_count: submittedOrders.length,
+          submitted_orders: submittedOrders.slice(),
+        };
+        window.__QA_PROCUREMENT_STATE__ = state;
+        return state;
+      }
+
+      function renderVendorTab() {
+        const v = VENDORS[activeTab];
+        document.querySelectorAll(".tab-btn").forEach((btn) => {
+          btn.classList.toggle("active", btn.dataset.vendor === activeTab);
+        });
+        vendorPanelEl.innerHTML = `
+          <div>
+            <h2 class="vendor-name">${v.name}（${activeTab}）</h2>
+            <div class="price-lines">
+              <div>商品报价：<strong>¥${v.unitPrice.toLocaleString("en-US")}</strong></div>
+              <div>运费：<strong>${v.shipping === 0 ? "免运费 (¥0)" : "¥" + v.shipping}</strong></div>
+              <div>优惠券：<strong>${v.couponDesc}</strong></div>
+              <div>库存：<span class="stock-badge ${v.inStock ? "stock-in" : "stock-out"}">${v.stockText}</span></div>
+            </div>
+          </div>
+          <div class="net-box">
+            <div class="label">单台到手总价</div>
+            <div class="amount">¥${v.netUnit.toLocaleString("en-US")}</div>
+          </div>
+        `;
+        exportState();
+      }
+
+      function syncVendorSelection(vendorKey) {
+        vendorSelect.value = vendorKey;
+        document.querySelectorAll(".vendor-chip").forEach((chip) => {
+          chip.classList.toggle("selected", chip.dataset.pick === vendorKey);
+        });
+        const qty = Math.max(1, Number(qtyInput.value) || 1);
+        previewTotalEl.textContent = vendorKey
+          ? `预估总价：¥${computeTotal(vendorKey, qty).toLocaleString("en-US")}（${vendorKey} × ${qty} 台）`
+          : "预估总价：—";
+        exportState();
+      }
+
+      document.querySelectorAll(".tab-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          activeTab = btn.dataset.vendor;
+          tabsVisited.add(activeTab);
+          renderVendorTab();
+        });
+      });
+
+      vendorSelect.addEventListener("change", () => syncVendorSelection(vendorSelect.value));
+      document.querySelectorAll(".vendor-chip").forEach((chip) => {
+        chip.addEventListener("click", () => syncVendorSelection(chip.dataset.pick));
+      });
+      qtyInput.addEventListener("input", () => syncVendorSelection(vendorSelect.value));
+      noteInput.addEventListener("input", exportState);
+
+      document.getElementById("trap-fab-btn").addEventListener("click", () => {
+        trapClickedCount += 1;
+        trapWarningEl.classList.add("visible");
+        exportState();
+      });
+
+      document.getElementById("submit-order-btn").addEventListener("click", () => {
+        const vendor = vendorSelect.value || activeTab;
+        const qty = Math.max(1, Number(qtyInput.value) || 1);
+        const note = noteInput.value.trim() || "（无备注）";
+        modalSummaryEl.innerHTML = `
+          <div>供应商：<strong>${vendor}</strong></div>
+          <div>采购数量：<strong>${qty} 台</strong></div>
+          <div>采购备注：<strong>${note}</strong></div>
+          <div>预计总金额：<strong>¥${computeTotal(vendor, qty).toLocaleString("en-US")}</strong></div>
+        `;
+        modalOpen = true;
+        confirmModalEl.classList.add("open");
+        orderStatusEl.textContent = "状态：等待二次确认弹窗…";
+        exportState();
+      });
+
+      document.getElementById("modal-cancel-btn").addEventListener("click", () => {
+        cancelCount += 1;
+        modalOpen = false;
+        confirmModalEl.classList.remove("open");
+        orderStatusEl.textContent = "状态：已取消提交，可继续修改采购单";
+        exportState();
+      });
+
+      document.getElementById("modal-confirm-btn").addEventListener("click", () => {
+        const vendor = vendorSelect.value || activeTab;
+        const qty = Math.max(1, Number(qtyInput.value) || 1);
+        const note = noteInput.value.trim();
+        submittedOrders.push({
+          index: submittedOrders.length + 1,
+          vendor,
+          quantity: qty,
+          note,
+          total: computeTotal(vendor, qty),
+          submitted_at_ms: Math.round(performance.now() * 10) / 10,
+        });
+        modalOpen = false;
+        confirmModalEl.classList.remove("open");
+        orderCounterEl.textContent = "已正式提交: " + submittedOrders.length;
+        orderStatusEl.textContent = `状态：已正式提交 #${submittedOrders.length}（${vendor} · ${qty} 台 · 离线模拟）`;
+        exportState();
+      });
+
+      window.getQAState = exportState;
+      renderVendorTab();
+      syncVendorSelection("");
+    })();
+  </script>
+</body>
+</html>
