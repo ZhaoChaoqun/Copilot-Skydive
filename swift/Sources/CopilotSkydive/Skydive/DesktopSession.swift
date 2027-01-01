@@ -1131,7 +1131,7 @@ public final class DesktopSession {
     private var isVoiceLiveActive = false
     private let voiceForwardingGate = VoiceForwardingGate()
     internal var voiceSessionGeneration: UInt64 { voiceForwardingGate.currentGeneration }
-    private var stopVoiceTranscriptionTask: Task<Void, Never>?
+    private var voiceConnectionLifecycleTask: Task<Void, Never>?
     internal var stepCount = 0
     private var completedModelTurns = 0
     // One check per transition kind per user turn (at most two), not per streamed response.
@@ -3144,7 +3144,7 @@ public final class DesktopSession {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.stopVoiceTranscriptionTask?.value
+            await self.voiceConnectionLifecycleTask?.value
             guard self.voiceForwardingGate.isCurrent(generation) else { return }
 
             let micOK: Bool
@@ -3174,10 +3174,15 @@ public final class DesktopSession {
                 guard self.voiceForwardingGate.enableIfMatching(generation) else { return }
                 let transport = self.realtime
                 let gate = self.voiceForwardingGate
-                resumeTask = Task {
-                    guard gate.isCurrent(generation) else { return }
+                let previousLifecycleTask = self.voiceConnectionLifecycleTask
+                previousLifecycleTask?.cancel()
+                let scheduledResumeTask = Task {
+                    await previousLifecycleTask?.value
+                    guard !Task.isCancelled, gate.isCurrent(generation) else { return }
                     await transport.resumeVoiceConnection()
                 }
+                resumeTask = scheduledResumeTask
+                self.voiceConnectionLifecycleTask = scheduledResumeTask
                 if let startOverride = self.env.audioStart {
                     try startOverride()
                 } else {
@@ -3213,12 +3218,12 @@ public final class DesktopSession {
                 }
                 self.state.lastError = error.localizedDescription
                 self.telemetry.logEvent("voice_session_error", fields: ["error": error.localizedDescription])
-                if let failedResumeTask = resumeTask {
+                if resumeTask != nil {
                     let transport = self.realtime
-                    let previousStopTask = self.stopVoiceTranscriptionTask
-                    self.stopVoiceTranscriptionTask = Task {
-                        await previousStopTask?.value
-                        await failedResumeTask.value
+                    let previousLifecycleTask = self.voiceConnectionLifecycleTask
+                    previousLifecycleTask?.cancel()
+                    self.voiceConnectionLifecycleTask = Task {
+                        await previousLifecycleTask?.value
                         await transport.stopVoiceTranscription()
                     }
                 }
@@ -3250,10 +3255,11 @@ public final class DesktopSession {
         }
         cancelVoiceRouterDrain(clearFeed: true)
         clearWarmedSpeechStartFrame()
-        let previousStopTask = stopVoiceTranscriptionTask
+        let previousLifecycleTask = voiceConnectionLifecycleTask
+        previousLifecycleTask?.cancel()
         let transport = realtime
-        stopVoiceTranscriptionTask = Task {
-            await previousStopTask?.value
+        voiceConnectionLifecycleTask = Task {
+            await previousLifecycleTask?.value
             await transport.stopVoiceTranscription()
         }
         if clearDesktopAnnotations {

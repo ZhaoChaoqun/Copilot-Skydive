@@ -811,7 +811,11 @@ public actor ResponsesVoiceDirectTransport: RealtimeTransport {
         }
         transcriptionConnectTask = task
         do {
-            let openedGeneration = try await task.value
+            let openedGeneration = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
             if voiceConnectEpoch == epoch && !voiceTranscriptionStopped {
                 if Task.isCancelled && isVoicePrewarmOnly && pendingForegroundVoiceConnectCount == 0 && pendingVoiceChunks.isEmpty {
                     transcriptionConnectTask = nil

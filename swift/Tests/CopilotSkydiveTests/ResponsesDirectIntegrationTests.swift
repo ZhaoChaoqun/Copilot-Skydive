@@ -2686,4 +2686,197 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         XCTAssertEqual(triggersAfterRestart.last, "voice_resume", "startVoiceSession() must eagerly invoke resumeVoiceConnection() before first PCM arrives")
         XCTAssertTrue(connectedAfterRestart)
     }
+
+    @MainActor
+    func testDesktopSessionVoiceLifecycleSerializesRapidStartStopAndStopStartWithoutResurrection() async throws {
+        actor SerializedLifecycleMockSTT: AzureTranscriptionTransport {
+            private var eventHandler: (@Sendable (AzureTranscriptionEvent, String?) -> Void)?
+            private(set) var isConnected = false
+            private(set) var operations: [String] = []
+
+            private var holdNextConnect = false
+            private var connectEnteredWaiters: [CheckedContinuation<Void, Never>] = []
+            private var connectRelease: CheckedContinuation<Void, Never>?
+
+            private var holdNextDisconnect = false
+            private var disconnectEnteredWaiters: [CheckedContinuation<Void, Never>] = []
+            private var disconnectRelease: CheckedContinuation<Void, Never>?
+
+            func setEventHandler(_ handler: @escaping @Sendable (AzureTranscriptionEvent) -> Void) async {
+                self.eventHandler = { event, _ in handler(event) }
+            }
+
+            func setContextualEventHandler(_ handler: @escaping @Sendable (AzureTranscriptionEvent, String?) -> Void) async {
+                self.eventHandler = handler
+            }
+
+            func armConnectHold() { holdNextConnect = true }
+            func waitForConnectEntry() async {
+                if connectRelease != nil { return }
+                await withCheckedContinuation { connectEnteredWaiters.append($0) }
+            }
+            func releaseHeldConnect() {
+                let cont = connectRelease
+                connectRelease = nil
+                cont?.resume()
+            }
+
+            func armDisconnectHold() { holdNextDisconnect = true }
+            func waitForDisconnectEntry() async {
+                if disconnectRelease != nil { return }
+                await withCheckedContinuation { disconnectEnteredWaiters.append($0) }
+            }
+            func releaseHeldDisconnect() {
+                let cont = disconnectRelease
+                disconnectRelease = nil
+                cont?.resume()
+            }
+
+            func connect() async throws {
+                try await connect(trigger: "connect")
+            }
+
+            func connect(trigger: String) async throws {
+                operations.append("connect_enter:\(trigger)")
+                if holdNextConnect {
+                    holdNextConnect = false
+                    await withCheckedContinuation { cont in
+                        connectRelease = cont
+                        let waiters = connectEnteredWaiters
+                        connectEnteredWaiters.removeAll()
+                        waiters.forEach { $0.resume() }
+                    }
+                }
+                isConnected = true
+                operations.append("connect_done:\(trigger)")
+                eventHandler?(.connected(model: "azure-streaming-asr"), nil)
+            }
+
+            func disconnect() async {
+                operations.append("disconnect_enter")
+                if holdNextDisconnect {
+                    holdNextDisconnect = false
+                    await withCheckedContinuation { cont in
+                        disconnectRelease = cont
+                        let waiters = disconnectEnteredWaiters
+                        disconnectEnteredWaiters.removeAll()
+                        waiters.forEach { $0.resume() }
+                    }
+                }
+                isConnected = false
+                operations.append("disconnect_done")
+            }
+
+            func connected() async -> Bool { isConnected }
+            func hasActiveOrPendingConnection() async -> Bool { isConnected }
+            func appendAudioPCM16(_ pcmData: Data) async {}
+            func commitAudioBuffer() async throws {}
+            func clearAudioBuffer() async throws {}
+        }
+
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_BACKEND": "responses-direct",
+            "AZURE_OPENAI_ENDPOINT": "https://demo-responses.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key"
+        ])
+        let mockSTT = SerializedLifecycleMockSTT()
+        let responses = ResponsesClient(
+            config: cfg,
+            model: cfg.responsesModel,
+            instructions: "STATIC",
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "test-key"] }
+        )
+        let transport = ResponsesVoiceDirectTransport(
+            config: cfg,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            transcriptionClient: mockSTT,
+            responsesClient: responses
+        )
+        let state = AppState()
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            environment: DesktopEnvironment(
+                micPermission: { true },
+                audioStart: {}
+            )
+        )
+        defer { session.stopAll(triggerConsolidation: false, playCue: false) }
+
+        // Establish initial voice session then explicitly stop so subsequent resume takes the foreground path.
+        session.startVoiceSession()
+        let initDeadline = CFAbsoluteTimeGetCurrent() + 2.0
+        while CFAbsoluteTimeGetCurrent() < initDeadline {
+            let open = await mockSTT.connected()
+            if state.isVoiceActive && open { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        session.stopVoiceSession(triggerConsolidation: false, playCue: false)
+        let initStopDeadline = CFAbsoluteTimeGetCurrent() + 2.0
+        while CFAbsoluteTimeGetCurrent() < initStopDeadline {
+            let open = await mockSTT.connected()
+            if !state.isVoiceActive && !open { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        // Case 1: Rapid Start -> Stop while resumeVoiceConnection() is in flight inside connect(trigger: "voice_resume").
+        // Unified voiceConnectionLifecycleTask must serialize stop AFTER resume finishes so socket NEVER resurrects!
+        await mockSTT.armConnectHold()
+        session.startVoiceSession()
+        await mockSTT.waitForConnectEntry()
+
+        session.stopVoiceSession(triggerConsolidation: false, playCue: false)
+        await mockSTT.releaseHeldConnect()
+
+        let startStopDeadline = CFAbsoluteTimeGetCurrent() + 2.0
+        while CFAbsoluteTimeGetCurrent() < startStopDeadline {
+            let ops = await mockSTT.operations
+            if ops.last == "disconnect_done" { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let connectedAfterStartStop = await mockSTT.connected()
+        let voiceFlagAfterStartStop = await transport.isVoiceTranscriptionConnected()
+        let opsAfterStartStop = await mockSTT.operations
+        XCTAssertFalse(connectedAfterStartStop, "Rapid Start -> Stop must leave transcription disconnected (no resurrection)")
+        XCTAssertFalse(voiceFlagAfterStartStop)
+        XCTAssertEqual(opsAfterStartStop.last, "disconnect_done")
+
+        // Case 2: Rapid Stop -> Start while stopVoiceTranscription() is held inside disconnect().
+        // Start must await prior stop lifecycle task before invoking resumeVoiceConnection()!
+        session.startVoiceSession()
+        let midStartDeadline = CFAbsoluteTimeGetCurrent() + 2.0
+        while CFAbsoluteTimeGetCurrent() < midStartDeadline {
+            let open = await mockSTT.connected()
+            if state.isVoiceActive && open { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        await mockSTT.armDisconnectHold()
+        session.stopVoiceSession(triggerConsolidation: false, playCue: false)
+        await mockSTT.waitForDisconnectEntry()
+
+        // Fire Start immediately while disconnect() is still suspended.
+        session.startVoiceSession()
+        try await Task.sleep(nanoseconds: 35_000_000)
+        let opsWhileDisconnectHeld = await mockSTT.operations
+        XCTAssertEqual(opsWhileDisconnectHeld.last, "disconnect_enter", "Rapid Stop -> Start must NOT enter resumeVoiceConnection() before prior disconnect completes")
+
+        await mockSTT.releaseHeldDisconnect()
+        let stopStartDeadline = CFAbsoluteTimeGetCurrent() + 2.0
+        while CFAbsoluteTimeGetCurrent() < stopStartDeadline {
+            let ops = await mockSTT.operations
+            let open = await mockSTT.connected()
+            if ops.last == "connect_done:voice_resume" && open { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let connectedAfterStopStart = await mockSTT.connected()
+        let voiceFlagAfterStopStart = await transport.isVoiceTranscriptionConnected()
+        let opsAfterStopStart = await mockSTT.operations
+        XCTAssertTrue(connectedAfterStopStart, "Rapid Stop -> Start must end connected after prior stop finishes")
+        XCTAssertTrue(voiceFlagAfterStopStart)
+        XCTAssertEqual(opsAfterStopStart.suffix(2), ["connect_enter:voice_resume", "connect_done:voice_resume"])
+    }
 }
