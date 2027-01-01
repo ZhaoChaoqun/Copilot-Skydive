@@ -620,9 +620,9 @@ final class SystemPromptContractTests: XCTestCase {
         yieldSession.dispatchEventForTesting(.assistantTextDelta("text hello world\npress enter\n"))
         await fulfillment(of: [enteredText], timeout: 2.0)
 
-        // Trigger voice steering yield while `text` is mid-flight, then finish `text` with `.partiallyDelivered`.
-        yieldSession.dispatchEventForTesting(.userTranscript("别发，改一下内容", isFinal: true))
-        try await waitUntil { yieldSession.yieldingToSteering }
+        // Trigger physical yield while `text` is mid-flight, then finish `text` with `.partiallyDelivered`.
+        _ = yieldSession.physicalMonitor.recordObservedMouseEvent(at: CGPoint(x: 100, y: 100), isMouseButtonDown: true)
+        try await waitUntil { yieldSession.yieldingToPhysicalInput }
         unblockText.value?.resume(
             throwing: DesktopControlError.keyboardTargetBlocked(
                 deliveryState: .partiallyDelivered,
@@ -888,8 +888,8 @@ final class SystemPromptContractTests: XCTestCase {
         yieldSession.dispatchEventForTesting(.assistantTextDelta("text hello\npress enter\n"))
         await fulfillment(of: [enteredEnter], timeout: 2.0)
 
-        yieldSession.dispatchEventForTesting(.userTranscript("别发，改一下", isFinal: true))
-        try await waitUntil { yieldSession.yieldingToSteering }
+        _ = yieldSession.physicalMonitor.recordObservedMouseEvent(at: CGPoint(x: 100, y: 100), isMouseButtonDown: true)
+        try await waitUntil { yieldSession.yieldingToPhysicalInput }
         unblockEnter.value?.resume(throwing: DesktopControlError.partiallyDispatchedOutcomeUnknown("Enter keyUp failed during yield"))
         try await waitUntil {
             yieldSession.effectLedger.unknownOutcomeDescriptions.contains(where: { $0.contains("press enter") })

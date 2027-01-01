@@ -1,37 +1,26 @@
 import CoreGraphics
 import Foundation
 
-/// Acoustic admission and explicit control are local. The next normal model round, not a
-/// second classifier, resolves the meaning of an accepted follow-up.
+/// Acoustic admission is local; all admitted voice intent (including corrections and cancellations)
+/// flows via `.run` to the main LLM rather than triggering 0 ms local voice-side braking.
 struct VoiceRouter {
     enum Decision: Equatable {
         case ignore(reason: String)
-        case brake, merge, steer
+        case merge, steer
     }
 
     let policy: ActiveTurnBargeInGuard
 
     func route(_ text: String, metrics: SpeechUtteranceMetrics?, unacted: Bool) -> Decision {
         let segments = ActiveTurnBargeInGuard.normalizedSegments(from: text)
-        let brake = ActiveTurnBargeInGuard.isStandaloneBrake(segments)
         if case .ignore(let reason) = policy.evaluate(
             segments: segments,
             peakRMS: metrics?.peakRMS,
-            isBrake: brake
+            isBrake: false
         ) {
             return .ignore(reason: reason)
         }
-        if brake { return .brake }
         return unacted ? .merge : .steer
-    }
-
-    /// A partial hypothesis may only revoke active work; a matching revised Final can still
-    /// supply a replacement goal.
-    func shouldBrakePartial(_ text: String, metrics: SpeechUtteranceMetrics?) -> Bool {
-        guard policy.allowsBasePeak(metrics?.peakRMS) else { return false }
-        return ActiveTurnBargeInGuard.isStandaloneBrake(
-            ActiveTurnBargeInGuard.normalizedSegments(from: text)
-        )
     }
 }
 
@@ -1381,6 +1370,12 @@ public struct SingleTrackPlan: Sendable, Equatable {
         guard !incoming.text.isEmpty else { return }
         if let uid = incoming.utteranceID {
             if let existingIdx = segments.firstIndex(where: { $0.utteranceID == uid }) {
+                if Self.isTrivialCJKWhitespaceEquivalent(segments[existingIdx].text, incoming.text) {
+                    // Ignore trivial same-UID CJK-Latin whitespace jitter (e.g. "打开 Teams" -> "打开Teams")
+                    // while still advancing `speechConfirmed` when Final arrives.
+                    segments[existingIdx].speechConfirmed = incoming.speechConfirmed
+                    return
+                }
                 segments[existingIdx] = incoming
                 return
             }
@@ -1391,10 +1386,19 @@ public struct SingleTrackPlan: Sendable, Equatable {
             if segments.count == 1,
                segments[0].utteranceID == nil,
                trackedAnonymousUtteranceIDs.contains(uid),
-               !renderedCurrent.isEmpty,
-               (normIncoming == renderedCurrent || normIncoming.hasPrefix(renderedCurrent)) {
-                segments[0] = incoming
-                return
+               !renderedCurrent.isEmpty {
+                if Self.isTrivialCJKWhitespaceEquivalent(renderedCurrent, normIncoming) {
+                    segments[0] = GoalSegment(
+                        utteranceID: uid,
+                        text: segments[0].text,
+                        speechConfirmed: incoming.speechConfirmed
+                    )
+                    return
+                }
+                if normIncoming.hasPrefix(renderedCurrent) {
+                    segments[0] = incoming
+                    return
+                }
             }
             segments.append(incoming)
         } else {
@@ -1419,6 +1423,15 @@ public struct SingleTrackPlan: Sendable, Equatable {
             return
         }
         segments.append(GoalSegment(utteranceID: nil, text: trimmed, speechConfirmed: confirmed))
+    }
+
+    /// Removes an unconfirmed partial segment belonging exclusively to `utteranceID` when that
+    /// utterance's authoritative Final is ignored (e.g. `voice.barge_in_ignored` filler/far-field),
+    /// preserving all other utterances and confirmed segments intact.
+    public mutating func removeUnconfirmedSegment(utteranceID: String?) {
+        guard let uid = utteranceID, !uid.isEmpty else { return }
+        segments.removeAll { $0.utteranceID == uid && !$0.speechConfirmed }
+        trackedAnonymousUtteranceIDs.removeAll { $0 == uid }
     }
 
     /// Consumes the dirty flag when single-flight `drain()` dispatches a continuation turn
@@ -1477,13 +1490,75 @@ public struct SingleTrackPlan: Sendable, Equatable {
         guard overlaps else { return false }
         if anchor.hadHardRefusal { return true }
         let norm = Self.normalizeForDedup(text)
-        return !norm.isEmpty && norm == anchor.normalizedGoal && anchor.executedExternalOrVisual
+        return !norm.isEmpty
+            && Self.isTrivialCJKWhitespaceEquivalent(norm, anchor.normalizedGoal)
+            && anchor.executedExternalOrVisual
     }
 
     /// Lossless outer-whitespace normalization preserving exact case and internal punctuation
     /// (`"Type ABC" != "Type abc"`, `"Send 1.5" != "Send 1,5"`).
     public static func normalizeForDedup(_ text: String) -> String {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Returns `true` when `lhs` and `rhs` differ ONLY by whitespace adjacent to CJK scalars or
+    /// repeated internal whitespace (e.g. `"打开 Teams"` vs `"打开Teams"`), while strictly preserving
+    /// letter case (`"Type ABC" != "Type abc"`), punctuation (`"Send 1.5" != "Send 1,5"`), and
+    /// ASCII-to-ASCII word spaces (`"open app" != "openapp"`, `"1 5" != "15"`).
+    public static func isTrivialCJKWhitespaceEquivalent(_ lhs: String, _ rhs: String) -> Bool {
+        normalizeCJKBoundaryWhitespace(lhs) == normalizeCJKBoundaryWhitespace(rhs)
+    }
+
+    public static func normalizeCJKBoundaryWhitespace(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        // 1. Collapse any run of whitespace scalars to a single ASCII space.
+        var collapsed: [UnicodeScalar] = []
+        collapsed.reserveCapacity(trimmed.unicodeScalars.count)
+        var pendingSpace = false
+        for scalar in trimmed.unicodeScalars {
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                if !collapsed.isEmpty { pendingSpace = true }
+            } else {
+                if pendingSpace {
+                    collapsed.append(" ")
+                    pendingSpace = false
+                }
+                collapsed.append(scalar)
+            }
+        }
+
+        // 2. Drop ASCII space ONLY when directly adjacent to a CJK scalar on either side.
+        var result: [UnicodeScalar] = []
+        result.reserveCapacity(collapsed.count)
+        for i in collapsed.indices {
+            let scalar = collapsed[i]
+            if scalar == " " {
+                let prevIsCJK = (i > 0) && isCJKScalar(collapsed[i - 1])
+                let nextIsCJK = (i + 1 < collapsed.count) && isCJKScalar(collapsed[i + 1])
+                if prevIsCJK || nextIsCJK {
+                    continue
+                }
+            }
+            result.append(scalar)
+        }
+        return String(String.UnicodeScalarView(result))
+    }
+
+    private static func isCJKScalar(_ scalar: UnicodeScalar) -> Bool {
+        switch scalar.value {
+        case 0x3000...0x303F, // CJK Symbols & Punctuation
+             0x3040...0x30FF, // Hiragana & Katakana
+             0x3400...0x4DBF, // CJK Unified Ideographs Extension A
+             0x4E00...0x9FFF, // CJK Unified Ideographs
+             0xAC00...0xD7AF, // Hangul Syllables
+             0xF900...0xFAFF, // CJK Compatibility Ideographs
+             0xFF00...0xFFEF: // Halfwidth and Fullwidth Forms
+            return true
+        default:
+            return false
+        }
     }
 
     private mutating func clearActiveOnly() {

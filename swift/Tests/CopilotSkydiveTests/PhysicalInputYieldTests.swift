@@ -1159,7 +1159,7 @@ final class PhysicalInputYieldTests: XCTestCase {
     }
 
     @MainActor
-    func testVoiceSteeringNeverEmitsNACKWithStalePicture() async throws {
+    func testVoiceDrainNeverEmitsNACKWithStalePicture() async throws {
         let state = AppState()
         state.isVoiceActive = true
         let transport = SharedMockRealtimeTransport()
@@ -1168,7 +1168,7 @@ final class PhysicalInputYieldTests: XCTestCase {
 
         var env = DesktopEnvironment.live
         // Always return stale picture (1400.0 <= 1400.5 physical click timestamp) to prove
-        // Steering NEVER fabricates a fresh-picture NACK when `satisfyFenceIfFresh` fails!
+        // voice drain NEVER fabricates a fresh-picture NACK when `satisfyFenceIfFresh` fails!
         env.captureFrame = { _ in self.makeFrame(capturedAtMonotonic: 1400.0) }
 
         let session = DesktopSession(
@@ -1185,12 +1185,12 @@ final class PhysicalInputYieldTests: XCTestCase {
         let initialSent = await waitUntil { await transport.userTexts.count == 1 }
         XCTAssertTrue(initialSent)
 
-        // Physical click at 1400.5 puts turn into physical yield.
+        // Physical click at 1400.5 records an active fence.
         clock.value = 1400.5
         _ = monitor.recordObservedMouseEvent(at: CGPoint(x: 900, y: 500), isMouseButtonDown: true, timestamp: 1400.5)
         monitor.recordObservedMouseUp(buttonNumber: 0, timestamp: 1400.51)
 
-        // User speaks a steering redirect while screenshot remains stale at 1400.0.
+        // User speaks a follow-up update while screenshot remains stale at 1400.0.
         session.dispatchEventForTesting(
             .userTranscript(
                 "不要点了，改成滚动到底部",
@@ -1200,15 +1200,18 @@ final class PhysicalInputYieldTests: XCTestCase {
             ),
             telemetryUtteranceID: "steer-stale-1"
         )
+        await session.awaitVoiceRouterDrainForTesting()
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
+        session.dispatchEventForTesting(.responseDone)
 
-        let steeringSent = await waitUntil { await transport.userTexts.count == 2 }
-        XCTAssertTrue(steeringSent)
-        let steeringPrompt = await transport.userTexts[1].text
-        XCTAssertTrue(steeringPrompt.contains("Update: voice_steering"))
-        XCTAssertFalse(steeringPrompt.contains("Ignore any unexecuted"))
+        let drainedSent = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(drainedSent)
+        let drainedPrompt = await transport.userTexts[1].text
+        XCTAssertTrue(drainedPrompt.contains("不要点了，改成滚动到底部"), drainedPrompt)
         XCTAssertFalse(
-            steeringPrompt.contains("[User input interruption] NACK"),
-            "Voice steering MUST NOT emit a fresh-picture NACK when pictureTime <= pictureRequiredAfter: \(steeringPrompt)"
+            drainedPrompt.contains("[User input interruption] NACK"),
+            "Voice drain MUST NOT emit a fresh-picture NACK when pictureTime <= pictureRequiredAfter: \(drainedPrompt)"
         )
     }
 

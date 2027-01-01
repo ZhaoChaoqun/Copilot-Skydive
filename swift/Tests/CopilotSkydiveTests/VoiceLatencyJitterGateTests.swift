@@ -1053,17 +1053,11 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
             let state = AppState(userDefaults: defaults)
             state.isVoiceActive = true
             let mockTransport = SharedMockRealtimeTransport()
-            final class JitterRedirectTestRouter: LocalDecisionPredicting, @unchecked Sendable {
+            final class JitterRunTestRouter: LocalDecisionPredicting, @unchecked Sendable {
                 func warmUp() async {}
                 func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
                 func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
-                    if input.state == .running && input.speechConfirmed {
-                        if LlamaGemmaDecisionSidecar.isPureEmergencyBrake(input.text) {
-                            return VoiceRouterVerdict(decision: .stop, probabilities: [.stop: 1.0], latencyMs: 0.0, shortCircuitedReason: "brake_only")
-                        }
-                        return VoiceRouterVerdict(decision: .redirect, probabilities: [.redirect: 0.96], latencyMs: 1.0)
-                    }
-                    return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "jitter_test")
+                    VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.96], latencyMs: 1.0)
                 }
             }
             let session = DesktopSession(
@@ -1081,7 +1075,7 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
                     textAction: { _ in (true, nil) },
                     postActionSleep: { _ in }
                 ),
-                voiceRouter: JitterRedirectTestRouter()
+                voiceRouter: JitterRunTestRouter()
             )
             defer { session.interrupt(playCue: false) }
 
@@ -1215,14 +1209,16 @@ final class VoiceLatencyJitterGateTests: XCTestCase {
                 pumpBridgedEvents()
                 await session.awaitVoiceRouterDrainForTesting()
 
-                let steeredTexts = (session.steeringInbox.pending + session.steeringInbox.inFlight).map(\.text)
+                let activeGoal = session.singleTrackPlan.activeGoal
                 if isContinued {
-                    XCTAssertEqual(steeredTexts, ["慢一点先检查内容"])
+                    XCTAssertTrue(activeGoal.contains("慢一点先检查内容"), activeGoal)
                     XCTAssertFalse(permitBefore.isHeld)
                 } else if isBrake {
-                    XCTAssertTrue(permitBefore.isRevoked, "Brake during tentative window must revoke permit")
+                    XCTAssertTrue(activeGoal.contains("停"), activeGoal)
+                    XCTAssertFalse(permitBefore.isRevoked, "v2.1 voice routing must never locally revoke permit")
+                    XCTAssertFalse(permitBefore.isHeld)
                 } else {
-                    XCTAssertEqual(steeredTexts, ["改成发给小明"])
+                    XCTAssertTrue(activeGoal.contains("改成发给小明"), activeGoal)
                     XCTAssertFalse(permitBefore.isHeld)
                 }
 

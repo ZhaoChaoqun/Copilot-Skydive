@@ -1093,7 +1093,7 @@ public actor CloudDecisionSidecarClient {
         self.mode = config.cloudDecisionMode
         self.backend = config.decisionBackend
         if config.decisionBackend == .local {
-            self.localModel = localModel ?? LlamaGemmaDecisionSidecar(
+            self.localModel = localModel ?? LocalDecisionSidecar(
                 config: config,
                 protocolClasses: protocolClasses,
                 handoffTimeoutSeconds: handoffTimeoutSeconds
@@ -1307,9 +1307,9 @@ public actor CloudDecisionSidecarClient {
         }
     }
 
-    // MARK: - 5-Class Single-Track Semantic Router Bridge
+    // MARK: - 3-Class Single-Track Speech Gate Bridge (`wait / chat / run`)
 
-    /// Warms up the 1-slot 5-class semantic router (`id_slot=0` for local Gemma, HTTP/2 keepalive for cloud).
+    /// Warms up the 1-slot 3-class local speech gate (`id_slot=0` for local backend, HTTP/2 keepalive for cloud).
     public func warmUpRouter() async {
         guard mode != .off else { return }
         switch backend {
@@ -1322,12 +1322,14 @@ public actor CloudDecisionSidecarClient {
         }
     }
 
-    /// Unified 5-class semantic router (`wait / ambient / run / redirect / stop`) across all 3 session
-    /// states (`idle`, `running`, `confirm_pending`). Delegates to local 1-slot Gemma when active,
-    /// maps cloud SystemOne scores onto the same 5-class contract when configured for `.cloud`,
-    /// and degrades cleanly through `deterministicFallbackRoute` when unavailable or disabled.
+    /// Unified 3-class pure-text speech gate (`wait / chat / run`). Delegates to the local
+    /// 1-slot sidecar when active, maps cloud SystemOne scores onto the same 3-class contract when
+    /// configured for `.cloud`, and degrades cleanly through `deterministicFallbackRoute` when
+    /// unavailable or disabled (zero `.stop`/`.redirect`, zero voice-side braking).
     public func route(
         _ input: VoiceRouterInput,
+        state: VoiceRouterState = .idle,
+        speechConfirmed: Bool = false,
         frontmostApp: String = ""
     ) async -> VoiceRouterVerdict {
         if Task.isCancelled {
@@ -1343,64 +1345,102 @@ public actor CloudDecisionSidecarClient {
         guard !trimmed.isEmpty else {
             return VoiceRouterVerdict(
                 decision: .wait,
-                probabilities: [.wait: 1.0, .ambient: 0.0, .run: 0.0, .redirect: 0.0, .stop: 0.0],
+                probabilities: [.wait: 1.0, .chat: 0.0, .run: 0.0],
                 latencyMs: 0.0,
                 shortCircuitedReason: "empty_input"
             )
         }
 
-        // 0ms deterministic pure emergency brake FIRST — overrides .other, .overlap, model & fallback.
-        if LlamaGemmaDecisionSidecar.isPureEmergencyBrake(trimmed) {
-            return VoiceRouterVerdict(
-                decision: .stop,
-                probabilities: [.wait: 0.0, .ambient: 0.0, .run: 0.0, .redirect: 0.0, .stop: 1.0],
-                latencyMs: 0.0,
-                shortCircuitedReason: "brake_only"
-            )
-        }
-
-        // 0ms high-confidence non-owner short-circuit to .ambient.
+        // 0ms high-confidence CAM++ non-owner & overlap short-circuits.
         if input.liveSpeaker == .other {
             return VoiceRouterVerdict(
-                decision: .ambient,
-                probabilities: [.wait: 0.0, .ambient: 1.0, .run: 0.0, .redirect: 0.0, .stop: 0.0],
+                decision: .chat,
+                probabilities: [.wait: 0.0, .chat: 1.0, .run: 0.0],
                 latencyMs: 0.0,
                 shortCircuitedReason: "speaker_other"
             )
         }
+        if input.liveSpeaker == .overlap {
+            return VoiceRouterVerdict(
+                decision: .wait,
+                probabilities: [.wait: 1.0, .chat: 0.0, .run: 0.0],
+                latencyMs: 0.0,
+                shortCircuitedReason: "speaker_overlap"
+            )
+        }
 
         guard mode == .active else {
-            return Self.deterministicFallbackRoute(input, reason: "router_disabled")
+            return Self.deterministicFallbackRoute(
+                input,
+                state: state,
+                speechConfirmed: speechConfirmed,
+                reason: "router_disabled"
+            )
         }
 
         switch backend {
         case .invalid:
-            return Self.deterministicFallbackRoute(input, reason: "invalid_backend")
+            return Self.deterministicFallbackRoute(
+                input,
+                state: state,
+                speechConfirmed: speechConfirmed,
+                reason: "invalid_backend"
+            )
 
         case .local:
             guard let localModel else {
-                return Self.deterministicFallbackRoute(input, reason: "local_model_missing")
+                return Self.deterministicFallbackRoute(
+                    input,
+                    state: state,
+                    speechConfirmed: speechConfirmed,
+                    reason: "local_model_missing"
+                )
             }
-            return await localModel.route(input)
+            let verdict = await localModel.route(input)
+            if verdict.isFallback {
+                let rawReason = verdict.shortCircuitedReason.map { reason -> String in
+                    reason.hasPrefix("fallback:") ? String(reason.dropFirst("fallback:".count)) : reason
+                } ?? "local_fallback"
+                return Self.deterministicFallbackRoute(
+                    input,
+                    state: state,
+                    speechConfirmed: speechConfirmed,
+                    reason: rawReason,
+                    latencyMs: verdict.latencyMs
+                )
+            }
+            return verdict
 
         case .cloud:
-            return await routeViaCloudSystemOne(input, frontmostApp: frontmostApp)
+            return await routeViaCloudSystemOne(
+                input,
+                state: state,
+                speechConfirmed: speechConfirmed,
+                frontmostApp: frontmostApp
+            )
         }
     }
 
     private func routeViaCloudSystemOne(
         _ input: VoiceRouterInput,
+        state: VoiceRouterState,
+        speechConfirmed: Bool,
         frontmostApp: String
     ) async -> VoiceRouterVerdict {
         let trimmed = input.text.trimmingCharacters(in: .whitespacesAndNewlines)
         // Confirm Gate stays strictly deterministic/fail-closed on cloud backend (never approve partial).
-        if input.state == .confirmPending {
-            return Self.deterministicFallbackRoute(input, reason: "cloud_confirm_gate")
+        if state == .confirmPending {
+            return Self.deterministicFallbackRoute(
+                input,
+                state: state,
+                speechConfirmed: speechConfirmed,
+                reason: "cloud_confirm_gate"
+            )
         }
         if input.liveSpeaker == .overlap {
             return VoiceRouterVerdict(
                 decision: .wait,
-                probabilities: [:],
+                probabilities: [.wait: 1.0, .chat: 0.0, .run: 0.0],
                 latencyMs: 0.0,
                 shortCircuitedReason: "speaker_overlap"
             )
@@ -1408,13 +1448,18 @@ public actor CloudDecisionSidecarClient {
 
         // Single-flight throttle: never stack concurrent cloud HTTP calls while a physical flight is active.
         guard canStartFlight else {
-            return Self.deterministicFallbackRoute(input, reason: "cloud_in_flight")
+            return Self.deterministicFallbackRoute(
+                input,
+                state: state,
+                speechConfirmed: speechConfirmed,
+                reason: "cloud_in_flight"
+            )
         }
 
         let startedAt = monotonicNowProvider()
         // Cadence throttle for streaming partials (`speechConfirmed == false`); Finals bypass cadence
         // so authoritative completions never stall behind a recent partial.
-        if !input.speechConfirmed,
+        if !speechConfirmed,
            cadenceMs > 0,
            lastCloudRouteStartedAt.isFinite,
            (startedAt - lastCloudRouteStartedAt) * 1000.0 < cadenceMs {
@@ -1428,7 +1473,12 @@ public actor CloudDecisionSidecarClient {
 
         guard let endpointURL = resolvedEndpointURL,
               endpointURL.scheme?.lowercased() == "https" else {
-            return Self.deterministicFallbackRoute(input, reason: "missing_or_insecure_endpoint")
+            return Self.deterministicFallbackRoute(
+                input,
+                state: state,
+                speechConfirmed: speechConfirmed,
+                reason: "missing_or_insecure_endpoint"
+            )
         }
 
         let flightToken = UUID()
@@ -1448,7 +1498,12 @@ public actor CloudDecisionSidecarClient {
             headers = try await resolveAuthHeaders()
         } catch {
             releaseFlightIfOwned()
-            return Self.deterministicFallbackRoute(input, reason: "auth_failed")
+            return Self.deterministicFallbackRoute(
+                input,
+                state: state,
+                speechConfirmed: speechConfirmed,
+                reason: "auth_failed"
+            )
         }
 
         let bodyData: Data
@@ -1457,11 +1512,16 @@ public actor CloudDecisionSidecarClient {
                 model: deployment,
                 userPartialTranscript: trimmed,
                 frontmostApp: frontmostApp,
-                activeTurnStatus: input.state == .running ? "active" : "idle"
+                activeTurnStatus: state == .running ? "active" : "idle"
             )
         } catch {
             releaseFlightIfOwned()
-            return Self.deterministicFallbackRoute(input, reason: "encode_failed")
+            return Self.deterministicFallbackRoute(
+                input,
+                state: state,
+                speechConfirmed: speechConfirmed,
+                reason: "encode_failed"
+            )
         }
 
         var request = URLRequest(url: endpointURL)
@@ -1483,75 +1543,72 @@ public actor CloudDecisionSidecarClient {
         switch httpOutcome {
         case .logicalTimeout:
             // Keep `physicalInFlight == true` until the shielded physical URLSessionDataTask finishes!
-            return Self.deterministicFallbackRoute(input, reason: "cloud_timeout", latencyMs: latencyMs)
+            return Self.deterministicFallbackRoute(
+                input,
+                state: state,
+                speechConfirmed: speechConfirmed,
+                reason: "cloud_timeout",
+                latencyMs: latencyMs
+            )
         case .transportError(let reason, _):
             releaseFlightIfOwned()
-            return Self.deterministicFallbackRoute(input, reason: "cloud_\(reason)", latencyMs: latencyMs)
+            return Self.deterministicFallbackRoute(
+                input,
+                state: state,
+                speechConfirmed: speechConfirmed,
+                reason: "cloud_\(reason)",
+                latencyMs: latencyMs
+            )
         case .response(let statusCode, let data, _):
             releaseFlightIfOwned()
             guard statusCode == 200, let scores = Self.decodeScores(from: data) else {
-                return Self.deterministicFallbackRoute(input, reason: "cloud_http_\(statusCode)", latencyMs: latencyMs)
+                return Self.deterministicFallbackRoute(
+                    input,
+                    state: state,
+                    speechConfirmed: speechConfirmed,
+                    reason: "cloud_http_\(statusCode)",
+                    latencyMs: latencyMs
+                )
             }
             lastWarmOrUsedAt = monotonicNowProvider()
             let pCancel = min(1.0, max(0.0, scores.isCancelOrCorrection))
             let pStart = min(1.0, max(0.0, scores.canStartNow))
             if pCancel >= Self.minCancelScoreForCorrection {
-                if input.state == .running {
-                    let isBrakeOnly: Bool = {
-                        if case .brakeOnly = VoiceBrakeClassifier.classifyBrakeIntent(trimmed) { return true }
-                        return false
-                    }()
-                    let decision: VoiceRouteDecision = isBrakeOnly ? .stop : .redirect
-                    return VoiceRouterVerdict(
-                        decision: decision,
-                        probabilities: [decision: pCancel, .run: pStart],
-                        latencyMs: latencyMs,
-                        shortCircuitedReason: "cloud_cancel_or_correction"
-                    )
-                }
-                if ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(trimmed) {
-                    return VoiceRouterVerdict(
-                        decision: .stop,
-                        probabilities: [.stop: pCancel, .run: pStart],
-                        latencyMs: latencyMs,
-                        shortCircuitedReason: "cloud_idle_cancel"
-                    )
-                }
-            }
-            if pStart >= threshold && pCancel <= Self.maxCancelScoreForDispatch {
+                let pRun = max(pStart, pCancel)
                 return VoiceRouterVerdict(
                     decision: .run,
-                    probabilities: [.run: pStart, .stop: pCancel],
+                    probabilities: [.wait: max(0.0, 1.0 - pRun), .chat: 0.0, .run: pRun],
+                    latencyMs: latencyMs,
+                    shortCircuitedReason: "cloud_cancel_or_correction"
+                )
+            }
+            if pStart >= threshold {
+                return VoiceRouterVerdict(
+                    decision: .run,
+                    probabilities: [.wait: max(0.0, 1.0 - pStart), .chat: 0.0, .run: pStart],
                     latencyMs: latencyMs,
                     shortCircuitedReason: nil
                 )
             }
-            // Restrict `final_anti_drop_convergence` strictly to `input.state == .idle`:
-            // while `.running`, low-start non-cancel Finals stay `.ambient` (or `.wait` for hold phrases),
-            // NEVER forcing `.run` or aborting the active turn!
-            if input.state == .idle
-                && input.speechConfirmed
-                && !LlamaGemmaDecisionSidecar.isExplicitHoldPhrase(trimmed) {
+            if state == .idle && speechConfirmed {
                 return VoiceRouterVerdict(
                     decision: .run,
-                    probabilities: [.run: pStart, .stop: pCancel],
+                    probabilities: [.wait: max(0.0, 1.0 - pStart), .chat: 0.0, .run: pStart],
                     latencyMs: latencyMs,
-                    shortCircuitedReason: "final_anti_drop_convergence"
+                    shortCircuitedReason: "cloud_final_run"
                 )
             }
-            if input.state == .running
-                && input.speechConfirmed
-                && !LlamaGemmaDecisionSidecar.isExplicitHoldPhrase(trimmed) {
+            if state == .running && speechConfirmed {
                 return VoiceRouterVerdict(
-                    decision: .ambient,
-                    probabilities: [.ambient: max(0.0, 1.0 - pStart), .run: pStart, .stop: pCancel],
+                    decision: .chat,
+                    probabilities: [.wait: 0.0, .chat: max(0.0, 1.0 - pStart), .run: pStart],
                     latencyMs: latencyMs,
-                    shortCircuitedReason: "cloud_running_low_start_ambient"
+                    shortCircuitedReason: "cloud_running_low_start_chat"
                 )
             }
             return VoiceRouterVerdict(
                 decision: .wait,
-                probabilities: [.wait: max(0.0, 1.0 - pStart), .run: pStart, .stop: pCancel],
+                probabilities: [.wait: max(0.0, 1.0 - pStart), .chat: 0.0, .run: pStart],
                 latencyMs: latencyMs,
                 shortCircuitedReason: nil
             )
@@ -1565,10 +1622,13 @@ public actor CloudDecisionSidecarClient {
         }
     }
 
-    /// Deterministic 5-class fallback preserving all safety invariants when local Gemma is disabled
-    /// (`SKYDIVE_CLOUD_DECISION_MODE=off`) or cloud scoring is unavailable.
+    /// Deterministic 3-class fallback when the local router is disabled (`SKYDIVE_CLOUD_DECISION_MODE=off`)
+    /// or unavailable: partials wait for ASR Final, confirmed Finals route `.run`, and CAM++ `.other`/`.overlap`
+    /// short-circuit cleanly with zero voice-side braking.
     public static func deterministicFallbackRoute(
         _ input: VoiceRouterInput,
+        state: VoiceRouterState = .idle,
+        speechConfirmed: Bool = false,
         reason: String = "router_disabled",
         latencyMs: Double = 0.0
     ) -> VoiceRouterVerdict {
@@ -1576,190 +1636,30 @@ public actor CloudDecisionSidecarClient {
         guard !trimmed.isEmpty else {
             return VoiceRouterVerdict(
                 decision: .wait,
-                probabilities: [.wait: 1.0, .ambient: 0.0, .run: 0.0, .redirect: 0.0, .stop: 0.0],
+                probabilities: [.wait: 1.0, .chat: 0.0, .run: 0.0],
                 latencyMs: latencyMs,
                 shortCircuitedReason: "empty_input"
             )
         }
-        if LlamaGemmaDecisionSidecar.isPureEmergencyBrake(trimmed) {
-            return VoiceRouterVerdict(
-                decision: .stop,
-                probabilities: [.wait: 0.0, .ambient: 0.0, .run: 0.0, .redirect: 0.0, .stop: 1.0],
-                latencyMs: latencyMs,
-                shortCircuitedReason: "brake_only"
-            )
-        }
         if input.liveSpeaker == .other {
             return VoiceRouterVerdict(
-                decision: .ambient,
-                probabilities: [.wait: 0.0, .ambient: 1.0, .run: 0.0, .redirect: 0.0, .stop: 0.0],
+                decision: .chat,
+                probabilities: [.wait: 0.0, .chat: 1.0, .run: 0.0],
                 latencyMs: latencyMs,
                 shortCircuitedReason: "speaker_other"
             )
         }
-
-        if input.state == .confirmPending {
-            if !input.speechConfirmed {
-                if ActionReviewVoiceMatcher.shouldCancelOnPartial(trimmed) {
-                    return VoiceRouterVerdict(
-                        decision: .stop,
-                        probabilities: [:],
-                        latencyMs: latencyMs,
-                        shortCircuitedReason: "fallback:confirm_partial_cancel"
-                    )
-                }
-                return VoiceRouterVerdict(
-                    decision: .wait,
-                    probabilities: [:],
-                    latencyMs: latencyMs,
-                    shortCircuitedReason: "fallback:confirm_partial_wait"
-                )
-            }
-            switch ActionReviewVoiceMatcher.evaluateFinalTranscript(trimmed) {
-            case .cancel:
-                return VoiceRouterVerdict(
-                    decision: .stop,
-                    probabilities: [:],
-                    latencyMs: latencyMs,
-                    shortCircuitedReason: "fallback:confirm_final_cancel"
-                )
-            case .approve:
-                return VoiceRouterVerdict(
-                    decision: .run,
-                    probabilities: [:],
-                    latencyMs: latencyMs,
-                    shortCircuitedReason: "fallback:confirm_final_approve"
-                )
-            case .none:
-                return VoiceRouterVerdict(
-                    decision: .run,
-                    probabilities: [:],
-                    latencyMs: latencyMs,
-                    shortCircuitedReason: "fallback:confirm_final_correction"
-                )
-            }
-        }
-
         if input.liveSpeaker == .overlap {
             return VoiceRouterVerdict(
                 decision: .wait,
-                probabilities: [:],
+                probabilities: [.wait: 1.0, .chat: 0.0, .run: 0.0],
                 latencyMs: latencyMs,
                 shortCircuitedReason: "speaker_overlap"
             )
         }
-
-        let segments = ActiveTurnBargeInGuard.normalizedSegments(from: trimmed)
-        if input.state == .running {
-            if !input.speechConfirmed {
-                if ActiveTurnBargeInGuard.isStandaloneBrake(segments) {
-                    return VoiceRouterVerdict(
-                        decision: .stop,
-                        probabilities: [:],
-                        latencyMs: latencyMs,
-                        shortCircuitedReason: "fallback:partial_brake"
-                    )
-                }
-                return VoiceRouterVerdict(
-                    decision: .wait,
-                    probabilities: [:],
-                    latencyMs: latencyMs,
-                    shortCircuitedReason: "fallback:\(reason)"
-                )
-            }
-            switch VoiceBrakeClassifier.classifyBrakeIntent(trimmed) {
-            case .brakeOnly:
-                return VoiceRouterVerdict(
-                    decision: .stop,
-                    probabilities: [:],
-                    latencyMs: latencyMs,
-                    shortCircuitedReason: "fallback:final_brake"
-                )
-            case .brakeAndSteer:
-                return VoiceRouterVerdict(
-                    decision: .redirect,
-                    probabilities: [:],
-                    latencyMs: latencyMs,
-                    shortCircuitedReason: "fallback:brake_and_redirect"
-                )
-            case .none:
-                if ActiveTurnBargeInGuard.isStandaloneBrake(segments) {
-                    return VoiceRouterVerdict(
-                        decision: .stop,
-                        probabilities: [:],
-                        latencyMs: latencyMs,
-                        shortCircuitedReason: "fallback:final_brake"
-                    )
-                }
-                if LlamaGemmaDecisionSidecar.isExplicitHoldPhrase(trimmed) {
-                    return VoiceRouterVerdict(
-                        decision: .wait,
-                        probabilities: [:],
-                        latencyMs: latencyMs,
-                        shortCircuitedReason: "fallback:explicit_hold"
-                    )
-                }
-                // Under disabled/offline fallback while running, ordinary non-brake speech MUST NOT
-                // default to `.redirect` (which would abort/rollback the active turn on casual remarks
-                // like #183 "他也不是很稳定啊"), nor silently drop real follow-ups like "再打开 Safari".
-                // In single-track v2, `.run` while running keeps the in-flight SSE alive (zero preemption)
-                // and cleanly drains any updated goal once the current round completes.
-                return VoiceRouterVerdict(
-                    decision: .run,
-                    probabilities: [:],
-                    latencyMs: latencyMs,
-                    shortCircuitedReason: "fallback:\(reason)"
-                )
-            }
-        }
-
-        // state == .idle
-        guard input.speechConfirmed else {
-            return VoiceRouterVerdict(
-                decision: .wait,
-                probabilities: [:],
-                latencyMs: latencyMs,
-                shortCircuitedReason: "fallback:\(reason)"
-            )
-        }
-        switch VoiceBrakeClassifier.classifyBrakeIntent(trimmed) {
-        case .brakeAndSteer:
-            // Compound correction Final in `.idle` (e.g. "别发，改成明天下午再发" arriving right after
-            // a partial `.stop`/cancel ended the prior turn) carries a replacement goal -> `.run`!
-            return VoiceRouterVerdict(
-                decision: .run,
-                probabilities: [:],
-                latencyMs: latencyMs,
-                shortCircuitedReason: "fallback:idle_compound_redirect"
-            )
-        case .brakeOnly:
-            return VoiceRouterVerdict(
-                decision: .stop,
-                probabilities: [:],
-                latencyMs: latencyMs,
-                shortCircuitedReason: "fallback:idle_cancel"
-            )
-        case .none:
-            break
-        }
-        if ActiveTurnBargeInGuard.isExplicitCancelOrStopUtterance(trimmed) {
-            return VoiceRouterVerdict(
-                decision: .stop,
-                probabilities: [:],
-                latencyMs: latencyMs,
-                shortCircuitedReason: "fallback:idle_cancel"
-            )
-        }
-        if LlamaGemmaDecisionSidecar.isExplicitHoldPhrase(trimmed) {
-            return VoiceRouterVerdict(
-                decision: .wait,
-                probabilities: [:],
-                latencyMs: latencyMs,
-                shortCircuitedReason: "fallback:explicit_hold"
-            )
-        }
+        _ = state
         return VoiceRouterVerdict(
-            decision: .run,
+            decision: speechConfirmed ? .run : .wait,
             probabilities: [:],
             latencyMs: latencyMs,
             shortCircuitedReason: "fallback:\(reason)"

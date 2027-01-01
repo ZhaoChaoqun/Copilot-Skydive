@@ -357,10 +357,7 @@ final class AdaptiveWaitAndSpeechCoalesceTests: XCTestCase {
             func warmUp() async {}
             func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
             func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
-                guard input.speechConfirmed else {
-                    return VoiceRouterVerdict(decision: .wait, probabilities: [.wait: 0.9], latencyMs: 5.0)
-                }
-                return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.96], latencyMs: 8.0)
+                VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.96], latencyMs: 8.0)
             }
         }
 
@@ -617,17 +614,15 @@ final class AdaptiveWaitAndSpeechCoalesceTests: XCTestCase {
             let brHolding = await waitUntil { session.isHoldingContinuationForActiveSpeechForTesting }
             XCTAssertTrue(brHolding)
 
+            // Physical Double-Escape cancels the continuation hold immediately (<50ms) without sending Round 2!
             let t0 = ProcessInfo.processInfo.systemUptime
-            session.dispatchEventForTesting(
-                .userTranscript("stop", isFinal: false, utteranceMetrics: nearFieldMetrics(peak: 0.020)),
-                telemetryUtteranceID: "u_br2"
-            )
-            let brakeMs = (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
-            XCTAssertLessThan(brakeMs, 50.0)
+            XCTAssertEqual(session.handleDoubleEscape(), .interruptedActiveTurn)
+            let interruptMs = (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
+            XCTAssertLessThan(interruptMs, 50.0)
             try? await Task.sleep(nanoseconds: 60_000_000)
             XCTAssertFalse(session.isHoldingContinuationForActiveSpeechForTesting)
             let count = await transport.userTexts.count
-            XCTAssertEqual(count, 1, "Barge-in brake during hold must abort cleanly without sending Round 2")
+            XCTAssertEqual(count, 1, "Physical Double-Escape during hold must abort cleanly without sending Round 2")
         }
 
         // --- Subcase B: Rapid keyboard gameplay continues immediately without holding ---
@@ -714,5 +709,182 @@ final class AdaptiveWaitAndSpeechCoalesceTests: XCTestCase {
         XCTAssertEqual(EnvConfig(values: ["SKYDIVE_CONTINUATION_SPEECH_HOLD_MS": "1500"]).continuationSpeechHoldMs, 1500.0)
         XCTAssertEqual(EnvConfig(values: ["SKYDIVE_CONTINUATION_SPEECH_HOLD_MS": "99999"]).continuationSpeechHoldMs, 5000.0)
         XCTAssertEqual(EnvConfig(values: ["SKYDIVE_CONTINUATION_SPEECH_HOLD_MS": "-50"]).continuationSpeechHoldMs, 0.0)
+    }
+
+    // MARK: - Issue #193: Post-Enter UI Settle Wait Before Continuation Screenshot
+
+    @MainActor
+    func testPostEnterSettleFiresForEnterAndReturnSkippedForStopSleepSpotlightAndInterruptible() async throws {
+        // 1. Pure predicate unit checks (positive & negative controls).
+        XCTAssertTrue(DesktopSession.isPostEnterSettleCommitKey("enter"))
+        XCTAssertTrue(DesktopSession.isPostEnterSettleCommitKey("return"))
+        XCTAssertTrue(DesktopSession.isPostEnterSettleCommitKey("cmd+enter"))
+        XCTAssertTrue(DesktopSession.isPostEnterSettleCommitKey("cmd+return"))
+        XCTAssertFalse(DesktopSession.isPostEnterSettleCommitKey("shift+enter"))
+        XCTAssertFalse(DesktopSession.isPostEnterSettleCommitKey("tab"))
+        XCTAssertFalse(DesktopSession.isPostEnterSettleCommitKey("escape"))
+
+        let textCmd = SkydiveAppEvent.Command(kind: .text, rawLine: "text 新年快乐", text: "新年快乐")
+        let enterCmd = SkydiveAppEvent.Command(kind: .press, rawLine: "press enter", keyToken: "enter")
+        let returnCmd = SkydiveAppEvent.Command(kind: .press, rawLine: "press return", keyToken: "return")
+        let stopCmd = SkydiveAppEvent.Command(kind: .stop, rawLine: "stop")
+        let sleepCmd = SkydiveAppEvent.Command(kind: .sleep, rawLine: "sleep 500", durationMs: 500)
+        let spotlightCmd = SkydiveAppEvent.Command(kind: .hotkey, rawLine: "hotkey spotlight", hotkeyName: "spotlight")
+
+        XCTAssertTrue(DesktopSession.shouldApplyPostEnterSettle(executedCommands: [textCmd, enterCmd]))
+        XCTAssertTrue(DesktopSession.shouldApplyPostEnterSettle(executedCommands: [textCmd, returnCmd]))
+        XCTAssertFalse(DesktopSession.shouldApplyPostEnterSettle(executedCommands: [textCmd, enterCmd, stopCmd]), "Must skip when followed by stop")
+        XCTAssertFalse(DesktopSession.shouldApplyPostEnterSettle(executedCommands: [textCmd, enterCmd, sleepCmd]), "Must skip when followed by explicit sleep")
+        XCTAssertFalse(DesktopSession.shouldApplyPostEnterSettle(executedCommands: [spotlightCmd, textCmd, enterCmd]), "Must skip for Spotlight launch batch")
+        XCTAssertFalse(DesktopSession.shouldApplyPostEnterSettle(executedCommands: [textCmd, enterCmd], isSpotlightContext: true), "Must skip when Spotlight context is active")
+
+        // EnvConfig parsing for SKYDIVE_POST_ENTER_SETTLE_MS (default 350ms, 0 disables, clamped to 2000ms).
+        XCTAssertEqual(EnvConfig.defaultPostEnterSettleMs, 350.0)
+        XCTAssertEqual(EnvConfig(values: [:]).postEnterSettleMs, 350.0)
+        XCTAssertEqual(EnvConfig(values: ["SKYDIVE_POST_ENTER_SETTLE_MS": "0"]).postEnterSettleMs, 0.0)
+        XCTAssertEqual(EnvConfig(values: ["SKYDIVE_POST_ENTER_SETTLE_MS": "420"]).postEnterSettleMs, 420.0)
+        XCTAssertEqual(EnvConfig(values: ["SKYDIVE_POST_ENTER_SETTLE_MS": "9999"]).postEnterSettleMs, 2000.0)
+
+        let frame = makeSharedSyntheticFrame(
+            screenRect: CGRect(x: 0, y: 0, width: 2560, height: 1440),
+            imageWidth: 1280,
+            imageHeight: 720
+        )
+
+        // 2. End-to-end: `text 新年快乐\npress enter\n` waits 350ms (defaultPostEnterSettleNs) BEFORE capturing continuation screenshot!
+        do {
+            let transport = SharedMockRealtimeTransport()
+            let recordedSleepsNs = SharedLockedBox<[UInt64]>([])
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: transport,
+                telemetry: TelemetryLogger(enabledOverride: false),
+                environment: DesktopEnvironment(
+                    captureFrame: { _ in frame },
+                    frontmostAppProvider: { AppIdentity(name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 601) },
+                    textAction: { _ in (true, nil) },
+                    pressKeysAction: { _, _ in true },
+                    postActionSleep: { ns in recordedSleepsNs.mutate { $0.append(ns) } }
+                )
+            )
+            defer { session.interrupt(playCue: false) }
+            session.frontmostWindowIDProviderForTesting = { _ in 6010 }
+            session.activeDisplayIDProviderForTesting = { frame.geometry.displayID }
+
+            session.submitTextPrompt("给玉玲发新年快乐")
+            let sent1 = await waitUntil { await transport.userTexts.count == 1 }
+            XCTAssertTrue(sent1)
+
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("text 新年快乐\npress enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+
+            let sent2 = await waitUntil(timeoutSeconds: 3.0) { await transport.userTexts.count == 2 }
+            XCTAssertTrue(sent2)
+            XCTAssertTrue(
+                recordedSleepsNs.value.contains(DesktopSession.defaultPostEnterSettleNs),
+                "Expected 350ms post-Enter settle wait before continuation capture; recorded sleeps: \(recordedSleepsNs.value)"
+            )
+        }
+
+        // 3. End-to-end negative controls: skipped when followed by `sleep` OR followed by `stop`!
+        do {
+            let transport = SharedMockRealtimeTransport()
+            let recordedSleepsNs = SharedLockedBox<[UInt64]>([])
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: transport,
+                telemetry: TelemetryLogger(enabledOverride: false),
+                environment: DesktopEnvironment(
+                    captureFrame: { _ in frame },
+                    frontmostAppProvider: { AppIdentity(name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 602) },
+                    textAction: { _ in (true, nil) },
+                    pressKeysAction: { _, _ in true },
+                    postActionSleep: { ns in recordedSleepsNs.mutate { $0.append(ns) } }
+                )
+            )
+            defer { session.interrupt(playCue: false) }
+            session.frontmostWindowIDProviderForTesting = { _ in 6020 }
+            session.activeDisplayIDProviderForTesting = { frame.geometry.displayID }
+
+            // Followed by explicit `sleep 200` -> no extra 350ms post-Enter settle wait.
+            session.submitTextPrompt("发消息后等一下")
+            let sent1 = await waitUntil { await transport.userTexts.count == 1 }
+            XCTAssertTrue(sent1)
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("text 新年快乐\npress enter\nsleep 200\n"))
+            session.dispatchEventForTesting(.responseDone)
+            let sent2 = await waitUntil(timeoutSeconds: 3.0) { await transport.userTexts.count == 2 }
+            XCTAssertTrue(sent2)
+            XCTAssertFalse(
+                recordedSleepsNs.value.contains(DesktopSession.defaultPostEnterSettleNs),
+                "Explicit trailing sleep must skip post-Enter 350ms settle; recorded: \(recordedSleepsNs.value)"
+            )
+
+            // Followed by `stop` -> completes cleanly with no post-Enter settle wait or continuation.
+            recordedSleepsNs.value = []
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("press enter\nstop\n"))
+            session.dispatchEventForTesting(.responseDone)
+            let finished = await waitUntil { session.state.phase == .idle }
+            XCTAssertTrue(finished)
+            XCTAssertFalse(
+                recordedSleepsNs.value.contains(DesktopSession.defaultPostEnterSettleNs),
+                "Trailing stop must skip post-Enter 350ms settle"
+            )
+        }
+
+        // 4. End-to-end real-clock cancellation: interrupting during the post-Enter settle wait aborts immediately (< 120ms)!
+        do {
+            let transport = SharedMockRealtimeTransport()
+            let captureCount = SharedLockedBox(0)
+            let enterExecuted = SharedLockedBox(false)
+            let session = DesktopSession(
+                state: AppState(),
+                config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0"]),
+                realtime: transport,
+                telemetry: TelemetryLogger(enabledOverride: false),
+                environment: DesktopEnvironment(
+                    captureFrame: { _ in
+                        captureCount.mutate { $0 += 1 }
+                        return frame
+                    },
+                    frontmostAppProvider: { AppIdentity(name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 603) },
+                    pressKeysAction: { _, _ in
+                        enterExecuted.value = true
+                        return true
+                    }
+                )
+            )
+            defer { session.interrupt(playCue: false) }
+            session.frontmostWindowIDProviderForTesting = { _ in 6030 }
+            session.activeDisplayIDProviderForTesting = { frame.geometry.displayID }
+            // Use a 600ms injectable settle window so real-clock interruption is decisively measurable.
+            session.postEnterSettleNs = 600_000_000
+
+            session.submitTextPrompt("测试中断 Enter 稳定等待")
+            let sent1 = await waitUntil { await transport.userTexts.count == 1 }
+            XCTAssertTrue(sent1)
+            XCTAssertEqual(captureCount.value, 1)
+
+            session.dispatchEventForTesting(.responseCreated)
+            session.dispatchEventForTesting(.assistantTextDelta("press enter\n"))
+            session.dispatchEventForTesting(.responseDone)
+
+            let ranEnter = await waitUntil { enterExecuted.value }
+            XCTAssertTrue(ranEnter)
+            try? await Task.sleep(nanoseconds: 40_000_000)
+
+            let interruptAt = CFAbsoluteTimeGetCurrent()
+            session.interrupt(playCue: false)
+            let interruptElapsedMs = (CFAbsoluteTimeGetCurrent() - interruptAt) * 1000.0
+            XCTAssertLessThan(interruptElapsedMs, 120.0, "Interrupt during post-Enter settle must wake immediately")
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            let reqCount = await transport.userTexts.count
+            XCTAssertEqual(reqCount, 1, "Interrupted post-Enter settle must never capture or dispatch continuation")
+            XCTAssertEqual(captureCount.value, 1)
+        }
     }
 }

@@ -127,16 +127,16 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         SpeechUtteranceMetrics(peakRMS: peak, meanRMS: peak * 0.6, speechDurationMs: durationMs, frameCount: max(1, Int((durationMs / 40.0).rounded())))
     }
 
-    // MARK: - 1. All 5 Router Outcomes Across idle, running, confirm_pending + Clean Single-Track Telemetry (#186)
+    // MARK: - 1. All 3 Router Outcomes (`wait / chat / run`) Across idle, running, confirm_pending + Clean Single-Track Telemetry (#186)
 
     @MainActor
-    func testAllFiveRouterDecisionsAcrossIdleRunningAndConfirmPendingWithCleanTelemetry() async throws {
+    func testAllThreeRouterDecisionsAcrossIdleRunningAndConfirmPendingWithCleanTelemetry() async throws {
         _ = NSApplication.shared
         let (state, cleanup) = try makeIsolatedState()
         defer { cleanup() }
 
         let eventsURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("skydive-single-track-5x3-\(UUID().uuidString).jsonl")
+            .appendingPathComponent("skydive-single-track-3x3-\(UUID().uuidString).jsonl")
         defer { try? FileManager.default.removeItem(at: eventsURL) }
 
         let cfg = EnvConfig(values: [
@@ -151,27 +151,27 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         var nowMono: TimeInterval = 1_000.0
 
         let router = ScriptedVoiceRouter { input in
-            switch (input.state, input.text) {
-            case (.idle, let t) where t.contains("帮我打"):
-                return VoiceRouterVerdict(decision: .wait, probabilities: [.wait: 0.92, .run: 0.05], latencyMs: 18.2)
-            case (.idle, let t) where t.contains("今天天气不错"):
-                return VoiceRouterVerdict(decision: .ambient, probabilities: [.ambient: 0.94], latencyMs: 19.5)
-            case (.idle, let t) where t.contains("打开日历"):
-                return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.97], latencyMs: 21.0)
-            case (.running, let t) where t.contains("等等再"):
-                return VoiceRouterVerdict(decision: .wait, probabilities: [.wait: 0.88], latencyMs: 16.4)
-            case (.running, let t) where t.contains("旁边聊两句"):
-                return VoiceRouterVerdict(decision: .ambient, probabilities: [.ambient: 0.91], latencyMs: 17.1)
-            case (.running, let t) where t.contains("改成打开 Safari"):
-                return VoiceRouterVerdict(decision: .redirect, probabilities: [.redirect: 0.95], latencyMs: 22.3)
-            case (.confirmPending, let t) where t.contains("确认一下"):
-                return VoiceRouterVerdict(decision: .wait, probabilities: [.wait: 0.85], latencyMs: 15.0)
-            case (.confirmPending, let t) where t.contains("先不管"):
-                return VoiceRouterVerdict(decision: .ambient, probabilities: [.ambient: 0.90], latencyMs: 15.5)
-            case (.confirmPending, let t) where t.contains("确认"):
-                return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.96], latencyMs: 18.0)
+            switch input.text {
+            case let t where t.contains("帮我打"):
+                return VoiceRouterVerdict(decision: .wait, probabilities: [.wait: 0.92, .chat: 0.03, .run: 0.05], latencyMs: 13.2)
+            case let t where t.contains("今天天气不错"):
+                return VoiceRouterVerdict(decision: .chat, probabilities: [.wait: 0.03, .chat: 0.94, .run: 0.03], latencyMs: 13.5)
+            case let t where t.contains("打开日历"):
+                return VoiceRouterVerdict(decision: .run, probabilities: [.wait: 0.02, .chat: 0.01, .run: 0.97], latencyMs: 14.0)
+            case let t where t.contains("请先帮我"):
+                return VoiceRouterVerdict(decision: .wait, probabilities: [.wait: 0.88, .chat: 0.05, .run: 0.07], latencyMs: 13.4)
+            case let t where t.contains("旁边聊两句"):
+                return VoiceRouterVerdict(decision: .chat, probabilities: [.wait: 0.05, .chat: 0.91, .run: 0.04], latencyMs: 13.1)
+            case let t where t.contains("改成打开 Safari"):
+                return VoiceRouterVerdict(decision: .run, probabilities: [.wait: 0.02, .chat: 0.03, .run: 0.95], latencyMs: 13.3)
+            case let t where t.contains("确认一下"):
+                return VoiceRouterVerdict(decision: .wait, probabilities: [.wait: 0.85, .chat: 0.05, .run: 0.10], latencyMs: 13.0)
+            case let t where t.contains("先不管"):
+                return VoiceRouterVerdict(decision: .chat, probabilities: [.wait: 0.05, .chat: 0.90, .run: 0.05], latencyMs: 13.5)
+            case let t where t.contains("确认"):
+                return VoiceRouterVerdict(decision: .run, probabilities: [.wait: 0.02, .chat: 0.02, .run: 0.96], latencyMs: 13.0)
             default:
-                return VoiceRouterVerdict(decision: .wait, probabilities: [.wait: 0.9], latencyMs: 10.0)
+                return VoiceRouterVerdict(decision: .wait, probabilities: [.wait: 0.90, .chat: 0.05, .run: 0.05], latencyMs: 10.0)
             }
         }
 
@@ -202,15 +202,15 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         let countAfterWait = await transport.userTexts.count
         XCTAssertEqual(countAfterWait, 0)
 
-        // --- IDLE: .ambient pops out of TranscriptFeed into RouterRecentAmbientBuffer with 0 LLM requests ---
+        // --- IDLE: .chat pops out of TranscriptFeed into RouterRecentAmbientBuffer with 0 LLM requests ---
         session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_idle_wait")
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_idle_amb")
-        session.dispatchEventForTesting(.userTranscript("今天天气不错", isFinal: true), telemetryUtteranceID: "u_idle_amb")
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_idle_chat")
+        session.dispatchEventForTesting(.userTranscript("今天天气不错", isFinal: true), telemetryUtteranceID: "u_idle_chat")
         await session.awaitVoiceRouterDrainForTesting()
         XCTAssertTrue(session.transcriptFeed.isEmpty)
         XCTAssertEqual(session.routerRecentAmbientBuffer.activeCount(at: nowMono), 1)
-        let countAfterIdleAmb = await transport.userTexts.count
-        XCTAssertEqual(countAfterIdleAmb, 0)
+        let countAfterIdleChat = await transport.userTexts.count
+        XCTAssertEqual(countAfterIdleChat, 0)
 
         // --- IDLE: .run dispatches to Terra with [Recent ambient] in Tier-2 ---
         nowMono += 2.0
@@ -224,32 +224,33 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         XCTAssertTrue(firstMsg.contains("[Recent ambient]"))
         XCTAssertTrue(firstMsg.contains("今天天气不错"))
 
-        // --- RUNNING: .wait and .ambient NEVER disturb in-flight turn ---
+        // --- RUNNING: .wait, .chat, and .run NEVER cancel active SSE or bump turnEpoch ---
         session.dispatchEventForTesting(.responseCreated)
         let runningEpoch = session.turnEpoch
-        session.dispatchEventForTesting(.userTranscript("等等再", isFinal: false, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_run_wait")
+        session.dispatchEventForTesting(.userTranscript("请先帮我", isFinal: false, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_run_wait")
         await session.awaitVoiceRouterDrainForTesting()
         XCTAssertEqual(session.turnEpoch, runningEpoch)
-        XCTAssertEqual(session.transcriptFeed.text, "等等再")
+        XCTAssertEqual(session.transcriptFeed.text, "请先帮我")
 
-        session.dispatchEventForTesting(.userTranscript("旁边聊两句", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_run_amb")
+        session.dispatchEventForTesting(.userTranscript("旁边聊两句", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_run_chat")
         await session.awaitVoiceRouterDrainForTesting()
         XCTAssertEqual(session.turnEpoch, runningEpoch)
-        let cancelsBeforeRedirect = await transport.cancelResponseCount
-        XCTAssertEqual(cancelsBeforeRedirect, 0)
 
-        // --- RUNNING: .redirect bumps epoch, cancels SSE, immediately dispatches new goal ---
-        session.dispatchEventForTesting(.userTranscript("改成打开 Safari", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_run_redir")
-        let redirSent = await waitUntil { await transport.userTexts.count == 2 }
-        XCTAssertTrue(redirSent)
-        XCTAssertEqual(session.turnEpoch, runningEpoch + 1)
-        let cancelsAfterRedirect = await transport.cancelResponseCount
-        XCTAssertGreaterThanOrEqual(cancelsAfterRedirect, 1)
-        let rawRedirMsg1 = await transport.userTexts.last?.text
-        let redirMsg = try XCTUnwrap(rawRedirMsg1)
-        XCTAssertTrue(redirMsg.contains("改成打开 Safari"))
+        // --- RUNNING: correction `.run` updates ActiveGoal non-destructively (0 cancels) and drains after Round 1 ---
+        session.dispatchEventForTesting(.userTranscript("改成打开 Safari", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_run_corr")
+        await session.awaitVoiceRouterDrainForTesting()
+        XCTAssertEqual(session.turnEpoch, runningEpoch, "v2.1 correction .run must NEVER bump turnEpoch or cancel SSE")
+        let cancelsBeforeDrain = await transport.cancelResponseCount
+        XCTAssertEqual(cancelsBeforeDrain, 0)
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let drainedSent = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(drainedSent)
+        let rawDrainedMsg = await transport.userTexts.last?.text
+        let drainedMsg = try XCTUnwrap(rawDrainedMsg)
+        XCTAssertTrue(drainedMsg.contains("改成打开 Safari"))
 
-        // --- CONFIRM_PENDING: .wait and .ambient leave Confirm Gate untouched; Final .run approves ---
+        // --- CONFIRM_PENDING: .wait and .chat leave Confirm Gate untouched; Final .run approves ---
         let review = try session.appSession.startConfirmReview(
             durationMs: 10_000,
             screenPoint: CGPoint(x: 300, y: 300),
@@ -265,7 +266,7 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         await session.awaitVoiceRouterDrainForTesting()
         XCTAssertEqual(session.appSession.currentPendingReview?.id, review.id as UUID?)
 
-        session.dispatchEventForTesting(.userTranscript("先不管", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_conf_amb")
+        session.dispatchEventForTesting(.userTranscript("先不管", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_conf_chat")
         await session.awaitVoiceRouterDrainForTesting()
         XCTAssertEqual(session.appSession.currentPendingReview?.id, review.id as UUID?)
 
@@ -285,22 +286,24 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         let routerEvents = events.filter { ($0["name"] as? String) == "voice.router_decision" }
         XCTAssertGreaterThanOrEqual(routerEvents.count, 8)
         for ev in routerEvents {
-            XCTAssertNotNil(ev["decision"] as? String)
+            let decision = try XCTUnwrap(ev["decision"] as? String)
+            XCTAssertTrue(["wait", "chat", "run"].contains(decision), "Unexpected decision '\(decision)'")
             XCTAssertNotNil(ev["state"] as? String)
             XCTAssertNotNil(ev["speech_confirmed"] as? Bool)
             XCTAssertNotNil(ev["live_speaker"] as? String)
             XCTAssertNotNil(ev["latency_ms"] as? Double)
         }
-        // Zero stale dual-rail telemetry events!
+        // Zero stale dual-rail or voice-brake telemetry events!
+        XCTAssertTrue(events.filter { ($0["name"] as? String) == "voice.brake" }.isEmpty)
         XCTAssertTrue(events.filter { ($0["name"] as? String) == "voice.speculative_promoted" }.isEmpty)
         XCTAssertTrue(events.filter { ($0["name"] as? String) == "voice.early_turn_final_handoff" }.isEmpty)
         XCTAssertTrue(events.filter { $0["head_start_ms"] != nil }.isEmpty)
     }
 
-    // MARK: - 2. Issue #183 Regression: Side-Remark Mid-Turn Routes .ambient & Never Aborts Active Teams Goal
+    // MARK: - 2. Issue #183 Regression: Side-Remark Mid-Turn Routes .chat & Never Aborts Active Teams Goal
 
     @MainActor
-    func testIssue183NonCommandSideRemarkMidTurnRoutesAmbientNeverAbortsAndSurfacesInNextRun() async throws {
+    func testIssue183NonCommandSideRemarkMidTurnRoutesChatNeverAbortsAndSurfacesInNextRun() async throws {
         _ = NSApplication.shared
         let (state, cleanup) = try makeIsolatedState()
         defer { cleanup() }
@@ -313,15 +316,15 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         let router = ScriptedVoiceRouter { input in
             if input.text.contains("他也不是很稳定啊") {
                 return VoiceRouterVerdict(
-                    decision: .ambient,
-                    probabilities: [.ambient: 0.93, .wait: 0.04, .run: 0.02, .redirect: 0.005, .stop: 0.005],
-                    latencyMs: 22.8
+                    decision: .chat,
+                    probabilities: [.wait: 0.04, .chat: 0.94, .run: 0.02],
+                    latencyMs: 13.8
                 )
             }
             return VoiceRouterVerdict(
                 decision: .run,
-                probabilities: [.run: 0.97],
-                latencyMs: 20.1
+                probabilities: [.wait: 0.02, .chat: 0.01, .run: 0.97],
+                latencyMs: 13.1
             )
         }
 
@@ -374,13 +377,12 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         await session.awaitVoiceRouterDrainForTesting()
 
         // MUST NOT abort, cancel, rollback, bump epoch, or overwrite activeGoal!
-        XCTAssertEqual(session.turnEpoch, activeEpoch, "Side-remark routed .ambient must NEVER bump turnEpoch")
+        XCTAssertEqual(session.turnEpoch, activeEpoch, "Side-remark routed .chat must NEVER bump turnEpoch")
         XCTAssertEqual(session.singleTrackPlan.activeGoal, teamsGoal, "Active Teams goal must stay 100% intact")
-        XCTAssertFalse(session.yieldingToSteering, "Ambient side-remark must NEVER trigger voice_steering")
         let cancelCount = await transport.cancelResponseCount
-        XCTAssertEqual(cancelCount, 0, "In-flight SSE stream must NOT be cancelled by .ambient")
+        XCTAssertEqual(cancelCount, 0, "In-flight SSE stream must NOT be cancelled by .chat")
         let reqCountMidTurn = await transport.userTexts.count
-        XCTAssertEqual(reqCountMidTurn, 2, "Must NOT send a steering rollback request for ambient remark")
+        XCTAssertEqual(reqCountMidTurn, 2, "Must NOT send a rollback request for ambient remark")
         XCTAssertEqual(session.routerRecentAmbientBuffer.activeCount(at: nowMono), 1)
         XCTAssertEqual(session.routerRecentAmbientBuffer.snapshot(at: nowMono).first?.text, "他也不是很稳定啊")
 
@@ -416,10 +418,8 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
 
         let transport = SharedMockRealtimeTransport()
         let frame = try makeFrame()
-        let router = ScriptedVoiceRouter { input in
-            XCTAssertTrue(input.speechConfirmed, "Final-only short utterance must flip speechConfirmed=true")
-            XCTAssertEqual(input.state, .idle)
-            return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.99], latencyMs: 12.0)
+        let router = ScriptedVoiceRouter { _ in
+            VoiceRouterVerdict(decision: .run, probabilities: [.wait: 0.0, .chat: 0.01, .run: 0.99], latencyMs: 12.0)
         }
 
         let session = DesktopSession(
@@ -444,32 +444,136 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         XCTAssertTrue(dispatched, "Zero-partial Final-only short utterance must dispatch cleanly")
         XCTAssertEqual(router.recordedInputs.count, 1)
         XCTAssertEqual(router.recordedInputs[0].text, "上")
-        XCTAssertTrue(router.recordedInputs[0].speechConfirmed)
         let rawShortSent = await transport.userTexts.first?.text
         let sent = try XCTUnwrap(rawShortSent)
         XCTAssertTrue(sent.contains("User request:\n上"))
     }
 
-    // MARK: - 4. `.stop` (0ms Breaker, 0 Cloud Calls, Lazy 4-State Ledger Sync) vs `.redirect` (0ms Fuse + Immediate Dispatch)
+    // MARK: - 4. Issue #191 Regression Replay (`628dd491`): Zero Brakes, Zero Rollbacks, Seamless Drain + Confirmed `.wait` Merge
 
     @MainActor
-    func testStopSendsZeroCloudRequestsAndLazilySyncsFourStateLedgerOnNextRunWhileRedirectDispatchesImmediately() async throws {
+    func testIssue191ReplaySequence628dd491ZeroBrakesZeroRollbacksAndSeamlessDrain() async throws {
+        _ = NSApplication.shared
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+
+        let eventsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-issue191-628dd491-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: eventsURL) }
+
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_POINTER_MARKER": "0",
+            "SKYDIVE_KV_WARMUP": "0",
+            "SKYDIVE_TELEMETRY_KEEP_TEXT": "1",
+        ])
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: true, eventsFileURL: eventsURL, asyncIOOverride: false)
+        let transport = SharedMockRealtimeTransport()
+        let frame = try makeFrame()
+        let executedActions = SharedLockedBox<[String]>([])
+
+        let router = ScriptedVoiceRouter { input in
+            if input.text == "请打开" {
+                return VoiceRouterVerdict(decision: .wait, probabilities: [.wait: 0.95, .chat: 0.02, .run: 0.03], latencyMs: 13.0)
+            }
+            return VoiceRouterVerdict(decision: .run, probabilities: [.wait: 0.01, .chat: 0.01, .run: 0.98], latencyMs: 13.5)
+        }
+
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 404) },
+                clickAction: { _, _, _, _ in executedActions.mutate { $0.append("click") } },
+                postActionSleep: { _ in }
+            ),
+            physicalMonitor: makeIsolatedPhysicalMonitor(),
+            voiceRouter: router
+        )
+        defer { session.interrupt(playCue: false) }
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        // 1. Replay `628dd491`:
+        //    u002 partial `"打开 Teams"` -> early-dispatches Turn 2 cleanly!
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u002")
+        session.dispatchEventForTesting(.userTranscript("打开 Teams", isFinal: false, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u002")
+        let turn2Dispatched = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(turn2Dispatched)
+        let turn2Epoch = session.turnEpoch
+        let turn2Permit = session.executionPermit
+
+        // Turn 2 is now running (`responseCreated`).
+        session.dispatchEventForTesting(.responseCreated)
+
+        // 2. 311ms later: ASR drops the single ASCII space (`"打开 Teams"` -> `"打开Teams"`).
+        //    MUST produce 0 brakes, 0 rollbacks, 0 permit revokes, same turnEpoch, AND NOT even mark isDirty!
+        session.dispatchEventForTesting(.userTranscript("打开Teams", isFinal: false, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u002")
+        await session.awaitVoiceRouterDrainForTesting()
+        XCTAssertEqual(session.turnEpoch, turn2Epoch, "CJK-Latin whitespace jitter must NEVER bump turnEpoch")
+        XCTAssertFalse(turn2Permit.isRevoked, "v2.1 voice routing must NEVER revoke ExecutionPermit")
+        XCTAssertFalse(session.singleTrackPlan.isDirty, "Trivial same-UID CJK-Latin whitespace jitter must NOT mark ActiveGoal falsely dirty")
+        let cancelsAfterJitter = await transport.cancelResponseCount
+        XCTAssertEqual(cancelsAfterJitter, 0)
+
+        // 3. Subsequent partials & Final on u002 (`"打开Teams给自己发一条消息说"`) + u003 (`"新年快乐"`):
+        //    ZERO blacklisting, ZERO brakes, SAME Turn 2 executes opening Teams!
+        session.dispatchEventForTesting(.userTranscript("打开Teams给自己发一条消息说", isFinal: false, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u002")
+        await session.awaitVoiceRouterDrainForTesting()
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u002")
+        session.dispatchEventForTesting(.userTranscript("打开Teams给自己发一条消息说", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u002")
+        await session.awaitVoiceRouterDrainForTesting()
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u003")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u003")
+        session.dispatchEventForTesting(.userTranscript("新年快乐", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u003")
+        await session.awaitVoiceRouterDrainForTesting()
+
+        XCTAssertEqual(session.turnEpoch, turn2Epoch)
+        XCTAssertFalse(turn2Permit.isRevoked)
+        XCTAssertTrue(session.singleTrackPlan.isDirty)
+        XCTAssertTrue(session.singleTrackPlan.speechConfirmed)
+        let cancelsMidSequence = await transport.cancelResponseCount
+        XCTAssertEqual(cancelsMidSequence, 0, "Zero SSE cancellations / rollbacks across full 628dd491 sequence")
+
+        // 4. Same Turn 2 completes opening Teams (`click\nstop\n`) -> `drain()` seamlessly sends
+        //    fresh screenshot + 4-state CommandLedger + full updated Teams message!
+        session.dispatchEventForTesting(.assistantTextDelta("click\nstop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let drainedToTurn3 = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(drainedToTurn3, "drain() must seamlessly continue with full Teams message once Turn 2 opens Teams")
+        XCTAssertEqual(executedActions.value, ["click"])
+        XCTAssertEqual(session.turnEpoch, turn2Epoch)
+
+        let rawTurn3 = await transport.userTexts.last?.text
+        let turn3 = try XCTUnwrap(rawTurn3)
+        XCTAssertTrue(turn3.contains("打开Teams给自己发一条消息说"), turn3)
+        XCTAssertTrue(turn3.contains("新年快乐"), turn3)
+        XCTAssertTrue(turn3.contains("[EffectLedger]"), turn3)
+        XCTAssertTrue(turn3.contains("click left -> succeeded"), turn3)
+
+        telemetry.flush()
+        let events = try readEvents(at: eventsURL)
+        XCTAssertTrue(events.filter { ($0["name"] as? String) == "voice.brake" }.isEmpty, "Zero voice.brake events allowed")
+        XCTAssertTrue(events.filter { ($0["name"] as? String) == "responses.aborted_turn_rollback" }.isEmpty, "Zero rollbacks allowed")
+    }
+
+    @MainActor
+    func testConfirmedFinalWaitStaysInTranscriptFeedAndMergesTwoSecondsLater() async throws {
         _ = NSApplication.shared
         let (state, cleanup) = try makeIsolatedState()
         defer { cleanup() }
 
         let transport = SharedMockRealtimeTransport()
         let frame = try makeFrame()
-        let releaseGate = SharedLockedBox<CheckedContinuation<Void, Never>?>(nil)
-
+        var nowMono: TimeInterval = 5_000.0
         let router = ScriptedVoiceRouter { input in
-            if input.text.contains("换成打开备忘录") {
-                return VoiceRouterVerdict(decision: .redirect, probabilities: [.redirect: 0.96], latencyMs: 14.0)
+            if input.text == "请打开" {
+                return VoiceRouterVerdict(decision: .wait, probabilities: [.wait: 0.96, .chat: 0.02, .run: 0.02], latencyMs: 13.0)
             }
-            if input.text.contains("先停下") {
-                return VoiceRouterVerdict(decision: .stop, probabilities: [.stop: 0.95], latencyMs: 12.0)
-            }
-            return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.98], latencyMs: 13.0)
+            return VoiceRouterVerdict(decision: .run, probabilities: [.wait: 0.01, .chat: 0.01, .run: 0.98], latencyMs: 13.0)
         }
 
         let session = DesktopSession(
@@ -477,96 +581,33 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
             config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0", "SKYDIVE_KV_WARMUP": "0"]),
             realtime: transport,
             telemetry: TelemetryLogger(enabledOverride: false),
-            environment: DesktopEnvironment(
-                captureFrame: { _ in frame },
-                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 404) },
-                postActionSleep: { _ in }
-            ),
+            environment: DesktopEnvironment(captureFrame: { _ in frame }, postActionSleep: { _ in }),
             physicalMonitor: makeIsolatedPhysicalMonitor(),
             voiceRouter: router
         )
+        session.monotonicNowProvider = { nowMono }
         defer { session.interrupt(playCue: false) }
-        session.executeCommandOverrideForTesting = { (cmd: SkydiveAppEvent.Command) in
-            if cmd.kind == .click {
-                return DesktopInput.CompletedCommand(command: cmd, summary: "Clicked", postedEvents: 3, deliveredUTF16Units: 0)
-            }
-            if cmd.kind == .text {
-                await withCheckedContinuation { cont in releaseGate.value = cont }
-                return DesktopInput.CompletedCommand(command: cmd, summary: "Typed", postedEvents: 4, deliveredUTF16Units: 5)
-            }
-            return DesktopInput.CompletedCommand(command: cmd, summary: "ok", postedEvents: 1)
-        }
         state.isVoiceActive = true
         state.phase = .listening
 
-        // --- Part A: `.stop` while running ---
-        session.dispatchEventForTesting(.userTranscript("打开 Notes 写一句你好", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_s1")
-        let req1 = await waitUntil { await transport.userTexts.count == 1 }
-        XCTAssertTrue(req1)
-        let epoch1 = session.turnEpoch
-
-        session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click\ntext hello\npress enter\n"))
-        let parkedInText = await waitUntil { releaseGate.value != nil }
-        XCTAssertTrue(parkedInText)
-
-        // `.stop` fires -> 0ms breaker revokes permit, bumps epoch, marks queued `press enter` as `.skipped`,
-        // sends 0 cloud LLM requests, and retains 4-state CommandReceipt ledger locally!
-        session.dispatchEventForTesting(.userTranscript("先停下", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_stop")
+        // User pauses after "请打开" (confirmed Final -> `.wait`): MUST stay in TranscriptFeed with 0 LLM calls!
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_p1")
+        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u_p1")
+        session.dispatchEventForTesting(.userTranscript("请打开", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_p1")
         await session.awaitVoiceRouterDrainForTesting()
-        XCTAssertTrue(session.executionPermit.isRevoked)
-        XCTAssertEqual(session.turnEpoch, epoch1 + 1)
-        XCTAssertFalse(session.singleTrackPlan.isActive)
-        XCTAssertEqual(session.singleTrackPlan.activeGoal, "")
-        let cancelsAfterStop = await waitUntil { await transport.cancelResponseCount >= 1 }
-        XCTAssertTrue(cancelsAfterStop)
-        // Unwind in-flight `text hello` -> must still record cleanly into `retainedPostStopEffectLedger`!
-        releaseGate.value?.resume()
-        releaseGate.value = nil
-        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(session.transcriptFeed.text, "请打开")
+        let countAfterPause = await transport.userTexts.count
+        XCTAssertEqual(countAfterPause, 0, "Confirmed Final routed .wait must remain buffered in TranscriptFeed")
 
-        let reqCountAfterStop = await transport.userTexts.count
-        XCTAssertEqual(reqCountAfterStop, 1, ".stop must send ZERO cloud LLM requests")
-        let retained: EffectLedger = try XCTUnwrap(session.retainedPostStopEffectLedger)
-        XCTAssertTrue(retained.receipts.contains { $0.kind.contains("click") && $0.status == .succeeded && $0.postedEvents == 3 })
-        XCTAssertTrue(retained.receipts.contains { $0.kind.contains("press enter") && $0.status == .skipped })
-        XCTAssertTrue(retained.receipts.contains { $0.kind.contains("text") && $0.status == .succeeded && $0.deliveredUTF16Units == 5 })
-
-        // Next `.run` lazily syncs the retained 4-state CommandReceipt ledger + honest continuation note to Terra!
-        session.dispatchEventForTesting(.userTranscript("继续帮我整理一下", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_next_run")
-        let req2 = await waitUntil { await transport.userTexts.count == 2 }
-        XCTAssertTrue(req2)
-        let rawLazySyncMsg = await transport.userTexts.last?.text
-        let lazySyncMsg = try XCTUnwrap(rawLazySyncMsg)
-        XCTAssertTrue(lazySyncMsg.contains("[EffectLedger]"), lazySyncMsg)
-        XCTAssertTrue(lazySyncMsg.contains("click left -> succeeded (3 events)"), lazySyncMsg)
-        XCTAssertTrue(lazySyncMsg.contains("press enter -> skipped"), lazySyncMsg)
-        XCTAssertTrue(lazySyncMsg.contains("delivered 5 utf16 units"), lazySyncMsg)
-        XCTAssertTrue(lazySyncMsg.contains(EffectLedger.continuationLedgerNote), lazySyncMsg)
-        XCTAssertNil(session.retainedPostStopEffectLedger, "Retained ledger must be consumed once on next .run")
-
-        // --- Part B: `.redirect` while running ---
-        let epoch2 = session.turnEpoch
-        session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click\ntext world\npress enter\n"))
-        let parked2 = await waitUntil { releaseGate.value != nil }
-        XCTAssertTrue(parked2)
-
-        session.dispatchEventForTesting(.userTranscript("换成打开备忘录", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_redir")
-        await session.awaitVoiceRouterDrainForTesting()
-        XCTAssertEqual(session.turnEpoch, epoch2 + 1, ".redirect must bump turnEpoch at 0ms")
-        releaseGate.value?.resume()
-        releaseGate.value = nil
-
-        let req3 = await waitUntil { await transport.userTexts.count == 3 }
-        XCTAssertTrue(req3, ".redirect must immediately dispatch new ActiveGoal + 4-state ledger")
-        let rawRedirMsg2 = await transport.userTexts.last?.text
-        let redirMsg = try XCTUnwrap(rawRedirMsg2)
-        XCTAssertTrue(redirMsg.contains("换成打开备忘录"), redirMsg)
-        XCTAssertTrue(redirMsg.contains("[EffectLedger]"), redirMsg)
-        XCTAssertTrue(redirMsg.contains("click left -> succeeded (3 events)"), redirMsg)
-        XCTAssertTrue(redirMsg.contains("press enter -> skipped"), redirMsg)
-        XCTAssertTrue(redirMsg.contains(EffectLedger.continuationLedgerNote), redirMsg)
+        // 2 seconds later user says "Teams" -> merges into "请打开 Teams" -> `.run`!
+        nowMono += 2.0
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_p2")
+        session.dispatchEventForTesting(.userTranscript("Teams", isFinal: false, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_p2")
+        let mergedSent = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(mergedSent)
+        let rawMerged = await transport.userTexts.first?.text
+        let merged = try XCTUnwrap(rawMerged)
+        XCTAssertTrue(merged.contains("请打开 Teams") || merged.contains("请打开Teams"), merged)
     }
 
     // MARK: - 5. In-Flight `.run` + Single-Flight `drain()` With Real postedEvents/deliveredUTF16Units & Lossless Partial Throw
@@ -851,175 +892,70 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         XCTAssertEqual(router.recordedInputs[0].liveSpeaker, .unknown)
         let activeEpoch = session.turnEpoch
 
-        // 2) `.other` non-brake mid-turn -> 0ms short-circuit `.ambient` (0 router RPCs, epoch unchanged!).
+        // 2) `.other` non-owner speech mid-turn -> 0ms short-circuit `.chat` (0 router RPCs, epoch unchanged!).
         session.liveSpeakerHintOverrideForTesting = { (_: String?, _: String) -> LiveSpeakerHint in .other }
         session.dispatchEventForTesting(.userTranscript("你晚上吃啥", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_other_chat")
         await session.awaitVoiceRouterDrainForTesting()
-        XCTAssertEqual(router.recordedInputs.count, 1, ".other must short-circuit before calling Gemma router")
-        XCTAssertEqual(session.turnEpoch, activeEpoch, ".other short-circuit .ambient must never disturb running turn")
+        XCTAssertEqual(router.recordedInputs.count, 1, ".other must short-circuit before calling local router")
+        XCTAssertEqual(session.turnEpoch, activeEpoch, ".other short-circuit .chat must never disturb running turn")
         XCTAssertEqual(session.routerRecentAmbientBuffer.snapshot().last?.speaker, LiveSpeakerHint.other as LiveSpeakerHint?)
 
-        // 3) Pure emergency brake `"停"` STILL overrides `.other` at 0ms!
-        session.dispatchEventForTesting(.userTranscript("停", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_other_brake")
-        XCTAssertEqual(session.turnEpoch, activeEpoch + 1, "Pure emergency brake must override .other at 0ms")
-        XCTAssertTrue(session.executionPermit.isRevoked)
+        // 3) Even `"停"` from `.other` short-circuits to `.chat` at 0ms (zero voice-side local braking!).
+        session.dispatchEventForTesting(.userTranscript("停", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_other_stop")
+        await session.awaitVoiceRouterDrainForTesting()
+        XCTAssertEqual(session.turnEpoch, activeEpoch, "v2.1 voice .other short-circuit must never locally stop an active turn")
+        XCTAssertFalse(session.executionPermit.isRevoked)
         let finalReqCount = await transport.userTexts.count
-        XCTAssertEqual(finalReqCount, 1, "Emergency .stop must send 0 cloud LLM requests")
+        XCTAssertEqual(finalReqCount, 1)
     }
 
-    // MARK: - 8. Cloud & Fallback 5-Class Router Contract (`CloudDecisionSidecarClient.route`)
+    // MARK: - 8. Cloud & Fallback 3-Class Router Contract (`CloudDecisionSidecarClient.route`)
 
-    func testCloudAndFallbackRouterSupportsFiveClassContract() async {
+    func testCloudAndFallbackRouterSupportsThreeClassContract() async {
         // Fallback when router is disabled (`mode == .off`)
         let disabledClient = CloudDecisionSidecarClient(
             config: EnvConfig(values: ["SKYDIVE_CLOUD_DECISION_MODE": "off"])
         )
 
-        let brakeVerdict = await disabledClient.route(VoiceRouterInput(state: .running, activeGoal: "open", speechConfirmed: false, text: "停", liveSpeaker: .other))
-        XCTAssertEqual(brakeVerdict.decision, .stop)
-        XCTAssertEqual(brakeVerdict.shortCircuitedReason, "brake_only")
-
-        let otherVerdict = await disabledClient.route(VoiceRouterInput(state: .running, activeGoal: "open", speechConfirmed: true, text: "帮我关掉", liveSpeaker: .other))
-        XCTAssertEqual(otherVerdict.decision, .ambient)
+        let otherVerdict = await disabledClient.route(VoiceRouterInput(text: "帮我关掉", liveSpeaker: .other), state: .running, speechConfirmed: true)
+        XCTAssertEqual(otherVerdict.decision, .chat)
         XCTAssertEqual(otherVerdict.shortCircuitedReason, "speaker_other")
 
-        let idlePartial = await disabledClient.route(VoiceRouterInput(state: .idle, speechConfirmed: false, text: "打开", liveSpeaker: .unknown))
+        let overlapVerdict = await disabledClient.route(VoiceRouterInput(text: "打开计算器", liveSpeaker: .overlap), state: .idle, speechConfirmed: true)
+        XCTAssertEqual(overlapVerdict.decision, .wait)
+        XCTAssertEqual(overlapVerdict.shortCircuitedReason, "speaker_overlap")
+
+        let idlePartial = await disabledClient.route(VoiceRouterInput(text: "打开", liveSpeaker: .unknown), state: .idle, speechConfirmed: false)
         XCTAssertEqual(idlePartial.decision, .wait)
 
-        let idleFinal = await disabledClient.route(VoiceRouterInput(state: .idle, speechConfirmed: true, text: "打开计算器", liveSpeaker: .unknown))
+        let idleFinal = await disabledClient.route(VoiceRouterInput(text: "打开计算器", liveSpeaker: .unknown), state: .idle, speechConfirmed: true)
         XCTAssertEqual(idleFinal.decision, .run)
 
-        let confirmPartial = await disabledClient.route(VoiceRouterInput(state: .confirmPending, speechConfirmed: false, text: "确认", liveSpeaker: .owner))
+        let confirmPartial = await disabledClient.route(VoiceRouterInput(text: "确认", liveSpeaker: .owner), state: .confirmPending, speechConfirmed: false)
         XCTAssertEqual(confirmPartial.decision, .wait, "Unconfirmed partial must NEVER approve confirm_pending in fallback mode")
 
-        let confirmFinalCancel = await disabledClient.route(VoiceRouterInput(state: .confirmPending, speechConfirmed: true, text: "取消", liveSpeaker: .owner))
-        XCTAssertEqual(confirmFinalCancel.decision, .stop)
+        let confirmFinalCancel = await disabledClient.route(VoiceRouterInput(text: "取消", liveSpeaker: .owner), state: .confirmPending, speechConfirmed: true)
+        XCTAssertEqual(confirmFinalCancel.decision, .run)
 
-        let confirmFinalApprove = await disabledClient.route(VoiceRouterInput(state: .confirmPending, speechConfirmed: true, text: "确认发送", liveSpeaker: .owner))
+        let confirmFinalApprove = await disabledClient.route(VoiceRouterInput(text: "确认发送", liveSpeaker: .owner), state: .confirmPending, speechConfirmed: true)
         XCTAssertEqual(confirmFinalApprove.decision, .run)
 
-        // P1 #6 / Round-2 #4: Disabled/offline fallback in `.running` MUST NOT default ordinary
-        // non-brake Final to `.redirect` (never preempts/aborts in-flight SSE like #183), and returns
-        // `.run` so real follow-up additions (e.g. "再打开 Safari") drain cleanly once the round ends.
         let runningFollowUp = await disabledClient.route(
-            VoiceRouterInput(state: .running, activeGoal: "打开备忘录", speechConfirmed: true, text: "再打开 Safari", liveSpeaker: .unknown)
+            VoiceRouterInput(text: "再打开 Safari", liveSpeaker: .unknown),
+            state: .running,
+            speechConfirmed: true
         )
-        XCTAssertEqual(runningFollowUp.decision, .run, "Disabled/offline fallback while running must route non-brake Final as non-preemptive .run (never .redirect)")
+        XCTAssertEqual(runningFollowUp.decision, .run)
 
-        // Compound `.brakeAndSteer` still redirects at 0ms under offline fallback.
-        let runningCompoundRedirect = await disabledClient.route(
-            VoiceRouterInput(state: .running, activeGoal: "给欣然发消息", speechConfirmed: true, text: "别发，改成明天下午再发", liveSpeaker: .unknown)
+        let runningCorrection = await disabledClient.route(
+            VoiceRouterInput(text: "别发，改成明天下午再发", liveSpeaker: .unknown),
+            state: .running,
+            speechConfirmed: true
         )
-        XCTAssertEqual(runningCompoundRedirect.decision, .redirect)
+        XCTAssertEqual(runningCorrection.decision, .run)
     }
 
-    // MARK: - 9. P0 #1: Compound .brakeAndSteer Sync Permit Revoke & Partial .redirect Hygiene
-
-    @MainActor
-    func testCompoundBrakeAndSteerRevokesPermitSynchronouslyBeforeAsyncRouterAndPartialRedirectDoesNotDispatchFragment() async throws {
-        _ = NSApplication.shared
-        let (state, cleanup) = try makeIsolatedState()
-        defer { cleanup() }
-
-        let transport = SharedMockRealtimeTransport()
-        let frame = try makeFrame()
-        let executedActions = SharedLockedBox<[String]>([])
-        let routerGate = SharedLockedBox<CheckedContinuation<VoiceRouterVerdict, Never>?>(nil)
-
-        let router = ScriptedVoiceRouter { input in
-            if input.state == .idle && input.speechConfirmed {
-                return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.98], latencyMs: 5.0)
-            }
-            if input.text.contains("别发，改成") || input.text.contains("不对，开") {
-                return await withCheckedContinuation { cont in
-                    routerGate.value = cont
-                }
-            }
-            return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.95], latencyMs: 5.0)
-        }
-
-        let session = DesktopSession(
-            state: state,
-            config: EnvConfig(values: [
-                "SKYDIVE_POINTER_MARKER": "0",
-                "SKYDIVE_KV_WARMUP": "0",
-                "SKYDIVE_VOICE_HOLD_ENABLED": "1",
-            ]),
-            realtime: transport,
-            telemetry: TelemetryLogger(enabledOverride: false),
-            environment: DesktopEnvironment(
-                captureFrame: { _ in frame },
-                frontmostAppProvider: { AppIdentity(name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 810) },
-                textAction: { text in executedActions.mutate { $0.append("text:\(text)") }; return (true, nil) },
-                pressKeysAction: { key, _ in executedActions.mutate { $0.append("press:\(key)") }; return true },
-                postActionSleep: { _ in }
-            ),
-            physicalMonitor: makeIsolatedPhysicalMonitor(),
-            voiceRouter: router
-        )
-        session.frontmostWindowIDProviderForTesting = { _ in 8101 }
-        session.activeDisplayIDProviderForTesting = { frame.geometry.displayID }
-        defer { session.interrupt(playCue: false) }
-        state.isVoiceActive = true
-        state.phase = .listening
-
-        // Turn 1 starts, types draft, and parks `press enter` behind an active voice hold.
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_t1")
-        session.dispatchEventForTesting(.userTranscript("给张三发消息", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_t1")
-        let t1Sent = await waitUntil { await transport.userTexts.count == 1 }
-        XCTAssertTrue(t1Sent)
-        session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_corr")
-        session.dispatchEventForTesting(.assistantTextDelta("text hello\npress enter\n"))
-        let parked = await waitUntil {
-            executedActions.value == ["text:hello"] && session.replyState.executingCommandKind == .press
-        }
-        XCTAssertTrue(parked)
-        let permit = session.executionPermit
-        XCTAssertTrue(permit.isHeld)
-
-        // Part A: Compound `.brakeAndSteer` partial arrives while async router is suspended ->
-        // ExecutionPermit MUST be revoked SYNCHRONOUSLY before awaiting Gemma/Cloud router!
-        session.dispatchEventForTesting(
-            .userTranscript("别发，改成明天", isFinal: false, utteranceMetrics: nearFieldMetrics()),
-            telemetryUtteranceID: "u_corr"
-        )
-        XCTAssertTrue(permit.isRevoked, "Compound .brakeAndSteer MUST revoke ExecutionPermit synchronously before async router returns")
-        let runnerDone = await waitUntil { !session.isCommandRunnerActive }
-        XCTAssertTrue(runnerDone)
-        XCTAssertEqual(executedActions.value, ["text:hello"], "Queued Enter must NEVER fire during async router wait")
-
-        // Part B: Async router returns `.redirect` on unconfirmed partial (`speechConfirmed == false`) ->
-        // MUST NOT waste a cloud LLM round dispatching half-spoken fragment; cancels wrong execution
-        // locally (0 extra cloud calls) and waits for confirmed Final!
-        let gateArmed = await waitUntil { routerGate.value != nil }
-        XCTAssertTrue(gateArmed)
-        routerGate.value?.resume(returning: VoiceRouterVerdict(decision: .redirect, probabilities: [.redirect: 0.94], latencyMs: 12.0))
-        routerGate.value = nil
-        await session.awaitVoiceRouterDrainForTesting()
-        try? await Task.sleep(nanoseconds: 40_000_000)
-
-        let reqCountAfterPartialRedirect = await transport.userTexts.count
-        XCTAssertEqual(reqCountAfterPartialRedirect, 1, "Unconfirmed partial .redirect must send ZERO cloud LLM requests")
-        XCTAssertFalse(session.singleTrackPlan.isActive, "Wrong in-flight turn must be locally cancelled while waiting for confirmed Final")
-        XCTAssertNotNil(session.retainedPostStopEffectLedger, "4-state CommandReceipt ledger must be retained for confirmed replacement Final")
-
-        // Confirmed Final arrives -> dispatches ONE clean turn with complete replacement goal + 4-state ledger!
-        session.dispatchEventForTesting(
-            .userTranscript("别发，改成明天下午再发", isFinal: true, utteranceMetrics: nearFieldMetrics()),
-            telemetryUtteranceID: "u_corr"
-        )
-        let finalDispatched = await waitUntil { await transport.userTexts.count == 2 }
-        XCTAssertTrue(finalDispatched)
-        let rawMsg2 = await transport.userTexts.last?.text
-        let msg2 = try XCTUnwrap(rawMsg2)
-        XCTAssertTrue(msg2.contains("别发，改成明天下午再发"), msg2)
-        XCTAssertTrue(msg2.contains("[EffectLedger]"), msg2)
-        XCTAssertTrue(msg2.contains("text hello -> succeeded"), msg2)
-        XCTAssertTrue(msg2.contains("press enter -> skipped"), msg2)
-    }
-
-    // MARK: - 10. P0 #2: Confirm Gate Anti-Stitching & Zero Cross-Utterance onsetReviewID Borrowing
+    // MARK: - 9. Confirm Gate Anti-Stitching & Zero Cross-Utterance onsetReviewID Borrowing
 
     @MainActor
     func testConfirmGateNeverStitchesMultiUIDOrBorrowsCrossUtteranceOnsetReviewID() async throws {
@@ -1031,14 +967,10 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         let frame = try makeFrame()
         let nowMono: TimeInterval = 4_000.0
         let router = ScriptedVoiceRouter { input in
-            if input.state == .confirmPending {
-                return VoiceRouterVerdict(
-                    decision: input.speechConfirmed ? .run : .wait,
-                    probabilities: [.run: 0.96],
-                    latencyMs: 5.0
-                )
+            if input.text.contains("等下") {
+                return VoiceRouterVerdict(decision: .wait, probabilities: [.wait: 0.9, .chat: 0.05, .run: 0.05], latencyMs: 5.0)
             }
-            return VoiceRouterVerdict(decision: .wait, probabilities: [.wait: 0.9], latencyMs: 5.0)
+            return VoiceRouterVerdict(decision: .run, probabilities: [.wait: 0.02, .chat: 0.02, .run: 0.96], latencyMs: 5.0)
         }
 
         let session = DesktopSession(
@@ -1160,6 +1092,23 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         XCTAssertTrue(punctPlan.applyInFlightRun(text: "Send 1,5", speechConfirmed: true, utteranceIDs: ["uPunct"]))
         XCTAssertTrue(punctPlan.isDirty, "Internal punctuation revision 'Send 1.5' -> 'Send 1,5' must mark plan dirty")
 
+        // 4b) Trivial same-UID CJK-Latin whitespace jitter ("打开 Teams" -> "打开Teams") MUST NOT mark dirty,
+        //     while still advancing `speechConfirmed` on Final and keeping ASCII-to-ASCII spaces sensitive!
+        var cjkPlan = SingleTrackPlan()
+        cjkPlan.begin(goal: "打开 Teams", turnEpoch: 6, speechConfirmed: false, utteranceIDs: ["uCJK"])
+        XCTAssertFalse(cjkPlan.applyInFlightRun(text: "打开Teams", speechConfirmed: false, utteranceIDs: ["uCJK"]))
+        XCTAssertFalse(cjkPlan.isDirty, "Same-UID CJK-Latin space drop must NOT mark dirty")
+        XCTAssertFalse(cjkPlan.speechConfirmed)
+        XCTAssertFalse(cjkPlan.applyInFlightRun(text: "打开Teams", speechConfirmed: true, utteranceIDs: ["uCJK"]))
+        XCTAssertTrue(cjkPlan.speechConfirmed, "Final with CJK-Latin space drop still confirms speech")
+        XCTAssertFalse(cjkPlan.isDirty)
+        XCTAssertTrue(SingleTrackPlan.isTrivialCJKWhitespaceEquivalent("打开 Teams", "打开Teams"))
+        XCTAssertTrue(SingleTrackPlan.isTrivialCJKWhitespaceEquivalent("给 Bob 发消息", "给Bob发消息"))
+        XCTAssertFalse(SingleTrackPlan.isTrivialCJKWhitespaceEquivalent("Type ABC", "Type abc"))
+        XCTAssertFalse(SingleTrackPlan.isTrivialCJKWhitespaceEquivalent("Send 1.5", "Send 1,5"))
+        XCTAssertFalse(SingleTrackPlan.isTrivialCJKWhitespaceEquivalent("Send 1 5", "Send 15"))
+        XCTAssertFalse(SingleTrackPlan.isTrivialCJKWhitespaceEquivalent("open app", "openapp"))
+
         // 5) Completed-turn anchor:
         //    - Executed turn (`executedExternalOrVisual == true`): identical literal Final suppressed,
         //      but case/punctuation revisions (`Type abc`, `Send 1,5`) NEVER suppressed!
@@ -1179,10 +1128,10 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         )
     }
 
-    // MARK: - 12. P1 #4: Bounded Async .stop, Empty Final Cancel, Double-Escape Initial UID, Idle Re-Drain & Dirty-Goal Capture Guard
+    // MARK: - 12. Empty Final Cancel, Double-Escape Initial UID, Idle Re-Drain & Dirty-Goal Capture Guard
 
     @MainActor
-    func testBoundedAsyncStopEmptyFinalDoubleEscapeIdleRedrainAndDirtyGoalCaptureGuard() async throws {
+    func testEmptyFinalDoubleEscapeIdleRedrainAndDirtyGoalCaptureGuard() async throws {
         _ = NSApplication.shared
         let (state, cleanup) = try makeIsolatedState()
         defer { cleanup() }
@@ -1190,25 +1139,17 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         let transport = SharedMockRealtimeTransport()
         let frame = try makeFrame()
         let allowCapture = SharedLockedBox(true)
-        let stopGate = SharedLockedBox<CheckedContinuation<VoiceRouterVerdict, Never>?>(nil)
+        let tailWaitReturnedOnce = SharedLockedBox(false)
 
         let router = ScriptedVoiceRouter { input in
-            if input.text == "停旧审阅" {
-                return await withCheckedContinuation { cont in stopGate.value = cont }
+            if input.text == "尾声待定" {
+                let firstCall = !tailWaitReturnedOnce.value
+                tailWaitReturnedOnce.value = true
+                return firstCall
+                    ? VoiceRouterVerdict(decision: .wait, probabilities: [.wait: 0.9, .chat: 0.05, .run: 0.05], latencyMs: 5.0)
+                    : VoiceRouterVerdict(decision: .run, probabilities: [.wait: 0.02, .chat: 0.02, .run: 0.96], latencyMs: 5.0)
             }
-            if input.state == .running && input.text == "尾声待定" {
-                return VoiceRouterVerdict(decision: .wait, probabilities: [.wait: 0.9], latencyMs: 5.0)
-            }
-            if input.state == .idle && input.text == "尾声待定" {
-                return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.96], latencyMs: 5.0)
-            }
-            if input.text == "继续追加" {
-                return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.95], latencyMs: 5.0)
-            }
-            if input.text == "幻觉草稿" || input.text == "双击中断初始" {
-                return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.97], latencyMs: 5.0)
-            }
-            return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.95], latencyMs: 5.0)
+            return VoiceRouterVerdict(decision: .run, probabilities: [.wait: 0.02, .chat: 0.03, .run: 0.95], latencyMs: 5.0)
         }
 
         let session = DesktopSession(
@@ -1229,43 +1170,7 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         state.isVoiceActive = true
         state.phase = .listening
 
-        // --- A. Bounded async `.stop` from replaced Review A MUST NOT cancel newly created Review B
-        //        and MUST NOT consume younger UID from TranscriptFeed! ---
-        let reviewA = try session.appSession.startConfirmReview(
-            durationMs: 10_000,
-            screenPoint: CGPoint(x: 100, y: 100),
-            mode: .hardApproval,
-            turnEpoch: session.turnEpoch,
-            actionSummary: "Review A",
-            targetBundleID: "com.apple.Notes",
-            targetWindowID: 8301,
-            nowMonotonic: 100.0
-        )
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_stale_stop")
-        session.dispatchEventForTesting(.userTranscript("停旧审阅", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_stale_stop")
-        let gateWaiting = await waitUntil { stopGate.value != nil }
-        XCTAssertTrue(gateWaiting)
-
-        // Replace Review A with Review B while async `.stop` for Review A is still awaiting!
-        _ = session.appSession.cancelPendingReview(expectedReviewID: reviewA.id, source: "test_replace", nowMonotonic: 101.0)
-        let reviewB = try session.appSession.startConfirmReview(
-            durationMs: 10_000,
-            screenPoint: CGPoint(x: 120, y: 120),
-            mode: .hardApproval,
-            turnEpoch: session.turnEpoch,
-            actionSummary: "Review B",
-            targetBundleID: "com.apple.Notes",
-            targetWindowID: 8301,
-            nowMonotonic: 102.0
-        )
-        // Release stale async `.stop` from Review A -> Review B MUST survive untouched!
-        stopGate.value?.resume(returning: VoiceRouterVerdict(decision: .stop, probabilities: [.stop: 0.99], latencyMs: 10.0))
-        stopGate.value = nil
-        await session.awaitVoiceRouterDrainForTesting()
-        XCTAssertEqual(session.appSession.currentPendingReview?.id, reviewB.id as UUID?, "Stale async .stop from replaced Review A must NEVER cancel Review B")
-        _ = session.appSession.cancelPendingReview(expectedReviewID: reviewB.id, source: "cleanup", nowMonotonic: 103.0)
-
-        // --- B. Empty Final cancels unconfirmed in-flight partial turn cleanly ---
+        // --- A. Empty Final cancels unconfirmed in-flight partial turn cleanly ---
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_empty_cancel")
         session.dispatchEventForTesting(.userTranscript("幻觉草稿", isFinal: false, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_empty_cancel")
         let hallucinationStarted = await waitUntil { await transport.userTexts.count == 1 && session.singleTrackPlan.isActive }
@@ -1274,7 +1179,7 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         XCTAssertFalse(session.singleTrackPlan.isActive, "Empty Final for unconfirmed partial turn must cancel in-flight work")
         XCTAssertTrue(session.transcriptFeed.isEmpty)
 
-        // --- C. Double-Escape on initial partial-dispatched UID BEFORE first `speechStopped` cannot resurrect ---
+        // --- B. Double-Escape on initial partial-dispatched UID BEFORE first `speechStopped` cannot resurrect ---
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_init_esc")
         session.dispatchEventForTesting(.userTranscript("双击中断初始", isFinal: false, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_init_esc")
         let initStarted = await waitUntil { await transport.userTexts.count == 2 && session.singleTrackPlan.isActive }
@@ -1288,7 +1193,7 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         let countAfterEscFinal = await transport.userTexts.count
         XCTAssertEqual(countAfterEscFinal, 2, "Initial UID interrupted by Double-Escape before speechStopped must NEVER resurrect")
 
-        // --- D. `completeActiveTurn` -> `.idle` re-drain for `.wait` text from final 200ms of T1 ---
+        // --- C. `completeActiveTurn` -> `.idle` re-drain for `.wait` text from final 200ms of T1 ---
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_t1_end")
         session.dispatchEventForTesting(.userTranscript("打开备忘录", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_t1_end")
         let t1EndSent = await waitUntil { await transport.userTexts.count == 3 }
@@ -1307,7 +1212,7 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         let rawRedrain = await transport.userTexts.last?.text
         XCTAssertTrue(rawRedrain?.contains("尾声待定") == true)
 
-        // --- E. Dirty-goal capture-failure guard: NEVER dispatch pictureless continuation when capture returns nil ---
+        // --- D. Dirty-goal capture-failure guard: NEVER dispatch pictureless continuation when capture returns nil ---
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_dirty_cap")
         session.dispatchEventForTesting(.userTranscript("继续追加", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_dirty_cap")
@@ -1322,114 +1227,14 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         XCTAssertEqual(countAfterCaptureFail, 4, "Dirty-goal continuation must NEVER run pictureless")
     }
 
-    // MARK: - 13. P1 #5: Interrupted-Epoch Retention (redirect->stop & stop->run), Spotlight Hot-Reuse 4 Events & Multi-Step Move Yield
+    // MARK: - 13. Spotlight Hot-Reuse 4 Events & Multi-Step Move Physical Yield
 
     @MainActor
-    func testInterruptedEpochRetentionSpotlightHotReuseEventsAndMultiStepMoveYield() async throws {
+    func testSpotlightHotReuseEventsAndMultiStepMoveYield() async throws {
         _ = NSApplication.shared
-        let (state, cleanup) = try makeIsolatedState()
-        defer { cleanup() }
-
-        let transport = SharedMockRealtimeTransport()
         let frame = try makeFrame()
-        let gateE = SharedLockedBox<CheckedContinuation<DesktopInput.CompletedCommand, Error>?>(nil)
-        let enteredE = SharedLockedBox(false)
 
-        let router = ScriptedVoiceRouter { input in
-            if input.state == .running && input.text == "改方向" {
-                return VoiceRouterVerdict(decision: .redirect, probabilities: [.redirect: 0.98], latencyMs: 5.0)
-            }
-            return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "test")
-        }
-
-        let session = DesktopSession(
-            state: state,
-            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0", "SKYDIVE_KV_WARMUP": "0"]),
-            realtime: transport,
-            telemetry: TelemetryLogger(enabledOverride: false),
-            environment: DesktopEnvironment(
-                captureFrame: { _ in frame },
-                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 840) },
-                postActionSleep: { _ in }
-            ),
-            physicalMonitor: makeIsolatedPhysicalMonitor(),
-            voiceRouter: router
-        )
-        session.frontmostWindowIDProviderForTesting = { _ in 8401 }
-        defer { session.interrupt(playCue: false) }
-        state.isVoiceActive = true
-        state.phase = .listening
-
-        // --- A. `redirect (E -> E+1) -> stop (E+1 -> E+2)`: late receipt from E merges into retainedPostStopEffectLedger! ---
-        session.executeCommandOverrideForTesting = { cmd in
-            if cmd.kind == .click {
-                enteredE.value = true
-                return try await withCheckedThrowingContinuation { cont in
-                    gateE.value = cont
-                }
-            }
-            return DesktopInput.CompletedCommand(command: cmd, summary: "ok", postedEvents: 2)
-        }
-        session.dispatchEventForTesting(.userTranscript("打开按钮", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_e1")
-        let s1 = await waitUntil { await transport.userTexts.count == 1 }
-        XCTAssertTrue(s1)
-        session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click\n"))
-        let hitE = await waitUntil { enteredE.value && gateE.value != nil }
-        XCTAssertTrue(hitE)
-
-        // Redirect (E -> E+1), then immediately `.stop` (E+1 -> E+2) BEFORE command from E finishes!
-        session.dispatchEventForTesting(.userTranscript("改方向", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_redir1")
-        await session.awaitVoiceRouterDrainForTesting()
-        session.dispatchEventForTesting(.userTranscript("停", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_stop1")
-        XCTAssertFalse(session.singleTrackPlan.isActive)
-
-        // Now late command from original epoch E completes -> MUST merge into `retainedPostStopEffectLedger`!
-        gateE.value?.resume(returning: DesktopInput.CompletedCommand(
-            command: SkydiveAppEvent.Command(kind: .click),
-            summary: "Late click E",
-            postedEvents: 3
-        ))
-        gateE.value = nil
-        let mergedPostStop = await waitUntil {
-            session.retainedPostStopEffectLedger?.receipts.contains { $0.kind.contains("click") && $0.postedEvents == 3 } == true
-        }
-        XCTAssertTrue(mergedPostStop, "Late receipt from epoch E after redirect->stop must merge into retainedPostStopEffectLedger")
-
-        // --- B. `stop (E2 -> E2+1) -> immediate run (E2+2)`: late receipt from E2 merges into active `effectLedger`! ---
-        enteredE.value = false
-        session.dispatchEventForTesting(.userTranscript("再次点击", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_e2")
-        let s2 = await waitUntil { await transport.userTexts.count == 2 }
-        XCTAssertTrue(s2)
-        // Verify turn 2 also lazily received the retained receipt from Part A!
-        let rawMsgA = await transport.userTexts.last?.text
-        XCTAssertTrue(rawMsgA?.contains("click") == true && rawMsgA?.contains("3 events") == true)
-
-        session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.assistantTextDelta("click\n"))
-        let hitE2 = await waitUntil { enteredE.value && gateE.value != nil }
-        XCTAssertTrue(hitE2)
-
-        // `.stop`, then IMMEDIATELY `.run` BEFORE E2's command returns!
-        session.dispatchEventForTesting(.userTranscript("停", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_stop2")
-        session.dispatchEventForTesting(.userTranscript("立刻执行新目标", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_run_imm")
-        let s3 = await waitUntil { await transport.userTexts.count == 3 }
-        XCTAssertTrue(s3)
-
-        // Now E2 finishes late -> MUST merge directly into active Turn 3's `effectLedger`!
-        gateE.value?.resume(returning: DesktopInput.CompletedCommand(
-            command: SkydiveAppEvent.Command(kind: .click),
-            summary: "Late click E2",
-            postedEvents: 4
-        ))
-        gateE.value = nil
-        let mergedIntoActive = await waitUntil {
-            session.effectLedger.receipts.contains { $0.kind.contains("click") && $0.postedEvents == 4 }
-        }
-        XCTAssertTrue(mergedIntoActive, "Late receipt from epoch E2 after stop->immediate run must merge into active effectLedger")
-        session.interrupt(playCue: false)
-
-        // --- C. Spotlight hot-reuse (`Cmd+A`, `Backspace`) records real 4 posted events (NOT 0!) ---
+        // --- A. Spotlight hot-reuse (`Cmd+A`, `Backspace`) records real 4 posted events (NOT 0!) ---
         let hotTransport = SharedMockRealtimeTransport()
         let hotSession = DesktopSession(
             state: AppState(),
@@ -1553,26 +1358,32 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
             monotonicNowProvider: { clock.withLock { $0 } }
         )
 
-        // 1) Low-start non-cancel Final when `.idle` -> `final_anti_drop_convergence` -> `.run`!
+        // 1) Low-start non-cancel Final when `.idle` -> `.run` (`cloud_final_run`)!
         let idleLowStart = await client.route(
-            VoiceRouterInput(state: .idle, speechConfirmed: true, text: "帮我看一下", liveSpeaker: .unknown)
+            VoiceRouterInput(text: "帮我看一下", liveSpeaker: .unknown),
+            state: .idle,
+            speechConfirmed: true
         )
         XCTAssertEqual(idleLowStart.decision, .run)
-        XCTAssertEqual(idleLowStart.shortCircuitedReason, "final_anti_drop_convergence")
+        XCTAssertEqual(idleLowStart.shortCircuitedReason, "cloud_final_run")
         XCTAssertEqual(SingleTrackCloudRouterHTTPProtocol.requestCount, 1)
 
-        // 2) Low-start non-cancel Final when `.running` -> NEVER `.run`! Stays `.ambient`!
+        // 2) Low-start non-cancel Final when `.running` -> `.chat` (`cloud_running_low_start_chat`)!
         clock.withLock { $0 += 1.0 }
         let runningLowStart = await client.route(
-            VoiceRouterInput(state: .running, activeGoal: "发消息", speechConfirmed: true, text: "他也不是很稳定啊", liveSpeaker: .unknown)
+            VoiceRouterInput(text: "他也不是很稳定啊", liveSpeaker: .unknown),
+            state: .running,
+            speechConfirmed: true
         )
-        XCTAssertEqual(runningLowStart.decision, .ambient, "final_anti_drop_convergence must be restricted strictly to .idle")
+        XCTAssertEqual(runningLowStart.decision, .chat, "Low-start non-cancel Final while running must route .chat")
         XCTAssertEqual(SingleTrackCloudRouterHTTPProtocol.requestCount, 2)
 
         // 3) Rapid non-final partial within `cadenceMs` (400ms) -> throttled with 0 extra HTTP requests!
         clock.withLock { $0 += 0.1 } // 100ms < 400ms
         let throttledPartial = await client.route(
-            VoiceRouterInput(state: .idle, speechConfirmed: false, text: "打开", liveSpeaker: .unknown)
+            VoiceRouterInput(text: "打开", liveSpeaker: .unknown),
+            state: .idle,
+            speechConfirmed: false
         )
         XCTAssertEqual(throttledPartial.decision, .wait)
         XCTAssertEqual(throttledPartial.shortCircuitedReason, "cloud_cadence_throttle")
@@ -1592,11 +1403,13 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
             )
         }
         let flightTask = Task {
-            await client.route(VoiceRouterInput(state: .idle, speechConfirmed: true, text: "打开计算器", liveSpeaker: .unknown))
+            await client.route(VoiceRouterInput(text: "打开计算器", liveSpeaker: .unknown), state: .idle, speechConfirmed: true)
         }
         XCTAssertEqual(enteredRequest3.wait(timeout: .now() + 2.0), .success)
         let concurrentVerdict = await client.route(
-            VoiceRouterInput(state: .idle, speechConfirmed: true, text: "打开日历", liveSpeaker: .unknown)
+            VoiceRouterInput(text: "打开日历", liveSpeaker: .unknown),
+            state: .idle,
+            speechConfirmed: true
         )
         XCTAssertEqual(concurrentVerdict.shortCircuitedReason, "fallback:cloud_in_flight")
         XCTAssertEqual(SingleTrackCloudRouterHTTPProtocol.requestCount, 1, "Single-flight guard must block overlapping cloud HTTP calls")
@@ -1697,9 +1510,9 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         let frame = try makeFrame()
         let router = ScriptedVoiceRouter { input in
             if input.text.contains("敏感旁观闲聊") {
-                return VoiceRouterVerdict(decision: .ambient, probabilities: [.ambient: 0.95], latencyMs: 10.0)
+                return VoiceRouterVerdict(decision: .chat, probabilities: [.wait: 0.02, .chat: 0.95, .run: 0.03], latencyMs: 10.0)
             }
-            return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.97], latencyMs: 10.0)
+            return VoiceRouterVerdict(decision: .run, probabilities: [.wait: 0.01, .chat: 0.02, .run: 0.97], latencyMs: 10.0)
         }
 
         // Default `.shadow` mode (`SKYDIVE_SPEAKER_ADMISSION_MODE=shadow`), WITH `keepText == true`!
@@ -1755,11 +1568,11 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
 
         telemetry.flush()
         let events = try readEvents(at: eventsURL)
-        let ambientEvent = try XCTUnwrap(events.first {
-            ($0["name"] as? String) == "voice.router_decision" && ($0["decision"] as? String) == "ambient"
+        let chatEvent = try XCTUnwrap(events.first {
+            ($0["name"] as? String) == "voice.router_decision" && ($0["decision"] as? String) == "chat"
         })
-        XCTAssertNil(ambientEvent["text_preview"], "Raw .ambient text_preview must NEVER be persisted in telemetry even when keepText == true")
-        XCTAssertEqual(ambientEvent["text_chars"] as? Int, "敏感旁观闲聊内容".count)
+        XCTAssertNil(chatEvent["text_preview"], "Raw .chat text_preview must NEVER be persisted in telemetry even when keepText == true")
+        XCTAssertEqual(chatEvent["text_chars"] as? Int, "敏感旁观闲聊内容".count)
 
         // 2) Confirm Gate `action_review.voice_ignored_far_field` gates `text_preview` behind `telemetry.keepText == false`!
         let quietEventsURL = FileManager.default.temporaryDirectory
@@ -2067,90 +1880,7 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         XCTAssertTrue(userText.contains("打开 Safari 搜一下明天的天气，然后"))
     }
 
-    // MARK: - 19. Round-2 #1: Stale Idle .stop vs Newly Started Turn + BrakeVoice Re-Drains Preserved Younger Feed
-
-    @MainActor
-    func testStaleIdleStopNeverKillsNewTurnAndBrakeVoiceRedrainsPreservedYoungerFeed() async throws {
-        _ = NSApplication.shared
-        let (state, cleanup) = try makeIsolatedState()
-        defer { cleanup() }
-
-        let transport = SharedMockRealtimeTransport()
-        let frame = try makeFrame()
-        let idleStopGate = SharedLockedBox<CheckedContinuation<VoiceRouterVerdict, Never>?>(nil)
-        let runningStopGate = SharedLockedBox<CheckedContinuation<VoiceRouterVerdict, Never>?>(nil)
-
-        let router = ScriptedVoiceRouter { input in
-            if input.state == .idle && input.text == "停旧空闲" {
-                return await withCheckedContinuation { cont in idleStopGate.value = cont }
-            }
-            if input.state == .running && input.text == "慢停当前" {
-                return await withCheckedContinuation { cont in runningStopGate.value = cont }
-            }
-            return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.97], latencyMs: 5.0)
-        }
-
-        let session = DesktopSession(
-            state: state,
-            config: EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0", "SKYDIVE_KV_WARMUP": "0"]),
-            realtime: transport,
-            telemetry: TelemetryLogger(enabledOverride: false),
-            environment: DesktopEnvironment(
-                captureFrame: { _ in frame },
-                frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 930) },
-                postActionSleep: { _ in }
-            ),
-            physicalMonitor: makeIsolatedPhysicalMonitor(),
-            voiceRouter: router
-        )
-        defer { session.interrupt(playCue: false) }
-        state.isVoiceActive = true
-        state.phase = .listening
-
-        // Part A: Async `.stop` routed during `.idle` MUST NOT kill a brand-new turn started while awaiting!
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_idle_stop")
-        session.dispatchEventForTesting(.userTranscript("停旧空闲", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_idle_stop")
-        let idleGateArmed = await waitUntil { idleStopGate.value != nil }
-        XCTAssertTrue(idleGateArmed)
-
-        // Brand-new turn starts while `.idle` router call is still in-flight (bumping `turnEpoch`).
-        session.submitTextPrompt("Keep running new turn")
-        let newTurnSent = await waitUntil { await transport.userTexts.count == 1 }
-        XCTAssertTrue(newTurnSent)
-        let protectedEpoch = session.turnEpoch
-
-        // Stale `.idle` `.stop` resolves late -> MUST be retired by unconditional `turnEpoch != preAwaitEpoch` guard!
-        idleStopGate.value?.resume(returning: VoiceRouterVerdict(decision: .stop, probabilities: [.stop: 0.99], latencyMs: 12.0))
-        idleStopGate.value = nil
-        await session.awaitVoiceRouterDrainForTesting()
-        XCTAssertTrue(session.singleTrackPlan.isActive, "Stale .idle .stop must NEVER kill a newly started turn")
-        XCTAssertEqual(session.turnEpoch, protectedEpoch)
-        let cancelsAfterStaleIdleStop = await transport.cancelResponseCount
-        XCTAssertEqual(cancelsAfterStaleIdleStop, 0)
-
-        // Part B: Async `.stop` while `running` + younger Final arriving in `transcriptFeed` while awaiting ->
-        // `brakeVoice` stops the old turn, restores younger `preservedFeed`, AND immediately re-drains it!
-        session.dispatchEventForTesting(.responseCreated)
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_slow_stop")
-        session.dispatchEventForTesting(.userTranscript("慢停当前", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_slow_stop")
-        let runGateArmed = await waitUntil { runningStopGate.value != nil }
-        XCTAssertTrue(runGateArmed)
-
-        // Younger Final arrives while `u_slow_stop` is awaiting the router.
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_younger_run")
-        session.dispatchEventForTesting(.userTranscript("打开计算器", isFinal: true, utteranceMetrics: nearFieldMetrics()), telemetryUtteranceID: "u_younger_run")
-
-        // Now `u_slow_stop` returns `.stop` -> stops Turn 1 and MUST immediately drain younger "打开计算器" as Turn 2!
-        runningStopGate.value?.resume(returning: VoiceRouterVerdict(decision: .stop, probabilities: [.stop: 0.99], latencyMs: 12.0))
-        runningStopGate.value = nil
-
-        let youngerDispatched = await waitUntil { await transport.userTexts.count == 2 }
-        XCTAssertTrue(youngerDispatched, "Preserved younger Final must be immediately re-drained after brakeVoice (never stranded)")
-        let rawTurn2 = await transport.userTexts.last?.text
-        XCTAssertTrue(rawTurn2?.contains("打开计算器") == true)
-    }
-
-    // MARK: - 20. Round-2 #2: Post-speechStopped Partial Revision (Alice -> speechStopped -> Bob) Rejects Late Alice
+    // MARK: - 19. Post-speechStopped Partial Revision (Alice -> speechStopped -> Bob) Rejects Late Alice
 
     @MainActor
     func testPostSpeechStoppedPartialRevisionInvalidatesStalePreStopFeedRevision() async throws {
@@ -2163,13 +1893,10 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         let aliceGate = SharedLockedBox<CheckedContinuation<VoiceRouterVerdict, Never>?>(nil)
 
         let router = ScriptedVoiceRouter { input in
-            if input.text == "Search Alice" && !input.speechConfirmed {
+            if input.text == "Search Alice" {
                 return await withCheckedContinuation { cont in aliceGate.value = cont }
             }
-            if input.speechConfirmed {
-                return VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.98], latencyMs: 5.0)
-            }
-            return VoiceRouterVerdict(decision: .wait, probabilities: [.wait: 0.9], latencyMs: 5.0)
+            return VoiceRouterVerdict(decision: .run, probabilities: [.wait: 0.01, .chat: 0.01, .run: 0.98], latencyMs: 5.0)
         }
 
         let session = DesktopSession(

@@ -63,7 +63,7 @@ extension DesktopSession {
     }
 
     private func canDismissSpotlight(_ epoch: UInt64) -> Bool {
-        !Task.isCancelled && turnEpoch == epoch && !yieldingToSteering && !yieldingToPhysicalInput
+        !Task.isCancelled && turnEpoch == epoch && !yieldingToPhysicalInput
             && !executionPermit.blocksDispatch(commit: true) && !physicalMonitor.isInterrupted()
     }
 

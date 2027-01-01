@@ -56,9 +56,44 @@ internal final class TurnEpochCoordinator: @unchecked Sendable {
 extension DesktopSession {
 
     public nonisolated static let fastPostActionSettleNs: UInt64 = 100_000_000
+    public nonisolated static let defaultPostEnterSettleNs: UInt64 = 350_000_000
     public nonisolated static let uiTriggerTransitionSettleNs: UInt64 = 80_000_000
     public nonisolated static let keyboardPacingSettleNs: UInt64 = 30_000_000
     public nonisolated static let windowTransitionSettleNs: UInt64 = 280_000_000
+
+    /// Returns `true` when `keyToken` is a commit key (`enter` / `return` / `kp_enter` / `keypad_enter`,
+    /// or `cmd+enter` / `cmd+return`) that submits chat/form UI, excluding soft-newline chords (`shift+enter`).
+    public nonisolated static func isPostEnterSettleCommitKey(_ keyToken: String?) -> Bool {
+        guard let raw = keyToken?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return false
+        }
+        switch raw {
+        case "enter", "return", "kp_enter", "keypad_enter",
+             "cmd+enter", "cmd+return", "command+enter", "command+return":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Returns `true` when the executed command batch ended with a commit key (`press enter` / `press return`)
+    /// NOT followed by `stop` or an explicit `sleep`, and NOT submitting a Spotlight launcher query,
+    /// so Electron/web chat apps finish rendering the committed UI before the continuation screenshot.
+    public nonisolated static func shouldApplyPostEnterSettle(
+        executedCommands: [SkydiveAppEvent.Command],
+        isSpotlightContext: Bool = false
+    ) -> Bool {
+        guard !isSpotlightContext, let last = executedCommands.last else { return false }
+        if last.kind == .stop || last.kind == .sleep {
+            return false
+        }
+        let launchedSpotlightInBatch = executedCommands.contains {
+            $0.kind == .hotkey && $0.hotkeyName.flatMap(SymbolicHotKey.parse) == .spotlight
+        }
+        guard !launchedSpotlightInBatch else { return false }
+        return last.kind == .press && isPostEnterSettleCommitKey(last.keyToken)
+    }
 
     /// Lightweight pure-sleep transition pacing between consecutive commands within the same open-loop batch,
     /// completely decoupled from screen capture:
@@ -641,6 +676,37 @@ extension DesktopSession {
     }
 
     internal func performPostActionSettleBeforeContinuation(epoch: UInt64) async {
+        if postEnterSettleNs > 0,
+           Self.shouldApplyPostEnterSettle(
+               executedCommands: replyState.executedCommandEntries,
+               isSpotlightContext: replyState.submittedSpotlightCommitInBatch
+                   || expectedKeyboardTarget?.isSpotlight == true
+           ),
+           !isSpotlightVisibleForRecheck() {
+            let settleNs = postEnterSettleNs
+            let startedAt = CFAbsoluteTimeGetCurrent()
+            let interrupted: Bool
+            if let customSleep = env.postActionSleep {
+                await customSleep(settleNs)
+                interrupted = Task.isCancelled || epoch != turnEpoch || yieldingToPhysicalInput || executionPermit.isRevoked
+            } else {
+                let completed = await Self.sleepCheckingEpoch(
+                    nanoseconds: settleNs,
+                    expectedEpoch: epoch,
+                    coordinator: epochCoordinator
+                )
+                interrupted = !completed || Task.isCancelled || epoch != turnEpoch || yieldingToPhysicalInput || executionPermit.isRevoked
+            }
+            let elapsedMs = max(0.0, (CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0)
+            telemetry.logEvent("capture.post_enter_settle", fields: [
+                "requested_ms": Int((Double(settleNs) / 1_000_000.0).rounded()),
+                "actual_ms": Int(elapsedMs.rounded()),
+                "interrupted": interrupted,
+                "key": replyState.executedCommandEntries.last?.keyToken ?? "",
+            ])
+            return
+        }
+
         let isRapidKeyboard = Self.isRapidKeyboardContinuation(
             executedCommands: replyState.executedCommandEntries,
             activeModifierFlags: commandExecutor.state.activeModifierFlags
@@ -785,7 +851,7 @@ extension DesktopSession {
         var latest = initialObservation
 
         for attempt in 0..<maxPolls {
-            guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+            guard !Task.isCancelled, epoch == turnEpoch, !yieldingToPhysicalInput else {
                 return (false, latest)
             }
             if useSimulatedClock {
@@ -807,7 +873,7 @@ extension DesktopSession {
                     return (false, latest)
                 }
             }
-            guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+            guard !Task.isCancelled, epoch == turnEpoch, !yieldingToPhysicalInput else {
                 return (false, latest)
             }
             latest = observeForegroundFocusForSession(
@@ -904,7 +970,7 @@ extension DesktopSession {
                         initialObservation: focusObs,
                         epoch: epoch
                     )
-                    guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+                    guard !Task.isCancelled, epoch == turnEpoch, !yieldingToPhysicalInput else {
                         return false
                     }
                     focusObs = result.finalObservation
@@ -966,7 +1032,7 @@ extension DesktopSession {
                         initialObservation: focusObs,
                         epoch: epoch
                     )
-                    guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+                    guard !Task.isCancelled, epoch == turnEpoch, !yieldingToPhysicalInput else {
                         return false
                     }
                     if !reverify.confirmed {
@@ -1009,7 +1075,7 @@ extension DesktopSession {
                             initialObservation: focusObs,
                             epoch: epoch
                         )
-                        guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+                        guard !Task.isCancelled, epoch == turnEpoch, !yieldingToPhysicalInput else {
                             return false
                         }
                         if !reverify.confirmed {

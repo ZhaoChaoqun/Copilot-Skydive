@@ -1011,7 +1011,7 @@ extension DesktopSession {
         var lastObservedState: SpotlightOverlayState = .queryReady
 
         for attempt in 0...maxPolls {
-            guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+            guard !Task.isCancelled, epoch == turnEpoch, !yieldingToPhysicalInput else {
                 return .cancelled
             }
             let elapsedNs: UInt64
@@ -1709,7 +1709,7 @@ extension DesktopSession {
         var latest: (guardInstance: KeyboardTargetGuard, validation: KeyboardTargetValidation, observed: KeyboardTargetSnapshot)?
 
         for _ in 0..<maxAttempts {
-            guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+            guard !Task.isCancelled, epoch == turnEpoch, !yieldingToPhysicalInput else {
                 return nil
             }
             if let customSleep = env.postActionSleep {
@@ -1722,7 +1722,7 @@ extension DesktopSession {
                 )
                 if !ok { return nil }
             }
-            guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+            guard !Task.isCancelled, epoch == turnEpoch, !yieldingToPhysicalInput else {
                 return nil
             }
 
@@ -2026,7 +2026,7 @@ extension DesktopSession {
                             initialObservation: liveObs,
                             epoch: epoch
                         )
-                        guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+                        guard !Task.isCancelled, epoch == turnEpoch, !yieldingToPhysicalInput else {
                             return KeyboardPreflightResult(allowed: false, guardInstance: nil, baselineGeneration: 0, expected: expectedKeyboardTarget)
                         }
                         if !reverify.confirmed {
@@ -2251,7 +2251,7 @@ extension DesktopSession {
             var hotReuseConfirmedResultReadyWID: Int? = nil
             if let hotReuse = replyState.spotlightHotReuseState, shouldVerifySpotlightFocus() {
                 let waitOutcome = await waitForSpotlightHotReuseRefresh(hotReuse, epoch: epoch)
-                guard !Task.isCancelled, epoch == turnEpoch, !yieldingToSteering, !yieldingToPhysicalInput else {
+                guard !Task.isCancelled, epoch == turnEpoch, !yieldingToPhysicalInput else {
                     return KeyboardPreflightResult(allowed: false, guardInstance: nil, baselineGeneration: tx.baselineFocusGeneration, expected: tx.expectedTarget)
                 }
                 switch waitOutcome {

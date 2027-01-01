@@ -290,25 +290,21 @@ final class ConfirmGateAndGuardrailTests: XCTestCase {
         XCTAssertNotNil(session.appSession.currentPendingReview, "Partial ASR '确认' must NEVER approve Confirm Gate")
         XCTAssertTrue(dispatchedClicks.value.isEmpty)
 
-        // Final ASR turns into negated "确认先不要发" -> MUST cancel with 0 execution AND ZERO cloud LLM calls!
+        // Final ASR turns into negated "确认先不要发" -> MUST dismiss cleanly with 0 clicks executed
+        // AND notify the LLM (`[Action review] status=cancelled_by_user` + user's text) instead of leaving it in the dark!
         session.dispatchEventForTesting(.userTranscript("确认先不要发", isFinal: true, utteranceMetrics: nearFieldMetrics, itemID: "u1"))
         let cancelled = await waitUntil { session.appSession.currentPendingReview == nil && !hud.isVisible }
         XCTAssertTrue(cancelled)
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        let cancelContinuationSent = await waitUntil(timeoutSeconds: 3.0) { await transport.userTexts.count == 2 }
+        XCTAssertTrue(cancelContinuationSent, "Confirm review rejected via Final voice must notify LLM cleanly")
         XCTAssertTrue(dispatchedClicks.value.isEmpty, "Negated Final ASR '确认先不要发' must yield 0 execution")
         XCTAssertEqual(session.appSession.latestReviewOutcome?.resolution, .cancelled(source: "final_voice_cancel"))
         XCTAssertFalse(hud.isVisible)
-        let reqCountAfterVoiceCancel = await transport.userTexts.count
-        XCTAssertEqual(reqCountAfterVoiceCancel, 1, "Confirm review cancelled via voice .stop must send ZERO error-recovery continuation cloud calls")
-
-        // 3b. Next explicit turn lazily carries `[Action review] status=cancelled_by_user`,
-        //     then far-field / noise-floor Final "确认发送" rejected; near-field Final "确认发送" approves cleanly!
-        session.submitTextPrompt("Review Mail draft B")
-        let sent2 = await waitUntil { await transport.userTexts.count == 2 }
-        XCTAssertTrue(sent2)
         let cancelHeader = await transport.userTexts[1].text
-        XCTAssertTrue(cancelHeader.contains("[Action review] status=cancelled_by_user"))
+        XCTAssertTrue(cancelHeader.contains("[Action review] status=cancelled_by_user"), cancelHeader)
+        XCTAssertTrue(cancelHeader.contains("确认先不要发"), cancelHeader)
 
+        // 3b. Far-field / noise-floor Final "确认发送" rejected; near-field Final "确认发送" approves cleanly!
         session.dispatchEventForTesting(.responseCreated)
         session.dispatchEventForTesting(.assistantTextDelta("confirm 10000 500,300\n"))
         session.dispatchEventForTesting(.responseDone)
@@ -830,28 +826,33 @@ final class ConfirmGateAndGuardrailTests: XCTestCase {
         let armed = await waitUntil { session.appSession.currentPendingReview?.mode == .softPacing && hud.isVisible }
         XCTAssertTrue(armed)
 
-        // Partial "别发" immediately revokes the pending review without resolving/swallowing the utterance UID.
+        // Unconfirmed partial "别发" NEVER approves or locally brakes Confirm Gate; it waits for authoritative Final.
         session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "corr-uid-1")
         session.dispatchEventForTesting(
             .userTranscript("别发", isFinal: false, utteranceMetrics: nearField, itemID: "corr-item-1"),
             telemetryUtteranceID: "corr-uid-1"
         )
+        await session.awaitVoiceRouterDrainForTesting()
+        XCTAssertNotNil(session.appSession.currentPendingReview, "Unconfirmed partial must neither approve nor locally brake Confirm Gate")
 
-        let reviewCancelled = await waitUntil { session.appSession.currentPendingReview == nil && !hud.isVisible }
-        XCTAssertTrue(reviewCancelled, "Partial '别发' must cancel the pending review immediately")
-        XCTAssertEqual(session.appSession.latestReviewOutcome?.resolution, .cancelled(source: "partial_voice_cancel"))
-
-        // Full compound Final arrives on the SAME UID/itemID -> MUST NOT be swallowed; must reach the model via steering!
+        // Full compound Final arrives on the SAME UID/itemID -> dismisses Confirm Gate cleanly AND notifies
+        // the LLM (`[Action review] status=cancelled_by_user` + user's complete text)!
         session.dispatchEventForTesting(
             .userTranscript("别发，改成明天下午再发", isFinal: true, utteranceMetrics: nearField, itemID: "corr-item-1"),
             telemetryUtteranceID: "corr-uid-1"
         )
 
-        let steered = await waitUntil(timeoutSeconds: 3.0) {
+        let notified = await waitUntil(timeoutSeconds: 3.0) {
             let texts = await transport.userTexts.map(\.text)
-            return texts.contains(where: { $0.contains("别发，改成明天下午再发") })
+            return texts.contains(where: {
+                $0.contains("[Action review] status=cancelled_by_user")
+                    && $0.contains("别发，改成明天下午再发")
+            })
         }
-        XCTAssertTrue(steered, "Compound correction Final after partial review cancel must flow into steering and NEVER be swallowed")
+        XCTAssertTrue(notified, "Compound rejection Final must dismiss review and deliver status=cancelled_by_user + user text to LLM")
+        XCTAssertNil(session.appSession.currentPendingReview)
+        XCTAssertFalse(hud.isVisible)
+        XCTAssertEqual(session.appSession.latestReviewOutcome?.resolution, .cancelled(source: "final_voice_cancel"))
         XCTAssertFalse(session.executionPermit.hasBlocker(.voiceCorrection), "Voice hold must be released cleanly after Final")
         XCTAssertFalse(session.executionPermit.hasBlocker(.pendingApproval))
     }

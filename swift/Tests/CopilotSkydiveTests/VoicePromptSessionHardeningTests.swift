@@ -197,14 +197,11 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
         state.isVoiceActive = true
 
         // Default config: SKYDIVE_VOICE_HOLD_ENABLED omitted -> defaults to false.
-        final class HardeningRedirectRouter: LocalDecisionPredicting, @unchecked Sendable {
+        final class HardeningRunRouter: LocalDecisionPredicting, @unchecked Sendable {
             func warmUp() async {}
             func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
             func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
-                if input.state == .running && input.speechConfirmed {
-                    return VoiceRouterVerdict(decision: .redirect, probabilities: [.redirect: 0.96], latencyMs: 1.0)
-                }
-                return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "hardening_test")
+                VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.96], latencyMs: 1.0)
             }
         }
         let session = DesktopSession(
@@ -221,7 +218,7 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
                 postActionSleep: { _ in },
                 symbolicShortcut: { name in actions.mutate { $0.append("hotkey:\(name)") }; return (true, "ok") }
             ),
-            voiceRouter: HardeningRedirectRouter()
+            voiceRouter: HardeningRunRouter()
         )
         defer { session.interrupt(playCue: false) }
         session.frontmostWindowIDProviderForTesting = { _ in 4001 }
@@ -251,25 +248,32 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
         XCTAssertEqual(session.activeVoiceHoldCountForTesting, 0)
         XCTAssertFalse(session.executionPermit.isHeld)
 
-        // SteeringInbox still steers seamlessly on non-brake Final!
+        // In v2.1, Final voice `.run` updates ActiveGoal non-destructively (zero voice-side permit revoke),
+        // and drains seamlessly once Round 1 finishes!
+        let permitBeforeVoice = session.executionPermit
         session.dispatchEventForTesting(
             .userTranscript("改成蓝色", isFinal: true, utteranceMetrics: nearFieldMetrics()),
             telemetryUtteranceID: "u2"
         )
-        let steered = await waitUntil { await transport.userTexts.count == 2 }
-        XCTAssertTrue(steered, "SteeringInbox must remain 100% intact when voiceHold is disabled")
+        await session.awaitVoiceRouterDrainForTesting()
+        XCTAssertFalse(permitBeforeVoice.isRevoked, "v2.1 voice routing must NEVER revoke ExecutionPermit")
+        session.dispatchEventForTesting(.responseDone)
+        let drained = await waitUntil { await transport.userTexts.count == 2 }
+        XCTAssertTrue(drained, "Updated ActiveGoal must drain seamlessly once Round 1 completes")
+        let msg2 = await transport.userTexts[1].text
+        XCTAssertTrue(msg2.contains("改成蓝色"), msg2)
 
-        // <40ms partial Fast Brake STILL revokes ExecutionPermit immediately!
+        // Voice partial `"别发"` does NOT trigger 0ms voice-side permit revoke; physical Double-Escape DOES!
         session.dispatchEventForTesting(.responseCreated)
-        let permitBeforeBrake = session.executionPermit
-        let t0 = ProcessInfo.processInfo.systemUptime
+        let permitBeforeCancel = session.executionPermit
         session.dispatchEventForTesting(
             .userTranscript("别发", isFinal: false, utteranceMetrics: nearFieldMetrics(peak: 0.020)),
             telemetryUtteranceID: "u3"
         )
-        let brakeMs = (ProcessInfo.processInfo.systemUptime - t0) * 1_000.0
-        XCTAssertTrue(permitBeforeBrake.isRevoked, "Partial Fast Brake must still revoke permit immediately")
-        XCTAssertLessThan(brakeMs, 40.0)
+        await session.awaitVoiceRouterDrainForTesting()
+        XCTAssertFalse(permitBeforeCancel.isRevoked, "v2.1 voice partials must NEVER locally brake or revoke permit")
+        XCTAssertEqual(session.handleDoubleEscape(), .interruptedActiveTurn)
+        XCTAssertTrue(permitBeforeCancel.isRevoked, "Physical Double-Escape revokes ExecutionPermit immediately")
     }
 
     @MainActor
@@ -947,15 +951,7 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
             func warmUp() async {}
             func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
             func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
-                if input.state == .running && input.speechConfirmed {
-                    return VoiceRouterVerdict(
-                        decision: .redirect,
-                        probabilities: [.redirect: 0.95],
-                        latencyMs: 1.0,
-                        shortCircuitedReason: "fallback:test_unacted_merge"
-                    )
-                }
-                return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "onset_test")
+                VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.95], latencyMs: 1.0)
             }
         }
         let session = DesktopSession(
@@ -999,17 +995,20 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
         XCTAssertEqual(session.speechOnsetSnapshot?.onsetAppPID, 2002)
         XCTAssertNil(session.speechOnsetSnapshot?.prewarmedFrame)
 
-        // Barge-in merges into Turn 2 (since Turn 1 is still unacted) -> Turn 2 MUST use Microsoft Teams, NEVER GitHub Copilot!
+        // Follow-up updates ActiveGoal non-destructively and drains with live target app Microsoft Teams once Round 1 finishes!
         session.dispatchEventForTesting(
             .userTranscript("Check calendar", isFinal: true, utteranceMetrics: nearFieldMetrics()),
             telemetryUtteranceID: "u2"
         )
+        await session.awaitVoiceRouterDrainForTesting()
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
+        session.dispatchEventForTesting(.responseDone)
         let sent2 = await waitUntil { await transport.sentTurns.count == 2 }
         XCTAssertTrue(sent2)
         XCTAssertEqual(session.turnDefaultTargetApp?.name, "Microsoft Teams")
-        XCTAssertNil(session.speechOnsetSnapshot, "Turn 2 consumption must clear speechOnsetSnapshot")
         let turn2Text = await transport.sentTurns[1].text
-        XCTAssertTrue(turn2Text.contains("Focused UI:\nMicrosoft Teams"), "Tier-2 Focused UI must reflect refreshed barge-in app:\n\(turn2Text)")
+        XCTAssertTrue(turn2Text.contains("Focused UI:\nMicrosoft Teams"), "Tier-2 Focused UI must reflect refreshed live app:\n\(turn2Text)")
         XCTAssertFalse(turn2Text.contains("GitHub Copilot"), "Stale Turn 1 app must never leak into Turn 2:\n\(turn2Text)")
 
         // Finish Turn 2 cleanly.
@@ -1222,11 +1221,13 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
         let afterPreemptedCount = await transport.sentTurns.count
         XCTAssertEqual(afterPreemptedCount, 0, "Pre-lock preempted A Final must be quarantined and dropped after unlock")
 
-        // Subcase B: Pending partial brake (`u_pb` -> "不要") while idle is ALSO cleared & resolved on lock.
+        // Subcase B: Active mid-turn voice partial (`u_pb` -> "不要") is cleared & resolved on screen lock
+        // so its delayed Final arriving after unlock is quarantined and blocked.
         session.submitTextPrompt("Draft task")
         let seededTurn = await waitUntil { await transport.sentTurns.count == 1 }
         XCTAssertTrue(seededTurn)
         session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_pb")
         session.dispatchEventForTesting(
             .userTranscript("不要", isFinal: false, utteranceMetrics: nearFieldMetrics(peak: 0.025), itemID: "it_pb"),
             telemetryUtteranceID: "u_pb"
@@ -1241,7 +1242,7 @@ final class VoicePromptSessionHardeningTests: XCTestCase {
         )
         try? await Task.sleep(nanoseconds: 50_000_000)
         let sentCount = await transport.sentTurns.count
-        XCTAssertEqual(sentCount, 1, "Pending partial-brake rewrite must be cleared/resolved on lock and blocked after unlock")
+        XCTAssertEqual(sentCount, 1, "Pre-lock mid-turn utterance must be cleared/resolved on lock and blocked after unlock")
     }
 
     @MainActor

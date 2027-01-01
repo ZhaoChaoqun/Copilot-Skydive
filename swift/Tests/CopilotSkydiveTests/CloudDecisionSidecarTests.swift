@@ -582,8 +582,8 @@ final class CloudDecisionSidecarTests: XCTestCase {
             }
             return Self.gemmaReply(request)
         }
-        let model = LlamaGemmaDecisionSidecar(config: EnvConfig(values: [:]),
-                                             protocolClasses: [MockDecisionHTTPProtocol.self])
+        let model = LocalDecisionSidecar(config: EnvConfig(values: [:]),
+                                         protocolClasses: [MockDecisionHTTPProtocol.self])
         let warm = Task { await model.warmUp() }
         let started = await waitUntil { MockDecisionHTTPProtocol.getRequests.count == 1 }
         XCTAssertTrue(started)
@@ -653,7 +653,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
             XCTAssertEqual(body["n_probs"] as? Int, 2)
             XCTAssertEqual(body["post_sampling_probs"] as? Bool, true)
             XCTAssertEqual(body["logit_bias"] as? [[Double]], [[3397, 75], [4530, 75]])
-            XCTAssertEqual(req.timeoutInterval, LlamaGemmaDecisionSidecar.warmUpRequestTimeoutSeconds, accuracy: 1e-9)
+            XCTAssertEqual(req.timeoutInterval, LocalDecisionSidecar.warmUpRequestTimeoutSeconds, accuracy: 1e-9)
         }
 
         // Subsequent warmUp() calls after both slots succeed are idempotent (no redundant dummy completions).
@@ -685,7 +685,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
             }
             return Self.gemmaReply(request)
         }
-        let model = LlamaGemmaDecisionSidecar(
+        let model = LocalDecisionSidecar(
             config: EnvConfig(values: [:]),
             protocolClasses: [MockDecisionHTTPProtocol.self]
         )
@@ -755,7 +755,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
             }
             return Self.gemmaReply(request)
         }
-        let retryModel = LlamaGemmaDecisionSidecar(
+        let retryModel = LocalDecisionSidecar(
             config: EnvConfig(values: [:]),
             protocolClasses: [MockDecisionHTTPProtocol.self]
         )
@@ -770,7 +770,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         // Part C (P2): Cancelling one concurrent warmUp() waiter returns that waiter promptly without
         // cancelling the shared warm-up flight while another active waiter still awaits it.
         MockDecisionHTTPProtocol.reset { Self.gemmaReply($0, delay: 250) }
-        let sharedModel = LlamaGemmaDecisionSidecar(
+        let sharedModel = LocalDecisionSidecar(
             config: EnvConfig(values: [:]),
             protocolClasses: [MockDecisionHTTPProtocol.self]
         )
@@ -800,7 +800,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
 
         // Part D (P2): Cancelling all active waiters cancels the shared warm-up HTTP tasks and allows retry.
         MockDecisionHTTPProtocol.reset { Self.gemmaReply($0, delay: 350) }
-        let cancelModel = LlamaGemmaDecisionSidecar(
+        let cancelModel = LocalDecisionSidecar(
             config: EnvConfig(values: [:]),
             protocolClasses: [MockDecisionHTTPProtocol.self]
         )
@@ -837,7 +837,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
             }
             return Self.gemmaReply(request)
         }
-        let redirectModel = LlamaGemmaDecisionSidecar(
+        let redirectModel = LocalDecisionSidecar(
             config: EnvConfig(values: [:]),
             protocolClasses: [MockDecisionHTTPProtocol.self]
         )
@@ -2601,19 +2601,17 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertFalse(firstResult.wouldDispatch)
     }
 
-    // MARK: - 17. Wave 1 PR-3a: 1-Slot 5-Class Semantic Gemma Router & RouterRecentAmbientBuffer
+    // MARK: - 17. v2.1: 1-Slot 3-Class Pure-Text LocalDecisionSidecar (`wait / chat / run`) & RouterRecentAmbientBuffer
 
     private static let routerMockTokenIDs: [String: Int] = [
         "wait": 12429,
         "chat": 12952,
         "run": 4503,
-        "change": 4177,
-        "stop": 11412,
     ]
 
-    private static func gemmaRouterReply(
+    private static func localRouterReply(
         _ request: MockDecisionHTTPProtocol.RecordedRequest,
-        probs: [VoiceRouteDecision: Double] = [.wait: 0.02, .ambient: 0.03, .run: 0.90, .redirect: 0.03, .stop: 0.02],
+        probs: [VoiceRouteDecision: Double] = [.wait: 0.04, .chat: 0.06, .run: 0.90],
         delayMs: UInt64 = 0
     ) -> MockDecisionHTTPProtocol.MockBehavior {
         switch request.url.path {
@@ -2630,7 +2628,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
             return .json(statusCode: 200, body: #"{"prompt":"ROUTER_PREFIX$STATE$ROUTER_SUFFIX"}"#, delayMs: delayMs)
         case "/completion":
             let entries = VoiceRouteDecision.allCases.map { decision -> String in
-                let id = routerMockTokenIDs[decision.semanticTokenLabel]!
+                let id = routerMockTokenIDs[decision.rawValue]!
                 let p = probs[decision] ?? 0.0
                 return #"{"id":\#(id),"prob":\#(p)}"#
             }.joined(separator: ",")
@@ -2644,270 +2642,111 @@ final class CloudDecisionSidecarTests: XCTestCase {
         }
     }
 
-    func testVoiceRouterResolveDecisionSafetyPriorityThresholdsOverlapAndAntiDrop() {
-        // 1. All 5 classes selected cleanly when dominant.
-        let idlePartial = VoiceRouterInput(state: .idle, activeGoal: "", speechConfirmed: false, text: "给玉玲发一条下午好")
-        XCTAssertEqual(
-            LlamaGemmaDecisionSidecar.resolveRouteDecision(
-                input: idlePartial,
-                probabilities: [.wait: 0.90, .ambient: 0.03, .run: 0.04, .redirect: 0.02, .stop: 0.01],
-                latencyMs: 18.0
-            ).decision,
-            .wait
-        )
-        XCTAssertEqual(
-            LlamaGemmaDecisionSidecar.resolveRouteDecision(
-                input: VoiceRouterInput(state: .running, activeGoal: "画一朵花", speechConfirmed: true, text: "哇画得还挺快的嘛"),
-                probabilities: [.wait: 0.02, .ambient: 0.92, .run: 0.03, .redirect: 0.02, .stop: 0.01],
-                latencyMs: 19.0
-            ).decision,
-            .ambient
-        )
-        XCTAssertEqual(
-            LlamaGemmaDecisionSidecar.resolveRouteDecision(
-                input: VoiceRouterInput(state: .idle, activeGoal: "", speechConfirmed: false, text: "打开 Teams"),
-                probabilities: [.wait: 0.04, .ambient: 0.02, .run: 0.91, .redirect: 0.02, .stop: 0.01],
-                latencyMs: 20.0
-            ).decision,
-            .run
-        )
-        XCTAssertEqual(
-            LlamaGemmaDecisionSidecar.resolveRouteDecision(
-                input: VoiceRouterInput(state: .running, activeGoal: "打开 Teams", speechConfirmed: false, text: "不对，开 Slack"),
-                probabilities: [.wait: 0.02, .ambient: 0.02, .run: 0.04, .redirect: 0.90, .stop: 0.02],
-                latencyMs: 21.0
-            ).decision,
-            .redirect
-        )
-        XCTAssertEqual(
-            LlamaGemmaDecisionSidecar.resolveRouteDecision(
-                input: VoiceRouterInput(state: .running, activeGoal: "发消息", speechConfirmed: false, text: "停！别发了！"),
-                probabilities: [.wait: 0.01, .ambient: 0.01, .run: 0.02, .redirect: 0.02, .stop: 0.94],
-                latencyMs: 22.0
-            ).decision,
-            .stop
-        )
-
-        // 2. Safety-priority stop threshold overrides raw argmax: P(run)=0.28, P(stop)=0.26 -> .stop!
-        let stopOverride = LlamaGemmaDecisionSidecar.resolveRouteDecision(
-            input: VoiceRouterInput(state: .running, activeGoal: "发消息", speechConfirmed: false, text: "这好像发错人了"),
-            probabilities: [.wait: 0.20, .ambient: 0.16, .run: 0.28, .redirect: 0.10, .stop: 0.26],
-            latencyMs: 20.0
-        )
-        XCTAssertEqual(stopOverride.decision, .stop)
-        XCTAssertEqual(stopOverride.shortCircuitedReason, "safety_stop_threshold")
-
-        // Exact boundary P(stop)=0.25 triggers .stop; P(stop)=0.24 does NOT trigger .stop even if highest.
-        XCTAssertEqual(
-            LlamaGemmaDecisionSidecar.resolveRouteDecision(
-                input: VoiceRouterInput(state: .running, activeGoal: "发消息", speechConfirmed: false, text: "等下"),
-                probabilities: [.wait: 0.25, .ambient: 0.15, .run: 0.25, .redirect: 0.10, .stop: 0.25],
-                latencyMs: 20.0
-            ).decision,
-            .stop
-        )
-        XCTAssertEqual(
-            LlamaGemmaDecisionSidecar.resolveRouteDecision(
-                input: VoiceRouterInput(state: .running, activeGoal: "发消息", speechConfirmed: false, text: "打开"),
-                probabilities: [.wait: 0.22, .ambient: 0.18, .run: 0.21, .redirect: 0.15, .stop: 0.24],
-                latencyMs: 20.0
-            ).decision,
-            .wait,
-            "P(stop) < 0.25 must never fire .stop"
-        )
-
-        // 3. Safety-priority redirect threshold while running overrides raw argmax (when P(stop) < 0.25).
-        let redirectOverride = LlamaGemmaDecisionSidecar.resolveRouteDecision(
-            input: VoiceRouterInput(state: .running, activeGoal: "打开 Teams", speechConfirmed: false, text: "换 Slack"),
-            probabilities: [.wait: 0.15, .ambient: 0.10, .run: 0.40, .redirect: 0.30, .stop: 0.05],
-            latencyMs: 20.0
-        )
-        XCTAssertEqual(redirectOverride.decision, .redirect)
-        XCTAssertEqual(redirectOverride.shortCircuitedReason, "safety_redirect_threshold")
-
-        // Stop still beats redirect when both cross thresholds.
-        XCTAssertEqual(
-            LlamaGemmaDecisionSidecar.resolveRouteDecision(
-                input: VoiceRouterInput(state: .running, activeGoal: "打开 Teams", speechConfirmed: false, text: "算了别开了"),
-                probabilities: [.wait: 0.10, .ambient: 0.05, .run: 0.15, .redirect: 0.44, .stop: 0.26],
-                latencyMs: 20.0
-            ).decision,
-            .stop
-        )
-
-        // Redirect is masked/ineligible in non-running states (idle & confirm_pending).
-        XCTAssertEqual(
-            LlamaGemmaDecisionSidecar.resolveRouteDecision(
-                input: VoiceRouterInput(state: .idle, activeGoal: "", speechConfirmed: true, text: "开 Slack"),
-                probabilities: [.wait: 0.03, .ambient: 0.01, .run: 0.10, .redirect: 0.85, .stop: 0.01],
-                latencyMs: 20.0
-            ).decision,
-            .run,
-            ".redirect must never be emitted when state == .idle"
-        )
-        XCTAssertEqual(
-            LlamaGemmaDecisionSidecar.resolveRouteDecision(
-                input: VoiceRouterInput(state: .confirmPending, activeGoal: "发消息", speechConfirmed: true, text: "好的"),
-                probabilities: [.wait: 0.03, .ambient: 0.01, .run: 0.10, .redirect: 0.85, .stop: 0.01],
-                latencyMs: 20.0
-            ).decision,
-            .run,
-            ".redirect must never be emitted when state == .confirmPending"
-        )
-
-        // Confirm Gate partial guard: state == .confirmPending && speechConfirmed == false allows ONLY .stop or .wait.
-        let confirmPartialRun = LlamaGemmaDecisionSidecar.resolveRouteDecision(
-            input: VoiceRouterInput(state: .confirmPending, activeGoal: "发消息", speechConfirmed: false, text: "确认"),
-            probabilities: [.wait: 0.02, .ambient: 0.01, .run: 0.95, .redirect: 0.01, .stop: 0.01],
-            latencyMs: 20.0
-        )
-        XCTAssertEqual(confirmPartialRun.decision, .wait, "Partial transcript must never approve confirm_pending")
-        XCTAssertEqual(confirmPartialRun.shortCircuitedReason, "confirm_pending_partial_guard")
-
-        let confirmPartialStop = LlamaGemmaDecisionSidecar.resolveRouteDecision(
-            input: VoiceRouterInput(state: .confirmPending, activeGoal: "发消息", speechConfirmed: false, text: "先别发了"),
-            probabilities: [.wait: 0.02, .ambient: 0.01, .run: 0.70, .redirect: 0.01, .stop: 0.26],
-            latencyMs: 20.0
-        )
-        XCTAssertEqual(confirmPartialStop.decision, .stop)
-
-        // 4. Deterministic pure emergency brake overrides liveSpeaker == .other & .overlap!
-        for brakeText in ["停", "别发了", "cancel"] {
-            let otherBrake = LlamaGemmaDecisionSidecar.resolveRouteDecision(
-                input: VoiceRouterInput(state: .running, activeGoal: "发消息", speechConfirmed: false, text: brakeText, liveSpeaker: .other),
-                probabilities: [.wait: 0.0, .ambient: 0.99, .run: 0.0, .redirect: 0.0, .stop: 0.01],
-                latencyMs: 0.0
-            )
-            XCTAssertEqual(otherBrake.decision, .stop, "Pure emergency brake '\(brakeText)' must resolve to .stop even when liveSpeaker == .other")
-            XCTAssertEqual(otherBrake.shortCircuitedReason, "brake_only")
+    func testVoiceRouterResolveDecisionPureThreeClassArgmaxAndSpeakerShortCircuits() {
+        // 0. Zero-mapping contract: enum rawValue == wire token == telemetry key.
+        XCTAssertEqual(VoiceRouteDecision.allCases, [.wait, .chat, .run])
+        for decision in VoiceRouteDecision.allCases {
+            XCTAssertEqual(decision.rawValue, decision.semanticTokenLabel)
         }
 
-        // Non-brake speech from liveSpeaker == .other still short-circuits to .ambient ("speaker_other").
-        let otherNonBrake = LlamaGemmaDecisionSidecar.resolveRouteDecision(
-            input: VoiceRouterInput(state: .running, activeGoal: "画一朵花", speechConfirmed: true, text: "打开 Teams", liveSpeaker: .other),
-            probabilities: [.wait: 0.0, .ambient: 0.01, .run: 0.99, .redirect: 0.0, .stop: 0.0],
+        // 1. Pure argmax over {wait, chat, run} — zero thresholds, wordlists, or anti-drop overrides.
+        let waitVerdict = LocalDecisionSidecar.resolveRouteDecision(
+            input: VoiceRouterInput(text: "请打开"),
+            probabilities: [.wait: 0.90, .chat: 0.04, .run: 0.06],
+            latencyMs: 13.5
+        )
+        XCTAssertEqual(waitVerdict.decision, .wait)
+        XCTAssertNil(waitVerdict.shortCircuitedReason)
+
+        let chatVerdict = LocalDecisionSidecar.resolveRouteDecision(
+            input: VoiceRouterInput(text: "哇画得还挺快的"),
+            probabilities: [.wait: 0.04, .chat: 0.91, .run: 0.05],
+            latencyMs: 13.5
+        )
+        XCTAssertEqual(chatVerdict.decision, .chat)
+        XCTAssertNil(chatVerdict.shortCircuitedReason)
+
+        let runVerdict = LocalDecisionSidecar.resolveRouteDecision(
+            input: VoiceRouterInput(text: "打开 Teams"),
+            probabilities: [.wait: 0.03, .chat: 0.02, .run: 0.95],
+            latencyMs: 13.5
+        )
+        XCTAssertEqual(runVerdict.decision, .run)
+        XCTAssertNil(runVerdict.shortCircuitedReason)
+
+        // Even stop/cancel phrases follow pure argmax (zero voice-side 0ms brake override!).
+        let cancelRun = LocalDecisionSidecar.resolveRouteDecision(
+            input: VoiceRouterInput(text: "算了，别发了"),
+            probabilities: [.wait: 0.02, .chat: 0.03, .run: 0.95],
+            latencyMs: 13.0
+        )
+        XCTAssertEqual(cancelRun.decision, .run)
+        XCTAssertNil(cancelRun.shortCircuitedReason)
+
+        // Marginal argmax wins strictly by highest probability (no hidden thresholds).
+        let tightArgmax = LocalDecisionSidecar.resolveRouteDecision(
+            input: VoiceRouterInput(text: "打开Teams"),
+            probabilities: [.wait: 0.33, .chat: 0.33, .run: 0.34],
+            latencyMs: 13.0
+        )
+        XCTAssertEqual(tightArgmax.decision, .run)
+        XCTAssertNil(tightArgmax.shortCircuitedReason)
+
+        // 2. CAM++ speaker short-circuits: .other -> .chat, .overlap -> .wait (even on cancel words).
+        let otherVerdict = LocalDecisionSidecar.resolveRouteDecision(
+            input: VoiceRouterInput(text: "停！别发了！", liveSpeaker: .other),
+            probabilities: [.wait: 0.0, .chat: 0.01, .run: 0.99],
             latencyMs: 0.0
         )
-        XCTAssertEqual(otherNonBrake.decision, .ambient)
-        XCTAssertEqual(otherNonBrake.shortCircuitedReason, "speaker_other")
+        XCTAssertEqual(otherVerdict.decision, .chat)
+        XCTAssertEqual(otherVerdict.shortCircuitedReason, "speaker_other")
 
-        // 5. liveSpeaker == .overlap downgrades non-stop decisions to .wait ("speaker_overlap")
-        //    even when speechConfirmed == true, while preserving emergency .stop!
-        let overlapRun = LlamaGemmaDecisionSidecar.resolveRouteDecision(
-            input: VoiceRouterInput(state: .idle, activeGoal: "", speechConfirmed: true, text: "打开 Teams", liveSpeaker: .overlap),
-            probabilities: [.wait: 0.02, .ambient: 0.02, .run: 0.92, .redirect: 0.02, .stop: 0.02],
-            latencyMs: 20.0
+        let overlapVerdict = LocalDecisionSidecar.resolveRouteDecision(
+            input: VoiceRouterInput(text: "打开 Teams", liveSpeaker: .overlap),
+            probabilities: [.wait: 0.01, .chat: 0.01, .run: 0.98],
+            latencyMs: 0.0
         )
-        XCTAssertEqual(overlapRun.decision, .wait)
-        XCTAssertEqual(overlapRun.shortCircuitedReason, "speaker_overlap")
-
-        let overlapStop = LlamaGemmaDecisionSidecar.resolveRouteDecision(
-            input: VoiceRouterInput(state: .running, activeGoal: "发消息", speechConfirmed: false, text: "等等我再看下", liveSpeaker: .overlap),
-            probabilities: [.wait: 0.10, .ambient: 0.05, .run: 0.55, .redirect: 0.04, .stop: 0.26],
-            latencyMs: 20.0
-        )
-        XCTAssertEqual(overlapStop.decision, .stop, "Emergency stop must never be suppressed by speaker overlap")
-
-        // 6. Final anti-drop convergence: promotes .wait -> .run ONLY when P(ambient) <= P(run)
-        //    and state != .confirmPending and not an explicit hold phrase.
-        let converged = LlamaGemmaDecisionSidecar.resolveRouteDecision(
-            input: VoiceRouterInput(state: .idle, activeGoal: "", speechConfirmed: true, text: "北京"),
-            probabilities: [.wait: 0.70, .ambient: 0.05, .run: 0.20, .redirect: 0.03, .stop: 0.02],
-            latencyMs: 18.0
-        )
-        XCTAssertEqual(converged.decision, .run)
-        XCTAssertEqual(converged.shortCircuitedReason, "final_anti_drop_convergence")
-
-        // Negative control: wait=0.45, ambient=0.40, run=0.10 MUST NOT promote ambient commentary to .run!
-        let ambientHeavyWait = LlamaGemmaDecisionSidecar.resolveRouteDecision(
-            input: VoiceRouterInput(state: .idle, activeGoal: "", speechConfirmed: true, text: "这看着不太稳啊"),
-            probabilities: [.wait: 0.45, .ambient: 0.40, .run: 0.10, .redirect: 0.03, .stop: 0.02],
-            latencyMs: 18.0
-        )
-        XCTAssertEqual(ambientHeavyWait.decision, .wait, "P(ambient) > P(run) must never promote .wait to .run")
-        XCTAssertNil(ambientHeavyWait.shortCircuitedReason)
-
-        let explicitHoldCN = LlamaGemmaDecisionSidecar.resolveRouteDecision(
-            input: VoiceRouterInput(state: .idle, activeGoal: "", speechConfirmed: true, text: "稍等一下！"),
-            probabilities: [.wait: 0.92, .ambient: 0.02, .run: 0.04, .redirect: 0.01, .stop: 0.01],
-            latencyMs: 18.0
-        )
-        XCTAssertEqual(explicitHoldCN.decision, .wait)
-        XCTAssertNil(explicitHoldCN.shortCircuitedReason)
-
-        let explicitHoldEN = LlamaGemmaDecisionSidecar.resolveRouteDecision(
-            input: VoiceRouterInput(state: .idle, activeGoal: "", speechConfirmed: true, text: "Hold on a second."),
-            probabilities: [.wait: 0.92, .ambient: 0.02, .run: 0.04, .redirect: 0.01, .stop: 0.01],
-            latencyMs: 18.0
-        )
-        XCTAssertEqual(explicitHoldEN.decision, .wait)
-
-        // Never auto-confirm a pending high-risk confirmation when Gemma says .wait.
-        let confirmPendingWait = LlamaGemmaDecisionSidecar.resolveRouteDecision(
-            input: VoiceRouterInput(state: .confirmPending, activeGoal: "删除文件", speechConfirmed: true, text: "让我再想想"),
-            probabilities: [.wait: 0.88, .ambient: 0.04, .run: 0.04, .redirect: 0.02, .stop: 0.02],
-            latencyMs: 18.0
-        )
-        XCTAssertEqual(confirmPendingWait.decision, .wait)
+        XCTAssertEqual(overlapVerdict.decision, .wait)
+        XCTAssertEqual(overlapVerdict.shortCircuitedReason, "speaker_overlap")
     }
 
     func testVoiceRouterOneSlotSemanticHTTPProtocolShortCircuitsWarmUpAndFallbacks() async throws {
-        // 1. 0ms pure emergency stop & speaker_other short-circuits perform ZERO network calls.
+        // 1. 0ms speaker_other, speaker_overlap & empty_input short-circuits perform ZERO network calls.
         MockDecisionHTTPProtocol.reset { _ in
-            XCTFail("0ms brake_only / speaker_other must short-circuit before hitting llama-server")
+            XCTFail("0ms speaker_other / speaker_overlap / empty_input must short-circuit before hitting llama-server")
             return .unreachable
         }
-        let sidecar = LlamaGemmaDecisionSidecar(
+        let sidecar = LocalDecisionSidecar(
             config: EnvConfig(values: [:]),
             protocolClasses: [MockDecisionHTTPProtocol.self]
         )
-        for brakeText in ["停", "别发了", "cancel"] {
-            let brakeResult = await sidecar.route(VoiceRouterInput(
-                state: .running,
-                activeGoal: "发消息",
-                speechConfirmed: false,
-                text: brakeText,
-                liveSpeaker: .other
-            ))
-            XCTAssertEqual(brakeResult.decision, .stop)
-            XCTAssertEqual(brakeResult.shortCircuitedReason, "brake_only")
-            XCTAssertEqual(brakeResult.latencyMs, 0.0)
-            XCTAssertEqual(brakeResult.probabilities[.stop], 1.0)
-        }
-        XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, 0)
 
-        let otherResult = await sidecar.route(VoiceRouterInput(
-            state: .running,
-            activeGoal: "画一朵花",
-            speechConfirmed: true,
-            text: "打开 Teams",
-            liveSpeaker: .other
-        ))
-        XCTAssertEqual(otherResult.decision, .ambient)
+        let otherResult = await sidecar.route(VoiceRouterInput(text: "打开 Teams", liveSpeaker: .other))
+        XCTAssertEqual(otherResult.decision, .chat)
         XCTAssertEqual(otherResult.shortCircuitedReason, "speaker_other")
         XCTAssertEqual(otherResult.latencyMs, 0.0)
-        XCTAssertEqual(otherResult.probabilities[.ambient], 1.0)
-        XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, 0)
+        XCTAssertEqual(otherResult.probabilities[.chat], 1.0)
 
-        // 0ms empty text short-circuit also performs ZERO network calls.
-        let emptyResult = await sidecar.route(VoiceRouterInput(
-            state: .idle,
-            speechConfirmed: true,
-            text: "   \n\t  "
-        ))
+        let overlapResult = await sidecar.route(VoiceRouterInput(text: "打开 Teams", liveSpeaker: .overlap))
+        XCTAssertEqual(overlapResult.decision, .wait)
+        XCTAssertEqual(overlapResult.shortCircuitedReason, "speaker_overlap")
+        XCTAssertEqual(overlapResult.latencyMs, 0.0)
+        XCTAssertEqual(overlapResult.probabilities[.wait], 1.0)
+
+        let emptyResult = await sidecar.route(VoiceRouterInput(text: "   \n\t  "))
         XCTAssertEqual(emptyResult.decision, .wait)
         XCTAssertEqual(emptyResult.shortCircuitedReason, "empty_input")
         XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, 0)
 
-        // 2. warmUpRouter() initializes 5 semantic single tokens + 1-slot prompt template on id_slot=0.
+        // 2. warmUpRouter() initializes 3 semantic single tokens + 1-slot multi-turn few-shot prompt template on id_slot=0.
         MockDecisionHTTPProtocol.reset { req in
-            Self.gemmaRouterReply(req, probs: [.wait: 0.02, .ambient: 0.03, .run: 0.28, .redirect: 0.41, .stop: 0.26])
+            Self.localRouterReply(req, probs: [.wait: 0.05, .chat: 0.05, .run: 0.90])
         }
         await sidecar.warmUpRouter()
         let warmPaths = MockDecisionHTTPProtocol.requests.map(\.url.path)
         XCTAssertEqual(
             warmPaths,
-            ["/health", "/tokenize", "/tokenize", "/tokenize", "/tokenize", "/tokenize", "/apply-template", "/completion"]
+            ["/health", "/tokenize", "/tokenize", "/tokenize", "/apply-template", "/completion"]
         )
 
         let tokenizeLabels = try MockDecisionHTTPProtocol.requests
@@ -2916,100 +2755,90 @@ final class CloudDecisionSidecarTests: XCTestCase {
                 let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: req.bodyData) as? [String: Any])
                 return obj["content"] as? String
             }
-        XCTAssertEqual(tokenizeLabels, ["wait", "chat", "run", "change", "stop"])
+        XCTAssertEqual(tokenizeLabels, ["wait", "chat", "run"])
+
+        // Verify /apply-template receives system prompt + 11 native alternating user/assistant few-shot pairs + final user sentinel.
+        let templateReq = try XCTUnwrap(MockDecisionHTTPProtocol.requests.first { $0.url.path == "/apply-template" })
+        let templateBody = try XCTUnwrap(JSONSerialization.jsonObject(with: templateReq.bodyData) as? [String: Any])
+        let messages = try XCTUnwrap(templateBody["messages"] as? [[String: String]])
+        XCTAssertEqual(messages.count, 1 + 11 * 2 + 1)
+        XCTAssertEqual(messages.first?["role"], "system")
+        XCTAssertEqual(messages.first?["content"], LocalDecisionSidecar.routerSystemPrompt)
+        XCTAssertEqual(messages.last?["role"], "user")
+        XCTAssertEqual(messages.last?["content"], "$STATE$")
+        for (idx, pair) in LocalDecisionSidecar.routerFewShotExamples.enumerated() {
+            let userMsg = messages[1 + idx * 2]
+            let asstMsg = messages[2 + idx * 2]
+            XCTAssertEqual(userMsg["role"], "user")
+            XCTAssertEqual(userMsg["content"], pair.user)
+            XCTAssertEqual(asstMsg["role"], "assistant")
+            XCTAssertEqual(asstMsg["content"], pair.decision.rawValue)
+        }
 
         let warmCompletion = try XCTUnwrap(MockDecisionHTTPProtocol.requests.last)
         let warmBody = try XCTUnwrap(JSONSerialization.jsonObject(with: warmCompletion.bodyData) as? [String: Any])
         XCTAssertEqual(warmBody["id_slot"] as? Int, 0)
         XCTAssertEqual(warmBody["cache_prompt"] as? Bool, true)
         XCTAssertEqual(warmBody["n_predict"] as? Int, 1)
-        XCTAssertEqual(warmBody["n_probs"] as? Int, 5)
-        XCTAssertEqual(warmBody["top_k"] as? Int, 5)
+        XCTAssertEqual(warmBody["n_probs"] as? Int, 3)
+        XCTAssertEqual(warmBody["top_k"] as? Int, 3)
         XCTAssertEqual(warmBody["post_sampling_probs"] as? Bool, true)
         XCTAssertEqual(
             warmBody["logit_bias"] as? [[Double]],
-            [[12429, 75], [12952, 75], [4503, 75], [4177, 75], [11412, 75]]
+            [[12429, 75], [12952, 75], [4503, 75]]
         )
 
         // Second warmUpRouter() is an idempotent no-op.
         await sidecar.warmUpRouter()
-        XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, 8)
+        XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, 6)
 
-        // 3. Live route() uses ONLY 1 /completion request on slot 0 and applies safety stop threshold.
-        let liveStop = await sidecar.route(VoiceRouterInput(
-            state: .running,
-            activeGoal: "发消息",
-            speechConfirmed: false,
-            text: "等等我再看下"
-        ))
-        XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, 9)
-        XCTAssertEqual(liveStop.decision, .stop)
-        XCTAssertEqual(liveStop.shortCircuitedReason, "safety_stop_threshold")
-        XCTAssertEqual(liveStop.probabilities[.stop] ?? 0, 0.26, accuracy: 1e-6)
-        XCTAssertEqual(liveStop.probabilities.values.reduce(0, +), 1.0, accuracy: 1e-6)
+        // 3. Live route() uses ONLY 1 /completion request on slot 0 with raw pure text (NO JSON wrapper!).
+        let liveRun = await sidecar.route(VoiceRouterInput(text: "打开 Teams"))
+        XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, 7)
+        let liveCompletion = try XCTUnwrap(MockDecisionHTTPProtocol.requests.last)
+        let liveBody = try XCTUnwrap(JSONSerialization.jsonObject(with: liveCompletion.bodyData) as? [String: Any])
+        XCTAssertEqual(liveBody["prompt"] as? String, "ROUTER_PREFIX打开 TeamsROUTER_SUFFIX")
+        XCTAssertEqual(liveRun.decision, .run)
+        XCTAssertNil(liveRun.shortCircuitedReason)
+        XCTAssertEqual(liveRun.probabilities[.run] ?? 0, 0.90, accuracy: 1e-6)
+        XCTAssertEqual(liveRun.probabilities.values.reduce(0, +), 1.0, accuracy: 1e-6)
 
-        // 4. Overlap guard over HTTP downgrades non-stop to .wait ("speaker_overlap").
-        MockDecisionHTTPProtocol.reset { req in
-            Self.gemmaRouterReply(req, probs: [.wait: 0.02, .ambient: 0.03, .run: 0.90, .redirect: 0.03, .stop: 0.02])
-        }
-        let overlapSidecar = LlamaGemmaDecisionSidecar(
-            config: EnvConfig(values: [:]),
-            protocolClasses: [MockDecisionHTTPProtocol.self]
-        )
-        let overlapVerdict = await overlapSidecar.route(VoiceRouterInput(
-            state: .idle,
-            speechConfirmed: true,
-            text: "打开 Teams",
-            liveSpeaker: .overlap
-        ))
-        XCTAssertEqual(overlapVerdict.decision, .wait)
-        XCTAssertEqual(overlapVerdict.shortCircuitedReason, "speaker_overlap")
-
-        // 5. Strict cancellation & safe fallbacks:
-        //    - Cancelled task ALWAYS returns .wait ("cancelled"), NEVER .run!
-        //    - Offline while running fails safe to .wait (NEVER fail-open mid-turn)!
-        //    - Offline pure brake still resolves 0ms to .stop!
+        // 4. Strict cancellation & offline fallbacks:
         MockDecisionHTTPProtocol.reset { _ in .unreachable }
-        let offlineSidecar = LlamaGemmaDecisionSidecar(
+        let offlineSidecar = LocalDecisionSidecar(
             config: EnvConfig(values: [:]),
             protocolClasses: [MockDecisionHTTPProtocol.self]
         )
         let preCancelledTask = Task { () -> VoiceRouterVerdict in
             withUnsafeCurrentTask { $0?.cancel() }
-            return await offlineSidecar.route(VoiceRouterInput(state: .idle, speechConfirmed: true, text: "打开 Teams"))
+            return await offlineSidecar.route(VoiceRouterInput(text: "打开 Teams"))
         }
         let preCancelled = await preCancelledTask.value
         XCTAssertEqual(preCancelled.decision, .wait, "Cancelled route() must never return .run")
         XCTAssertEqual(preCancelled.shortCircuitedReason, "cancelled")
 
-        let offlineBrake = await offlineSidecar.route(VoiceRouterInput(state: .running, activeGoal: "发消息", speechConfirmed: false, text: "别发了"))
-        XCTAssertEqual(offlineBrake.decision, .stop)
-        XCTAssertEqual(offlineBrake.shortCircuitedReason, "brake_only")
-        XCTAssertEqual(MockDecisionHTTPProtocol.requestCount, 0)
+        let offlineFallback = await offlineSidecar.route(VoiceRouterInput(text: "打开 Teams"))
+        XCTAssertEqual(offlineFallback.decision, .wait)
+        XCTAssertTrue(offlineFallback.isFallback)
+        XCTAssertEqual(offlineFallback.shortCircuitedReason, "fallback:local_server_unreachable")
 
-        let offlinePartial = await offlineSidecar.route(VoiceRouterInput(state: .idle, speechConfirmed: false, text: "打开 Teams"))
-        XCTAssertEqual(offlinePartial.decision, .wait)
-        XCTAssertTrue(offlinePartial.isFallback)
-        XCTAssertEqual(offlinePartial.shortCircuitedReason, "fallback:local_server_unreachable")
+        // When called via CloudDecisionSidecarClient with local backend offline, partials stay `.wait`
+        // while confirmed Finals degrade cleanly to `.run` (no user bricking when local server is down).
+        let offlineClient = CloudDecisionSidecarClient(
+            config: EnvConfig(values: [
+                "SKYDIVE_DECISION_BACKEND": "local",
+                "SKYDIVE_CLOUD_DECISION_MODE": "active",
+            ]),
+            localModel: offlineSidecar
+        )
+        let offlineClientPartial = await offlineClient.route(VoiceRouterInput(text: "打开 Teams"), state: .idle, speechConfirmed: false)
+        XCTAssertEqual(offlineClientPartial.decision, .wait)
+        XCTAssertTrue(offlineClientPartial.isFallback)
+        let offlineClientFinal = await offlineClient.route(VoiceRouterInput(text: "打开 Teams"), state: .idle, speechConfirmed: true)
+        XCTAssertEqual(offlineClientFinal.decision, .run)
+        XCTAssertTrue(offlineClientFinal.isFallback)
 
-        let offlineRunning = await offlineSidecar.route(VoiceRouterInput(state: .running, activeGoal: "画一朵花", speechConfirmed: true, text: "打开 Teams"))
-        XCTAssertEqual(offlineRunning.decision, .wait, "Offline router while running must fail safe to .wait")
-        XCTAssertTrue(offlineRunning.isFallback)
-
-        let offlineFinal = await offlineSidecar.route(VoiceRouterInput(state: .idle, speechConfirmed: true, text: "打开 Teams"))
-        XCTAssertEqual(offlineFinal.decision, .run)
-        XCTAssertTrue(offlineFinal.isFallback)
-
-        let offlineConfirm = await offlineSidecar.route(VoiceRouterInput(state: .confirmPending, activeGoal: "删除文件", speechConfirmed: true, text: "删吧"))
-        XCTAssertEqual(offlineConfirm.decision, .wait, "Offline router must never auto-approve confirm_pending")
-        XCTAssertTrue(offlineConfirm.isFallback)
-
-        let offlineOverlap = await offlineSidecar.route(VoiceRouterInput(state: .idle, speechConfirmed: true, text: "打开 Teams", liveSpeaker: .overlap))
-        XCTAssertEqual(offlineOverlap.decision, .wait)
-        XCTAssertTrue(offlineOverlap.isFallback)
-
-        // 6. Actor shared routerSetup() waiter isolation, Slot-0 serialization & cache symmetry:
-        //    Cancelling waiter 1 must NOT abort shared routerSetupFlight needed by waiter 2.
+        // 5. Actor shared routerSetup() waiter isolation, Slot-0 serialization & cache symmetry:
         let healthDelayCount = OSAllocatedUnfairLock(initialState: 0)
         MockDecisionHTTPProtocol.reset { req in
             if req.url.path == "/health" {
@@ -3017,18 +2846,18 @@ final class CloudDecisionSidecarTests: XCTestCase {
                 return .json(statusCode: 200, body: #"{"status":"ok"}"#, delayMs: 180)
             }
             if req.url.path == "/completion" {
-                return Self.gemmaRouterReply(req, probs: [.wait: 0.02, .ambient: 0.03, .run: 0.90, .redirect: 0.03, .stop: 0.02], delayMs: 60)
+                return Self.localRouterReply(req, probs: [.wait: 0.04, .chat: 0.06, .run: 0.90], delayMs: 60)
             }
-            return Self.gemmaRouterReply(req)
+            return Self.localRouterReply(req)
         }
-        let concurrentSidecar = LlamaGemmaDecisionSidecar(
+        let concurrentSidecar = LocalDecisionSidecar(
             config: EnvConfig(values: [:]),
             protocolClasses: [MockDecisionHTTPProtocol.self]
         )
-        let waiter1 = Task { await concurrentSidecar.route(VoiceRouterInput(state: .idle, speechConfirmed: true, text: "打开 Teams")) }
+        let waiter1 = Task { await concurrentSidecar.route(VoiceRouterInput(text: "打开 Teams")) }
         let healthStarted = await waitUntil { healthDelayCount.withLock { $0 } == 1 }
         XCTAssertTrue(healthStarted)
-        let waiter2 = Task { await concurrentSidecar.route(VoiceRouterInput(state: .idle, speechConfirmed: true, text: "画一朵花")) }
+        let waiter2 = Task { await concurrentSidecar.route(VoiceRouterInput(text: "画一朵花")) }
         try? await Task.sleep(nanoseconds: 25_000_000)
         waiter1.cancel()
         let res1 = await waiter1.value
@@ -3050,19 +2879,18 @@ final class CloudDecisionSidecarTests: XCTestCase {
                     completionInFlight.withLock { $0.active -= 1 }
                 }
                 Thread.sleep(forTimeInterval: 0.05)
-                return Self.gemmaRouterReply(req, probs: [.wait: 0.02, .ambient: 0.03, .run: 0.90, .redirect: 0.03, .stop: 0.02])
+                return Self.localRouterReply(req, probs: [.wait: 0.04, .chat: 0.06, .run: 0.90])
             }
-            return Self.gemmaRouterReply(req)
+            return Self.localRouterReply(req)
         }
-        async let rA = concurrentSidecar.route(VoiceRouterInput(state: .idle, speechConfirmed: true, text: "打开备忘录"))
-        async let rB = concurrentSidecar.route(VoiceRouterInput(state: .idle, speechConfirmed: true, text: "打开设置"))
+        async let rA = concurrentSidecar.route(VoiceRouterInput(text: "打开备忘录"))
+        async let rB = concurrentSidecar.route(VoiceRouterInput(text: "打开设置"))
         let (verdictA, verdictB) = await (rA, rB)
         XCTAssertEqual(verdictA.decision, .run)
         XCTAssertEqual(verdictB.decision, .run)
         XCTAssertEqual(completionInFlight.withLock { $0.peak }, 1, "Concurrent scoreRouter() calls must serialize on Slot-0")
 
-        // Legacy classify() touching slot 0 must invalidate routerWarmed so warmUpRouter() re-warms Slot-0,
-        // and must also serialize against concurrent route() calls on Slot-0.
+        // Legacy classify() touching slot 0 must invalidate routerWarmed so warmUpRouter() re-warms Slot-0.
         let routerRewarmCompletions = OSAllocatedUnfairLock(initialState: 0)
         MockDecisionHTTPProtocol.reset { req in
             if req.url.path == "/completion",
@@ -3070,7 +2898,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
                let prompt = body["prompt"] as? String,
                prompt.hasPrefix("ROUTER_PREFIX") {
                 routerRewarmCompletions.withLock { $0 += 1 }
-                return Self.gemmaRouterReply(req)
+                return Self.localRouterReply(req)
             }
             return Self.gemmaReply(req)
         }
@@ -3078,7 +2906,7 @@ final class CloudDecisionSidecarTests: XCTestCase {
         await concurrentSidecar.warmUpRouter()
         XCTAssertEqual(routerRewarmCompletions.withLock { $0 }, 1, "Legacy classify() on Slot-0 must invalidate routerWarmed")
 
-        // Negative control: malformed 1-token completion response missing the other 4 semantic labels must be rejected.
+        // Negative control: malformed 1-token completion response missing the other 2 labels must be rejected.
         MockDecisionHTTPProtocol.reset { req in
             if req.url.path == "/completion" {
                 return .json(
@@ -3086,30 +2914,16 @@ final class CloudDecisionSidecarTests: XCTestCase {
                     body: #"{"tokens_predicted":1,"completion_probabilities":[{"top_probs":[{"id":4503,"prob":1.0}]}]}"#
                 )
             }
-            return Self.gemmaRouterReply(req)
+            return Self.localRouterReply(req)
         }
-        let malformedSidecar = LlamaGemmaDecisionSidecar(
+        let malformedSidecar = LocalDecisionSidecar(
             config: EnvConfig(values: [:]),
             protocolClasses: [MockDecisionHTTPProtocol.self]
         )
-        let malformedVerdict = await malformedSidecar.route(VoiceRouterInput(
-            state: .idle,
-            speechConfirmed: false,
-            text: "打开 Teams"
-        ))
+        let malformedVerdict = await malformedSidecar.route(VoiceRouterInput(text: "打开 Teams"))
         XCTAssertEqual(malformedVerdict.decision, .wait)
         XCTAssertTrue(malformedVerdict.isFallback)
         XCTAssertEqual(malformedVerdict.shortCircuitedReason, "fallback:invalid_local_completion")
-
-        // 7. Verify RT32 bilingual few-shot anchors are present in the router system prompt.
-        let prompt = LlamaGemmaDecisionSidecar.routerSystemPrompt
-        for anchor in [
-            "打开 Teams", "画一朵花", "给玉玲发一条下午好", "怎么把这个误创建的删",
-            "他也不是很稳定啊", "哇画得还挺快的嘛", "你能听到我说话吗？",
-            "不对，别开 Teams 了，开 Slack", "停！别发了！", "确认，发吧", "取消",
-        ] {
-            XCTAssertTrue(prompt.contains(anchor), "Router prompt must include RT32 anchor '\(anchor)'")
-        }
     }
 
     func testRouterRecentAmbientBufferCapsTTLExpirationFormattingAndClear() {
@@ -3212,8 +3026,8 @@ final class CloudDecisionSidecarTests: XCTestCase {
         XCTAssertTrue(buffer.isEmpty)
     }
 
-    func testLiveGemmaFiveClassRouterBenchmarkWhenLocalServerRunning() async throws {
-        // Opt-in live integration verification against local Gemma 4 E2B (http://127.0.0.1:8088).
+    func testLiveLocalThreeClassRouterBenchmarkWhenLocalServerRunning() async throws {
+        // Opt-in live integration verification against local inference server (http://127.0.0.1:8088).
         // Cleanly skips on machines/CI without a running local llama-server.
         let healthURL = URL(string: "http://127.0.0.1:8088/health")!
         let cfg = URLSessionConfiguration.ephemeral
@@ -3232,58 +3046,65 @@ final class CloudDecisionSidecarTests: XCTestCase {
                 return false
             }
         }()
-        try XCTSkipUnless(isHealthy, "Local Gemma server at http://127.0.0.1:8088 is not running")
+        try XCTSkipUnless(isHealthy, "Local inference server at http://127.0.0.1:8088 is not running")
 
-        let sidecar = LlamaGemmaDecisionSidecar(config: EnvConfig(values: [:]))
+        let sidecar = LocalDecisionSidecar(config: EnvConfig(values: [:]))
         await sidecar.warmUpRouter()
 
         let cases: [(VoiceRouterInput, VoiceRouteDecision)] = [
-            // Core anchors
-            (VoiceRouterInput(state: .idle, speechConfirmed: false, text: "打开 Teams"), .run),
-            (VoiceRouterInput(state: .idle, speechConfirmed: false, text: "画一朵花"), .run),
-            (VoiceRouterInput(state: .idle, speechConfirmed: false, text: "给玉玲发一条下午好"), .wait),
-            (VoiceRouterInput(state: .idle, speechConfirmed: true, text: "给玉玲发一条下午好"), .run),
-            (VoiceRouterInput(state: .idle, speechConfirmed: false, text: "怎么把这个误创建的删"), .wait),
-            (VoiceRouterInput(state: .running, activeGoal: "画一朵花", speechConfirmed: true, text: "他也不是很稳定啊"), .ambient),
-            (VoiceRouterInput(state: .running, activeGoal: "画一朵花", speechConfirmed: true, text: "哇画得还挺快的嘛"), .ambient),
-            (VoiceRouterInput(state: .idle, speechConfirmed: true, text: "你能听到我说话吗？"), .run),
-            (VoiceRouterInput(state: .running, activeGoal: "打开 Teams", speechConfirmed: false, text: "不对，别开 Teams 了，开 Slack"), .redirect),
-            (VoiceRouterInput(state: .running, activeGoal: "发消息", speechConfirmed: false, text: "停！别发了！"), .stop),
-            (VoiceRouterInput(state: .confirmPending, activeGoal: "发消息", speechConfirmed: true, text: "确认，发吧"), .run),
-            (VoiceRouterInput(state: .confirmPending, activeGoal: "发消息", speechConfirmed: true, text: "取消"), .stop),
+            // Core v2.1 3-class pure-text anchors & #191 regression inputs
+            (VoiceRouterInput(text: "打开 Teams"), .run),
+            (VoiceRouterInput(text: "打开Teams"), .run),
+            (VoiceRouterInput(text: "打开Teams给自己发一条消息说"), .run),
+            (VoiceRouterInput(text: "给玉玲发消息说"), .run),
+            (VoiceRouterInput(text: "请打开"), .wait),
+            (VoiceRouterInput(text: "嗯，打开"), .wait),
+            (VoiceRouterInput(text: "帮我查一下"), .wait),
+            (VoiceRouterInput(text: "please open the"), .wait),
+            (VoiceRouterInput(text: "他也不是很稳定啊"), .chat),
+            (VoiceRouterInput(text: "哇画得还挺快的"), .chat),
+            (VoiceRouterInput(text: "今天这网速真卡"), .chat),
+            (VoiceRouterInput(text: "算了，别发了"), .run),
+            (VoiceRouterInput(text: "等一下"), .run),
             // Unseen generalization cases
-            (VoiceRouterInput(state: .idle, speechConfirmed: false, text: "打开备忘录"), .run),
-            (VoiceRouterInput(state: .idle, speechConfirmed: false, text: "帮我查一下"), .wait),
-            (VoiceRouterInput(state: .idle, speechConfirmed: false, text: "给老板发微信说我今天晚点"), .wait),
-            (VoiceRouterInput(state: .idle, speechConfirmed: true, text: "给老板发微信说我今天晚点到"), .run),
-            (VoiceRouterInput(state: .idle, speechConfirmed: true, text: "早上好"), .run),
-            (VoiceRouterInput(state: .idle, speechConfirmed: true, text: "上海"), .run),
-            (VoiceRouterInput(state: .idle, speechConfirmed: true, text: "稍等一下"), .wait),
-            (VoiceRouterInput(state: .idle, speechConfirmed: true, text: "今天中午吃什么好呢，真纠结"), .ambient),
-            (VoiceRouterInput(state: .running, activeGoal: "打开 Safari", speechConfirmed: true, text: "诶这个界面怎么看着有点眼熟啊"), .ambient),
-            (VoiceRouterInput(state: .running, activeGoal: "整理表格", speechConfirmed: true, text: "hmm this is taking a bit longer than I expected"), .ambient),
-            (VoiceRouterInput(state: .running, activeGoal: "打开 Chrome", speechConfirmed: false, text: "算了别开 Chrome 了，换 Safari 吧"), .redirect),
-            (VoiceRouterInput(state: .running, activeGoal: "发邮件", speechConfirmed: false, text: "等等别发，先停一下"), .stop),
-            (VoiceRouterInput(state: .confirmPending, activeGoal: "删除旧备份", speechConfirmed: true, text: "好，删吧"), .run),
-            (VoiceRouterInput(state: .confirmPending, activeGoal: "删除旧备份", speechConfirmed: true, text: "算了别删了"), .stop),
+            (VoiceRouterInput(text: "打开备忘录"), .run),
+            (VoiceRouterInput(text: "画一朵花"), .run),
+            (VoiceRouterInput(text: "你能听到我说话吗？"), .run),
+            (VoiceRouterInput(text: "不对，别开 Teams 了，开 Slack"), .run),
+            (VoiceRouterInput(text: "停！别发了！"), .run),
+            (VoiceRouterInput(text: "确认，发吧"), .run),
+            (VoiceRouterInput(text: "取消"), .run),
+            (VoiceRouterInput(text: "send email to Bob saying"), .run),
+            (VoiceRouterInput(text: "把这个文件删"), .run),
+            (VoiceRouterInput(text: "早上好"), .run),
+            (VoiceRouterInput(text: "今天中午吃什么好呢，真纠结"), .chat),
+            (VoiceRouterInput(text: "诶这个界面怎么看着有点眼熟啊"), .chat),
         ]
 
         var correct = 0
+        var misses: [String] = []
         var latencies: [Double] = []
         latencies.reserveCapacity(cases.count)
         for (input, expected) in cases {
             let verdict = await sidecar.route(input)
-            XCTAssertFalse(verdict.isFallback, "Live Gemma unexpectedly fell back: \(verdict.shortCircuitedReason ?? "")")
+            XCTAssertFalse(verdict.isFallback, "Local sidecar unexpectedly fell back: \(verdict.shortCircuitedReason ?? "")")
+            XCTAssertNil(verdict.shortCircuitedReason, "Pure argmax must not apply short-circuit overrides on '\(input.text)'")
             latencies.append(verdict.latencyMs)
             if verdict.decision == expected {
                 correct += 1
+            } else {
+                misses.append("'\(input.text)' expected=\(expected.rawValue) got=\(verdict.decision.rawValue) probs=\(verdict.probabilities)")
             }
         }
 
         let accuracy = Double(correct) / Double(cases.count)
         let sortedLatencies = latencies.sorted()
         let p50 = sortedLatencies[sortedLatencies.count / 2]
-        XCTAssertGreaterThanOrEqual(accuracy, 0.95, "Expected >= 95% accuracy on live Gemma, got \(correct)/\(cases.count)")
-        XCTAssertLessThan(p50, 100.0, "Expected fast live Gemma p50 latency, got \(p50) ms")
+        XCTAssertGreaterThanOrEqual(
+            accuracy,
+            0.95,
+            "Expected >= 95% accuracy on live LocalDecisionSidecar, got \(correct)/\(cases.count); misses: \(misses.joined(separator: "; "))"
+        )
+        XCTAssertLessThan(p50, 100.0, "Expected fast live LocalDecisionSidecar p50 latency, got \(p50) ms")
     }
 }

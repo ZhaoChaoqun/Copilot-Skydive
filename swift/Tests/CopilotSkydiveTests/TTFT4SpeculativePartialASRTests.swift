@@ -506,14 +506,11 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
             }
         )
         let frame = try makeSolidFrame()
-        final class VisualRollbackRedirectRouter: LocalDecisionPredicting, @unchecked Sendable {
+        final class VisualRollbackRunRouter: LocalDecisionPredicting, @unchecked Sendable {
             func warmUp() async {}
             func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
             func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
-                if input.state == .running && input.speechConfirmed {
-                    return VoiceRouterVerdict(decision: .redirect, probabilities: [.redirect: 0.95], latencyMs: 1.0)
-                }
-                return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "test")
+                VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.95], latencyMs: 1.0)
             }
         }
         let session = DesktopSession(
@@ -522,7 +519,7 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
                 captureFrame: { _ in frame },
                 frontmostAppProvider: { AppIdentity(name: "Test", bundleID: "com.example.test", pid: 401) }
             ),
-            voiceRouter: VisualRollbackRedirectRouter()
+            voiceRouter: VisualRollbackRunRouter()
         )
         session.activeDisplayIDProviderForTesting = { 401 }
         session.frontmostWindowIDProviderForTesting = { _ in 101 }
@@ -539,11 +536,13 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
             return XCTFail("Expected a visible edit before interrupting the stream")
         }
 
+        // Physical interrupt rolls back the uncommitted request while preserving the already-applied
+        // visual edit summary across subsequent turns.
+        session.interrupt(playCue: false)
+        guard await waitUntil(condition: { await client.conversationSnapshot().items.isEmpty }) else {
+            return XCTFail("Expected the first input to roll back after interrupt")
+        }
         if promoteMiddleRequest {
-            session.interrupt(playCue: false)
-            guard await waitUntil(condition: { await client.conversationSnapshot().items.isEmpty }) else {
-                return XCTFail("Expected the first input to roll back before speculation")
-            }
             session.dispatchEventForTesting(.speechStarted)
             session.dispatchEventForTesting(.userTranscript("Make it blue", isFinal: false))
             session.dispatchEventForTesting(.speechStopped)
@@ -558,6 +557,12 @@ final class TTFT4SpeculativePartialASRTests: XCTestCase {
         }
         guard await waitUntil(condition: { state.phase == .responding }) else {
             return XCTFail("Expected a live, uncommitted response")
+        }
+        // Interrupt the uncommitted middle turn physically, then submit a third voice turn ->
+        // the preserved visual edit summary must still appear cleanly on request #3!
+        session.interrupt(playCue: false)
+        guard await waitUntil(condition: { await client.conversationSnapshot().items.isEmpty }) else {
+            return XCTFail("Expected the second uncommitted input to roll back after interrupt")
         }
         session.dispatchEventForTesting(.userTranscript("Use a wider outline", isFinal: true))
         guard await waitUntil(condition: { await recorder.requestCount() == 3 }) else {

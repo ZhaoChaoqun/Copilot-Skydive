@@ -1075,6 +1075,7 @@ public struct EnvConfig: Sendable {
     public static let defaultDecisionThreshold: Double = 0.85
     public static let defaultGemmaDecisionThreshold: Double = 0.85
     public static let defaultDecisionTimeoutMs: Double = 850.0
+    public static let defaultPostEnterSettleMs: Double = 350.0
 
     public enum DecisionBackend: String, Sendable {
         case cloud, local, invalid
@@ -1200,6 +1201,19 @@ public struct EnvConfig: Sendable {
             return Self.defaultDecisionTimeoutMs
         }
         return parsed
+    }
+
+    /// Brief UI settle wait (ms) after a commit key (`press enter` / `press return`) before capturing
+    /// the continuation screenshot (`SKYDIVE_POST_ENTER_SETTLE_MS`, default `350`, `0` disables).
+    public var postEnterSettleMs: Double {
+        guard let raw = self["SKYDIVE_POST_ENTER_SETTLE_MS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Double(raw),
+              parsed.isFinite,
+              parsed >= 0.0 else {
+            return Self.defaultPostEnterSettleMs
+        }
+        return min(2_000.0, parsed)
     }
 
     /// Consistent per-session screenshot capture width (`SKYDIVE_CAPTURE_MAX_WIDTH`, default `1056`,
