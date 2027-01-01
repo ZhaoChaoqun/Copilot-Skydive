@@ -1232,25 +1232,6 @@ public struct EnvConfig: Sendable {
     public var voiceHotkey: VoiceHotkeySpec { VoiceHotkeySpec.parse(self["SKYDIVE_VOICE_HOTKEY"]) }
     public var voiceHotkeyDisplayLabel: String { voiceHotkey.displayLabel }
 
-    /// Opt-in Enterprise Guardrail mode (`SKYDIVE_ENTERPRISE_GUARDRAIL`, default `false`).
-    /// Standard mode (`false`) applies zero local confirmation interception on normal demos/2048/drawing.
-    /// When explicitly enabled (`1`/`true`/`yes`/`on`/`enabled`), verified high-confidence irreversible
-    /// actions are upgraded into a fail-closed local `.hardApproval` confirmation gate.
-    public var enterpriseGuardrailEnabled: Bool {
-        guard let raw = self["SKYDIVE_ENTERPRISE_GUARDRAIL"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-              !raw.isEmpty else {
-            return false
-        }
-        switch raw {
-        case "1", "true", "yes", "on", "enabled":
-            return true
-        default:
-            return false
-        }
-    }
-
     /// Scoped physical input quiet periods (ms) configurable via `SKYDIVE_POINTER_QUIET_MS`,
     /// `SKYDIVE_KEYBOARD_QUIET_MS`, and `SKYDIVE_CLICK_QUIET_MS` (with UserDefaults fallback
     /// `skydive.{pointer,keyboard,click}QuietPeriodMilliseconds`; defaults `300 / 500 / 600` ms,

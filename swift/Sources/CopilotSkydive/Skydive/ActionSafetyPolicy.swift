@@ -1,29 +1,15 @@
-import ApplicationServices
 import Carbon
 import CoreGraphics
 import Foundation
 
-/// Lightweight snapshot returned by a non-blocking `AXUIElementCopyElementAtPosition` hit-test.
-public struct ActionSafetyAXHit: Equatable, Sendable {
-    public let role: String?
-    public let title: String?
-    public let descriptionText: String?
-
-    public init(role: String? = nil, title: String? = nil, descriptionText: String? = nil) {
-        self.role = role
-        self.title = title
-        self.descriptionText = descriptionText
-    }
-}
-
-/// Evaluation input passed to `ActionSafetyPolicy` right before dispatching a desktop command.
+/// Evaluation input passed to `ActionSafetyPolicy.evaluateEarlyPartialIrreversibleCommit`
+/// during an unfinalized (`speechConfirmed == false`) early partial voice turn.
 public struct ActionSafetyEvaluationContext: Sendable {
     public let command: SkydiveAppEvent.Command
     public let activeModifierFlags: CGEventFlags
     public let frontmostBundleID: String?
     public let frontmostAppName: String?
     public let frontmostPID: pid_t?
-    public let screenPoint: CGPoint?
     public let isSpotlightActive: Bool
     public let focusedAXRole: String?
     public let focusedAXSubrole: String?
@@ -36,7 +22,6 @@ public struct ActionSafetyEvaluationContext: Sendable {
         frontmostBundleID: String? = nil,
         frontmostAppName: String? = nil,
         frontmostPID: pid_t? = nil,
-        screenPoint: CGPoint? = nil,
         isSpotlightActive: Bool = false,
         focusedAXRole: String? = nil,
         focusedAXSubrole: String? = nil,
@@ -48,7 +33,6 @@ public struct ActionSafetyEvaluationContext: Sendable {
         self.frontmostBundleID = frontmostBundleID
         self.frontmostAppName = frontmostAppName
         self.frontmostPID = frontmostPID
-        self.screenPoint = screenPoint
         self.isSpotlightActive = isSpotlightActive
         self.focusedAXRole = focusedAXRole
         self.focusedAXSubrole = focusedAXSubrole
@@ -57,50 +41,20 @@ public struct ActionSafetyEvaluationContext: Sendable {
     }
 }
 
-/// Deterministic specification describing why Enterprise Guardrail upgraded a command to `.hardApproval`.
-public struct HardApprovalRequirement: Equatable, Sendable {
+/// Deterministic descriptor explaining why an unconfirmed early partial commit command was deferred
+/// until the user finishes speaking (`speechConfirmed == true`).
+public struct EarlyPartialCommitBlock: Equatable, Sendable {
     public let ruleID: String
     public let actionSummary: String
-    public let axLabelBestEffort: String?
-    public let expectedAXRole: String?
-    public let isPaymentOrHighTrustBoundary: Bool
 
-    public init(
-        ruleID: String,
-        actionSummary: String,
-        axLabelBestEffort: String? = nil,
-        expectedAXRole: String? = nil,
-        isPaymentOrHighTrustBoundary: Bool = false
-    ) {
+    public init(ruleID: String, actionSummary: String) {
         self.ruleID = ruleID
         self.actionSummary = actionSummary
-        self.axLabelBestEffort = axLabelBestEffort
-        self.expectedAXRole = expectedAXRole
-        self.isPaymentOrHighTrustBoundary = isPaymentOrHighTrustBoundary
     }
 }
 
-/// Result of evaluating `ActionSafetyPolicy`.
-public enum ActionSafetyDecision: Equatable, Sendable {
-    case allow
-    case requireHardApproval(HardApprovalRequirement)
-}
-
-/// Opt-In Enterprise Guardrail policy (`SKYDIVE_ENTERPRISE_GUARDRAIL`, default **OFF**).
-///
-/// - When disabled (default Standard mode): returns `.allow` immediately for every action (zero friction).
-/// - When explicitly enabled: deterministically upgrades **only verified high-confidence irreversible
-///   commits** into a local `.hardApproval` `PendingActionReview`:
-///   1. Explicit Mail/Outlook send hotkeys (`⌘⇧D` in Mail, `⌥S` in Outlook, `⌘↩` in Mail/Outlook/Teams/Slack);
-///   2. Finder destructive delete hotkeys (`⌘⌫`, `⌘⇧⌫`);
-///   3. Optional ≤15ms non-blocking best-effort AX check ONLY for left clicks landing directly on an
-///      interactive button whose exact AX title matches an allowlisted high-risk verb
-///      (`发送`/`删除`/`支付`/`确认付款`/`Send`/`Delete`/`Pay`/`Purchase`/`Submit`).
-/// - 100% exempt: unmodified navigation/game arrow keys, desktop/canvas `ink`, scrolling, window
-///   navigation, and Spotlight Return.
-public final class ActionSafetyPolicy: @unchecked Sendable {
-    public static let defaultAXTimeoutMs: Double = 15.0
-
+/// Stateless action-safety helpers shared by unconfirmed-partial commit deferral and window hit-testing.
+public enum ActionSafetyPolicy {
     public static let mailBundleID = "com.apple.mail"
     public static let outlookBundleID = "com.microsoft.outlook"
     public static let finderBundleID = "com.apple.finder"
@@ -173,109 +127,12 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
         "AXTextArea", "AXTextField", "AXWebArea", "AXGroup"
     ]
 
-    /// Only interactive clickable button roles qualify for AX high-risk verb matching;
-    /// generic containers (`AXGroup`, `AXWebArea`, `AXWindow`, `AXStaticText`, etc.) are ignored.
-    public static let clickableButtonAXRoles: Set<String> = [
-        "AXButton",
-        "AXMenuItem",
-        "AXPopUpButton"
-    ]
-
-    /// Exact allowlisted high-risk button verbs (normalized lowercase).
-    public static let highRiskButtonVerbs: Set<String> = [
-        "发送",
-        "删除",
-        "支付",
-        "确认付款",
-        "send",
-        "delete",
-        "pay",
-        "purchase",
-        "submit"
-    ]
-
-    public static let paymentHighRiskVerbs: Set<String> = [
-        "支付",
-        "确认付款",
-        "pay",
-        "purchase"
-    ]
-
     private static let relevantModifiers: CGEventFlags = [
         .maskCommand,
         .maskShift,
         .maskAlternate,
         .maskControl
     ]
-
-    public static let maxConcurrentAXProbes: Int = 2
-
-    private static let axProbeQueue = DispatchQueue(
-        label: "com.copilotskydive.actionSafetyAXProbe",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
-    private static let systemWideTimeoutLock = NSLock()
-
-    private let lock = NSLock()
-    private var _isEnterpriseGuardrailEnabled: Bool
-    private var inFlightAXProbes: Int = 0
-    public let axTimeoutMs: Double
-    private let axElementLookup: @Sendable (CGPoint, pid_t?) -> ActionSafetyAXHit?
-
-    public var isEnterpriseGuardrailEnabled: Bool {
-        get { lock.withLock { _isEnterpriseGuardrailEnabled } }
-        set { lock.withLock { _isEnterpriseGuardrailEnabled = newValue } }
-    }
-
-    public init(
-        isEnterpriseGuardrailEnabled: Bool = EnvConfig.shared.enterpriseGuardrailEnabled,
-        axTimeoutMs: Double = ActionSafetyPolicy.defaultAXTimeoutMs,
-        axElementLookup: (@Sendable (CGPoint) -> ActionSafetyAXHit?)? = nil
-    ) {
-        self._isEnterpriseGuardrailEnabled = isEnterpriseGuardrailEnabled
-        self.axTimeoutMs = max(1.0, axTimeoutMs)
-        if let customLookup = axElementLookup {
-            self.axElementLookup = { point, _ in customLookup(point) }
-        } else {
-            let timeoutSec = Float(max(0.001, axTimeoutMs / 1000.0))
-            self.axElementLookup = { point, pid in
-                Self.liveAXHitAtPoint(point, pid: pid, timeoutSeconds: timeoutSec)
-            }
-        }
-    }
-
-    /// Evaluates whether `context` must be upgraded into a local `.hardApproval` confirmation gate.
-    /// Non-blocking: optional AX button inspection is strictly capped at `axTimeoutMs` (default 15ms)
-    /// and bounded to at most 2 in-flight probes, failing cleanly to `.allow` on timeout/saturation.
-    public func evaluate(context: ActionSafetyEvaluationContext) async -> ActionSafetyDecision {
-        guard isEnterpriseGuardrailEnabled else { return .allow }
-
-        if let syncDecision = evaluateDeterministicSync(context: context) {
-            return syncDecision
-        }
-
-        // Only plain left-clicks with an explicit screen coordinate qualify for optional <=15ms AX check.
-        guard context.command.kind == .click,
-              (context.command.button ?? .left) == .left,
-              let point = context.screenPoint else {
-            return .allow
-        }
-
-        let targetPID = Self.topmostWindowOwnerPID(at: point) ?? context.frontmostPID
-        guard let hit = await probeAXHitWithBudget(at: point, pid: targetPID) else {
-            return .allow
-        }
-        return Self.classifyAXButtonHit(hit)
-    }
-
-    /// Best-effort non-blocking AX label lookup capped at `axTimeoutMs` (<=15ms) for HUD copy enrichment.
-    public func fetchBestEffortAXLabel(at point: CGPoint, pid: pid_t? = nil) async -> String? {
-        let targetPID = Self.topmostWindowOwnerPID(at: point) ?? pid
-        guard let hit = await probeAXHitWithBudget(at: point, pid: targetPID) else { return nil }
-        let candidate = Self.extractCandidateLabel(from: hit)
-        return candidate?.isEmpty == false ? candidate : nil
-    }
 
     /// Returns `true` for unmodified `press return/enter` or `text` containing an embedded CR/LF.
     public static func isBareReturnOrEmbeddedReturnCommand(
@@ -327,15 +184,15 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
     /// `Final` arrives, while preserving Spotlight launch and browser URL/search bar Return.
     public static func evaluateEarlyPartialIrreversibleCommit(
         context: ActionSafetyEvaluationContext
-    ) -> HardApprovalRequirement? {
+    ) -> EarlyPartialCommitBlock? {
         if context.command.kind == .confirm {
-            return HardApprovalRequirement(
+            return EarlyPartialCommitBlock(
                 ruleID: "early_partial_confirm_deferred",
                 actionSummary: "确认提交（等待说完）"
             )
         }
-        if let hotkeyReq = matchDeterministicIrreversibleHotkey(context: context) {
-            return hotkeyReq
+        if let hotkeyBlock = matchDeterministicIrreversibleHotkey(context: context) {
+            return hotkeyBlock
         }
         guard isBareReturnOrEmbeddedReturnCommand(
             context.command,
@@ -358,7 +215,7 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
         // 1. Dedicated chat / messaging / email apps: block bare Return/Enter unless focused on an explicit AXSearchField.
         if earlyPartialBareEnterCommsBundleIDs.contains(normalizedBundle) {
             if isExplicitSearchField(context) { return nil }
-            return HardApprovalRequirement(
+            return EarlyPartialCommitBlock(
                 ruleID: "early_partial_comms_bare_enter",
                 actionSummary: "发送/提交 (\(appDisplay) ↩)"
             )
@@ -370,7 +227,7 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
             let isInPageEditableSurface = context.focusedAXIsEditable == true
                 || context.focusedAXRole.map { webFormEditableRoles.contains($0) } == true
             if isInPageEditableSurface {
-                return HardApprovalRequirement(
+                return EarlyPartialCommitBlock(
                     ruleID: "early_partial_web_form_bare_enter",
                     actionSummary: "提交网页表单/消息 (\(appDisplay) ↩)"
                 )
@@ -384,7 +241,7 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
                 || context.focusedAXRole.map { webFormEditableRoles.contains($0) } == true),
            let label = context.focusedAXIdentifierOrLabel?.lowercased(),
            interactiveFormOrChatHints.contains(where: { label.contains($0) }) {
-            return HardApprovalRequirement(
+            return EarlyPartialCommitBlock(
                 ruleID: "early_partial_form_bare_enter",
                 actionSummary: "提交输入 (\(appDisplay) ↩)"
             )
@@ -395,7 +252,7 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
 
     private static func matchDeterministicIrreversibleHotkey(
         context: ActionSafetyEvaluationContext
-    ) -> HardApprovalRequirement? {
+    ) -> EarlyPartialCommitBlock? {
         let cmd = context.command
         guard cmd.kind == .press else { return nil }
         let normalizedBundle = context.frontmostBundleID?
@@ -426,7 +283,7 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
         if normalizedBundle == mailBundleID
             && keyCode == kVK_ANSI_D
             && flags == [.maskCommand, .maskShift] {
-            return HardApprovalRequirement(
+            return EarlyPartialCommitBlock(
                 ruleID: "mail_send_hotkey",
                 actionSummary: "发送邮件 (⌘⇧D)"
             )
@@ -436,7 +293,7 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
         if normalizedBundle == outlookBundleID
             && keyCode == kVK_ANSI_S
             && flags == .maskAlternate {
-            return HardApprovalRequirement(
+            return EarlyPartialCommitBlock(
                 ruleID: "outlook_send_hotkey",
                 actionSummary: "发送邮件 (⌥S)"
             )
@@ -446,7 +303,7 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
         if cmdReturnSendBundleIDs.contains(normalizedBundle)
             && (keyCode == kVK_Return || keyCode == kVK_ANSI_KeypadEnter)
             && flags == .maskCommand {
-            return HardApprovalRequirement(
+            return EarlyPartialCommitBlock(
                 ruleID: "comms_cmd_return_send",
                 actionSummary: "发送消息 (\(appDisplay) ⌘↩)"
             )
@@ -456,13 +313,13 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
         if normalizedBundle == finderBundleID
             && (keyCode == kVK_Delete || keyCode == kVK_ForwardDelete) {
             if flags == [.maskCommand, .maskShift] {
-                return HardApprovalRequirement(
+                return EarlyPartialCommitBlock(
                     ruleID: "finder_empty_trash_hotkey",
                     actionSummary: "清空废纸篓 (⌘⇧⌫)"
                 )
             }
             if flags == .maskCommand {
-                return HardApprovalRequirement(
+                return EarlyPartialCommitBlock(
                     ruleID: "finder_delete_hotkey",
                     actionSummary: "移到废纸篓 (⌘⌫)"
                 )
@@ -470,173 +327,6 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
         }
 
         return nil
-    }
-
-    /// Pure deterministic evaluation for keyboard shortcuts & explicit exemptions.
-    /// Returns `.allow` for exempt actions, `.requireHardApproval` for verified hotkey rules,
-    /// or `nil` when a left-click should proceed to the optional <=15ms AX button check.
-    public func evaluateDeterministicSync(context: ActionSafetyEvaluationContext) -> ActionSafetyDecision? {
-        guard isEnterpriseGuardrailEnabled else { return .allow }
-
-        let cmd = context.command
-        let normalizedBundle = context.frontmostBundleID?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased() ?? ""
-
-        // Spotlight (including macOS 27.3 com.apple.campo) is 100% exempt.
-        if context.isSpotlightActive || Self.spotlightBundleIDs.contains(normalizedBundle) {
-            return .allow
-        }
-
-        switch cmd.kind {
-        // 100% exempt: ink/drawing/canvas, navigation/scroll/move/hotkey/text/sleep/review/tasks.
-        case .move, .scroll, .angle, .hold, .release, .text, .hotkey,
-             .sleep, .confirm, .confirmCancel, .inspect, .stop, .hangup,
-             .box, .rect, .fill, .line, .circle, .arc, .polyline, .platter, .label, .annotationsClear,
-             .canvas, .canvasList, .ink,
-             .taskActivate, .taskDismiss, .taskFinish:
-            return .allow
-
-        case .press:
-            if let requirement = Self.matchDeterministicIrreversibleHotkey(context: context) {
-                return .requireHardApproval(requirement)
-            }
-            return .allow
-
-        case .click:
-            guard (cmd.button ?? .left) == .left, context.screenPoint != nil else {
-                return .allow
-            }
-            // Proceed to optional <=15ms AX button probe.
-            return nil
-        }
-    }
-
-    /// Pure classification of an AX element hit-test result.
-    /// Rejects non-button/generic container roles and requires an exact allowlisted high-risk verb.
-    public static func classifyAXButtonHit(_ hit: ActionSafetyAXHit) -> ActionSafetyDecision {
-        guard let role = hit.role?.trimmingCharacters(in: .whitespacesAndNewlines),
-              clickableButtonAXRoles.contains(role) else {
-            return .allow
-        }
-        guard let label = extractCandidateLabel(from: hit), !label.isEmpty else {
-            return .allow
-        }
-        let normalized = normalizeButtonLabel(label)
-        guard highRiskButtonVerbs.contains(normalized) else {
-            return .allow
-        }
-        let isPayment = paymentHighRiskVerbs.contains(normalized)
-        return .requireHardApproval(HardApprovalRequirement(
-            ruleID: "ax_high_risk_button",
-            actionSummary: "点击「\(label)」",
-            axLabelBestEffort: label,
-            expectedAXRole: role,
-            isPaymentOrHighTrustBoundary: isPayment
-        ))
-    }
-
-    /// Re-verifies that a live AX hit right before click dispatch still matches the approved button role & verb.
-    public static func axHitMatchesApprovedTarget(
-        _ hit: ActionSafetyAXHit?,
-        expectedRole: String?,
-        expectedLabel: String?
-    ) -> Bool {
-        guard let hit,
-              let role = hit.role?.trimmingCharacters(in: .whitespacesAndNewlines),
-              clickableButtonAXRoles.contains(role),
-              let liveLabel = extractCandidateLabel(from: hit),
-              !liveLabel.isEmpty else {
-            return false
-        }
-        if let expectedRole = expectedRole?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !expectedRole.isEmpty,
-           role != expectedRole {
-            return false
-        }
-        if let expectedLabel = expectedLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !expectedLabel.isEmpty {
-            return normalizeButtonLabel(liveLabel) == normalizeButtonLabel(expectedLabel)
-        }
-        return highRiskButtonVerbs.contains(normalizeButtonLabel(liveLabel))
-    }
-
-    private static func extractCandidateLabel(from hit: ActionSafetyAXHit) -> String? {
-        if let title = hit.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
-            return title
-        }
-        if let desc = hit.descriptionText?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
-            return desc
-        }
-        return nil
-    }
-
-    internal static func normalizeButtonLabel(_ raw: String) -> String {
-        let trimmed = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "….:!！。"))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.lowercased()
-    }
-
-    /// Runs `axElementLookup(point, pid)` off-main with a strict wall-clock deadline (`axTimeoutMs`,
-    /// default 15ms) and at most `maxConcurrentAXProbes` (2) in-flight probes. Fast-returns `nil`
-    /// if saturated or timed out so hung AX servers never stall execution or starve worker threads.
-    public func probeAXHitWithBudget(at point: CGPoint, pid: pid_t? = nil) async -> ActionSafetyAXHit? {
-        let acquired = lock.withLock { () -> Bool in
-            guard inFlightAXProbes < Self.maxConcurrentAXProbes else { return false }
-            inFlightAXProbes += 1
-            return true
-        }
-        guard acquired else { return nil }
-
-        let lookup = axElementLookup
-        let timeoutMs = axTimeoutMs
-        return await withCheckedContinuation { continuation in
-            final class OnceGate: @unchecked Sendable {
-                private let lock = NSLock()
-                private var resumed = false
-                private let continuation: CheckedContinuation<ActionSafetyAXHit?, Never>
-
-                init(_ continuation: CheckedContinuation<ActionSafetyAXHit?, Never>) {
-                    self.continuation = continuation
-                }
-
-                func resume(_ value: ActionSafetyAXHit?) {
-                    let shouldResume = lock.withLock { () -> Bool in
-                        guard !resumed else { return false }
-                        resumed = true
-                        return true
-                    }
-                    if shouldResume {
-                        continuation.resume(returning: value)
-                    }
-                }
-            }
-
-            let gate = OnceGate(continuation)
-            let timer = DispatchSource.makeTimerSource(queue: Self.axProbeQueue)
-            let deadlineNs = Int(max(1.0, timeoutMs).rounded()) * 1_000_000
-            timer.schedule(deadline: .now() + .nanoseconds(deadlineNs))
-            timer.setEventHandler {
-                timer.cancel()
-                gate.resume(nil)
-            }
-            timer.resume()
-
-            Self.axProbeQueue.async { [weak self] in
-                defer {
-                    self?.lock.withLock {
-                        if let self {
-                            self.inFlightAXProbes = max(0, self.inFlightAXProbes - 1)
-                        }
-                    }
-                }
-                let hit = lookup(point, pid)
-                timer.cancel()
-                gate.resume(hit)
-            }
-        }
     }
 
     /// Resolves the owner PID of the topmost visible non-Skydive interactive window containing `point`
@@ -679,58 +369,6 @@ public final class ActionSafetyPolicy: @unchecked Sendable {
             return ownerPID
         }
         return nil
-    }
-
-    /// Live macOS `AXUIElementCopyElementAtPosition` probe with strict IPC messaging timeout.
-    /// Resolves the topmost visible non-Skydive window owner PID at `point` (falling back to `pid`)
-    /// and probes per-PID `AXUIElementCreateApplication(targetPID)` so the global
-    /// `AXUIElementCreateSystemWide()` singleton timeout is never mutated; falls back to locked
-    /// `systemWide` + `defer { timeout = 0 }` only when no window owner PID resolves.
-    internal static func liveAXHitAtPoint(
-        _ point: CGPoint,
-        pid: pid_t? = nil,
-        timeoutSeconds: Float,
-        resolveWindowOwnerPIDAtPoint: (CGPoint) -> pid_t? = { ActionSafetyPolicy.topmostWindowOwnerPID(at: $0) },
-        isTrusted: () -> Bool = { AXIsProcessTrusted() },
-        setMessagingTimeout: (AXUIElement, Float) -> AXError = { AXUIElementSetMessagingTimeout($0, $1) },
-        copyElementAtPosition: (AXUIElement, Float, Float) -> AXUIElement? = { root, x, y in
-            var elementRef: AXUIElement?
-            return AXUIElementCopyElementAtPosition(root, x, y, &elementRef) == .success ? elementRef : nil
-        },
-        readElementHit: (AXUIElement) -> ActionSafetyAXHit = { element in
-            ActionSafetyAXHit(
-                role: copyAXString(element, attribute: kAXRoleAttribute),
-                title: copyAXString(element, attribute: kAXTitleAttribute),
-                descriptionText: copyAXString(element, attribute: kAXDescriptionAttribute)
-            )
-        }
-    ) -> ActionSafetyAXHit? {
-        guard isTrusted() else { return nil }
-        let targetPID = resolveWindowOwnerPIDAtPoint(point) ?? pid
-        let element: AXUIElement?
-        if let targetPID, targetPID > 0 {
-            let appElement = AXUIElementCreateApplication(targetPID)
-            _ = setMessagingTimeout(appElement, timeoutSeconds)
-            element = copyElementAtPosition(appElement, Float(point.x), Float(point.y))
-        } else {
-            element = systemWideTimeoutLock.withLock {
-                let systemWide = AXUIElementCreateSystemWide()
-                _ = setMessagingTimeout(systemWide, timeoutSeconds)
-                defer { _ = setMessagingTimeout(systemWide, 0) }
-                return copyElementAtPosition(systemWide, Float(point.x), Float(point.y))
-            }
-        }
-        guard let target = element else { return nil }
-        _ = setMessagingTimeout(target, timeoutSeconds)
-        return readElementHit(target)
-    }
-
-    private static func copyAXString(_ element: AXUIElement, attribute: String) -> String? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else {
-            return nil
-        }
-        return value as? String
     }
 }
 
@@ -873,7 +511,11 @@ public enum ActionReviewVoiceMatcher {
             }
         }
         if let axLabel = review.axLabelBestEffort {
-            let norm = ActionSafetyPolicy.normalizeButtonLabel(axLabel)
+            let norm = axLabel
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "….:!！。"))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
             if norm == "发送" || norm == "send" { return .send }
             if norm == "删除" || norm == "delete" { return .delete }
         }
