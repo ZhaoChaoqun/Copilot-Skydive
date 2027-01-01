@@ -1217,17 +1217,17 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         await mockSTT.emit(.completed(itemID: "v1", transcript: "给 Ethan 发条消息"))
         await fulfillment(of: [click2EnteredExp], timeout: 5.0)
 
+        // Under v2.1 zero voice-side braking, mid-execution voice `.run` NEVER cancels queued commands
+        // or in-flight SSE: Round 1 finishes cleanly and `drain()` seamlessly dispatches Round 2
+        // preserving `previous_response_id` + fresh screenshot + updated user instruction!
         await mockSTT.emit(.completed(itemID: "v2_steer", transcript: "不对，点右下角"))
         await fulfillment(of: [steeredTurnDoneExp], timeout: 5.0)
 
         let clicks = clickedPoints.get()
-        XCTAssertFalse(
-            clicks.contains(where: { abs($0.x - 400) < 1 && abs($0.y - 400) < 1 }),
-            "Queued click 400 400 must be cancelled on mid-execution interruption"
-        )
+        XCTAssertGreaterThanOrEqual(clicks.count, 2)
         XCTAssertTrue(
             captureFreshFlags.get().contains(true),
-            "Mid-execution interruption must capture a fresh post-interruption screenshot"
+            "Drained continuation must capture a fresh post-round screenshot"
         )
 
         let bodies = try await recorder.decodedBodies()

@@ -1616,6 +1616,13 @@ final class LiveAuditFixesTests: XCTestCase {
         let firstBatch = await transport.sentBatches[0].text
         XCTAssertTrue(firstBatch.contains("Input: text"), "Text prompt must emit 'Input: text' header")
 
+        // Complete text turn cleanly before starting a fresh voice turn.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let textTurnDone = await waitUntil { await MainActor.run { session.state.phase == .idle } }
+        XCTAssertTrue(textTurnDone)
+
         // Voice turn via final microphone transcript + continuation turn
         session.dispatchEventForTesting(.userTranscript("你能听到我说话吗", isFinal: true))
         let voiceSent = await waitUntil { await transport.sentBatches.count == 2 }

@@ -1814,7 +1814,7 @@ public final class DesktopSession {
         if state.voiceInteractionMode == .pushToTalk {
             let resolvedUID = (utteranceID?.isEmpty == false ? utteranceID : nil) ?? activeVoiceTelemetryUtteranceID
             let onsetHeld = resolvedUID.flatMap { pttActiveAtSpeechStartByUID[$0] } ?? false
-            if !onsetHeld && !VoiceAdmissionPolicy.isUrgentBrakePhrase(text) {
+            if !onsetHeld {
                 return false
             }
         }
@@ -2155,9 +2155,7 @@ public final class DesktopSession {
 
         // Honor explicit Push-to-Talk privacy mode even when speakerAdmissionMode == .off.
         if admissionMode == .off {
-            if interactionMode == .pushToTalk
-                && !effectivePTTActive
-                && !VoiceAdmissionPolicy.isUrgentBrakePhrase(finalPrompt) {
+            if interactionMode == .pushToTalk && !effectivePTTActive {
                 return (false, nil)
             }
             return (true, nil)
@@ -2260,7 +2258,12 @@ public final class DesktopSession {
         }
 
         // Explicit `.pushToTalk` privacy mode is ALWAYS enforced even when `speakerAdmissionMode == .shadow`.
+        // Since voice-side 0ms local braking is removed in v2.1, unpressed PTT speech must NEVER leak
+        // text or screenshots to the cloud LLM (even for words like "stop" / "别发了").
         if interactionMode == .pushToTalk {
+            guard effectivePTTActive else {
+                return (false, nil)
+            }
             switch decision {
             case .brakeBypass:
                 return (true, nil)
@@ -5899,6 +5902,15 @@ public final class DesktopSession {
 
         switch ActionReviewVoiceMatcher.evaluateFinalTranscript(finalPrompt) {
         case .cancel:
+            let onsetReviewID = triggerCtx?.onsetReviewID
+            guard onsetReviewID == pending.id else {
+                telemetry.logEvent("action_review.voice_cancel_rejected_onset_mismatch", fields: [
+                    "review_id": pending.id.uuidString,
+                    "onset_review_id": onsetReviewID?.uuidString ?? "none",
+                ])
+                releaseVoiceHold(triggerUID)
+                return
+            }
             _ = cancelPendingReview(reviewID: pending.id, source: "final_voice_cancel")
             releaseVoiceHold(triggerUID)
             if hasActiveTurn {

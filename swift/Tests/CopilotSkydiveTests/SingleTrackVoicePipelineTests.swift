@@ -1092,18 +1092,33 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         XCTAssertTrue(punctPlan.applyInFlightRun(text: "Send 1,5", speechConfirmed: true, utteranceIDs: ["uPunct"]))
         XCTAssertTrue(punctPlan.isDirty, "Internal punctuation revision 'Send 1.5' -> 'Send 1,5' must mark plan dirty")
 
-        // 4b) Trivial same-UID CJK-Latin whitespace jitter ("打开 Teams" -> "打开Teams") MUST NOT mark dirty,
-        //     while still advancing `speechConfirmed` on Final and keeping ASCII-to-ASCII spaces sensitive!
+        // 4b) Trivial same-UID CJK-Latin whitespace jitter ("打开 Teams" -> "打开Teams") suppresses ONLY
+        //     unconfirmed partial -> partial churn; authoritative Final (`speechConfirmed == true`) ALWAYS
+        //     preserves literal text (filenames/paths/multi-space dictated text are 100% lossless)!
         var cjkPlan = SingleTrackPlan()
         cjkPlan.begin(goal: "打开 Teams", turnEpoch: 6, speechConfirmed: false, utteranceIDs: ["uCJK"])
         XCTAssertFalse(cjkPlan.applyInFlightRun(text: "打开Teams", speechConfirmed: false, utteranceIDs: ["uCJK"]))
-        XCTAssertFalse(cjkPlan.isDirty, "Same-UID CJK-Latin space drop must NOT mark dirty")
+        XCTAssertFalse(cjkPlan.isDirty, "Same-UID unconfirmed partial->partial CJK-Latin space drop must NOT mark dirty")
         XCTAssertFalse(cjkPlan.speechConfirmed)
-        XCTAssertFalse(cjkPlan.applyInFlightRun(text: "打开Teams", speechConfirmed: true, utteranceIDs: ["uCJK"]))
-        XCTAssertTrue(cjkPlan.speechConfirmed, "Final with CJK-Latin space drop still confirms speech")
-        XCTAssertFalse(cjkPlan.isDirty)
+
+        // Authoritative Final changing filename/path spacing MUST preserve exact Final text and mark dirty!
+        var filePlan = SingleTrackPlan()
+        filePlan.begin(goal: "删除文件 项目A.txt", turnEpoch: 7, speechConfirmed: false, utteranceIDs: ["uFile"])
+        XCTAssertTrue(filePlan.applyInFlightRun(text: "删除文件 项目 A.txt", speechConfirmed: true, utteranceIDs: ["uFile"]))
+        XCTAssertEqual(filePlan.activeGoal, "删除文件 项目 A.txt")
+        XCTAssertTrue(filePlan.speechConfirmed)
+        XCTAssertTrue(filePlan.isDirty, "Authoritative Final literal spacing change must mark dirty")
+
+        // Multi-space ASCII dictation difference MUST NEVER be folded even on unconfirmed partials!
+        var multiSpacePlan = SingleTrackPlan()
+        multiSpacePlan.begin(goal: "输入 A  B", turnEpoch: 8, speechConfirmed: false, utteranceIDs: ["uSpace"])
+        XCTAssertTrue(multiSpacePlan.applyInFlightRun(text: "输入 A B", speechConfirmed: false, utteranceIDs: ["uSpace"]))
+        XCTAssertEqual(multiSpacePlan.activeGoal, "输入 A B")
+        XCTAssertTrue(multiSpacePlan.isDirty)
+
         XCTAssertTrue(SingleTrackPlan.isTrivialCJKWhitespaceEquivalent("打开 Teams", "打开Teams"))
         XCTAssertTrue(SingleTrackPlan.isTrivialCJKWhitespaceEquivalent("给 Bob 发消息", "给Bob发消息"))
+        XCTAssertFalse(SingleTrackPlan.isTrivialCJKWhitespaceEquivalent("输入 A  B", "输入 A B"))
         XCTAssertFalse(SingleTrackPlan.isTrivialCJKWhitespaceEquivalent("Type ABC", "Type abc"))
         XCTAssertFalse(SingleTrackPlan.isTrivialCJKWhitespaceEquivalent("Send 1.5", "Send 1,5"))
         XCTAssertFalse(SingleTrackPlan.isTrivialCJKWhitespaceEquivalent("Send 1 5", "Send 15"))
@@ -1111,13 +1126,16 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
 
         // 5) Completed-turn anchor:
         //    - Executed turn (`executedExternalOrVisual == true`): identical literal Final suppressed,
-        //      but case/punctuation revisions (`Type abc`, `Send 1,5`) NEVER suppressed!
+        //      but case/punctuation/spacing revisions (`Type abc`, `Send 1,5`, `项目 A.txt`) NEVER suppressed!
         //    - Zero-action turn (`executedExternalOrVisual == false`): even identical literal Final NEVER suppressed!
         var executedPlan = SingleTrackPlan()
-        executedPlan.begin(goal: "Type ABC", turnEpoch: 4, speechConfirmed: false, utteranceIDs: ["uExec"])
+        executedPlan.begin(goal: "删除文件 项目A.txt", turnEpoch: 4, speechConfirmed: false, utteranceIDs: ["uExec"])
         executedPlan.complete(executedExternalOrVisual: true, hadHardRefusal: false, at: 100.0)
-        XCTAssertTrue(executedPlan.shouldSuppressCompletedFinal(text: "  Type ABC  ", utteranceIDs: ["uExec"], at: 101.0))
-        XCTAssertFalse(executedPlan.shouldSuppressCompletedFinal(text: "Type abc", utteranceIDs: ["uExec"], at: 101.0))
+        XCTAssertTrue(executedPlan.shouldSuppressCompletedFinal(text: "  删除文件 项目A.txt  ", utteranceIDs: ["uExec"], at: 101.0))
+        XCTAssertFalse(
+            executedPlan.shouldSuppressCompletedFinal(text: "删除文件 项目 A.txt", utteranceIDs: ["uExec"], at: 101.0),
+            "Completed-turn anchor must never suppress authoritative Final with different literal spacing"
+        )
 
         var zeroActionPlan = SingleTrackPlan()
         zeroActionPlan.begin(goal: "Type ABC", turnEpoch: 5, speechConfirmed: false, utteranceIDs: ["uZero"])
@@ -2026,6 +2044,212 @@ final class SingleTrackVoicePipelineTests: XCTestCase {
         XCTAssertTrue(drained, "Single-flight drain() must dispatch follow-up addition when disabled-sidecar turn finishes")
         let rawDrained = await transport.userTexts.last?.text
         XCTAssertTrue(rawDrained?.contains("再打开 Safari") == true)
+    }
+
+    // MARK: - 22. Review Fixes: Unpressed PTT Blocks "stop", Dropping Sole Unconfirmed Segment Keeps Unconfirmed & Confirm Cancel Onset Guard
+
+    @MainActor
+    func testUnpressedPushToTalkNeverLeaksStopOrCancelSpeechToCloud() async throws {
+        _ = NSApplication.shared
+        let frame = try makeFrame()
+        let alwaysRunRouter = ScriptedVoiceRouter { _ in
+            VoiceRouterVerdict(decision: .run, probabilities: [.wait: 0.01, .chat: 0.01, .run: 0.98], latencyMs: 5.0)
+        }
+
+        for admissionMode in ["off", "shadow", "active"] {
+            let (state, cleanup) = try makeIsolatedState()
+            defer { cleanup() }
+            let transport = SharedMockRealtimeTransport()
+            let session = DesktopSession(
+                state: state,
+                config: EnvConfig(values: [
+                    "SKYDIVE_POINTER_MARKER": "0",
+                    "SKYDIVE_KV_WARMUP": "0",
+                    "SKYDIVE_SPEAKER_ADMISSION_MODE": admissionMode,
+                ]),
+                realtime: transport,
+                telemetry: TelemetryLogger(enabledOverride: false),
+                environment: DesktopEnvironment(
+                    captureFrame: { _ in frame },
+                    frontmostAppProvider: { AppIdentity(name: "Notes", bundleID: "com.apple.Notes", pid: 940) },
+                    postActionSleep: { _ in }
+                ),
+                physicalMonitor: makeIsolatedPhysicalMonitor(),
+                voiceRouter: alwaysRunRouter
+            )
+            defer { session.interrupt(playCue: false) }
+            state.isVoiceActive = true
+            state.setVoiceInteractionMode(.pushToTalk, persist: false)
+            session.setPushToTalkActive(false)
+
+            // Unpressed PTT speech — even "stop" / "别发了" — MUST NEVER send any text/screenshot to cloud!
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_ptt_stop_\(admissionMode)")
+            session.dispatchEventForTesting(
+                .userTranscript("stop", isFinal: false, utteranceMetrics: nearFieldMetrics()),
+                telemetryUtteranceID: "u_ptt_stop_\(admissionMode)"
+            )
+            session.dispatchEventForTesting(
+                .userTranscript("stop", isFinal: true, utteranceMetrics: nearFieldMetrics()),
+                telemetryUtteranceID: "u_ptt_stop_\(admissionMode)"
+            )
+            session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_ptt_cn_\(admissionMode)")
+            session.dispatchEventForTesting(
+                .userTranscript("别发了", isFinal: true, utteranceMetrics: nearFieldMetrics()),
+                telemetryUtteranceID: "u_ptt_cn_\(admissionMode)"
+            )
+            await session.awaitVoiceRouterDrainForTesting()
+            try? await Task.sleep(nanoseconds: 40_000_000)
+
+            let sentCount = await transport.userTexts.count
+            XCTAssertEqual(
+                sentCount,
+                0,
+                "Unpressed PTT must NEVER leak 'stop'/'别发了' to cloud LLM in speakerAdmissionMode=\(admissionMode)"
+            )
+        }
+    }
+
+    @MainActor
+    func testDroppingSoleUnconfirmedSegmentPreservesUnconfirmedEnterProtectionAndConfirmCancelOnsetGuard() async throws {
+        _ = NSApplication.shared
+
+        // 1. Unit invariant: dropping the sole unconfirmed segment on an unconfirmed turn MUST NOT flip
+        //    `speechConfirmed` vacuously to `true`!
+        var plan = SingleTrackPlan()
+        plan.begin(goal: "发消息", turnEpoch: 1, speechConfirmed: false, utteranceIDs: ["u_only"])
+        XCTAssertFalse(plan.speechConfirmed)
+        plan.removeUnconfirmedSegment(utteranceID: "u_only")
+        XCTAssertTrue(plan.segments.isEmpty)
+        XCTAssertFalse(plan.speechConfirmed, "Empty segments after dropping sole unconfirmed segment must stay unconfirmed")
+
+        // Confirmed turn dropping a mid-turn unconfirmed follow-up still stays confirmed (`true`).
+        var confirmedPlan = SingleTrackPlan()
+        confirmedPlan.begin(goal: "打开 Teams", turnEpoch: 2, speechConfirmed: true, utteranceIDs: ["u_conf"])
+        _ = confirmedPlan.applyInFlightRun(text: "嗯", speechConfirmed: false, utteranceIDs: ["u_mid"])
+        XCTAssertFalse(confirmedPlan.speechConfirmed)
+        confirmedPlan.removeUnconfirmedSegment(utteranceID: "u_mid")
+        XCTAssertTrue(confirmedPlan.speechConfirmed)
+
+        // 2. End-to-end: unconfirmed partial turn whose Final is acoustically ignored (`voice.barge_in_ignored`)
+        //    still blocks bare Return in Teams chat via `voice.unconfirmed_commit_blocked`!
+        let (state, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-unconf-drop-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let cfg = EnvConfig(values: ["SKYDIVE_POINTER_MARKER": "0", "SKYDIVE_KV_WARMUP": "0"])
+        let telemetry = TelemetryLogger(config: cfg, enabledOverride: true, eventsFileURL: url, asyncIOOverride: false)
+        let transport = SharedMockRealtimeTransport()
+        let frame = try makeFrame()
+        let router = ScriptedVoiceRouter { _ in
+            VoiceRouterVerdict(decision: .run, probabilities: [.wait: 0.01, .chat: 0.01, .run: 0.98], latencyMs: 5.0)
+        }
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            telemetry: telemetry,
+            environment: DesktopEnvironment(
+                captureFrame: { _ in frame },
+                frontmostAppProvider: { AppIdentity(name: "Microsoft Teams", bundleID: "com.microsoft.teams2", pid: 941) },
+                postActionSleep: { _ in }
+            ),
+            physicalMonitor: makeIsolatedPhysicalMonitor(),
+            voiceRouter: router
+        )
+        defer { session.interrupt(playCue: false) }
+        session.frontmostWindowIDProviderForTesting = { _ in 9410 }
+        session.keyboardTargetGuardProbes = KeyboardTargetGuard.Probes(
+            observeTarget: {
+                KeyboardTargetSnapshot(
+                    process: KeyboardProcessIdentity(pid: 941, bundleID: "com.microsoft.teams2", appName: "Microsoft Teams"),
+                    windowID: 9410,
+                    axContext: KeyboardAXFocusContext(
+                        axAvailable: true,
+                        focusedElementPID: 941,
+                        focusedElementBundleID: "com.microsoft.teams2",
+                        role: "AXTextArea",
+                        isEditable: true
+                    ),
+                    focusGeneration: 1
+                )
+            },
+            focusGeneration: { 1 },
+            isProcessAlive: { _ in true },
+            isSecureInputActive: { false },
+            isComposerFocused: { false },
+            spotlightSnapshot: { .init() }
+        )
+        let executed = SharedLockedBox<[SkydiveAppEvent.Command.Kind]>([])
+        session.executeCommandOverrideForTesting = { cmd in
+            executed.mutate { $0.append(cmd.kind) }
+            return DesktopInput.CompletedCommand(command: cmd, summary: "ok", postedEvents: 2)
+        }
+        state.isVoiceActive = true
+        state.phase = .listening
+
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_drop_enter")
+        session.dispatchEventForTesting(
+            .userTranscript("切到聊天窗口", isFinal: false, utteranceMetrics: nearFieldMetrics()),
+            telemetryUtteranceID: "u_drop_enter"
+        )
+        let started = await waitUntil { await transport.userTexts.count == 1 }
+        XCTAssertTrue(started)
+        XCTAssertFalse(session.singleTrackPlan.speechConfirmed)
+
+        // Final arrives as acoustically ignored filler -> drops sole unconfirmed segment, MUST stay unconfirmed!
+        session.dispatchEventForTesting(
+            .userTranscript("嗯", isFinal: true, utteranceMetrics: nearFieldMetrics()),
+            telemetryUtteranceID: "u_drop_enter"
+        )
+        XCTAssertFalse(session.singleTrackPlan.speechConfirmed, "Acoustically ignored Final must never flip unconfirmed turn to confirmed")
+
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("press return\nstop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let blocked = await waitUntil {
+            telemetry.flush()
+            return (try? self.readEvents(at: url))?.contains {
+                ($0["name"] as? String) == "voice.unconfirmed_commit_blocked"
+            } == true
+        }
+        XCTAssertTrue(blocked, "Bare Return must remain blocked after sole unconfirmed segment is dropped")
+        XCTAssertTrue(executed.value.isEmpty)
+
+        // 3. Confirm Gate cancel branch onsetReviewID guard: stale cancel Final from replaced Review A
+        //    must NEVER cancel newly presented Review B!
+        let reviewA = try session.appSession.startConfirmReview(
+            durationMs: 10_000,
+            screenPoint: CGPoint(x: 200, y: 200),
+            mode: .hardApproval,
+            turnEpoch: session.turnEpoch,
+            actionSummary: "Review A",
+            targetBundleID: "com.microsoft.teams2",
+            targetWindowID: 9410,
+            nowMonotonic: 100.0
+        )
+        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u_stale_cancel_A")
+        _ = session.appSession.cancelPendingReview(expectedReviewID: reviewA.id, source: "test_replace", nowMonotonic: 101.0)
+        let reviewB = try session.appSession.startConfirmReview(
+            durationMs: 10_000,
+            screenPoint: CGPoint(x: 220, y: 220),
+            mode: .hardApproval,
+            turnEpoch: session.turnEpoch,
+            actionSummary: "Review B",
+            targetBundleID: "com.microsoft.teams2",
+            targetWindowID: 9410,
+            nowMonotonic: 102.0
+        )
+        session.dispatchEventForTesting(
+            .userTranscript("取消", isFinal: true, utteranceMetrics: nearFieldMetrics()),
+            telemetryUtteranceID: "u_stale_cancel_A"
+        )
+        await session.awaitVoiceRouterDrainForTesting()
+        XCTAssertEqual(
+            session.appSession.currentPendingReview?.id,
+            reviewB.id as UUID?,
+            "Stale cancel Final bound to replaced Review A must NEVER cancel newly presented Review B"
+        )
     }
 }
 

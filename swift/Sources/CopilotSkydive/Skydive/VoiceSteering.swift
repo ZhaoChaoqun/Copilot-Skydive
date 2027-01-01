@@ -1225,6 +1225,7 @@ public struct SingleTrackPlan: Sendable, Equatable {
     public private(set) var lastDispatchedGoal: String = ""
     public private(set) var lastCompletedAnchor: CompletedTurnAnchor? = nil
     private var trackedAnonymousUtteranceIDs: [String] = []
+    private var initialSpeechConfirmed: Bool = true
 
     public init() {}
 
@@ -1234,9 +1235,10 @@ public struct SingleTrackPlan: Sendable, Equatable {
     }
 
     /// `true` ONLY when every contributing segment has been confirmed by an authoritative Final
-    /// (an unconfirmed follow-up segment B NEVER inherits segment A's confirmed status).
+    /// (an unconfirmed follow-up segment B NEVER inherits segment A's confirmed status, and
+    /// dropping the sole unconfirmed segment on an unconfirmed turn NEVER flips this to `true`).
     public var speechConfirmed: Bool {
-        guard !segments.isEmpty else { return true }
+        guard !segments.isEmpty else { return initialSpeechConfirmed }
         return segments.allSatisfy(\.speechConfirmed)
     }
 
@@ -1294,6 +1296,7 @@ public struct SingleTrackPlan: Sendable, Equatable {
         self.isActive = !rendered.isEmpty
         self.turnEpoch = turnEpoch
         self.lastDispatchedGoal = rendered
+        self.initialSpeechConfirmed = self.segments.isEmpty ? speechConfirmed : self.segments.allSatisfy(\.speechConfirmed)
     }
 
     /// Updates an in-flight active plan on a compatible `.run` verdict WITHOUT cancelling the active SSE stream.
@@ -1370,10 +1373,11 @@ public struct SingleTrackPlan: Sendable, Equatable {
         guard !incoming.text.isEmpty else { return }
         if let uid = incoming.utteranceID {
             if let existingIdx = segments.firstIndex(where: { $0.utteranceID == uid }) {
-                if Self.isTrivialCJKWhitespaceEquivalent(segments[existingIdx].text, incoming.text) {
-                    // Ignore trivial same-UID CJK-Latin whitespace jitter (e.g. "打开 Teams" -> "打开Teams")
-                    // while still advancing `speechConfirmed` when Final arrives.
-                    segments[existingIdx].speechConfirmed = incoming.speechConfirmed
+                // Restrict CJK-Latin whitespace-only suppression strictly to unconfirmed partial -> partial
+                // updates; authoritative Finals (`speechConfirmed == true`) ALWAYS preserve literal text.
+                if !incoming.speechConfirmed,
+                   !segments[existingIdx].speechConfirmed,
+                   Self.isTrivialCJKWhitespaceEquivalent(segments[existingIdx].text, incoming.text) {
                     return
                 }
                 segments[existingIdx] = incoming
@@ -1387,15 +1391,17 @@ public struct SingleTrackPlan: Sendable, Equatable {
                segments[0].utteranceID == nil,
                trackedAnonymousUtteranceIDs.contains(uid),
                !renderedCurrent.isEmpty {
-                if Self.isTrivialCJKWhitespaceEquivalent(renderedCurrent, normIncoming) {
+                if !incoming.speechConfirmed,
+                   !segments[0].speechConfirmed,
+                   Self.isTrivialCJKWhitespaceEquivalent(renderedCurrent, normIncoming) {
                     segments[0] = GoalSegment(
                         utteranceID: uid,
                         text: segments[0].text,
-                        speechConfirmed: incoming.speechConfirmed
+                        speechConfirmed: false
                     )
                     return
                 }
-                if normIncoming.hasPrefix(renderedCurrent) {
+                if normIncoming == renderedCurrent || normIncoming.hasPrefix(renderedCurrent) {
                     segments[0] = incoming
                     return
                 }
@@ -1490,9 +1496,7 @@ public struct SingleTrackPlan: Sendable, Equatable {
         guard overlaps else { return false }
         if anchor.hadHardRefusal { return true }
         let norm = Self.normalizeForDedup(text)
-        return !norm.isEmpty
-            && Self.isTrivialCJKWhitespaceEquivalent(norm, anchor.normalizedGoal)
-            && anchor.executedExternalOrVisual
+        return !norm.isEmpty && norm == anchor.normalizedGoal && anchor.executedExternalOrVisual
     }
 
     /// Lossless outer-whitespace normalization preserving exact case and internal punctuation
@@ -1501,10 +1505,10 @@ public struct SingleTrackPlan: Sendable, Equatable {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Returns `true` when `lhs` and `rhs` differ ONLY by whitespace adjacent to CJK scalars or
-    /// repeated internal whitespace (e.g. `"打开 Teams"` vs `"打开Teams"`), while strictly preserving
+    /// Returns `true` when two unconfirmed partials differ ONLY by single ASCII spaces directly
+    /// adjacent to CJK scalars (e.g. `"打开 Teams"` vs `"打开Teams"`), while strictly preserving
     /// letter case (`"Type ABC" != "Type abc"`), punctuation (`"Send 1.5" != "Send 1,5"`), and
-    /// ASCII-to-ASCII word spaces (`"open app" != "openapp"`, `"1 5" != "15"`).
+    /// all non-CJK / multi-space ASCII whitespace (`"open app" != "openapp"`, `"输入 A  B" != "输入 A B"`).
     public static func isTrivialCJKWhitespaceEquivalent(_ lhs: String, _ rhs: String) -> Bool {
         normalizeCJKBoundaryWhitespace(lhs) == normalizeCJKBoundaryWhitespace(rhs)
     }
@@ -1513,30 +1517,14 @@ public struct SingleTrackPlan: Sendable, Equatable {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
 
-        // 1. Collapse any run of whitespace scalars to a single ASCII space.
-        var collapsed: [UnicodeScalar] = []
-        collapsed.reserveCapacity(trimmed.unicodeScalars.count)
-        var pendingSpace = false
-        for scalar in trimmed.unicodeScalars {
-            if CharacterSet.whitespacesAndNewlines.contains(scalar) {
-                if !collapsed.isEmpty { pendingSpace = true }
-            } else {
-                if pendingSpace {
-                    collapsed.append(" ")
-                    pendingSpace = false
-                }
-                collapsed.append(scalar)
-            }
-        }
-
-        // 2. Drop ASCII space ONLY when directly adjacent to a CJK scalar on either side.
+        let scalars = Array(trimmed.unicodeScalars)
         var result: [UnicodeScalar] = []
-        result.reserveCapacity(collapsed.count)
-        for i in collapsed.indices {
-            let scalar = collapsed[i]
+        result.reserveCapacity(scalars.count)
+        for i in scalars.indices {
+            let scalar = scalars[i]
             if scalar == " " {
-                let prevIsCJK = (i > 0) && isCJKScalar(collapsed[i - 1])
-                let nextIsCJK = (i + 1 < collapsed.count) && isCJKScalar(collapsed[i + 1])
+                let prevIsCJK = (i > 0) && isCJKScalar(scalars[i - 1])
+                let nextIsCJK = (i + 1 < scalars.count) && isCJKScalar(scalars[i + 1])
                 if prevIsCJK || nextIsCJK {
                     continue
                 }
@@ -1567,6 +1555,7 @@ public struct SingleTrackPlan: Sendable, Equatable {
         segments.removeAll()
         lastDispatchedGoal = ""
         trackedAnonymousUtteranceIDs.removeAll()
+        initialSpeechConfirmed = true
     }
 
     private static func deduplicated(_ ids: [String]) -> [String] {
