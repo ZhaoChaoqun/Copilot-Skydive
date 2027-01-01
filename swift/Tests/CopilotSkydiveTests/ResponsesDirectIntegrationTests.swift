@@ -2373,4 +2373,317 @@ final class ResponsesDirectIntegrationTests: XCTestCase {
         XCTAssertFalse(connectedD, "Voice socket must remain disconnected after concurrent stop")
         XCTAssertFalse(voiceFlagD, "isVoiceTranscriptionConnected must remain false after concurrent stop")
     }
+
+    func testResumeVoiceConnectionAfterStopAndDormancyPreservesPrivacyAndStartsBeforeFirstPCM() async throws {
+        actor TriggerTrackingSTT: AzureTranscriptionTransport {
+            private var eventHandler: (@Sendable (AzureTranscriptionEvent, String?) -> Void)?
+            private(set) var isConnected = false
+            private(set) var connectTriggers: [String] = []
+            private(set) var wakeTriggers: [String] = []
+            private(set) var disconnectCount = 0
+            private(set) var receivedAudio: [Data] = []
+            private(set) var generation: UInt64 = 0
+
+            func setEventHandler(_ handler: @escaping @Sendable (AzureTranscriptionEvent) -> Void) async {
+                self.eventHandler = { event, _ in handler(event) }
+            }
+
+            func setContextualEventHandler(_ handler: @escaping @Sendable (AzureTranscriptionEvent, String?) -> Void) async {
+                self.eventHandler = handler
+            }
+
+            func connect() async throws {
+                try await connect(trigger: "connect")
+            }
+
+            func connect(trigger: String) async throws {
+                generation &+= 1
+                connectTriggers.append(trigger)
+                isConnected = true
+                eventHandler?(.connected(model: "azure-streaming-asr"), nil)
+            }
+
+            func disconnect() async {
+                disconnectCount += 1
+                isConnected = false
+            }
+
+            func connected() async -> Bool { isConnected }
+            func hasActiveOrPendingConnection() async -> Bool { isConnected }
+            func currentConnectionGeneration() async -> UInt64 { generation }
+            func appendAudioPCM16(_ pcmData: Data) async { receivedAudio.append(pcmData) }
+            func commitAudioBuffer() async throws {}
+            func clearAudioBuffer() async throws {}
+
+            @discardableResult
+            func wakeIfDormant() async -> Bool {
+                await wakeIfDormant(trigger: "proactive_wake")
+            }
+
+            @discardableResult
+            func wakeIfDormant(trigger: String) async -> Bool {
+                wakeTriggers.append(trigger)
+                return true
+            }
+        }
+
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_BACKEND": "responses-direct",
+            "AZURE_OPENAI_ENDPOINT": "https://demo-responses.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key"
+        ])
+
+        // 1. Explicit stopVoiceTranscription() blocks background prewarm, handleSystemDidWake(), and connect().
+        let mockSTT = TriggerTrackingSTT()
+        let responses = ResponsesClient(
+            config: cfg,
+            model: cfg.responsesModel,
+            instructions: "STATIC",
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "test-key"] }
+        )
+        let transport = ResponsesVoiceDirectTransport(
+            config: cfg,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            transcriptionClient: mockSTT,
+            responsesClient: responses
+        )
+
+        try await transport.connect()
+        // Wait briefly for initial connect() background prewarm to run.
+        let initialPrewarmDeadline = CFAbsoluteTimeGetCurrent() + 2.0
+        while CFAbsoluteTimeGetCurrent() < initialPrewarmDeadline {
+            if await mockSTT.connectTriggers.count >= 1 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let initialTriggers = await mockSTT.connectTriggers
+        XCTAssertEqual(initialTriggers, ["prewarm"])
+
+        await transport.stopVoiceTranscription()
+        let connectedAfterStop = await mockSTT.connected()
+        XCTAssertFalse(connectedAfterStop)
+
+        // Privacy negative controls: background prewarm, idle prewarm, macOS wake, and text-transport connect()
+        // MUST all stay blocked while voiceExplicitlyStopped == true.
+        await transport.prewarmVoiceConnection()
+        await transport.prewarmIfIdle()
+        await transport.handleSystemDidWake()
+        try await transport.connect()
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        let triggersWhileStopped = await mockSTT.connectTriggers
+        let stillDisconnectedWhileStopped = await mockSTT.connected()
+        let voiceFlagWhileStopped = await transport.isVoiceTranscriptionConnected()
+        XCTAssertEqual(triggersWhileStopped, ["prewarm"], "Background prewarm, wake, and connect() must NOT reconnect stopped voice")
+        XCTAssertFalse(stillDisconnectedWhileStopped)
+        XCTAssertFalse(voiceFlagWhileStopped)
+
+        // 2. Explicit resumeVoiceConnection() clears voiceExplicitlyStopped and connects BEFORE any appendAudioPCM16 call.
+        await transport.resumeVoiceConnection()
+        let triggersAfterResume = await mockSTT.connectTriggers
+        let connectedAfterResume = await mockSTT.connected()
+        let voiceFlagAfterResume = await transport.isVoiceTranscriptionConnected()
+        let audioBeforePCM = await mockSTT.receivedAudio
+        XCTAssertEqual(triggersAfterResume, ["prewarm", "voice_resume"])
+        XCTAssertTrue(connectedAfterResume)
+        XCTAssertTrue(voiceFlagAfterResume)
+        XCTAssertTrue(audioBeforePCM.isEmpty, "ASR connect must happen before any PCM audio arrives")
+
+        // Subsequent first PCM chunk reuses the already-resumed connection without duplicate connect calls.
+        let firstChunk = Data([0x11, 0x22, 0x33, 0x44])
+        await transport.appendAudioPCM16(firstChunk)
+        let triggersAfterFirstPCM = await mockSTT.connectTriggers
+        let audioAfterFirstPCM = await mockSTT.receivedAudio
+        XCTAssertEqual(triggersAfterFirstPCM, ["prewarm", "voice_resume"])
+        XCTAssertEqual(audioAfterFirstPCM, [firstChunk])
+        await transport.disconnect()
+
+        // 3. Real AzureTranscriptionClient: resumeVoiceConnection() when connected + .dormant immediately wakes
+        //    with connect_trigger="voice_resume" before first PCM, and emits exactly one transcription.connected event.
+        let eventsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-resume-dormant-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: eventsURL) }
+
+        let telemetry = TelemetryLogger(
+            config: cfg,
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: false,
+            eventsFileURL: eventsURL
+        )
+        let realSTT = AzureTranscriptionClient(
+            config: cfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                turnDetectionMode: .clientEnergyVAD,
+                idleDormancySeconds: 300.0
+            ),
+            outboundSenderOverride: { _ in },
+            useDefaultTurnPredictor: false,
+            useDefaultSpeechDetector: false,
+            telemetry: telemetry
+        )
+        let responsesDormant = ResponsesClient(
+            config: cfg,
+            model: cfg.responsesModel,
+            instructions: "STATIC",
+            telemetry: telemetry,
+            headersProviderOverride: { ["api-key": "test-key"] }
+        )
+        let dormantTransport = ResponsesVoiceDirectTransport(
+            config: cfg,
+            telemetry: telemetry,
+            transcriptionClient: realSTT,
+            responsesClient: responsesDormant
+        )
+        await dormantTransport.setEventHandler { _ in }
+
+        await dormantTransport.resumeVoiceConnection()
+        let initialHandshakeState = await realSTT.currentHandshakeState()
+        XCTAssertEqual(initialHandshakeState, .awaitingSessionCreated)
+        await realSTT.handleServerEventJSON(#"{"type":"session.created","session":{"id":"res_1"}}"#)
+        await realSTT.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"res_1"}}"#)
+        let readyState = await realSTT.currentHandshakeState()
+        XCTAssertEqual(readyState, .ready)
+
+        // Enter .dormant silently, then call resumeVoiceConnection() BEFORE sending any PCM.
+        await realSTT.handleServerEventJSON(#"{"type":"error","error":{"code":"session_idle_timeout","message":"Idle"}}"#)
+        let dormantState = await realSTT.currentHandshakeState()
+        XCTAssertEqual(dormantState, .dormant)
+
+        await dormantTransport.resumeVoiceConnection()
+        let wakingState = await realSTT.currentHandshakeState()
+        XCTAssertEqual(wakingState, .awaitingSessionCreated, "resumeVoiceConnection() must wake a .dormant socket before first PCM")
+
+        await realSTT.handleServerEventJSON(#"{"type":"session.created","session":{"id":"res_2"}}"#)
+        await realSTT.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"res_2"}}"#)
+        let readyAfterDormantWake = await realSTT.currentHandshakeState()
+        XCTAssertEqual(readyAfterDormantWake, .ready)
+
+        // Allow childEventPumpTask to process both bridged `.connected` events before flushing telemetry.
+        try await Task.sleep(nanoseconds: 40_000_000)
+        telemetry.flush()
+
+        let rawLog = try String(contentsOf: eventsURL, encoding: .utf8)
+        let connectedRecords: [[String: Any]] = rawLog
+            .split(separator: "\n")
+            .compactMap { line in
+                guard let data = line.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      (obj["name"] as? String) == "transcription.connected" else { return nil }
+                return obj
+            }
+        XCTAssertEqual(connectedRecords.count, 2, "Must emit exactly one transcription.connected per handshake (no duplicate from transport)")
+        XCTAssertEqual(connectedRecords[0]["connect_trigger"] as? String, "voice_resume")
+        XCTAssertEqual(connectedRecords[1]["connect_trigger"] as? String, "voice_resume")
+        XCTAssertEqual(connectedRecords[1]["buffered_pcm_ms"] as? Double, 0.0)
+        XCTAssertEqual(connectedRecords[1]["connection_generation"] as? Int, 2)
+        await dormantTransport.disconnect()
+    }
+
+    @MainActor
+    func testDesktopSessionStartVoiceSessionEagerlyResumesASRAfterExplicitStopBeforeFirstPCM() async throws {
+        actor SessionResumeMockSTT: AzureTranscriptionTransport {
+            private var eventHandler: (@Sendable (AzureTranscriptionEvent, String?) -> Void)?
+            private(set) var isConnected = false
+            private(set) var connectTriggers: [String] = []
+            private(set) var disconnectCount = 0
+
+            func setEventHandler(_ handler: @escaping @Sendable (AzureTranscriptionEvent) -> Void) async {
+                self.eventHandler = { event, _ in handler(event) }
+            }
+
+            func setContextualEventHandler(_ handler: @escaping @Sendable (AzureTranscriptionEvent, String?) -> Void) async {
+                self.eventHandler = handler
+            }
+
+            func connect() async throws {
+                try await connect(trigger: "connect")
+            }
+
+            func connect(trigger: String) async throws {
+                connectTriggers.append(trigger)
+                isConnected = true
+                eventHandler?(.connected(model: "azure-streaming-asr"), nil)
+            }
+
+            func disconnect() async {
+                disconnectCount += 1
+                isConnected = false
+            }
+
+            func connected() async -> Bool { isConnected }
+            func hasActiveOrPendingConnection() async -> Bool { isConnected }
+            func appendAudioPCM16(_ pcmData: Data) async {}
+            func commitAudioBuffer() async throws {}
+            func clearAudioBuffer() async throws {}
+        }
+
+        let cfg = EnvConfig(values: [
+            "SKYDIVE_BACKEND": "responses-direct",
+            "AZURE_OPENAI_ENDPOINT": "https://demo-responses.cognitiveservices.azure.com",
+            "AZURE_OPENAI_API_KEY": "test-key"
+        ])
+        let mockSTT = SessionResumeMockSTT()
+        let responses = ResponsesClient(
+            config: cfg,
+            model: cfg.responsesModel,
+            instructions: "STATIC",
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            headersProviderOverride: { ["api-key": "test-key"] }
+        )
+        let transport = ResponsesVoiceDirectTransport(
+            config: cfg,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            transcriptionClient: mockSTT,
+            responsesClient: responses
+        )
+        let state = AppState()
+        let session = DesktopSession(
+            state: state,
+            config: cfg,
+            realtime: transport,
+            telemetry: TelemetryLogger(config: cfg, enabledOverride: false),
+            environment: DesktopEnvironment(
+                micPermission: { true },
+                audioStart: {}
+            )
+        )
+        defer { session.stopAll(triggerConsolidation: false, playCue: false) }
+
+        // 1. Start and explicitly stop voice session -> sets voiceExplicitlyStopped = true.
+        session.startVoiceSession()
+        let firstConnectDeadline = CFAbsoluteTimeGetCurrent() + 2.0
+        while CFAbsoluteTimeGetCurrent() < firstConnectDeadline {
+            let count = await mockSTT.connectTriggers.count
+            if state.isVoiceActive && count >= 1 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let firstConnectCount = await mockSTT.connectTriggers.count
+        XCTAssertEqual(firstConnectCount, 1)
+
+        session.stopVoiceSession(triggerConsolidation: false, playCue: false)
+        let stopDeadline = CFAbsoluteTimeGetCurrent() + 2.0
+        while CFAbsoluteTimeGetCurrent() < stopDeadline {
+            let stillOpen = await mockSTT.connected()
+            let disconnects = await mockSTT.disconnectCount
+            if !stillOpen && disconnects >= 1 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let connectedAfterStop = await mockSTT.connected()
+        XCTAssertFalse(connectedAfterStop)
+
+        // 2. Restart voice session WITHOUT feeding any PCM chunk -> startVoiceSession() must eagerly resume ASR!
+        session.startVoiceSession()
+        let resumeDeadline = CFAbsoluteTimeGetCurrent() + 2.0
+        while CFAbsoluteTimeGetCurrent() < resumeDeadline {
+            let count = await mockSTT.connectTriggers.count
+            if state.isVoiceActive && count >= 2 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let triggersAfterRestart = await mockSTT.connectTriggers
+        let connectedAfterRestart = await mockSTT.connected()
+        XCTAssertEqual(triggersAfterRestart.last, "voice_resume", "startVoiceSession() must eagerly invoke resumeVoiceConnection() before first PCM arrives")
+        XCTAssertTrue(connectedAfterRestart)
+    }
 }

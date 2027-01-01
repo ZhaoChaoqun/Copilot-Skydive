@@ -3166,17 +3166,25 @@ public final class DesktopSession {
                 return
             }
 
+            var resumeTask: Task<Void, Never>?
             do {
                 await self.wireRealtimeEvents()
                 guard self.voiceForwardingGate.isCurrent(generation) else { return }
                 try await self.realtime.connect()
                 guard self.voiceForwardingGate.enableIfMatching(generation) else { return }
+                let transport = self.realtime
+                let gate = self.voiceForwardingGate
+                resumeTask = Task {
+                    guard gate.isCurrent(generation) else { return }
+                    await transport.resumeVoiceConnection()
+                }
                 if let startOverride = self.env.audioStart {
                     try startOverride()
                 } else {
                     try self.audio.start()
                 }
                 guard self.voiceForwardingGate.isCurrent(generation) else {
+                    resumeTask?.cancel()
                     self.audio.stop()
                     return
                 }
@@ -3195,6 +3203,7 @@ public final class DesktopSession {
                 self.voiceCuePlayer.play(.startListening)
                 self.telemetry.logEvent("voice_session_started", fields: [:])
             } catch {
+                resumeTask?.cancel()
                 guard self.voiceForwardingGate.isCurrent(generation) else { return }
                 _ = self.voiceForwardingGate.disableAndAdvance()
                 self.isVoiceLiveActive = false
@@ -3204,6 +3213,15 @@ public final class DesktopSession {
                 }
                 self.state.lastError = error.localizedDescription
                 self.telemetry.logEvent("voice_session_error", fields: ["error": error.localizedDescription])
+                if let failedResumeTask = resumeTask {
+                    let transport = self.realtime
+                    let previousStopTask = self.stopVoiceTranscriptionTask
+                    self.stopVoiceTranscriptionTask = Task {
+                        await previousStopTask?.value
+                        await failedResumeTask.value
+                        await transport.stopVoiceTranscription()
+                    }
+                }
             }
         }
     }

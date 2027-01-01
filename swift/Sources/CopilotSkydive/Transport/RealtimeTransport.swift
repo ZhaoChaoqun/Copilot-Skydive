@@ -468,6 +468,10 @@ public protocol RealtimeTransport: Sendable {
     nonisolated func abortPromotedSpeculativeAdoption(responseGeneration: UInt64)
     /// Registers an optional lightweight callback notified when voice transcription enters or exits silent `.dormant` mode.
     func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async
+    /// Eagerly resumes or connects the foreground voice transcription WebSocket (clearing any prior
+    /// explicit voice stop or waking a `.dormant` socket) so the ASR handshake overlaps with audio
+    /// engine startup before the first microphone PCM frame arrives.
+    func resumeVoiceConnection() async
     /// Immediately disconnects the voice transcription WebSocket (if active) without disconnecting
     /// or resetting the Responses reasoning transport or conversation history.
     func stopVoiceTranscription() async
@@ -579,6 +583,7 @@ public extension RealtimeTransport {
     ) {}
     nonisolated func abortPromotedSpeculativeAdoption(responseGeneration: UInt64) {}
     func setDormancyHandler(_ handler: @escaping @Sendable (Bool) -> Void) async {}
+    func resumeVoiceConnection() async {}
     func stopVoiceTranscription() async {}
     func clearVoiceAudioBuffer() async {}
     func compactAfterCompletedTurn() async {}

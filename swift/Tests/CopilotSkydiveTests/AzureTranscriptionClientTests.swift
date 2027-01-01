@@ -1929,6 +1929,140 @@ final class AzureTranscriptionClientTests: XCTestCase {
         )
         await serverClient.disconnect()
     }
+
+    func testTranscriptionConnectedEmitsHandshakeStageBreakdownTelemetryAndBufferedPCMStats() async throws {
+        final class StepClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var current: TimeInterval
+
+            init(_ start: TimeInterval = 100.0) {
+                self.current = start
+            }
+
+            func now() -> TimeInterval {
+                lock.lock()
+                defer { lock.unlock() }
+                return current
+            }
+
+            func advance(ms: Double) {
+                lock.lock()
+                current += ms / 1000.0
+                lock.unlock()
+            }
+        }
+
+        let eventsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-asr-handshake-telemetry-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: eventsURL) }
+
+        let clock = StepClock(500.0)
+        let cfg = EnvConfig(values: ["AZURE_OPENAI_ENDPOINT": "https://res.cognitiveservices.azure.com"])
+        let telemetry = TelemetryLogger(
+            config: cfg,
+            enabledOverride: true,
+            keepTextOverride: true,
+            saveScreenshotsOverride: false,
+            eventsFileURL: eventsURL
+        )
+
+        let client = AzureTranscriptionClient(
+            config: cfg,
+            configuration: AzureTranscriptionConfiguration(
+                model: .streamingASR,
+                sampleRate: 24_000,
+                turnDetectionMode: .clientEnergyVAD,
+                idleDormancySeconds: 300.0
+            ),
+            headersOverride: {
+                // Simulate 125.0 ms auth token acquisition.
+                clock.advance(ms: 125.0)
+                return ["Authorization": "Bearer test-stage-token"]
+            },
+            outboundSenderOverride: { _ in },
+            useDefaultTurnPredictor: false,
+            useDefaultSpeechDetector: false,
+            telemetry: telemetry,
+            nowProvider: { clock.now() }
+        )
+
+        // 1. Cold-start handshake via `voice_resume` with 3x40ms PCM chunks buffered during handshake.
+        try await client.connect(trigger: "voice_resume")
+
+        // 200ms into WS open, first 40ms PCM chunk arrives; 40ms later second arrives; 40ms later third arrives.
+        clock.advance(ms: 200.0)
+        let chunk40ms = Data(repeating: 0x01, count: 960 * 2) // 40ms @ 24kHz mono PCM16
+        await client.appendAudioPCM16(chunk40ms) // age at session.updated = 40 + 40 + 170 + 180 = 430ms
+        clock.advance(ms: 40.0)
+        await client.appendAudioPCM16(chunk40ms)
+        clock.advance(ms: 40.0)
+        await client.appendAudioPCM16(chunk40ms)
+
+        // Total ws_open_ms = 200 + 40 + 40 + 170 = 450.0 ms
+        clock.advance(ms: 170.0)
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"stage_1"}}"#)
+
+        // session.update -> session.updated takes 180.0 ms
+        clock.advance(ms: 180.0)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"stage_1"}}"#)
+
+        let rawFirstSnapshot = await client.lastHandshakeTelemetry()
+        let firstSnapshot = try XCTUnwrap(rawFirstSnapshot)
+        XCTAssertEqual(firstSnapshot.connectTrigger, "voice_resume")
+        XCTAssertEqual(firstSnapshot.authMs, 125.0, accuracy: 0.1)
+        XCTAssertEqual(firstSnapshot.wsOpenMs, 450.0, accuracy: 0.1)
+        XCTAssertEqual(firstSnapshot.sessionUpdatedMs, 180.0, accuracy: 0.1)
+        XCTAssertEqual(firstSnapshot.bufferedPcmMs, 120.0, accuracy: 0.1)
+        XCTAssertEqual(firstSnapshot.oldestPcmAgeMs, 430.0, accuracy: 0.1)
+        XCTAssertEqual(firstSnapshot.connectionGeneration, 1)
+
+        // 2. Enter .dormant and wake proactively with 0 buffered PCM -> buffered_pcm_ms == 0, oldest_pcm_age_ms == 0.
+        await client.handleServerEventJSON(#"{"type":"error","error":{"code":"session_idle_timeout","message":"Idle"}}"#)
+        let woke = await client.wakeIfDormant(trigger: "proactive_wake")
+        XCTAssertTrue(woke)
+        try await Task.sleep(nanoseconds: 25_000_000) // allow async headersOverride task in override mode to finish
+        clock.advance(ms: 90.0)
+        await client.handleServerEventJSON(#"{"type":"session.created","session":{"id":"stage_2"}}"#)
+        clock.advance(ms: 60.0)
+        await client.handleServerEventJSON(#"{"type":"session.updated","session":{"id":"stage_2"}}"#)
+
+        let rawSecondSnapshot = await client.lastHandshakeTelemetry()
+        let secondSnapshot = try XCTUnwrap(rawSecondSnapshot)
+        XCTAssertEqual(secondSnapshot.connectTrigger, "proactive_wake")
+        XCTAssertEqual(secondSnapshot.authMs, 125.0, accuracy: 0.1)
+        XCTAssertEqual(secondSnapshot.wsOpenMs, 90.0, accuracy: 0.1)
+        XCTAssertEqual(secondSnapshot.sessionUpdatedMs, 60.0, accuracy: 0.1)
+        XCTAssertEqual(secondSnapshot.bufferedPcmMs, 0.0, accuracy: 0.1)
+        XCTAssertEqual(secondSnapshot.oldestPcmAgeMs, 0.0, accuracy: 0.1)
+        XCTAssertEqual(secondSnapshot.connectionGeneration, 2)
+
+        telemetry.flush()
+        let raw = try String(contentsOf: eventsURL, encoding: .utf8)
+        let connectedRecords: [[String: Any]] = raw
+            .split(separator: "\n")
+            .compactMap { line in
+                guard let data = line.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      (obj["name"] as? String) == "transcription.connected" else { return nil }
+                return obj
+            }
+
+        XCTAssertEqual(connectedRecords.count, 2)
+        XCTAssertEqual(connectedRecords[0]["connect_trigger"] as? String, "voice_resume")
+        XCTAssertEqual(connectedRecords[0]["auth_ms"] as? Double ?? -1, 125.0, accuracy: 0.1)
+        XCTAssertEqual(connectedRecords[0]["ws_open_ms"] as? Double ?? -1, 450.0, accuracy: 0.1)
+        XCTAssertEqual(connectedRecords[0]["session_updated_ms"] as? Double ?? -1, 180.0, accuracy: 0.1)
+        XCTAssertEqual(connectedRecords[0]["buffered_pcm_ms"] as? Double ?? -1, 120.0, accuracy: 0.1)
+        XCTAssertEqual(connectedRecords[0]["oldest_pcm_age_ms"] as? Double ?? -1, 430.0, accuracy: 0.1)
+        XCTAssertEqual(connectedRecords[0]["connection_generation"] as? Int, 1)
+
+        XCTAssertEqual(connectedRecords[1]["connect_trigger"] as? String, "proactive_wake")
+        XCTAssertEqual(connectedRecords[1]["buffered_pcm_ms"] as? Double ?? -1, 0.0, accuracy: 0.1)
+        XCTAssertEqual(connectedRecords[1]["oldest_pcm_age_ms"] as? Double ?? -1, 0.0, accuracy: 0.1)
+        XCTAssertEqual(connectedRecords[1]["connection_generation"] as? Int, 2)
+
+        await client.disconnect()
+    }
 }
 
 private final class LockedBool: @unchecked Sendable {
