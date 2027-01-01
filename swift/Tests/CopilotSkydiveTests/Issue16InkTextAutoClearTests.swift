@@ -181,6 +181,14 @@ final class Issue16InkTextAutoClearTests: XCTestCase {
         }
         XCTAssertTrue(secondSynced)
 
+        // Complete Turn 2 before starting a new voice turn so idle `.run` starts a fresh turn
+        // and auto-clears prior-turn desktop `ink text1`.
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let turn2Done = await waitUntil { await MainActor.run { state.phase == .idle } }
+        XCTAssertTrue(turn2Done)
+
         session.dispatchEventForTesting(.userTranscript("Voice follow up", isFinal: true))
 
         XCTAssertEqual(session.inkLayer.texts.map(\.text), ["Canvas Note"])

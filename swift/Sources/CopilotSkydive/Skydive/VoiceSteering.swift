@@ -1,37 +1,26 @@
 import CoreGraphics
 import Foundation
 
-/// Acoustic admission and explicit control are local. The next normal model round, not a
-/// second classifier, resolves the meaning of an accepted follow-up.
+/// Acoustic admission is local; all admitted voice intent (including corrections and cancellations)
+/// flows via `.run` to the main LLM rather than triggering 0 ms local voice-side braking.
 struct VoiceRouter {
     enum Decision: Equatable {
         case ignore(reason: String)
-        case brake, merge, steer
+        case merge, steer
     }
 
     let policy: ActiveTurnBargeInGuard
 
     func route(_ text: String, metrics: SpeechUtteranceMetrics?, unacted: Bool) -> Decision {
         let segments = ActiveTurnBargeInGuard.normalizedSegments(from: text)
-        let brake = ActiveTurnBargeInGuard.isStandaloneBrake(segments)
         if case .ignore(let reason) = policy.evaluate(
             segments: segments,
             peakRMS: metrics?.peakRMS,
-            isBrake: brake
+            isBrake: false
         ) {
             return .ignore(reason: reason)
         }
-        if brake { return .brake }
         return unacted ? .merge : .steer
-    }
-
-    /// A partial hypothesis may only revoke active work; a matching revised Final can still
-    /// supply a replacement goal.
-    func shouldBrakePartial(_ text: String, metrics: SpeechUtteranceMetrics?) -> Bool {
-        guard policy.allowsBasePeak(metrics?.peakRMS) else { return false }
-        return ActiveTurnBargeInGuard.isStandaloneBrake(
-            ActiveTurnBargeInGuard.normalizedSegments(from: text)
-        )
     }
 }
 
@@ -1236,6 +1225,7 @@ public struct SingleTrackPlan: Sendable, Equatable {
     public private(set) var lastDispatchedGoal: String = ""
     public private(set) var lastCompletedAnchor: CompletedTurnAnchor? = nil
     private var trackedAnonymousUtteranceIDs: [String] = []
+    private var initialSpeechConfirmed: Bool = true
 
     public init() {}
 
@@ -1245,9 +1235,10 @@ public struct SingleTrackPlan: Sendable, Equatable {
     }
 
     /// `true` ONLY when every contributing segment has been confirmed by an authoritative Final
-    /// (an unconfirmed follow-up segment B NEVER inherits segment A's confirmed status).
+    /// (an unconfirmed follow-up segment B NEVER inherits segment A's confirmed status, and
+    /// dropping the sole unconfirmed segment on an unconfirmed turn NEVER flips this to `true`).
     public var speechConfirmed: Bool {
-        guard !segments.isEmpty else { return true }
+        guard !segments.isEmpty else { return initialSpeechConfirmed }
         return segments.allSatisfy(\.speechConfirmed)
     }
 
@@ -1305,6 +1296,7 @@ public struct SingleTrackPlan: Sendable, Equatable {
         self.isActive = !rendered.isEmpty
         self.turnEpoch = turnEpoch
         self.lastDispatchedGoal = rendered
+        self.initialSpeechConfirmed = self.segments.isEmpty ? speechConfirmed : self.segments.allSatisfy(\.speechConfirmed)
     }
 
     /// Updates an in-flight active plan on a compatible `.run` verdict WITHOUT cancelling the active SSE stream.
@@ -1381,6 +1373,13 @@ public struct SingleTrackPlan: Sendable, Equatable {
         guard !incoming.text.isEmpty else { return }
         if let uid = incoming.utteranceID {
             if let existingIdx = segments.firstIndex(where: { $0.utteranceID == uid }) {
+                // Restrict CJK-Latin whitespace-only suppression strictly to unconfirmed partial -> partial
+                // updates; authoritative Finals (`speechConfirmed == true`) ALWAYS preserve literal text.
+                if !incoming.speechConfirmed,
+                   !segments[existingIdx].speechConfirmed,
+                   Self.isTrivialCJKWhitespaceEquivalent(segments[existingIdx].text, incoming.text) {
+                    return
+                }
                 segments[existingIdx] = incoming
                 return
             }
@@ -1391,10 +1390,21 @@ public struct SingleTrackPlan: Sendable, Equatable {
             if segments.count == 1,
                segments[0].utteranceID == nil,
                trackedAnonymousUtteranceIDs.contains(uid),
-               !renderedCurrent.isEmpty,
-               (normIncoming == renderedCurrent || normIncoming.hasPrefix(renderedCurrent)) {
-                segments[0] = incoming
-                return
+               !renderedCurrent.isEmpty {
+                if !incoming.speechConfirmed,
+                   !segments[0].speechConfirmed,
+                   Self.isTrivialCJKWhitespaceEquivalent(renderedCurrent, normIncoming) {
+                    segments[0] = GoalSegment(
+                        utteranceID: uid,
+                        text: segments[0].text,
+                        speechConfirmed: false
+                    )
+                    return
+                }
+                if normIncoming == renderedCurrent || normIncoming.hasPrefix(renderedCurrent) {
+                    segments[0] = incoming
+                    return
+                }
             }
             segments.append(incoming)
         } else {
@@ -1419,6 +1429,15 @@ public struct SingleTrackPlan: Sendable, Equatable {
             return
         }
         segments.append(GoalSegment(utteranceID: nil, text: trimmed, speechConfirmed: confirmed))
+    }
+
+    /// Removes an unconfirmed partial segment belonging exclusively to `utteranceID` when that
+    /// utterance's authoritative Final is ignored (e.g. `voice.barge_in_ignored` filler/far-field),
+    /// preserving all other utterances and confirmed segments intact.
+    public mutating func removeUnconfirmedSegment(utteranceID: String?) {
+        guard let uid = utteranceID, !uid.isEmpty else { return }
+        segments.removeAll { $0.utteranceID == uid && !$0.speechConfirmed }
+        trackedAnonymousUtteranceIDs.removeAll { $0 == uid }
     }
 
     /// Consumes the dirty flag when single-flight `drain()` dispatches a continuation turn
@@ -1486,12 +1505,57 @@ public struct SingleTrackPlan: Sendable, Equatable {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Returns `true` when two unconfirmed partials differ ONLY by single ASCII spaces directly
+    /// adjacent to CJK scalars (e.g. `"打开 Teams"` vs `"打开Teams"`), while strictly preserving
+    /// letter case (`"Type ABC" != "Type abc"`), punctuation (`"Send 1.5" != "Send 1,5"`), and
+    /// all non-CJK / multi-space ASCII whitespace (`"open app" != "openapp"`, `"输入 A  B" != "输入 A B"`).
+    public static func isTrivialCJKWhitespaceEquivalent(_ lhs: String, _ rhs: String) -> Bool {
+        normalizeCJKBoundaryWhitespace(lhs) == normalizeCJKBoundaryWhitespace(rhs)
+    }
+
+    public static func normalizeCJKBoundaryWhitespace(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        let scalars = Array(trimmed.unicodeScalars)
+        var result: [UnicodeScalar] = []
+        result.reserveCapacity(scalars.count)
+        for i in scalars.indices {
+            let scalar = scalars[i]
+            if scalar == " " {
+                let prevIsCJK = (i > 0) && isCJKScalar(scalars[i - 1])
+                let nextIsCJK = (i + 1 < scalars.count) && isCJKScalar(scalars[i + 1])
+                if prevIsCJK || nextIsCJK {
+                    continue
+                }
+            }
+            result.append(scalar)
+        }
+        return String(String.UnicodeScalarView(result))
+    }
+
+    private static func isCJKScalar(_ scalar: UnicodeScalar) -> Bool {
+        switch scalar.value {
+        case 0x3000...0x303F, // CJK Symbols & Punctuation
+             0x3040...0x30FF, // Hiragana & Katakana
+             0x3400...0x4DBF, // CJK Unified Ideographs Extension A
+             0x4E00...0x9FFF, // CJK Unified Ideographs
+             0xAC00...0xD7AF, // Hangul Syllables
+             0xF900...0xFAFF, // CJK Compatibility Ideographs
+             0xFF00...0xFFEF: // Halfwidth and Fullwidth Forms
+            return true
+        default:
+            return false
+        }
+    }
+
     private mutating func clearActiveOnly() {
         isActive = false
         turnEpoch = 0
         segments.removeAll()
         lastDispatchedGoal = ""
         trackedAnonymousUtteranceIDs.removeAll()
+        initialSpeechConfirmed = true
     }
 
     private static func deduplicated(_ ids: [String]) -> [String] {

@@ -933,4 +933,56 @@ final class ArchitectureContractTests: XCTestCase {
         }
         XCTAssertGreaterThan(scannedSwiftFiles, 0)
     }
+
+    // MARK: - Contract 14: v2.1 Minimalist 3-Class LocalDecisionSidecar & Zero Voice-Side Braking
+
+    func testContract14MinimalistThreeClassLocalDecisionSidecarAndZeroVoiceSideBraking() throws {
+        // 1. Zero-mapping 3-class enum contract (`wait / chat / run`).
+        XCTAssertEqual(VoiceRouteDecision.allCases, [.wait, .chat, .run])
+        XCTAssertEqual(VoiceRouteDecision.allCases.map(\.rawValue), ["wait", "chat", "run"])
+        for decision in VoiceRouteDecision.allCases {
+            XCTAssertEqual(decision.rawValue, decision.semanticTokenLabel)
+        }
+
+        // 2. Exact 11 alternating native user/assistant few-shot pairs + system + final user = 24 messages.
+        XCTAssertEqual(LocalDecisionSidecar.routerFewShotExamples.count, 11)
+        let messages = LocalDecisionSidecar.buildRouterTemplateMessages()
+        XCTAssertEqual(messages.count, 24)
+        XCTAssertEqual(messages.first?["role"], "system")
+        XCTAssertEqual(messages.last?["role"], "user")
+
+        // 3. Structural source scan: model-agnostic `LocalDecisionSidecar.swift` exists,
+        //    `LlamaGemmaDecisionSidecar` is gone from Sources, and `DesktopSession.swift` has zero
+        //    voice-side 0ms braking/blacklisting calls (`brakeVoice`, `pendingPartialBrakes`,
+        //    `VoiceBrakeClassifier`, `shouldBrakePartial`, `enqueueSteering`).
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let sourcesRoot = repoRoot.appendingPathComponent("Sources/CopilotSkydive")
+        let localSidecarPath = sourcesRoot.appendingPathComponent("Voice/LocalDecisionSidecar.swift")
+        let legacyGemmaPath = sourcesRoot.appendingPathComponent("Voice/LlamaGemmaDecisionSidecar.swift")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: localSidecarPath.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyGemmaPath.path))
+
+        let desktopSessionSource = try String(
+            contentsOf: sourcesRoot.appendingPathComponent("Skydive/DesktopSession.swift"),
+            encoding: .utf8
+        )
+        for forbidden in [
+            "LlamaGemmaDecisionSidecar",
+            "pendingPartialBrakes",
+            "func brakeVoice(",
+            "brakeVoice(",
+            "VoiceBrakeClassifier",
+            "shouldBrakePartial(",
+            "func enqueueSteering(",
+            "enqueueSteering(",
+        ] {
+            XCTAssertFalse(
+                desktopSessionSource.contains(forbidden),
+                "DesktopSession.swift must never reintroduce voice-side braking symbol '\(forbidden)' (v2.1 #191)"
+            )
+        }
+    }
 }

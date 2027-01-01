@@ -355,10 +355,7 @@ final class Issue27And29ReliabilityTests: XCTestCase {
             func warmUp() async {}
             func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
             func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
-                if input.state == .running && input.speechConfirmed {
-                    return VoiceRouterVerdict(decision: .redirect, probabilities: [.redirect: 0.95], latencyMs: 1.0)
-                }
-                return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "test")
+                VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.95], latencyMs: 1.0)
             }
         }
         let session = DesktopSession(
@@ -389,17 +386,22 @@ final class Issue27And29ReliabilityTests: XCTestCase {
         XCTAssertNil(session.prewarmedFrame, "speechStarted during an active turn must not prewarm a stale frame")
         XCTAssertEqual(captureIndex.value, 1)
 
-        // The voice update keeps the task alive, captures a fresh frame and injects the confirmed effect.
+        // In v2.1, mid-turn voice `.run` NEVER cancels in-flight commands or bumps turnEpoch:
+        // it updates ActiveGoal and drains cleanly with a fresh post-action screenshot + EffectLedger
+        // right when Round 1 finishes!
         let epoch = session.turnEpoch
         session.dispatchEventForTesting(.speechStopped)
         session.dispatchEventForTesting(.userTranscript("I say command and you act.", isFinal: true))
+        await session.awaitVoiceRouterDrainForTesting()
+        XCTAssertEqual(session.turnEpoch, epoch, "v2.1 voice .run must NEVER bump turnEpoch or cancel active commands")
+        session.dispatchEventForTesting(.responseDone)
         let turn2Sent = await waitUntil { await transport.sentTurns.count == 2 }
         XCTAssertTrue(turn2Sent)
 
         XCTAssertEqual(
             captureIndex.value,
             2,
-            "Interrupting an active turn that executed hotkey spotlight must capture a fresh post-action frame"
+            "Continuation after hotkey spotlight must capture a fresh post-action frame"
         )
         let turn2 = await transport.sentTurns[1]
         XCTAssertEqual(
@@ -409,10 +411,10 @@ final class Issue27And29ReliabilityTests: XCTestCase {
         )
         XCTAssertTrue(
             turn2.text.contains("[EffectLedger]") && turn2.text.contains("hotkey spotlight"),
-            "The steering continuation must report the executed OS action"
+            "The continuation must report the executed OS action"
         )
-        XCTAssertEqual(session.turnEpoch, epoch + 1, "Wave 2 .redirect 0ms fuse bumps turnEpoch")
-        XCTAssertNil(session.lastInterruptedActionSummary, "Steering must not create a hard-interrupt notice")
+        XCTAssertEqual(session.turnEpoch, epoch, "v2.1 single-track drain stays on same turnEpoch")
+        XCTAssertNil(session.lastInterruptedActionSummary, "Drain continuation must not create a hard-interrupt notice")
 
         // Turn 3 must NOT repeat the consumed interrupted-action note.
         session.dispatchEventForTesting(.responseCreated)
@@ -700,10 +702,7 @@ final class Issue27And29ReliabilityTests: XCTestCase {
             func warmUp() async {}
             func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
             func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
-                if input.state == .running && input.speechConfirmed {
-                    return VoiceRouterVerdict(decision: .redirect, probabilities: [.redirect: 0.95], latencyMs: 1.0)
-                }
-                return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "test")
+                VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.95], latencyMs: 1.0)
             }
         }
         let session = DesktopSession(
@@ -727,7 +726,7 @@ final class Issue27And29ReliabilityTests: XCTestCase {
         XCTAssertTrue(boxDrawn)
         XCTAssertEqual(session.lastExternalActionAt, 0)
 
-        // speechStarted during an active overlay-only turn skips premature prewarm; interrupting captures fresh once without external-action note.
+        // speechStarted during an active overlay-only turn skips premature prewarm; draining captures fresh once without external-action note.
         let capturesBeforeTurn2 = captureCalls.value
         session.dispatchEventForTesting(.speechStarted)
         try? await Task.sleep(nanoseconds: 40_000_000)
@@ -735,14 +734,16 @@ final class Issue27And29ReliabilityTests: XCTestCase {
         XCTAssertEqual(captureCalls.value, capturesBeforeTurn2)
 
         session.dispatchEventForTesting(.userTranscript("换成蓝色", isFinal: true))
+        await session.awaitVoiceRouterDrainForTesting()
+        session.dispatchEventForTesting(.responseDone)
         let sent2 = await waitUntil { await transport.sentTurns.count == 2 }
         XCTAssertTrue(sent2)
 
-        XCTAssertEqual(captureCalls.value, capturesBeforeTurn2 + 1, "Interrupting Turn 2 must capture fresh once")
+        XCTAssertEqual(captureCalls.value, capturesBeforeTurn2 + 1, "Drain Turn 2 must capture fresh once")
         let turn2 = await transport.sentTurns[1]
         XCTAssertFalse(
             turn2.text.contains("Prior actions:") || turn2.text.contains("Interrupted prior turn executed:"),
-            "Overlay-only interrupt must not inject external-action Tier-2 note"
+            "Overlay-only continuation must not inject external-action Tier-2 note"
         )
     }
 

@@ -780,19 +780,11 @@ final class TelemetryReplayLineageTests: XCTestCase {
         let state = AppState()
         state.isVoiceActive = true
         state.phase = .listening
-        final class LineageRedirectRouter: LocalDecisionPredicting, @unchecked Sendable {
+        final class LineageDrainRouter: LocalDecisionPredicting, @unchecked Sendable {
             func warmUp() async {}
             func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
             func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
-                if input.state == .running && input.speechConfirmed {
-                    return VoiceRouterVerdict(
-                        decision: .redirect,
-                        probabilities: [.redirect: 0.95],
-                        latencyMs: 1.0,
-                        shortCircuitedReason: "fallback:test_lineage"
-                    )
-                }
-                return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "test")
+                VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.95], latencyMs: 1.0)
             }
         }
         let session = DesktopSession(
@@ -807,7 +799,7 @@ final class TelemetryReplayLineageTests: XCTestCase {
                 audioStart: {},
                 postActionSleep: { _ in }
             ),
-            voiceRouter: LineageRedirectRouter()
+            voiceRouter: LineageDrainRouter()
         )
         await session.wireRealtimeEventsForTesting()
         try await transport.connect()
@@ -840,15 +832,18 @@ final class TelemetryReplayLineageTests: XCTestCase {
         clock.advance(ms: 120)
         await asrClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_A","transcript":"嗯好的"}"#)
 
-        // B steers the active text task; its continuation must have only B's speech identity.
+        // B updates the active text task non-destructively (zero voice braking); when Round 1 finishes,
+        // single-track drain sends Turn 2 with ONLY B's speech identity (`["u002"]`).
         clock.advance(ms: 220)
         await asrClient.handleServerEventJSON(#"{"type":"input_audio_buffer.speech_stopped","item_id":"item_B"}"#)
         await asrClient.handleServerEventJSON(#"{"type":"input_audio_buffer.committed","item_id":"item_B"}"#)
         clock.advance(ms: 120)
         await asrClient.handleServerEventJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_B","transcript":"open calculator"}"#)
+        await session.awaitVoiceRouterDrainForTesting()
+        await sseGate.complete(index: 0, responseID: "resp_turn_1")
 
         let turn2Started = await waitUntil(timeoutSeconds: 4.0) { await sseGate.requestCount == 2 }
-        XCTAssertTrue(turn2Started, "Substantive utterance B must start Turn 2")
+        XCTAssertTrue(turn2Started, "Substantive utterance B must drain into Turn 2 once Round 1 finishes")
         await sseGate.complete(index: 1, responseID: "resp_turn_2")
         let turn2Finished = await waitUntil(timeoutSeconds: 4.0) { !session.isCommandRunnerActive && state.phase == .listening }
         XCTAssertTrue(turn2Finished)
@@ -891,11 +886,11 @@ final class TelemetryReplayLineageTests: XCTestCase {
         let ignored = try XCTUnwrap(records.first { ($0["name"] as? String) == "voice.barge_in_ignored" })
         XCTAssertEqual(ignored["utterance_id"] as? String, "u001", "Late Final for A must keep A's immutable u001 and never steal B's u002")
 
-        let steering = try XCTUnwrap(records.first {
-            ($0["event_type"] as? String) == "continuation.input" && ($0["trigger"] as? String) == "voice_steering"
+        let drained = try XCTUnwrap(records.first {
+            ($0["event_type"] as? String) == "continuation.input" && ($0["trigger"] as? String) == "single_track_drain"
         })
-        XCTAssertEqual(steering["utterance_ids"] as? [String], ["u002"], "A's late Final must never clear B's u002")
-        XCTAssertEqual(steering["turn"] as? Int, 1)
+        XCTAssertEqual(drained["utterance_ids"] as? [String], ["u002"], "A's late Final must never clear B's u002")
+        XCTAssertEqual(drained["turn"] as? Int, 1)
         XCTAssertEqual(records.filter { ($0["name"] as? String) == "turn.start" }.count, 1)
 
         let emptyEvt = try XCTUnwrap(records.first { ($0["name"] as? String) == "transcription.empty_completed" })
@@ -935,15 +930,7 @@ final class TelemetryReplayLineageTests: XCTestCase {
             func warmUp() async {}
             func classify(_ snapshot: CloudDecisionSnapshot) async -> LocalDecision { .abstain("unused") }
             func route(_ input: VoiceRouterInput) async -> VoiceRouterVerdict {
-                if input.state == .running && input.speechConfirmed {
-                    return VoiceRouterVerdict(
-                        decision: .redirect,
-                        probabilities: [.redirect: 0.95],
-                        latencyMs: 1.0,
-                        shortCircuitedReason: "fallback:test_unacted"
-                    )
-                }
-                return CloudDecisionSidecarClient.deterministicFallbackRoute(input, reason: "test")
+                VoiceRouterVerdict(decision: .run, probabilities: [.run: 0.95], latencyMs: 1.0)
             }
         }
         let session = DesktopSession(
@@ -974,57 +961,31 @@ final class TelemetryReplayLineageTests: XCTestCase {
                 telemetryUtteranceID: uid
             )
             await session.awaitVoiceRouterDrainForTesting()
-            clock.advance(ms: 1000.0) // +1s per barge-in (t = 100, 101, 102, 103, 104, 105 -> now 106)
+            clock.advance(ms: 1000.0) // +1s per follow-up while Turn 1 is unacted
         }
 
-        // Advance +8.0s (still within the 15.0s default continuous-speech window):
-        // zeta(105) is pushed into the buffer (maxFragments == 4 evicts beta/u002),
-        // keeping gamma/u003, delta/u004, epsilon/u005, zeta/u006 + eta/u007 in lockstep!
-        clock.advance(ms: 8_000.0)
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u007")
-        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u007")
-        session.dispatchEventForTesting(
-            .userTranscript("eta", isFinal: true, utteranceMetrics: nearField, itemID: "item_7"),
-            telemetryUtteranceID: "u007"
-        )
-        await session.awaitVoiceRouterDrainForTesting()
+        // In v2.1, consecutive in-flight voice updates accumulate into UID-segmented ActiveGoal on the SAME turn
+        // (zero voice-side abort/rollback, 1 turn.start, all 6 UIDs preserved in lockstep!).
+        XCTAssertEqual(session.singleTrackPlan.utteranceIDs, ["u001", "u002", "u003", "u004", "u005", "u006"])
+        for w in words {
+            XCTAssertTrue(session.singleTrackPlan.activeGoal.contains(w), "ActiveGoal missing '\(w)': \(session.singleTrackPlan.activeGoal)")
+        }
 
-        // Advance +16.0s of silence (>15.0s default window) so ALL prior fragments expire cleanly.
-        clock.advance(ms: 16_000.0)
-        session.dispatchEventForTesting(.speechStarted, telemetryUtteranceID: "u008")
-        session.dispatchEventForTesting(.speechStopped, telemetryUtteranceID: "u008")
-        session.dispatchEventForTesting(
-            .userTranscript("theta", isFinal: true, utteranceMetrics: nearField, itemID: "item_8"),
-            telemetryUtteranceID: "u008"
-        )
-        await session.awaitVoiceRouterDrainForTesting()
+        // Complete Round 1 -> drain() emits continuation.input with all 6 UIDs in lockstep!
+        session.dispatchEventForTesting(.responseCreated)
+        session.dispatchEventForTesting(.assistantTextDelta("stop\n"))
+        session.dispatchEventForTesting(.responseDone)
+        let drained = await waitUntil { await transport.sentUserMessages.count == 2 }
+        XCTAssertTrue(drained)
 
         logger.flush()
-
         let records = try readRecords(from: eventsURL)
         let turnStarts = records.filter { ($0["name"] as? String) == "turn.start" }
-        XCTAssertEqual(turnStarts.count, 8)
-
-        // Turn 6: max 4 earlier fragments (beta, gamma, delta, epsilon) + latest (zeta); alpha/u001 pruned!
-        let t6 = turnStarts[5]
-        let t6Prompt = try XCTUnwrap(t6["prompt"] as? String)
-        XCTAssertFalse(t6Prompt.contains("alpha"), "alpha must be pruned at maxFragments == 4")
-        XCTAssertTrue(t6Prompt.contains("beta | gamma | delta | epsilon"))
-        XCTAssertTrue(t6Prompt.contains("zeta"))
-        XCTAssertEqual(t6["utterance_ids"] as? [String], ["u002", "u003", "u004", "u005", "u006"])
-
-        // Turn 7: within 15s window, capacity cap (4) retains gamma..zeta + eta in exact lockstep!
-        let t7 = turnStarts[6]
-        let t7Prompt = try XCTUnwrap(t7["prompt"] as? String)
-        XCTAssertFalse(t7Prompt.contains("beta"))
-        XCTAssertTrue(t7Prompt.contains("gamma | delta | epsilon | zeta"))
-        XCTAssertTrue(t7Prompt.contains("eta"))
-        XCTAssertEqual(t7["utterance_ids"] as? [String], ["u003", "u004", "u005", "u006", "u007"])
-
-        // Turn 8: all earlier fragments expired (>15s silence); only theta/u008 remains!
-        let t8 = turnStarts[7]
-        XCTAssertEqual(t8["prompt"] as? String, "theta")
-        XCTAssertEqual(t8["utterance_ids"] as? [String], ["u008"])
+        XCTAssertEqual(turnStarts.count, 1)
+        let cont = try XCTUnwrap(records.first {
+            ($0["event_type"] as? String) == "continuation.input" && ($0["trigger"] as? String) == "single_track_drain"
+        })
+        XCTAssertEqual(cont["utterance_ids"] as? [String], ["u001", "u002", "u003", "u004", "u005", "u006"])
 
         session.interrupt(playCue: false)
     }
